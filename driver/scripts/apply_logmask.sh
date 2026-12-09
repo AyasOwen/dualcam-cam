@@ -44,10 +44,13 @@ apply_param() {
     dec_val="$((raw))"
     if [[ -w "${SYSFS_DIR}/${name}" ]]; then
         echo "${dec_val}" > "${SYSFS_DIR}/${name}"
-    else
+        echo "[apply_logmask] Set ${SYSFS_DIR}/${name} = ${raw} (${dec_val})"
+    elif sudo -n true 2>/dev/null; then
         echo "${dec_val}" | sudo tee "${SYSFS_DIR}/${name}" >/dev/null
+        echo "[apply_logmask] Set ${SYSFS_DIR}/${name} = ${raw} (${dec_val})"
+    else
+        echo "[apply_logmask][INFO] Need root to write ${SYSFS_DIR}/${name} (run: sudo $0)"
     fi
-    echo "[apply_logmask] Set ${SYSFS_DIR}/${name} = ${raw} (${dec_val})"
 }
 
 apply_param "kmd_log_mask" "${KMD_MASK_RAW}"

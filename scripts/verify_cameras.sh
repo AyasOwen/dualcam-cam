@@ -20,7 +20,7 @@ echo "================================================================"
 
 echo ""
 echo "[1/4] Checking KMD module (nv_imx219) & dmesg probe logs..."
-if lsmod | grep -q "^nv_imx219"; then
+if lsmod | grep "^nv_imx219" >/dev/null 2>&1; then
     echo "  OK: nv_imx219 module is loaded."
     PASS_KMD="PASS"
 else
