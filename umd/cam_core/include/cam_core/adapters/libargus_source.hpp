@@ -25,7 +25,9 @@ public:
     CamResult Close() override;
     bool IsOpen() const override;
 
+    bool SupportsZeroCopy() const override { return true; }
     bool Supports3AControl() const override { return true; }
+    domain::Sensor3ACapability Get3ACapability() const override;
     CamResult Apply3AControl(const domain::Sensor3AControl& ctrl) override;
 
 private:

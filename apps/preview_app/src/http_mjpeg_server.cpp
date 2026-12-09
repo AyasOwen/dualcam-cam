@@ -277,7 +277,8 @@ void HttpMjpegServer::ServeStats(int client_fd) {
         "\"wideExpMs\":%.2f,\"teleExpMs\":%.2f,\"wideGain\":%.2f,\"teleGain\":%.2f,"
         "\"readoutMs\":%.2f,\"wideLux\":%.1f,"
         "\"threeASync\":\"%s\",\"threeAConverged\":%s,\"threeAUpdates\":%llu,"
-        "\"expDeltaUs\":%lld,\"gainDelta\":%.2f,\"cctDelta\":%d}\n",
+        "\"expDeltaUs\":%lld,\"gainDelta\":%.2f,\"cctDelta\":%d,"
+        "\"yDelta\":%.1f,\"cbDelta\":%.1f,\"crDelta\":%.1f}\n",
         domain::SensorPowerModeToStr(mode), st.wide_fps, st.tele_fps,
         static_cast<double>(st.last_phase_delta_us) / 1000.0,
         st.sync_locked ? "true" : "false",
@@ -295,7 +296,10 @@ void HttpMjpegServer::ServeStats(int client_fd) {
         static_cast<unsigned long long>(a3.sync_updates),
         static_cast<long long>(a3.exp_delta_us),
         static_cast<double>(a3.gain_delta),
-        a3.cct_delta);
+        a3.cct_delta,
+        static_cast<double>(a3.y_delta),
+        static_cast<double>(a3.cb_delta),
+        static_cast<double>(a3.cr_delta));
 
     char hdr[160];
     const int hlen = std::snprintf(
@@ -412,12 +416,14 @@ void HttpMjpegServer::ServeThreeASync(int client_fd, const std::string& path) {
     }
 
     const auto a3 = service_->GetThreeASyncStats();
-    char body[512];
+    char body[640];
     const int blen = std::snprintf(
         body, sizeof(body),
         "{\"mode\":\"%s\",\"hwSupported\":%s,\"converged\":%s,"
         "\"syncUpdates\":%llu,\"skippedDeadband\":%llu,"
         "\"expDeltaUs\":%lld,\"gainDelta\":%.3f,\"cctDelta\":%d,"
+        "\"yDelta\":%.2f,\"cbDelta\":%.2f,\"crDelta\":%.2f,"
+        "\"sensRatio\":%.3f,\"wbTrimR\":%.3f,\"wbTrimB\":%.3f,"
         "\"lastApplyMs\":%.2f,\"targetExpMs\":%.2f,\"targetGain\":%.2f}\n",
         domain::ThreeASyncModeToStr(a3.mode),
         a3.hw_control_supported ? "true" : "false",
@@ -427,6 +433,12 @@ void HttpMjpegServer::ServeThreeASync(int client_fd, const std::string& path) {
         static_cast<long long>(a3.exp_delta_us),
         static_cast<double>(a3.gain_delta),
         a3.cct_delta,
+        static_cast<double>(a3.y_delta),
+        static_cast<double>(a3.cb_delta),
+        static_cast<double>(a3.cr_delta),
+        static_cast<double>(a3.sens_ratio),
+        static_cast<double>(a3.wb_trim_r),
+        static_cast<double>(a3.wb_trim_b),
         static_cast<double>(a3.last_apply_us) / 1000.0,
         static_cast<double>(a3.target_exp_ns) / 1e6,
         static_cast<double>(a3.target_gain));

@@ -69,7 +69,7 @@ public:
 private:
     using FramePtr = std::shared_ptr<domain::FrameBuffer>;
 
-    FramePtr AcquirePooledFrameBuffer();
+    FramePtr AcquirePooledFrameBuffer(bool use_cpu_pool);
     std::shared_ptr<domain::SyncedDualFrame> AllocatePooledSyncedFrame();
 
     void StartSensorThread(bool is_wide);

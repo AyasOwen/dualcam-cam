@@ -369,6 +369,58 @@ int main() {
         cam::application::ThreeASyncDecision dec2{};
         REQUIRE(CAM_SUCCEEDED(degraded_ctrl.ComputeMasterDecision(pair, dec2)));
         REQUIRE(degraded_ctrl.ApplySlaveControl(dec2) == CAM_RESULT_E_NOT_SUPPORTED);
+
+        // 8. Zero-copy DMA-BUF FrameBuffer view + Cross-sensor Y/Cb/Cr closed-loop adaptation
+        std::vector<uint8_t> wide_y(128 * 64, 100);
+        std::vector<uint8_t> wide_uv(128 * 32, 128);
+        std::vector<uint8_t> tele_y(128 * 64, 145);  // Brighter lens (e.g. F1.4)
+        std::vector<uint8_t> tele_uv(128 * 32, 128);
+        for (size_t i = 0; i < tele_uv.size(); i += 2) {
+            tele_uv[i] = 118;      // Cb lower -> warmer/yellow tint
+            tele_uv[i + 1] = 136;  // Cr higher -> redder tint
+        }
+        auto owner = std::make_shared<int>(42);
+        cam::domain::SyncedDualFrame zc_pair{};
+        zc_pair.wide.valid = true;
+        zc_pair.wide.format = cam::domain::PixelFormat::NV12;
+        zc_pair.wide.width = 128;
+        zc_pair.wide.height = 64;
+        zc_pair.wide.stride = 128;
+        zc_pair.wide.uv_stride = 128;
+        zc_pair.wide.ext_y_ptr = wide_y.data();
+        zc_pair.wide.ext_uv_ptr = wide_uv.data();
+        zc_pair.wide.native_owner = owner;
+        zc_pair.wide.meta.exposure_ns = 10000000ULL;
+        zc_pair.wide.meta.analog_gain = 4.0f;
+        zc_pair.wide.meta.awb_valid = true;
+        zc_pair.wide.meta.awb_gains[0] = 1.6f;
+        zc_pair.wide.meta.awb_gains[3] = 1.5f;
+        zc_pair.wide.meta.ccm_valid = true;
+
+        zc_pair.tele = zc_pair.wide;
+        zc_pair.tele.ext_y_ptr = tele_y.data();
+        zc_pair.tele.ext_uv_ptr = tele_uv.data();
+        REQUIRE(zc_pair.wide.IsZeroCopy());
+        REQUIRE(zc_pair.wide.HasValidPixels());
+        REQUIRE(zc_pair.wide.data.empty());
+
+        auto cross_hw = std::make_shared<Mock3ASource>();
+        cam::application::ThreeASyncController cross_ctrl(cross_hw);
+        cam::application::ThreeASyncDecision d1{};
+        REQUIRE(CAM_SUCCEEDED(cross_ctrl.ComputeMasterDecision(zc_pair, d1)));
+        REQUIRE(d1.y_delta > 40.0f);
+        REQUIRE(d1.cb_delta < -5.0f);
+        REQUIRE(d1.cr_delta > 5.0f);
+        REQUIRE(CAM_SUCCEEDED(cross_ctrl.ApplySlaveControl(d1)));
+
+        // After settle window, second evaluation must adapt sens_ratio < 1.0, wb_trim_b > 1.0, wb_trim_r < 1.0
+        std::this_thread::sleep_for(std::chrono::milliseconds(130));
+        cam::application::ThreeASyncDecision d2{};
+        REQUIRE(CAM_SUCCEEDED(cross_ctrl.ComputeMasterDecision(zc_pair, d2)));
+        const auto cs = cross_ctrl.GetStats();
+        REQUIRE(cs.sens_ratio < 1.0f);
+        REQUIRE(cs.wb_trim_b > 1.0f);
+        REQUIRE(cs.wb_trim_r < 1.0f);
     }
 
     std::cout << "[test_camera_core] ALL TESTS PASSED!\n";

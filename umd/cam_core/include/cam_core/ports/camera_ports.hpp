@@ -12,8 +12,12 @@ public:
     virtual CamResult Close() = 0;
     virtual bool IsOpen() const = 0;
 
-    // Optional hardware 3A control port (compatibility-preserving default: E_UNSUPPORTED)
+    // Optional zero-copy driver DMA-BUF capability (avoids CPU ByteBufferPool allocation)
+    virtual bool SupportsZeroCopy() const { return false; }
+
+    // Optional hardware 3A control & capability discovery (sensor-agnostic Hexagonal Port)
     virtual bool Supports3AControl() const { return false; }
+    virtual domain::Sensor3ACapability Get3ACapability() const { return {}; }
     virtual CamResult Apply3AControl(const domain::Sensor3AControl& /*ctrl*/) {
         return CAM_RESULT_E_NOT_SUPPORTED;
     }

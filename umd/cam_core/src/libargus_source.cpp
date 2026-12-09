@@ -40,7 +40,31 @@ Argus::ICameraProvider* GetSharedCameraProvider() {
 
 }  // namespace
 
+struct NvBufSlot {
+    int dmabuf_fd{-1};
+    NvBufSurface* surf{nullptr};
+    bool mapped{false};
+    const uint8_t* y_ptr{nullptr};
+    const uint8_t* uv_ptr{nullptr};
+    uint32_t y_pitch{0};
+    uint32_t uv_pitch{0};
+
+    ~NvBufSlot() {
+        if (surf) {
+            if (mapped) {
+                (void)NvBufSurfaceUnMap(surf, 0, -1);
+                mapped = false;
+            }
+            (void)NvBufSurfaceDestroy(surf);
+            surf = nullptr;
+            dmabuf_fd = -1;
+        }
+    }
+};
+
 struct LibArgusSource::Impl {
+    static constexpr size_t kNvBufRingSize = 8;
+
     domain::CameraProfile profile{};
     mutable std::mutex ctrl_mtx;
     Argus::UniqueObj<Argus::CaptureSession> capture_session;
@@ -51,9 +75,10 @@ struct LibArgusSource::Impl {
     Argus::Range<float> gain_range{1.0f, 16.0f};
     Argus::Range<float> isp_gain_range{1.0f, 8.0f};
     uint64_t frame_dur_ns{16666667ULL};
-    int dmabuf_fd{-1};
-    NvBufSurface* nvbuf_surf{nullptr};
-    bool mapped{false};
+
+    // Zero-copy Pitch-Linear NvBufSurface hardware ring pool (shared via ref-counted FrameBuffer::native_owner)
+    std::vector<std::shared_ptr<NvBufSlot>> ring_pool;
+    size_t ring_cursor{0};
     uint64_t seq{0};
     bool is_open{false};
 
@@ -62,18 +87,11 @@ struct LibArgusSource::Impl {
     uint64_t sum_meta_us{0};
     uint64_t sum_copy_nvbuf_us{0};
     uint64_t sum_sync_cpu_us{0};
-    uint64_t sum_memcpy_us{0};
+    uint64_t ring_busy_allocs{0};
 
-    void ReleaseBuffer() {
-        if (nvbuf_surf) {
-            if (mapped) {
-                (void)NvBufSurfaceUnMap(nvbuf_surf, 0, -1);
-                mapped = false;
-            }
-            (void)NvBufSurfaceDestroy(nvbuf_surf);
-            nvbuf_surf = nullptr;
-            dmabuf_fd = -1;
-        }
+    void ReleaseBuffers() {
+        ring_pool.clear();
+        ring_cursor = 0;
     }
 
     void CloseAll() {
@@ -90,7 +108,7 @@ struct LibArgusSource::Impl {
             auto* iEgl = Argus::interface_cast<Argus::IEGLOutputStream>(output_stream);
             if (iEgl) iEgl->disconnect();
         }
-        ReleaseBuffer();
+        ReleaseBuffers();
         request.reset();
         frame_consumer.reset();
         output_stream.reset();
@@ -297,176 +315,139 @@ CamResult LibArgusSource::ReadFrame(domain::FrameBuffer& out_frame) {
                 meta.awb_gains[3] = wb.b();
                 meta.awb_cct = iMeta->getAwbCct();
                 meta.awb_valid = (wb.r() > 0.01f && wb.b() > 0.01f);
+
+                std::vector<float> ccm;
+                if (iMeta->getColorCorrectionMatrix(&ccm) == Argus::STATUS_OK && ccm.size() == 9U) {
+                    for (size_t i = 0; i < 9U; ++i) meta.ccm[i] = ccm[i];
+                    meta.ccm_valid = true;
+                }
             }
         }
     }
     const uint64_t t_meta1 = SteadyNowUs();
 
-    // 2. Zero-VIC fast path: direct EGLStream::IImage::mapBuffer(0/1) (~0.95ms vs ~5.1ms copyToNvBuffer!)
-    //    Falls back to NvBufSurface copyToNvBuffer only if IImage::mapBuffer is unavailable.
-    auto* image = iFrame->getImage();
-    auto* iImage = Argus::interface_cast<EGLStream::IImage>(image);
-    auto* iImage2D = Argus::interface_cast<EGLStream::IImage2D>(image);
+    // 2. TRUE ZERO-COPY NvBufSurface Ring Pool (Pitch-Linear hardware VIC detile -> ZERO memcpy!)
+    //    EGLStream::IImage::mapBuffer exposes Tegra Block-Linear tiled memory which corrupts CPU reads.
+    //    Using an 8-slot persistently mapped Pitch-Linear NvBufSurface ring gives crisp NV12 pixels
+    //    directly from DMA-BUF memory with ZERO CPU copy and ZERO per-frame allocation!
+    auto* iNativeBuf = Argus::interface_cast<EGLStream::NV::IImageNativeBuffer>(iFrame->getImage());
+    if (!iNativeBuf) return CAM_RESULT_E_FAILED;
 
     const uint32_t w = static_cast<uint32_t>(impl_->profile.width);
     const uint32_t h = static_cast<uint32_t>(impl_->profile.height);
-    const size_t y_bytes = static_cast<size_t>(w) * static_cast<size_t>(h);
-    const size_t uv_rows = h / 2U;
-    uint32_t y_pitch = w;
-    uint32_t uv_pitch = w;
 
-    bool copied_direct = false;
-    uint64_t t_copy1 = t_meta1;
-    uint64_t t_sync1 = t_meta1;
-
-    if (iImage && iImage2D && iImage->getBufferCount() >= 2U) {
-        const uint8_t* y_src = nullptr;
-        const uint8_t* uv_src = nullptr;
-        {
-            CAM_TRACE_SCOPE(TRACE_MASK_FRAME_PIPE, "Argus::MapBufferDirect");
-            y_src = static_cast<const uint8_t*>(iImage->mapBuffer(0U));
-            uv_src = static_cast<const uint8_t*>(iImage->mapBuffer(1U));
+    auto create_slot = [&]() -> std::shared_ptr<NvBufSlot> {
+        auto slot = std::make_shared<NvBufSlot>();
+        slot->dmabuf_fd = iNativeBuf->createNvBuffer(
+            Argus::Size2D<uint32_t>(w, h),
+            NVBUF_COLOR_FORMAT_NV12,
+            NVBUF_LAYOUT_PITCH);
+        if (slot->dmabuf_fd == -1) {
+            UMD_LOG_ERR(UMD_LOG_STREAM, CAM_RESULT_E_IO, "createNvBuffer(NV12_PITCH) failed");
+            return nullptr;
         }
-        t_copy1 = SteadyNowUs();
-        t_sync1 = t_copy1;
+        if (NvBufSurfaceFromFd(slot->dmabuf_fd, reinterpret_cast<void**>(&slot->surf)) != 0 ||
+            !slot->surf) {
+            UMD_LOG_ERR(UMD_LOG_STREAM, CAM_RESULT_E_IO, "NvBufSurfaceFromFd failed");
+            return nullptr;
+        }
+        if (NvBufSurfaceMap(slot->surf, 0, -1, NVBUF_MAP_READ) != 0) {
+            UMD_LOG_ERR(UMD_LOG_STREAM, CAM_RESULT_E_IO, "NvBufSurfaceMap(READ) failed");
+            return nullptr;
+        }
+        slot->mapped = true;
+        const auto& p = slot->surf->surfaceList[0];
+        slot->y_ptr = static_cast<const uint8_t*>(p.mappedAddr.addr[0]);
+        slot->uv_ptr = static_cast<const uint8_t*>(p.mappedAddr.addr[1]);
+        slot->y_pitch = p.planeParams.pitch[0];
+        slot->uv_pitch = p.planeParams.pitch[1];
+        if (!slot->y_ptr || !slot->uv_ptr) return nullptr;
+        return slot;
+    };
 
-        if (y_src && uv_src) {
-            y_pitch = iImage2D->getStride(0U);
-            uv_pitch = iImage2D->getStride(1U);
-            if (y_pitch >= w && uv_pitch >= w) {
-                CAM_TRACE_SCOPE(TRACE_MASK_FRAME_PIPE, "Argus::MemcpyNV12");
-                out_frame.data.resize(y_bytes + (static_cast<size_t>(w) * uv_rows));
-                uint8_t* y_dst = out_frame.data.data();
-                if (y_pitch == w) {
-                    std::memcpy(y_dst, y_src, y_bytes);
-                } else {
-                    for (uint32_t r = 0; r < h; ++r) {
-                        std::memcpy(y_dst + static_cast<size_t>(r) * w,
-                                    y_src + static_cast<size_t>(r) * y_pitch, w);
-                    }
-                }
-                uint8_t* uv_dst = y_dst + y_bytes;
-                if (uv_pitch == w) {
-                    std::memcpy(uv_dst, uv_src, static_cast<size_t>(w) * uv_rows);
-                } else {
-                    for (uint32_t r = 0; r < uv_rows; ++r) {
-                        std::memcpy(uv_dst + static_cast<size_t>(r) * w,
-                                    uv_src + static_cast<size_t>(r) * uv_pitch, w);
-                    }
-                }
-                copied_direct = true;
+    std::shared_ptr<NvBufSlot> chosen;
+    bool fresh_created = false;
+
+    {
+        CAM_TRACE_SCOPE(TRACE_MASK_FRAME_PIPE, "Argus::VicDetileToRing");
+        // Find a free slot in the existing ring (use_count == 1 means no downstream consumer holds it)
+        const size_t n_slots = impl_->ring_pool.size();
+        for (size_t i = 0; i < n_slots; ++i) {
+            const size_t idx = (impl_->ring_cursor + i) % n_slots;
+            if (impl_->ring_pool[idx].use_count() == 1) {
+                chosen = impl_->ring_pool[idx];
+                impl_->ring_cursor = (idx + 1) % n_slots;
+                break;
             }
         }
-    }
-
-    if (!copied_direct) {
-        auto* iNativeBuf = Argus::interface_cast<EGLStream::NV::IImageNativeBuffer>(image);
-        if (!iNativeBuf) return CAM_RESULT_E_FAILED;
-
-        {
-            CAM_TRACE_SCOPE(TRACE_MASK_FRAME_PIPE, "Argus::CopyToNvBuf");
-            if (impl_->dmabuf_fd == -1) {
-                impl_->dmabuf_fd = iNativeBuf->createNvBuffer(
-                    Argus::Size2D<uint32_t>(w, h),
-                    NVBUF_COLOR_FORMAT_NV12,
-                    NVBUF_LAYOUT_PITCH);
-                if (impl_->dmabuf_fd == -1) {
-                    UMD_LOG_ERR(UMD_LOG_STREAM, CAM_RESULT_E_IO, "createNvBuffer(NV12) failed");
-                    return CAM_RESULT_E_IO;
-                }
-                if (NvBufSurfaceFromFd(impl_->dmabuf_fd, reinterpret_cast<void**>(&impl_->nvbuf_surf)) != 0 ||
-                    !impl_->nvbuf_surf) {
-                    UMD_LOG_ERR(UMD_LOG_STREAM, CAM_RESULT_E_IO, "NvBufSurfaceFromFd failed");
-                    return CAM_RESULT_E_IO;
-                }
-                if (NvBufSurfaceMap(impl_->nvbuf_surf, 0, -1, NVBUF_MAP_READ) != 0) {
-                    UMD_LOG_ERR(UMD_LOG_STREAM, CAM_RESULT_E_IO, "NvBufSurfaceMap(READ) failed");
-                    return CAM_RESULT_E_IO;
-                }
-                impl_->mapped = true;
+        if (!chosen) {
+            if (impl_->ring_pool.size() < Impl::kNvBufRingSize) {
+                chosen = create_slot();
+                if (!chosen) return CAM_RESULT_E_IO;
+                impl_->ring_pool.push_back(chosen);
+                fresh_created = true;
             } else {
-                if (iNativeBuf->copyToNvBuffer(impl_->dmabuf_fd) != Argus::STATUS_OK) {
-                    return CAM_RESULT_E_IO;
-                }
+                // Downstream consumers hold all 8 ring slots: allocate temporary overflow slot safely
+                chosen = create_slot();
+                if (!chosen) return CAM_RESULT_E_IO;
+                fresh_created = true;
+                ++impl_->ring_busy_allocs;
             }
         }
-        t_copy1 = SteadyNowUs();
-
-        {
-            CAM_TRACE_SCOPE(TRACE_MASK_FRAME_PIPE, "Argus::SyncForCpu");
-            if (NvBufSurfaceSyncForCpu(impl_->nvbuf_surf, 0, -1) != 0) {
+        if (!fresh_created) {
+            if (iNativeBuf->copyToNvBuffer(chosen->dmabuf_fd) != Argus::STATUS_OK) {
                 return CAM_RESULT_E_IO;
             }
         }
-        t_sync1 = SteadyNowUs();
+    }
+    const uint64_t t_copy1 = SteadyNowUs();
 
-        const auto& params = impl_->nvbuf_surf->surfaceList[0];
-        const auto* y_src = static_cast<const uint8_t*>(params.mappedAddr.addr[0]);
-        const auto* uv_src = static_cast<const uint8_t*>(params.mappedAddr.addr[1]);
-        if (!y_src || !uv_src) {
+    {
+        CAM_TRACE_SCOPE(TRACE_MASK_FRAME_PIPE, "Argus::SyncForCpu");
+        if (NvBufSurfaceSyncForCpu(chosen->surf, 0, -1) != 0) {
             return CAM_RESULT_E_IO;
         }
-        y_pitch = params.planeParams.pitch[0];
-        uv_pitch = params.planeParams.pitch[1];
-
-        {
-            CAM_TRACE_SCOPE(TRACE_MASK_FRAME_PIPE, "Argus::MemcpyNV12");
-            out_frame.data.resize(y_bytes + (static_cast<size_t>(w) * uv_rows));
-            uint8_t* y_dst = out_frame.data.data();
-            if (y_pitch == w) {
-                std::memcpy(y_dst, y_src, y_bytes);
-            } else {
-                for (uint32_t r = 0; r < h; ++r) {
-                    std::memcpy(y_dst + static_cast<size_t>(r) * w,
-                                y_src + static_cast<size_t>(r) * y_pitch, w);
-                }
-            }
-            uint8_t* uv_dst = y_dst + y_bytes;
-            if (uv_pitch == w) {
-                std::memcpy(uv_dst, uv_src, static_cast<size_t>(w) * uv_rows);
-            } else {
-                for (uint32_t r = 0; r < uv_rows; ++r) {
-                    std::memcpy(uv_dst + static_cast<size_t>(r) * w,
-                                uv_src + static_cast<size_t>(r) * uv_pitch, w);
-                }
-            }
-        }
     }
-    const uint64_t t_mem1 = SteadyNowUs();
+    const uint64_t t_sync1 = SteadyNowUs();
 
     impl_->sum_meta_us += (t_meta1 - t_meta0);
     impl_->sum_copy_nvbuf_us += (t_copy1 - t_meta1);
     impl_->sum_sync_cpu_us += (t_sync1 - t_copy1);
-    impl_->sum_memcpy_us += (t_mem1 - t_sync1);
     if (++impl_->perf_frames >= 120ULL) {
         const double n = static_cast<double>(impl_->perf_frames);
         UMD_LOG(UMD_LOG_PERF,
-                "LibArgus[sensor=%d] active_avg=%.2fms (meta=%.2fms copyNvBuf=%.2fms syncCpu=%.2fms memcpy=%.2fms) pitch=%u/%u",
+                "LibArgus[sensor=%d] zero-copy avg=%.2fms (meta=%.2fms vicDetile=%.2fms syncCpu=%.2fms memcpy=0.00ms) ring=%zu/%zu overflow=%llu pitch=%u/%u",
                 impl_->profile.sensor_id,
                 static_cast<double>(impl_->sum_meta_us + impl_->sum_copy_nvbuf_us +
-                                    impl_->sum_sync_cpu_us + impl_->sum_memcpy_us) / (n * 1000.0),
+                                    impl_->sum_sync_cpu_us) / (n * 1000.0),
                 static_cast<double>(impl_->sum_meta_us) / (n * 1000.0),
                 static_cast<double>(impl_->sum_copy_nvbuf_us) / (n * 1000.0),
                 static_cast<double>(impl_->sum_sync_cpu_us) / (n * 1000.0),
-                static_cast<double>(impl_->sum_memcpy_us) / (n * 1000.0),
-                y_pitch, uv_pitch);
+                impl_->ring_pool.size(), Impl::kNvBufRingSize,
+                static_cast<unsigned long long>(impl_->ring_busy_allocs),
+                chosen->y_pitch, chosen->uv_pitch);
         impl_->perf_frames = 0;
         impl_->sum_meta_us = 0;
         impl_->sum_copy_nvbuf_us = 0;
         impl_->sum_sync_cpu_us = 0;
-        impl_->sum_memcpy_us = 0;
     }
 
     out_frame.camera_id = impl_->profile.id;
     out_frame.format = domain::PixelFormat::NV12;
     out_frame.width = static_cast<int>(w);
     out_frame.height = static_cast<int>(h);
-    out_frame.stride = static_cast<int>(w);
+    out_frame.stride = static_cast<int>(chosen->y_pitch);
+    out_frame.uv_stride = static_cast<int>(chosen->uv_pitch);
     out_frame.channels = 1;
     out_frame.seq = ++impl_->seq;
     out_frame.sof_ts_us = hw_sof_us;
     out_frame.eof_ts_us = eof_us;
     out_frame.meta = meta;
+    out_frame.ext_y_ptr = chosen->y_ptr;
+    out_frame.ext_uv_ptr = chosen->uv_ptr;
+    out_frame.dmabuf_fd = chosen->dmabuf_fd;
+    out_frame.native_owner = std::move(chosen);
+    out_frame.data.clear();  // ZERO CPU pixel copy!
     out_frame.valid = true;
     return CAM_RESULT_SUCCESS;
 }
@@ -478,6 +459,25 @@ CamResult LibArgusSource::Close() {
 
 bool LibArgusSource::IsOpen() const {
     return impl_->is_open;
+}
+
+domain::Sensor3ACapability LibArgusSource::Get3ACapability() const {
+    std::lock_guard<std::mutex> lock(impl_->ctrl_mtx);
+    domain::Sensor3ACapability cap{};
+    cap.supports_hw_ae = true;
+    cap.supports_hw_awb = true;
+    cap.supports_hw_ccm = true;
+    cap.min_exp_ns = impl_->exp_range.min();
+    uint64_t max_e = impl_->exp_range.max();
+    if (impl_->frame_dur_ns > 500000ULL && max_e > impl_->frame_dur_ns - 500000ULL) {
+        max_e = impl_->frame_dur_ns - 500000ULL;
+    }
+    cap.max_exp_ns = max_e;
+    cap.min_gain = impl_->gain_range.min();
+    cap.max_gain = impl_->gain_range.max();
+    cap.min_isp_gain = impl_->isp_gain_range.min();
+    cap.max_isp_gain = impl_->isp_gain_range.max();
+    return cap;
 }
 
 CamResult LibArgusSource::Apply3AControl(const domain::Sensor3AControl& ctrl) {
@@ -515,7 +515,8 @@ CamResult LibArgusSource::Apply3AControl(const domain::Sensor3AControl& ctrl) {
         (void)iSrc->setExposureTimeRange(Argus::Range<uint64_t>(exp, exp));
         (void)iSrc->setGainRange(Argus::Range<float>(gain, gain));
         (void)iAuto->setIspDigitalGainRange(Argus::Range<float>(isp_gain, isp_gain));
-        (void)iAuto->setAeLock(true);
+        // Official Argus manual-exposure pattern: AeLock=false so tight Range(x,x) takes effect immediately
+        (void)iAuto->setAeLock(false);
     } else {
         (void)iSrc->setExposureTimeRange(impl_->exp_range);
         (void)iSrc->setGainRange(impl_->gain_range);
@@ -529,14 +530,24 @@ CamResult LibArgusSource::Apply3AControl(const domain::Sensor3AControl& ctrl) {
             if (v > 8.0f) return 8.0f;
             return v;
         };
+        // CRITICAL: AwbLock MUST be false in AWB_MODE_MANUAL; AwbLock=true freezes old auto-AWB
+        // and causes LibArgus to ignore setWbGains()!
+        (void)iAuto->setAwbLock(false);
         (void)iAuto->setAwbMode(Argus::AWB_MODE_MANUAL);
-        (void)iAuto->setAwbLock(true);
         (void)iAuto->setWbGains(Argus::BayerTuple<float>(
             clamp_wb(ctrl.awb_gains[0]),
             clamp_wb(ctrl.awb_gains[1]),
             clamp_wb(ctrl.awb_gains[2]),
             clamp_wb(ctrl.awb_gains[3])));
+        if (ctrl.apply_ccm) {
+            std::vector<float> ccm_vec(ctrl.ccm, ctrl.ccm + 9);
+            (void)iAuto->setColorCorrectionMatrixEnable(true);
+            (void)iAuto->setColorCorrectionMatrix(ccm_vec);
+        } else {
+            (void)iAuto->setColorCorrectionMatrixEnable(false);
+        }
     } else {
+        (void)iAuto->setColorCorrectionMatrixEnable(false);
         (void)iAuto->setAwbLock(false);
         (void)iAuto->setAwbMode(Argus::AWB_MODE_AUTO);
     }

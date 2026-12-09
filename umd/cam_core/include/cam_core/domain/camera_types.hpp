@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -112,12 +113,26 @@ struct FrameMetadata {
     float awb_gains[4]{1.0f, 1.0f, 1.0f, 1.0f};  // Bayer R, Ge, Go, B white balance gains
     uint32_t awb_cct{0};          // Correlated Color Temperature (Kelvin)
     bool awb_valid{false};
+    float ccm[9]{1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f};  // 3x3 Color Correction Matrix
+    bool ccm_valid{false};
+};
+
+struct Sensor3ACapability {
+    bool supports_hw_ae{false};
+    bool supports_hw_awb{false};
+    bool supports_hw_ccm{false};
+    uint64_t min_exp_ns{100000ULL};
+    uint64_t max_exp_ns{16000000ULL};
+    float min_gain{1.0f};
+    float max_gain{16.0f};
+    float min_isp_gain{1.0f};
+    float max_isp_gain{8.0f};
 };
 
 enum class ThreeASyncMode : int {
     OFF               = 0,  // Independent 3A on Wide & Tele
-    MASTER_SLAVE_AE   = 1,  // Wide Master drives Tele exposure & gain
-    MASTER_SLAVE_ALL  = 2,  // Wide Master drives Tele exposure, gain & AWB gains
+    MASTER_SLAVE_AE   = 1,  // Wide Master drives Tele exposure & gain (closed-loop luma)
+    MASTER_SLAVE_ALL  = 2,  // Wide Master drives Tele AE + CCM + closed-loop AWB chroma
 };
 
 static inline const char* ThreeASyncModeToStr(ThreeASyncMode m) {
@@ -132,10 +147,12 @@ static inline const char* ThreeASyncModeToStr(ThreeASyncMode m) {
 struct Sensor3AControl {
     bool manual_ae{false};
     bool manual_awb{false};
+    bool apply_ccm{false};
     uint64_t exposure_ns{10000000ULL};
     float analog_gain{1.0f};
     float isp_digital_gain{1.0f};
     float awb_gains[4]{1.0f, 1.0f, 1.0f, 1.0f};
+    float ccm[9]{1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f};
     uint64_t seq_id{0};
 };
 
@@ -148,7 +165,13 @@ struct ThreeASyncStats {
     int64_t exp_delta_us{0};      // tele_exp - wide_exp (us)
     float gain_delta{0.0f};       // tele_gain - wide_gain
     int32_t cct_delta{0};         // tele_cct - wide_cct (K)
-    uint64_t last_apply_us{0};    // Last LibArgus repeat() IPC latency (us)
+    float y_delta{0.0f};          // tele_Y_mean - wide_Y_mean (image-space luma delta)
+    float cb_delta{0.0f};         // tele_Cb_mean - wide_Cb_mean (blue-yellow tint delta)
+    float cr_delta{0.0f};         // tele_Cr_mean - wide_Cr_mean (red-green tint delta)
+    float sens_ratio{1.0f};       // Adaptive cross-sensor/lens sensitivity ratio
+    float wb_trim_r{1.0f};        // Adaptive cross-sensor R-channel WB trim
+    float wb_trim_b{1.0f};        // Adaptive cross-sensor B-channel WB trim
+    uint64_t last_apply_us{0};    // Last hardware repeat() IPC latency (us)
     uint64_t target_exp_ns{0};
     float target_gain{1.0f};
 };
@@ -158,30 +181,55 @@ struct FrameBuffer {
     PixelFormat format{PixelFormat::NV12};
     int width{0};
     int height{0};
-    int stride{0};             // Row pitch in bytes (defaults to width for NV12, width*3 for BGR)
+    int stride{0};             // Row pitch in bytes (Y plane pitch for NV12)
+    int uv_stride{0};          // UV plane pitch in bytes (defaults to stride)
     int channels{3};
     uint64_t seq{0};
     uint64_t sof_ts_us{0};     // Start-of-Frame true hardware sensor timestamp (us)
     uint64_t eof_ts_us{0};     // End-of-Frame / host delivery timestamp (us)
-    FrameMetadata meta{};      // Per-frame 3A & rolling shutter metadata
+    FrameMetadata meta{};      // Per-frame 3A, CCM & rolling shutter metadata
     bool valid{false};
-    std::vector<uint8_t> data; // Contiguous raw buffer (NV12: Y then UV; or BGR/RAW10)
 
-    // Zero-copy plane helpers for downstream YUV algorithms (3A, EIS, Optical Flow, AI)
+    // TRUE ZERO-COPY hardware driver DMA-BUF view (populated by LibArgus NvBufSurface ring pool).
+    // When native_owner != nullptr, YPlane()/UvPlane() point directly into hardware DMA-BUF memory
+    // with ZERO memcpy and ZERO CPU vector allocation! Released automatically via ref-counting.
+    const uint8_t* ext_y_ptr{nullptr};
+    const uint8_t* ext_uv_ptr{nullptr};
+    int dmabuf_fd{-1};
+    std::shared_ptr<void> native_owner;
+
+    // Fallback contiguous CPU buffer (used by GStreamer/V4L2/Mock adapters when zero-copy is unavailable)
+    std::vector<uint8_t> data;
+
+    bool IsZeroCopy() const noexcept { return ext_y_ptr != nullptr && native_owner != nullptr; }
+
+    int YStride() const noexcept { return stride > 0 ? stride : width; }
+    int UvStride() const noexcept { return uv_stride > 0 ? uv_stride : YStride(); }
+
+    // Zero-copy plane helpers for downstream YUV algorithms (3A, Preview, VideoRec, Zoom, EIS, AI)
     const uint8_t* YPlane() const noexcept {
+        if (ext_y_ptr) return ext_y_ptr;
         return data.empty() ? nullptr : data.data();
     }
     const uint8_t* UvPlane() const noexcept {
+        if (ext_uv_ptr) return ext_uv_ptr;
         if (format != PixelFormat::NV12 || data.empty() || width <= 0 || height <= 0) {
             return nullptr;
         }
-        const size_t y_bytes = static_cast<size_t>(stride > 0 ? stride : width) *
-                               static_cast<size_t>(height);
+        const size_t y_bytes = static_cast<size_t>(YStride()) * static_cast<size_t>(height);
         return data.size() > y_bytes ? (data.data() + y_bytes) : nullptr;
+    }
+    bool HasValidPixels() const noexcept {
+        if (!valid || width <= 0 || height <= 0) return false;
+        if (ext_y_ptr) {
+            return (format != PixelFormat::NV12) || (ext_uv_ptr != nullptr);
+        }
+        const size_t exp = ExpectedBytes();
+        return exp > 0 && data.size() >= exp;
     }
     size_t ExpectedBytes() const noexcept {
         if (width <= 0 || height <= 0) return 0;
-        const size_t row = static_cast<size_t>(stride > 0 ? stride : width);
+        const size_t row = static_cast<size_t>(YStride());
         switch (format) {
         case PixelFormat::NV12:  return row * static_cast<size_t>(height) * 3U / 2U;
         case PixelFormat::BGR:   return static_cast<size_t>(width) * static_cast<size_t>(height) * 3U;

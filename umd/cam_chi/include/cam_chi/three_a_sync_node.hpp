@@ -18,6 +18,9 @@ struct ThreeASyncDecision {
     int64_t exp_delta_us{0};
     float gain_delta{0.0f};
     int32_t cct_delta{0};
+    float y_delta{0.0f};
+    float cb_delta{0.0f};
+    float cr_delta{0.0f};
 };
 
 /**
@@ -65,6 +68,14 @@ private:
     float ema_gain_{1.0f};
     float ema_isp_gain_{1.0f};
     float ema_awb_[4]{1.0f, 1.0f, 1.0f, 1.0f};
+    float ema_ccm_[9]{1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f};
+    bool ccm_initialized_{false};
+
+    // Sensor-agnostic closed-loop adaptation factors (handle lens F-stop / IR-cut / sensor swap)
+    float sens_ratio_{1.0f};
+    float wb_trim_r_{1.0f};
+    float wb_trim_b_{1.0f};
+    uint64_t last_feedback_ts_us_{0};
 
     domain::Sensor3AControl last_applied_{};
     uint64_t last_apply_ts_us_{0};

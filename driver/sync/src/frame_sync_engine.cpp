@@ -38,7 +38,10 @@ CamResult FrameSyncEngine::Configure(const domain::CameraProfile& wide_profile,
     }
     wide_profile_ = wide_profile;
     tele_profile_ = tele_profile;
-    if (buf_pool_ && wide_profile_.width > 0 && wide_profile_.height > 0) {
+    const bool need_cpu_pool =
+        (wide_source_ && !wide_source_->SupportsZeroCopy()) ||
+        (tele_source_ && !tele_source_->SupportsZeroCopy());
+    if (need_cpu_pool && buf_pool_ && wide_profile_.width > 0 && wide_profile_.height > 0) {
         const size_t nv12_bytes = static_cast<size_t>(wide_profile_.width) *
                                   static_cast<size_t>(wide_profile_.height) * 3U / 2U;
         buf_pool_->Prewarm(12, nv12_bytes);
@@ -46,9 +49,9 @@ CamResult FrameSyncEngine::Configure(const domain::CameraProfile& wide_profile,
     return CAM_RESULT_SUCCESS;
 }
 
-FrameSyncEngine::FramePtr FrameSyncEngine::AcquirePooledFrameBuffer() {
+FrameSyncEngine::FramePtr FrameSyncEngine::AcquirePooledFrameBuffer(bool use_cpu_pool) {
     auto pool = buf_pool_;
-    const size_t expected = (wide_profile_.width > 0 && wide_profile_.height > 0)
+    const size_t expected = (use_cpu_pool && wide_profile_.width > 0 && wide_profile_.height > 0)
                                 ? (static_cast<size_t>(wide_profile_.width) *
                                    static_cast<size_t>(wide_profile_.height) * 3U / 2U)
                                 : 0U;
@@ -224,8 +227,9 @@ void FrameSyncEngine::ProducerLoop(bool is_wide) {
     uint64_t frames = 0;
     uint64_t win_start = SteadyNowUs();
 
+    const bool use_cpu_pool = !(src && src->SupportsZeroCopy());
     while (running.load(std::memory_order_relaxed)) {
-        auto fb = AcquirePooledFrameBuffer();
+        auto fb = AcquirePooledFrameBuffer(use_cpu_pool);
         CamResult res = src->ReadFrame(*fb);
         if (CAM_FAILED(res)) {
             continue;

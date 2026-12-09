@@ -1,5 +1,6 @@
 #include "cam_chi/three_a_sync_node.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -10,13 +11,94 @@ namespace cam::application {
 
 namespace {
 
-constexpr uint64_t kMinApplyIntervalUs = 50000ULL;    // Max 20 Hz Argus repeat() rate
-constexpr uint64_t kExpDeadbandNs = 150000ULL;        // 0.15 ms exposure deadband
-constexpr double kExpDeadbandRel = 0.025;             // 2.5% relative exposure deadband
-constexpr float kGainDeadband = 0.15f;                // Analog gain deadband
-constexpr float kAwbDeadband = 0.06f;                 // Bayer WB gain deadband
-constexpr int64_t kConvergedExpUs = 400;              // <= 0.4 ms considered converged
-constexpr float kConvergedGain = 0.25f;               // <= 0.25x gain considered converged
+constexpr uint64_t kMinApplyIntervalUs = 50000ULL;      // Max 20 Hz Argus repeat() rate
+constexpr uint64_t kFeedbackSettleUs = 120000ULL;       // Wait >=120ms (~7 frames) for sensor I2C settle before adapting trim
+constexpr uint64_t kExpDeadbandNs = 150000ULL;          // 0.15 ms exposure deadband
+constexpr double kExpDeadbandRel = 0.025;               // 2.5% relative exposure deadband
+constexpr float kGainDeadband = 0.12f;                  // Analog gain deadband
+constexpr float kAwbDeadband = 0.035f;                  // Bayer WB gain deadband
+constexpr float kLumaDeadband = 3.5f;                   // Y mean deadband (0..255)
+constexpr float kChromaDeadband = 1.5f;                 // Cb/Cr mean deadband (0..255)
+
+struct CenterYuvStats {
+    bool valid{false};
+    float mean_y{0.0f};
+    float mean_cb{128.0f};
+    float mean_cr{128.0f};
+};
+
+// Zero-copy ultra-fast (<5us) center-weighted sparse Y/Cb/Cr sampler directly from DMA-BUF!
+// Samples a 24x14 grid in the central 70% ROI (avoiding 120-deg wide lens corner vignetting).
+CenterYuvStats SampleCenterYuv(const domain::FrameBuffer& fb) {
+    CenterYuvStats out{};
+    if (!fb.HasValidPixels() || fb.format != domain::PixelFormat::NV12) {
+        return out;
+    }
+    const uint8_t* y_plane = fb.YPlane();
+    const uint8_t* uv_plane = fb.UvPlane();
+    if (!y_plane || !uv_plane) return out;
+
+    const int w = fb.width;
+    const int h = fb.height;
+    const int ys = fb.YStride();
+    const int uvs = fb.UvStride();
+    if (w < 32 || h < 32) return out;
+
+    const int x0 = (w * 15) / 100;
+    const int x1 = (w * 85) / 100;
+    const int y0 = (h * 15) / 100;
+    const int y1 = (h * 85) / 100;
+    const int step_x = std::max(2, ((x1 - x0) / 24) & ~1);
+    const int step_y = std::max(2, ((y1 - y0) / 14) & ~1);
+
+    double sum_y = 0.0;
+    double sum_cb = 0.0;
+    double sum_cr = 0.0;
+    int count = 0;
+    double sum_ncb = 0.0;
+    double sum_ncr = 0.0;
+    int neutral_count = 0;
+
+    for (int y = y0; y < y1; y += step_y) {
+        const uint8_t* y_row = y_plane + static_cast<size_t>(y) * static_cast<size_t>(ys);
+        const uint8_t* uv_row = uv_plane + static_cast<size_t>(y / 2) * static_cast<size_t>(uvs);
+        for (int x = x0; x < x1; x += step_x) {
+            const int uv_x = x & ~1;
+            const int yv = y_row[x];
+            const int cbv = uv_row[uv_x];
+            const int crv = uv_row[uv_x + 1];
+            sum_y += static_cast<double>(yv);
+            sum_cb += static_cast<double>(cbv);
+            sum_cr += static_cast<double>(crv);
+            ++count;
+            // Neutral-pixel filter (Grey-World / White-Patch): ignore saturated colored objects
+            // so different FOV content (e.g. yellow box vs red stool) never biases WB matching!
+            if (yv >= 50 && yv <= 235 && std::abs(cbv - 128) <= 22 && std::abs(crv - 128) <= 22) {
+                sum_ncb += static_cast<double>(cbv);
+                sum_ncr += static_cast<double>(crv);
+                ++neutral_count;
+            }
+        }
+    }
+
+    if (count > 0) {
+        out.valid = true;
+        out.mean_y = static_cast<float>(sum_y / static_cast<double>(count));
+        if (neutral_count >= 16) {
+            out.mean_cb = static_cast<float>(sum_ncb / static_cast<double>(neutral_count));
+            out.mean_cr = static_cast<float>(sum_ncr / static_cast<double>(neutral_count));
+        } else {
+            out.mean_cb = static_cast<float>(sum_cb / static_cast<double>(count));
+            out.mean_cr = static_cast<float>(sum_cr / static_cast<double>(count));
+        }
+    }
+    return out;
+}
+
+template <typename T>
+T ClampVal(T v, T lo, T hi) {
+    return (v < lo) ? lo : ((v > hi) ? hi : v);
+}
 
 }  // namespace
 
@@ -40,9 +122,14 @@ CamResult ThreeASyncController::SetMode(domain::ThreeASyncMode mode) {
         std::lock_guard<std::mutex> lock(mtx_);
         stats_.mode = mode;
         if (prev != mode) {
-            // Force immediate re-evaluation on next synced pair
             last_apply_ts_us_ = 0;
+            last_feedback_ts_us_ = 0;
             unconverged_frames_ = 0;
+            if (mode == domain::ThreeASyncMode::OFF) {
+                sens_ratio_ = 1.0f;
+                wb_trim_r_ = 1.0f;
+                wb_trim_b_ = 1.0f;
+            }
         }
     }
     UMD_LOG(UMD_LOG_3A_SYNC, "3A Sync mode changed: %s -> %s (hw_supported=%d)",
@@ -60,6 +147,7 @@ void ThreeASyncController::OnPowerModeChanged(domain::SensorPowerMode new_mode) 
         std::lock_guard<std::mutex> lock(mtx_);
         hw_locked_ = false;
         last_apply_ts_us_ = 0;
+        last_feedback_ts_us_ = 0;
         unconverged_frames_ = 0;
     }
 }
@@ -73,9 +161,16 @@ CamResult ThreeASyncController::ComputeMasterDecision(const domain::SyncedDualFr
     const auto& wm = frame.wide.meta;
     const auto& tm = frame.tele.meta;
 
-    // Live delta calculation whenever both sensors are active
     const bool dual_meta_valid =
         frame.wide.valid && frame.tele.valid && wm.exposure_ns > 0 && tm.exposure_ns > 0;
+
+    // 1. Zero-copy image-space Y/Cb/Cr measurement (sensor-agnostic perceptual truth!)
+    const CenterYuvStats wy = SampleCenterYuv(frame.wide);
+    const CenterYuvStats ty = SampleCenterYuv(frame.tele);
+    const bool yuv_valid = wy.valid && ty.valid;
+    const float y_delta = yuv_valid ? (ty.mean_y - wy.mean_y) : 0.0f;
+    const float cb_delta = yuv_valid ? (ty.mean_cb - wy.mean_cb) : 0.0f;
+    const float cr_delta = yuv_valid ? (ty.mean_cr - wy.mean_cr) : 0.0f;
 
     int64_t exp_delta_us = 0;
     float gain_delta = 0.0f;
@@ -90,14 +185,27 @@ CamResult ThreeASyncController::ComputeMasterDecision(const domain::SyncedDualFr
         CAM_TRACE_COUNTER(TRACE_MASK_3A, "3A_Delta_Gain_x100", static_cast<int64_t>(gain_delta * 100.0f));
         CAM_TRACE_COUNTER(TRACE_MASK_3A, "3A_Delta_Cct", cct_delta);
     }
+    if (yuv_valid) {
+        CAM_TRACE_COUNTER(TRACE_MASK_3A, "3A_Delta_Y_x10", static_cast<int64_t>(y_delta * 10.0f));
+        CAM_TRACE_COUNTER(TRACE_MASK_3A, "3A_Delta_Cb_x10", static_cast<int64_t>(cb_delta * 10.0f));
+        CAM_TRACE_COUNTER(TRACE_MASK_3A, "3A_Delta_Cr_x10", static_cast<int64_t>(cr_delta * 10.0f));
+    }
 
-    const bool converged = dual_meta_valid &&
-                           (std::llabs(exp_delta_us) <= kConvergedExpUs) &&
-                           (std::fabs(gain_delta) <= kConvergedGain);
+    const bool converged = yuv_valid
+                               ? (std::fabs(y_delta) <= kLumaDeadband &&
+                                  (mode != domain::ThreeASyncMode::MASTER_SLAVE_ALL ||
+                                   (std::fabs(cb_delta) <= kChromaDeadband * 1.8f &&
+                                    std::fabs(cr_delta) <= kChromaDeadband * 1.8f)))
+                               : (dual_meta_valid &&
+                                  std::llabs(exp_delta_us) <= 400 &&
+                                  std::fabs(gain_delta) <= 0.25f);
 
     out_decision.exp_delta_us = exp_delta_us;
     out_decision.gain_delta = gain_delta;
     out_decision.cct_delta = cct_delta;
+    out_decision.y_delta = y_delta;
+    out_decision.cb_delta = cb_delta;
+    out_decision.cr_delta = cr_delta;
     out_decision.converged = converged;
 
     std::lock_guard<std::mutex> lock(mtx_);
@@ -106,24 +214,31 @@ CamResult ThreeASyncController::ComputeMasterDecision(const domain::SyncedDualFr
     stats_.exp_delta_us = exp_delta_us;
     stats_.gain_delta = gain_delta;
     stats_.cct_delta = cct_delta;
+    stats_.y_delta = y_delta;
+    stats_.cb_delta = cb_delta;
+    stats_.cr_delta = cr_delta;
+    stats_.sens_ratio = sens_ratio_;
+    stats_.wb_trim_r = wb_trim_r_;
+    stats_.wb_trim_b = wb_trim_b_;
     stats_.converged = converged;
 
     if (!dual_meta_valid) {
         return CAM_RESULT_SUCCESS;
     }
 
-    // Mode OFF: if Slave is still hardware-locked, unlock it back to AUTO once
+    // Mode OFF: unlock Slave back to independent AUTO once
     if (mode == domain::ThreeASyncMode::OFF) {
         if (hw_locked_) {
             out_decision.should_apply_hw = true;
             out_decision.target_ctrl.manual_ae = false;
             out_decision.target_ctrl.manual_awb = false;
+            out_decision.target_ctrl.apply_ccm = false;
             out_decision.target_ctrl.seq_id = ++ctrl_seq_;
         }
         return CAM_RESULT_SUCCESS;
     }
 
-    // Smooth Master 3A with EMA (alpha = 0.5) to prevent single-frame micro-oscillation
+    // 2. Smooth Master 3A & CCM with EMA (alpha = 0.5)
     if (!ema_initialized_) {
         ema_exp_ns_ = wm.exposure_ns;
         ema_gain_ = wm.analog_gain;
@@ -140,23 +255,116 @@ CamResult ThreeASyncController::ComputeMasterDecision(const domain::SyncedDualFr
             }
         }
     }
+    if (wm.ccm_valid) {
+        if (!ccm_initialized_) {
+            for (int i = 0; i < 9; ++i) ema_ccm_[i] = wm.ccm[i];
+            ccm_initialized_ = true;
+        } else {
+            for (int i = 0; i < 9; ++i) {
+                ema_ccm_[i] = 0.5f * (ema_ccm_[i] + wm.ccm[i]);
+            }
+        }
+    }
 
-    stats_.target_exp_ns = ema_exp_ns_;
-    stats_.target_gain = ema_gain_;
-
-    const bool want_awb = (mode == domain::ThreeASyncMode::MASTER_SLAVE_ALL) && wm.awb_valid;
     const uint64_t now_us = SteadyNowUs();
     if (hw_locked_ && last_apply_ts_us_ > 0 && (now_us - last_apply_ts_us_) < kMinApplyIntervalUs) {
         ++stats_.skipped_deadband;
         return CAM_RESULT_SUCCESS;
     }
 
-    bool need_update = !hw_locked_ || (last_applied_.manual_awb != want_awb);
+    // 3. Sensor-Agnostic Closed-Loop Y/Cb/Cr Adaptation (runs only after previous I2C settled!)
+    //    Automatically compensates for different lenses (120deg vs 77deg / F1.4 12mm) or swapped sensors!
+    bool trim_adjusted = false;
+    if (hw_locked_ && yuv_valid &&
+        (last_feedback_ts_us_ == 0 || (now_us - last_feedback_ts_us_) >= kFeedbackSettleUs)) {
+        // 3a. Luma ratio feedback -> adapts sensitivity ratio between Master & Slave
+        if (wy.mean_y > 15.0f && ty.mean_y > 15.0f && std::fabs(y_delta) > kLumaDeadband) {
+            const float ratio_meas = ClampVal(wy.mean_y / ty.mean_y, 0.88f, 1.12f);
+            const float next_sens = ClampVal(sens_ratio_ * (1.0f + 0.30f * (ratio_meas - 1.0f)), 0.25f, 4.0f);
+            if (std::fabs(next_sens - sens_ratio_) > 0.005f) {
+                sens_ratio_ = next_sens;
+                trim_adjusted = true;
+            }
+        }
+        // 3b. Neutral-pixel chromaticity feedback -> adapts R/B WB trim across lenses/sensors
+        if (mode == domain::ThreeASyncMode::MASTER_SLAVE_ALL) {
+            if (std::fabs(cb_delta) > kChromaDeadband) {
+                const float b_step = ClampVal(1.0f - 0.010f * cb_delta, 0.90f, 1.10f);
+                const float next_b = ClampVal(wb_trim_b_ * b_step, 0.70f, 1.45f);
+                if (std::fabs(next_b - wb_trim_b_) > 0.005f) {
+                    wb_trim_b_ = next_b;
+                    trim_adjusted = true;
+                }
+            }
+            if (std::fabs(cr_delta) > kChromaDeadband) {
+                const float r_step = ClampVal(1.0f - 0.010f * cr_delta, 0.90f, 1.10f);
+                const float next_r = ClampVal(wb_trim_r_ * r_step, 0.70f, 1.45f);
+                if (std::fabs(next_r - wb_trim_r_) > 0.005f) {
+                    wb_trim_r_ = next_r;
+                    trim_adjusted = true;
+                }
+            }
+        }
+        if (trim_adjusted) {
+            last_feedback_ts_us_ = now_us;
+        }
+    }
+
+    // 4. Map Target Total Exposure onto Slave's own Sensor3ACapability (cross-sensor compatible!)
+    domain::Sensor3ACapability cap{};
+    if (slave_source_) {
+        cap = slave_source_->Get3ACapability();
+    }
+    if (cap.max_exp_ns <= cap.min_exp_ns) {
+        cap.min_exp_ns = 100000ULL;
+        cap.max_exp_ns = 16000000ULL;
+        cap.min_gain = 1.0f;
+        cap.max_gain = 16.0f;
+        cap.min_isp_gain = 1.0f;
+        cap.max_isp_gain = 8.0f;
+    }
+
+    const double master_et = static_cast<double>(ema_exp_ns_) *
+                             static_cast<double>(ema_gain_) *
+                             static_cast<double>(std::max(1.0f, ema_isp_gain_));
+    const double target_et = master_et * static_cast<double>(sens_ratio_);
+
+    // Prefer keeping Slave exposure aligned with Master exposure to match motion blur,
+    // absorbing sensitivity difference in analog gain / ISP gain first, then exposure if needed.
+    uint64_t tgt_exp = ClampVal(ema_exp_ns_, cap.min_exp_ns, cap.max_exp_ns);
+    double rem_gain = target_et / static_cast<double>(std::max<uint64_t>(1ULL, tgt_exp));
+    if (rem_gain < static_cast<double>(cap.min_gain)) {
+        // Slave lens/sensor is brighter than Master (e.g. F1.4): shorten Slave exposure
+        tgt_exp = ClampVal(static_cast<uint64_t>(target_et / static_cast<double>(cap.min_gain)),
+                           cap.min_exp_ns, cap.max_exp_ns);
+        rem_gain = target_et / static_cast<double>(std::max<uint64_t>(1ULL, tgt_exp));
+    }
+    float tgt_gain = ClampVal(static_cast<float>(rem_gain), cap.min_gain, cap.max_gain);
+    float tgt_isp = ClampVal(static_cast<float>(rem_gain / static_cast<double>(std::max(0.01f, tgt_gain))),
+                             cap.min_isp_gain, cap.max_isp_gain);
+
+    float tgt_awb[4] = {
+        ema_awb_[0] * wb_trim_r_,
+        ema_awb_[1],
+        ema_awb_[2],
+        ema_awb_[3] * wb_trim_b_
+    };
+
+    stats_.target_exp_ns = tgt_exp;
+    stats_.target_gain = tgt_gain;
+    stats_.sens_ratio = sens_ratio_;
+    stats_.wb_trim_r = wb_trim_r_;
+    stats_.wb_trim_b = wb_trim_b_;
+
+    const bool want_awb = (mode == domain::ThreeASyncMode::MASTER_SLAVE_ALL) && wm.awb_valid;
+    const bool want_ccm = want_awb && cap.supports_hw_ccm && ccm_initialized_;
+
+    bool need_update = !hw_locked_ || trim_adjusted || (last_applied_.manual_awb != want_awb);
 
     if (!need_update) {
-        const uint64_t exp_diff = (ema_exp_ns_ > last_applied_.exposure_ns)
-                                      ? (ema_exp_ns_ - last_applied_.exposure_ns)
-                                      : (last_applied_.exposure_ns - ema_exp_ns_);
+        const uint64_t exp_diff = (tgt_exp > last_applied_.exposure_ns)
+                                      ? (tgt_exp - last_applied_.exposure_ns)
+                                      : (last_applied_.exposure_ns - tgt_exp);
         const double exp_rel = (last_applied_.exposure_ns > 0)
                                    ? (static_cast<double>(exp_diff) /
                                       static_cast<double>(last_applied_.exposure_ns))
@@ -164,12 +372,13 @@ CamResult ThreeASyncController::ComputeMasterDecision(const domain::SyncedDualFr
         if (exp_diff > kExpDeadbandNs && exp_rel > kExpDeadbandRel) {
             need_update = true;
         }
-        if (std::fabs(ema_gain_ - last_applied_.analog_gain) > kGainDeadband) {
+        if (std::fabs(tgt_gain - last_applied_.analog_gain) > kGainDeadband ||
+            std::fabs(tgt_isp - last_applied_.isp_digital_gain) > 0.08f) {
             need_update = true;
         }
         if (want_awb) {
             for (int i = 0; i < 4; ++i) {
-                if (std::fabs(ema_awb_[i] - last_applied_.awb_gains[i]) > kAwbDeadband) {
+                if (std::fabs(tgt_awb[i] - last_applied_.awb_gains[i]) > kAwbDeadband) {
                     need_update = true;
                     break;
                 }
@@ -177,10 +386,9 @@ CamResult ThreeASyncController::ComputeMasterDecision(const domain::SyncedDualFr
         }
     }
 
-    // Re-assert if Slave has drifted out of convergence (e.g. after sensor reopen)
     if (!converged) {
         ++unconverged_frames_;
-        if (unconverged_frames_ >= 15) {
+        if (unconverged_frames_ >= 20) {
             need_update = true;
             unconverged_frames_ = 0;
         }
@@ -196,12 +404,12 @@ CamResult ThreeASyncController::ComputeMasterDecision(const domain::SyncedDualFr
     out_decision.should_apply_hw = true;
     out_decision.target_ctrl.manual_ae = true;
     out_decision.target_ctrl.manual_awb = want_awb;
-    out_decision.target_ctrl.exposure_ns = ema_exp_ns_;
-    out_decision.target_ctrl.analog_gain = ema_gain_;
-    out_decision.target_ctrl.isp_digital_gain = ema_isp_gain_;
-    for (int i = 0; i < 4; ++i) {
-        out_decision.target_ctrl.awb_gains[i] = ema_awb_[i];
-    }
+    out_decision.target_ctrl.apply_ccm = want_ccm;
+    out_decision.target_ctrl.exposure_ns = tgt_exp;
+    out_decision.target_ctrl.analog_gain = tgt_gain;
+    out_decision.target_ctrl.isp_digital_gain = tgt_isp;
+    for (int i = 0; i < 4; ++i) out_decision.target_ctrl.awb_gains[i] = tgt_awb[i];
+    for (int i = 0; i < 9; ++i) out_decision.target_ctrl.ccm[i] = ema_ccm_[i];
     out_decision.target_ctrl.seq_id = ++ctrl_seq_;
     return CAM_RESULT_SUCCESS;
 }
@@ -229,16 +437,17 @@ CamResult ThreeASyncController::ApplySlaveControl(const ThreeASyncDecision& deci
         stats_.last_apply_us = apply_us;
 
         UMD_LOG(UMD_LOG_3A_SYNC,
-                "Applied Slave 3A #%llu (%s): exp=%.2fms gain=%.2fx isp=%.2fx awb=(%.2f,%.2f,%.2f,%.2f) | pre_delta=(exp=%lldus gain=%.2f) apply=%.2fms",
+                "Applied Slave 3A #%llu (%s%s): exp=%.2fms gain=%.2fx isp=%.2fx awb=(%.2f,%.2f,%.2f,%.2f) | yuv_dt=(Y=%.1f Cb=%.1f Cr=%.1f) trim=(sens=%.2f R=%.2f B=%.2f) apply=%.2fms",
                 static_cast<unsigned long long>(decision.target_ctrl.seq_id),
                 decision.target_ctrl.manual_ae ? (decision.target_ctrl.manual_awb ? "LOCK_AE+AWB" : "LOCK_AE") : "UNLOCK_AUTO",
+                decision.target_ctrl.apply_ccm ? "+CCM" : "",
                 static_cast<double>(decision.target_ctrl.exposure_ns) / 1e6,
                 decision.target_ctrl.analog_gain,
                 decision.target_ctrl.isp_digital_gain,
                 decision.target_ctrl.awb_gains[0], decision.target_ctrl.awb_gains[1],
                 decision.target_ctrl.awb_gains[2], decision.target_ctrl.awb_gains[3],
-                static_cast<long long>(decision.exp_delta_us),
-                decision.gain_delta,
+                decision.y_delta, decision.cb_delta, decision.cr_delta,
+                sens_ratio_, wb_trim_r_, wb_trim_b_,
                 static_cast<double>(apply_us) / 1000.0);
     }
     return res;

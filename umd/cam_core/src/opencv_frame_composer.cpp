@@ -25,13 +25,16 @@ void BuildTileInto(const domain::FrameBuffer& frame,
                    cv::Mat& dst_tile) {
     const int target_width = dst_tile.cols;
     const int target_height = dst_tile.rows;
-    const size_t min_bytes = frame.ExpectedBytes();
 
-    if (frame.valid && frame.width > 0 && frame.height > 0 &&
-        min_bytes > 0 && frame.data.size() >= min_bytes) {
+    if (frame.HasValidPixels()) {
         if (frame.format == domain::PixelFormat::NV12) {
-            // Fast NV12-first downscale: shrink Y & UV BEFORE YUV->BGR so cvtColor processes
-            // 4x fewer pixels (640x360 instead of 1280x720) with zero 2.76MB temporary BGR alloc!
+            const uint8_t* y_ptr = frame.YPlane();
+            const uint8_t* uv_ptr = frame.UvPlane();
+            const int y_stride = frame.YStride();
+            const int uv_stride = frame.UvStride();
+
+            // Fast NV12-first downscale directly from zero-copy DMA-BUF Y & UV planes!
+            // Shrinks 1280x720 -> 640x360 BEFORE cvtColor (4x fewer pixels, zero full-frame copy).
             if ((target_width % 2 == 0) && (target_height % 2 == 0) &&
                 (target_width < frame.width || target_height < frame.height)) {
                 thread_local std::vector<uint8_t> small_nv12_buf;
@@ -43,13 +46,12 @@ void BuildTileInto(const domain::FrameBuffer& frame,
                 {
                     CAM_TRACE_SCOPE(TRACE_MASK_HTTP_IO, "Composer::Nv12Downscale");
                     cv::Mat src_y(frame.height, frame.width, CV_8UC1,
-                                  const_cast<uint8_t*>(frame.data.data()));
+                                  const_cast<uint8_t*>(y_ptr), static_cast<size_t>(y_stride));
                     cv::Mat dst_y(target_height, target_width, CV_8UC1, small_nv12_buf.data());
                     cv::resize(src_y, dst_y, cv::Size(target_width, target_height), 0, 0, cv::INTER_NEAREST);
 
                     cv::Mat src_uv(frame.height / 2, frame.width / 2, CV_8UC2,
-                                   const_cast<uint8_t*>(frame.data.data() +
-                                                        static_cast<size_t>(frame.width) * frame.height));
+                                   const_cast<uint8_t*>(uv_ptr), static_cast<size_t>(uv_stride));
                     cv::Mat dst_uv(target_height / 2, target_width / 2, CV_8UC2,
                                    small_nv12_buf.data() + sy_bytes);
                     cv::resize(src_uv, dst_uv, cv::Size(target_width / 2, target_height / 2), 0, 0, cv::INTER_NEAREST);
@@ -63,9 +65,17 @@ void BuildTileInto(const domain::FrameBuffer& frame,
                 cv::Mat bgr;
                 {
                     CAM_TRACE_SCOPE(TRACE_MASK_HTTP_IO, "Composer::CvtColor");
-                    cv::Mat nv12(frame.height * 3 / 2, frame.width, CV_8UC1,
-                                 const_cast<uint8_t*>(frame.data.data()));
-                    cv::cvtColor(nv12, bgr, cv::COLOR_YUV2BGR_NV12);
+                    if (!frame.IsZeroCopy() && y_stride == frame.width && uv_stride == frame.width) {
+                        cv::Mat nv12(frame.height * 3 / 2, frame.width, CV_8UC1,
+                                     const_cast<uint8_t*>(y_ptr));
+                        cv::cvtColor(nv12, bgr, cv::COLOR_YUV2BGR_NV12);
+                    } else {
+                        cv::Mat y_mat(frame.height, frame.width, CV_8UC1,
+                                      const_cast<uint8_t*>(y_ptr), static_cast<size_t>(y_stride));
+                        cv::Mat uv_mat(frame.height / 2, frame.width / 2, CV_8UC2,
+                                       const_cast<uint8_t*>(uv_ptr), static_cast<size_t>(uv_stride));
+                        cv::cvtColorTwoPlane(y_mat, uv_mat, bgr, cv::COLOR_YUV2BGR_NV12);
+                    }
                 }
                 if (bgr.cols != target_width || bgr.rows != target_height) {
                     CAM_TRACE_SCOPE(TRACE_MASK_HTTP_IO, "Composer::Resize");
@@ -79,13 +89,13 @@ void BuildTileInto(const domain::FrameBuffer& frame,
             {
                 CAM_TRACE_SCOPE(TRACE_MASK_HTTP_IO, "Composer::CvtColor");
                 cv::Mat bgrx(frame.height, frame.width, CV_8UC4,
-                             const_cast<uint8_t*>(frame.data.data()));
+                             const_cast<uint8_t*>(frame.YPlane()));
                 cv::cvtColor(bgrx, bgr, cv::COLOR_BGRA2BGR);
             }
             cv::resize(bgr, dst_tile, cv::Size(target_width, target_height));
         } else {
             cv::Mat bgr(frame.height, frame.width, CV_8UC3,
-                        const_cast<uint8_t*>(frame.data.data()));
+                        const_cast<uint8_t*>(frame.YPlane()));
             cv::resize(bgr, dst_tile, cv::Size(target_width, target_height));
         }
     } else {

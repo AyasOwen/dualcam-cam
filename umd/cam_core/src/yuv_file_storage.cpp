@@ -23,11 +23,40 @@ std::string NowTimestamp() {
     return std::string(buf);
 }
 
+bool WriteNv12Planes(std::FILE* fp, const domain::FrameBuffer& frame, size_t* out_bytes = nullptr) {
+    const uint8_t* y = frame.YPlane();
+    const uint8_t* uv = frame.UvPlane();
+    if (!fp || !y || !uv || frame.width <= 0 || frame.height <= 0) return false;
+    const size_t w = static_cast<size_t>(frame.width);
+    const size_t h = static_cast<size_t>(frame.height);
+    const size_t ys = static_cast<size_t>(frame.YStride());
+    const size_t uvs = static_cast<size_t>(frame.UvStride());
+    size_t total = 0;
+
+    if (ys == w) {
+        total += std::fwrite(y, 1, w * h, fp);
+    } else {
+        for (size_t r = 0; r < h; ++r) {
+            total += std::fwrite(y + r * ys, 1, w, fp);
+        }
+    }
+    const size_t uv_rows = h / 2U;
+    if (uvs == w) {
+        total += std::fwrite(uv, 1, w * uv_rows, fp);
+    } else {
+        for (size_t r = 0; r < uv_rows; ++r) {
+            total += std::fwrite(uv + r * uvs, 1, w, fp);
+        }
+    }
+    if (out_bytes) *out_bytes = total;
+    return total == (w * h + w * uv_rows);
+}
+
 }  // namespace
 
 CamResult YuvFileStorage::SaveFrameNv12(const domain::FrameBuffer& frame,
                                         const std::string& file_path) {
-    if (!frame.valid || frame.data.empty()) {
+    if (!frame.HasValidPixels()) {
         return CAM_RESULT_E_NOT_READY;
     }
     std::error_code ec;
@@ -38,9 +67,13 @@ CamResult YuvFileStorage::SaveFrameNv12(const domain::FrameBuffer& frame,
 
     std::FILE* fp = std::fopen(file_path.c_str(), "wb");
     if (!fp) return CAM_RESULT_E_IO;
-    const size_t written = std::fwrite(frame.data.data(), 1, frame.data.size(), fp);
+    size_t written = 0;
+    const bool ok = (frame.format == domain::PixelFormat::NV12)
+                        ? WriteNv12Planes(fp, frame, &written)
+                        : (!frame.data.empty() &&
+                           (written = std::fwrite(frame.data.data(), 1, frame.data.size(), fp)) == frame.data.size());
     std::fclose(fp);
-    if (written != frame.data.size()) {
+    if (!ok) {
         return CAM_RESULT_E_IO;
     }
 
@@ -50,7 +83,8 @@ CamResult YuvFileStorage::SaveFrameNv12(const domain::FrameBuffer& frame,
         meta << "format=" << domain::PixelFormatToStr(frame.format) << "\n"
              << "width=" << frame.width << "\n"
              << "height=" << frame.height << "\n"
-             << "stride=" << frame.stride << "\n"
+             << "stride=" << frame.width << "\n"
+             << "zero_copy_dmabuf=" << (frame.IsZeroCopy() ? 1 : 0) << "\n"
              << "seq=" << frame.seq << "\n"
              << "sof_ts_us=" << frame.sof_ts_us << "\n"
              << "eof_ts_us=" << frame.eof_ts_us << "\n"
@@ -58,7 +92,7 @@ CamResult YuvFileStorage::SaveFrameNv12(const domain::FrameBuffer& frame,
              << "readout_time_ns=" << frame.meta.readout_time_ns << "\n"
              << "analog_gain=" << frame.meta.analog_gain << "\n"
              << "scene_lux=" << frame.meta.scene_lux << "\n"
-             << "bytes=" << frame.data.size() << "\n";
+             << "bytes=" << written << "\n";
     }
     return CAM_RESULT_SUCCESS;
 }
@@ -117,11 +151,11 @@ CamResult Nv12VideoRecorder::WriteDualFrame(const domain::SyncedDualFrame& frame
     std::lock_guard<std::mutex> lock(mtx_);
     if (!wide_fp_ && !tele_fp_) return CAM_RESULT_E_NOT_READY;
 
-    if (wide_fp_ && frame.wide.valid && !frame.wide.data.empty()) {
-        (void)std::fwrite(frame.wide.data.data(), 1, frame.wide.data.size(), wide_fp_);
+    if (wide_fp_ && frame.wide.HasValidPixels()) {
+        (void)WriteNv12Planes(wide_fp_, frame.wide);
     }
-    if (tele_fp_ && frame.tele.valid && !frame.tele.data.empty()) {
-        (void)std::fwrite(frame.tele.data.data(), 1, frame.tele.data.size(), tele_fp_);
+    if (tele_fp_ && frame.tele.HasValidPixels()) {
+        (void)WriteNv12Planes(tele_fp_, frame.tele);
     }
     ++frames_;
     return CAM_RESULT_SUCCESS;
