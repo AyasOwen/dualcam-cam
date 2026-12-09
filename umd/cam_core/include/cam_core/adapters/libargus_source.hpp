@@ -1,0 +1,33 @@
+#pragma once
+
+#include <memory>
+
+#include "cam_core/ports/camera_ports.hpp"
+
+namespace cam::adapters::outbound {
+
+/**
+ * @brief Native Jetson libargus + NvBufSurface camera adapter (pure NV12, zero GStreamer).
+ *
+ * Delivers:
+ *  - True hardware MIPI CSI SOF timestamp (`ICaptureMetadata::getSensorTimestamp()`)
+ *  - Exact Rolling Shutter readout time (`getFrameReadoutTime()`) for Phase 3 RSC/EIS
+ *  - Per-frame 3A metadata (exposure, analog/digital gain, scene lux) for 3A Sync & scene gating
+ *  - Pitch-linear NV12 Y/UV extraction via NvBufSurface (EGL_NO_DISPLAY headless)
+ */
+class LibArgusSource final : public ports::ICameraSource {
+public:
+    LibArgusSource();
+    ~LibArgusSource() override;
+
+    CamResult Open(const domain::CameraProfile& profile) override;
+    CamResult ReadFrame(domain::FrameBuffer& out_frame) override;
+    CamResult Close() override;
+    bool IsOpen() const override;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+}  // namespace cam::adapters::outbound

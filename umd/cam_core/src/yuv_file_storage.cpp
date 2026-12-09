@@ -54,6 +54,10 @@ CamResult YuvFileStorage::SaveFrameNv12(const domain::FrameBuffer& frame,
              << "seq=" << frame.seq << "\n"
              << "sof_ts_us=" << frame.sof_ts_us << "\n"
              << "eof_ts_us=" << frame.eof_ts_us << "\n"
+             << "exposure_ns=" << frame.meta.exposure_ns << "\n"
+             << "readout_time_ns=" << frame.meta.readout_time_ns << "\n"
+             << "analog_gain=" << frame.meta.analog_gain << "\n"
+             << "scene_lux=" << frame.meta.scene_lux << "\n"
              << "bytes=" << frame.data.size() << "\n";
     }
     return CAM_RESULT_SUCCESS;

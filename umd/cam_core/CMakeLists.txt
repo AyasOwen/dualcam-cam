@@ -2,11 +2,15 @@
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(GST REQUIRED gstreamer-1.0 gstreamer-app-1.0)
 
+set(JETSON_MMAPI_INC "/usr/src/jetson_multimedia_api/include")
+set(JETSON_NV_LIB_DIR "/usr/lib/aarch64-linux-gnu/nvidia")
+
 add_library(cam_core SHARED
     src/txt_config_provider.cpp
     src/kmd_sysfs_adapter.cpp
     src/argus_gstreamer_source.cpp
     src/gst_appsink_source.cpp
+    src/libargus_source.cpp
     src/opencv_frame_composer.cpp
     src/yuv_file_storage.cpp
 )
@@ -23,6 +27,7 @@ target_include_directories(cam_core
         ${OpenCV_INCLUDE_DIRS}
     PRIVATE
         ${GST_INCLUDE_DIRS}
+        ${JETSON_MMAPI_INC}
 )
 
 target_compile_options(cam_core PRIVATE -Wall -Wextra -Wpedantic)
@@ -30,6 +35,13 @@ target_link_libraries(cam_core
     PUBLIC
         Threads::Threads
     PRIVATE
+        # Ensure standard libjpeg.so.8 (LIBJPEG_8.0) precedes NVIDIA libnvargus_socketclient.so
+        # in DT_NEEDED so its transitive libnvjpeg.so does not interpose OpenCV's cv::imencode.
+        -Wl,--no-as-needed
+        /usr/lib/aarch64-linux-gnu/libjpeg.so.8
+        -Wl,--as-needed
         ${OpenCV_LIBS}
         ${GST_LIBRARIES}
+        ${JETSON_NV_LIB_DIR}/libnvargus_socketclient.so
+        ${JETSON_NV_LIB_DIR}/libnvbufsurface.so
 )

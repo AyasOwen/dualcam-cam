@@ -261,17 +261,25 @@ void HttpMjpegServer::ServeReloadConfig(int client_fd) {
 void HttpMjpegServer::ServeStats(int client_fd) {
     const auto st = service_->GetSyncStats();
     const auto mode = service_->GetPowerMode();
-    char body[384];
+    char body[512];
     const int blen = std::snprintf(
         body, sizeof(body),
-        "{\"mode\":\"%s\",\"wideFps\":%.1f,\"teleFps\":%.1f,\"deltaMs\":%.2f,"
-        "\"syncLocked\":%s,\"matchedPairs\":%llu,\"wideDrops\":%llu,\"teleDrops\":%llu}\n",
+        "{\"mode\":\"%s\",\"wideFps\":%.1f,\"teleFps\":%.1f,\"deltaMs\":%.3f,"
+        "\"syncLocked\":%s,\"matchedPairs\":%llu,\"wideDrops\":%llu,\"teleDrops\":%llu,"
+        "\"wideExpMs\":%.2f,\"teleExpMs\":%.2f,\"wideGain\":%.2f,\"teleGain\":%.2f,"
+        "\"readoutMs\":%.2f,\"wideLux\":%.1f}\n",
         domain::SensorPowerModeToStr(mode), st.wide_fps, st.tele_fps,
         static_cast<double>(st.last_phase_delta_us) / 1000.0,
         st.sync_locked ? "true" : "false",
         static_cast<unsigned long long>(st.matched_pairs),
         static_cast<unsigned long long>(st.wide_queue_drops),
-        static_cast<unsigned long long>(st.tele_queue_drops));
+        static_cast<unsigned long long>(st.tele_queue_drops),
+        static_cast<double>(st.wide_meta.exposure_ns) / 1e6,
+        static_cast<double>(st.tele_meta.exposure_ns) / 1e6,
+        static_cast<double>(st.wide_meta.analog_gain),
+        static_cast<double>(st.tele_meta.analog_gain),
+        static_cast<double>(st.wide_meta.readout_time_ns) / 1e6,
+        static_cast<double>(st.wide_meta.scene_lux));
 
     char hdr[160];
     const int hlen = std::snprintf(

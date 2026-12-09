@@ -226,7 +226,14 @@ void FrameSyncEngine::OnSensorFrame(bool is_wide, std::shared_ptr<domain::FrameB
 void FrameSyncEngine::EvaluateSyncInstant() {
     CAM_TRACE_SCOPE(TRACE_MASK_SYNC, "FrameSync::Evaluate");
     const auto mode = power_mode_.load(std::memory_order_relaxed);
-    const int64_t window_us = static_cast<int64_t>(cfg_.sync_window_ms) * 1000LL;
+    // Cap pairing window to half frame period (+0.5ms hysteresis) so two free-running
+    // sensors always lock onto the nearest physical neighbor (<= 8.33ms @ 60fps)
+    // instead of an off-by-one neighbor (e.g. +11.6ms when -5.1ms is available).
+    const int64_t half_period_us =
+        (wide_profile_.fps > 0) ? (500000LL / static_cast<int64_t>(wide_profile_.fps)) : 8333LL;
+    const int64_t window_us = std::min<int64_t>(
+        static_cast<int64_t>(cfg_.sync_window_ms) * 1000LL,
+        half_period_us + 500LL);
 
     std::vector<std::pair<CamResult, std::shared_ptr<domain::SyncedDualFrame>>> emitted;
 
@@ -281,6 +288,8 @@ void FrameSyncEngine::EvaluateSyncInstant() {
                     out->degraded = false;
                     stats_.last_phase_delta_us = delta_us;
                     stats_.sync_locked = true;
+                    stats_.wide_meta = out->wide.meta;
+                    stats_.tele_meta = out->tele.meta;
                     ++stats_.matched_pairs;
                     out->stats = stats_;
                     emitted.emplace_back(CAM_RESULT_SUCCESS, std::move(out));
@@ -290,20 +299,20 @@ void FrameSyncEngine::EvaluateSyncInstant() {
                     wide_q_.pop_front();
                     ++stats_.wide_queue_drops;
                     UMD_LOG(UMD_LOG_SYNC,
-                            "drop stale WIDE #%llu (sof_delta=+%.2fms > %ums)",
+                            "drop stale WIDE #%llu (sof_delta=+%.2fms > %.2fms)",
                             static_cast<unsigned long long>(seq),
                             static_cast<double>(delta_us) / 1000.0,
-                            cfg_.sync_window_ms);
+                            static_cast<double>(window_us) / 1000.0);
                 } else {
                     // Stale TELE frame -> drop immediately & realign on next
                     const uint64_t seq = tele_q_.front()->seq;
                     tele_q_.pop_front();
                     ++stats_.tele_queue_drops;
                     UMD_LOG(UMD_LOG_SYNC,
-                            "drop stale TELE #%llu (sof_delta=%.2fms < -%ums)",
+                            "drop stale TELE #%llu (sof_delta=%.2fms < -%.2fms)",
                             static_cast<unsigned long long>(seq),
                             static_cast<double>(delta_us) / 1000.0,
-                            cfg_.sync_window_ms);
+                            static_cast<double>(window_us) / 1000.0);
                 }
             }
         }

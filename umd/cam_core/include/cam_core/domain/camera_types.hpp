@@ -102,6 +102,15 @@ struct StreamConfig {
     std::string name;
 };
 
+struct FrameMetadata {
+    uint64_t exposure_ns{0};      // Sensor exposure time (ns)
+    uint64_t readout_time_ns{0};  // Rolling shutter readout time (ns, for Phase 3 RSC/EIS)
+    uint64_t frame_duration_ns{0};
+    float analog_gain{1.0f};
+    float isp_digital_gain{1.0f};
+    float scene_lux{0.0f};        // Scene illuminance estimate (for Night Scene gating)
+};
+
 struct FrameBuffer {
     CameraId camera_id{CameraId::WIDE};
     PixelFormat format{PixelFormat::NV12};
@@ -110,8 +119,9 @@ struct FrameBuffer {
     int stride{0};             // Row pitch in bytes (defaults to width for NV12, width*3 for BGR)
     int channels{3};
     uint64_t seq{0};
-    uint64_t sof_ts_us{0};     // Start-of-Frame hardware/Argus PTS (us)
+    uint64_t sof_ts_us{0};     // Start-of-Frame true hardware sensor timestamp (us)
     uint64_t eof_ts_us{0};     // End-of-Frame / host delivery timestamp (us)
+    FrameMetadata meta{};      // Per-frame 3A & rolling shutter metadata
     bool valid{false};
     std::vector<uint8_t> data; // Contiguous raw buffer (NV12: Y then UV; or BGR/RAW10)
 
@@ -146,8 +156,11 @@ struct SyncStats {
     uint64_t wide_queue_drops{0};    // Dropped by BufferQueue because UMD consumer was slow
     uint64_t tele_queue_drops{0};
     uint64_t sync_timeouts{0};
+    uint64_t crm_bubbles{0};         // Hardware frames dropped when InFlightQueue was empty
     double wide_fps{0.0};
     double tele_fps{0.0};
+    FrameMetadata wide_meta{};
+    FrameMetadata tele_meta{};
     bool sync_locked{false};
 };
 

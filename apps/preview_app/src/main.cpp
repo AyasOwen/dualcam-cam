@@ -10,6 +10,7 @@
 #include "http_mjpeg_server.hpp"
 #include "cam_core/adapters/gst_appsink_source.hpp"
 #include "cam_core/adapters/kmd_sysfs_adapter.hpp"
+#include "cam_core/adapters/libargus_source.hpp"
 #include "cam_core/adapters/opencv_frame_composer.hpp"
 #include "cam_core/adapters/txt_config_provider.hpp"
 #include "cam_chi/dual_camera_service.hpp"
@@ -25,14 +26,15 @@ void SignalHandler(int) {
 
 void PrintUsage(const char* prog) {
     std::cout << "Usage: " << prog << " [options]\n"
-              << "  --port <N>       HTTP MJPEG port (default: 8080)\n"
-              << "  --width <N>      Capture width per sensor (default: 1280)\n"
-              << "  --height <N>     Capture height per sensor (default: 720)\n"
-              << "  --fps <N>        Capture FPS (default: 30)\n"
-              << "  --config <path>  Override settings txt (default: /home/aa/Camera/config/cam_override_settings.txt)\n"
-              << "  --log-dir <dir>  Offline log directory (default: /home/aa/Camera/logs)\n"
-              << "  --console-log    Also echo UMD logs to stderr (default: file only)\n"
-              << "  --help           Show this help\n";
+              << "  --port <N>          HTTP MJPEG port (default: 8080)\n"
+              << "  --width <N>         Capture width per sensor (default: 1280)\n"
+              << "  --height <N>        Capture height per sensor (default: 720)\n"
+              << "  --fps <N>           Capture FPS (default: 30)\n"
+              << "  --backend argus|gst Camera backend (default: argus = native libargus HW SOF)\n"
+              << "  --config <path>     Override settings txt\n"
+              << "  --log-dir <dir>     Offline log directory (default: /home/aa/Camera/logs)\n"
+              << "  --console-log       Also echo UMD logs to stderr (default: file only)\n"
+              << "  --help              Show this help\n";
 }
 
 }  // namespace
@@ -42,6 +44,7 @@ int main(int argc, char** argv) {
     int width = 1280;
     int height = 720;
     int fps = 30;
+    std::string backend = "argus";
     std::string config_path = "/home/aa/Camera/config/cam_override_settings.txt";
     std::string log_dir = "/home/aa/Camera/logs";
     bool console_log = false;
@@ -56,6 +59,8 @@ int main(int argc, char** argv) {
             height = std::atoi(argv[++i]);
         } else if (arg == "--fps" && i + 1 < argc) {
             fps = std::atoi(argv[++i]);
+        } else if (arg == "--backend" && i + 1 < argc) {
+            backend = argv[++i];
         } else if (arg == "--config" && i + 1 < argc) {
             config_path = argv[++i];
         } else if (arg == "--log-dir" && i + 1 < argc) {
@@ -73,9 +78,16 @@ int main(int argc, char** argv) {
 
     (void)cam::LogManager::Instance().InitFileLogging(log_dir, console_log);
 
-    // Composition Root: wire native GstAppsinkSource (hardware PTS) into CHI/KMD-Sync
-    auto wide_src = std::make_shared<cam::adapters::outbound::GstAppsinkSource>();
-    auto tele_src = std::make_shared<cam::adapters::outbound::GstAppsinkSource>();
+    // Composition Root: plug LibArgusSource (true HW SOF + 3A meta) or GstAppsinkSource
+    std::shared_ptr<cam::ports::ICameraSource> wide_src;
+    std::shared_ptr<cam::ports::ICameraSource> tele_src;
+    if (backend == "gst") {
+        wide_src = std::make_shared<cam::adapters::outbound::GstAppsinkSource>();
+        tele_src = std::make_shared<cam::adapters::outbound::GstAppsinkSource>();
+    } else {
+        wide_src = std::make_shared<cam::adapters::outbound::LibArgusSource>();
+        tele_src = std::make_shared<cam::adapters::outbound::LibArgusSource>();
+    }
     auto cfg_provider = std::make_shared<cam::adapters::outbound::TxtConfigProvider>(config_path);
     auto kmd_ctrl = std::make_shared<cam::adapters::outbound::KmdSysfsAdapter>();
     auto composer = std::make_shared<cam::adapters::outbound::OpenCvFrameComposer>(80);

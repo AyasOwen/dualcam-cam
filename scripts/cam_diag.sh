@@ -49,9 +49,12 @@ capture_trace() {
     cp -a "${CFG_FILE}" "${backup_cfg}"
 
     restore_cfg() {
-        cp -a "${backup_cfg}" "${CFG_FILE}"
-        rm -f "${backup_cfg}"
+        if [[ -n "${backup_cfg:-}" && -f "${backup_cfg}" ]]; then
+            cp -a "${backup_cfg}" "${CFG_FILE}"
+            rm -f "${backup_cfg}"
+        fi
         curl --noproxy '*' -s "http://127.0.0.1:${PORT}/reload-config" >/dev/null 2>&1 || true
+        trap - EXIT
     }
     trap restore_cfg EXIT
 
