@@ -1,0 +1,48 @@
+#pragma once
+
+#include "domain/camera_types.hpp"
+
+namespace cam::ports {
+
+class ICameraSource {
+public:
+    virtual ~ICameraSource() = default;
+    virtual CamResult Open(const domain::CameraProfile& profile) = 0;
+    virtual CamResult ReadFrame(domain::FrameBuffer& out_frame) = 0;
+    virtual CamResult Close() = 0;
+    virtual bool IsOpen() const = 0;
+};
+
+class IConfigProvider {
+public:
+    virtual ~IConfigProvider() = default;
+    virtual CamResult Load(domain::OverrideSettings& out_settings) = 0;
+    virtual std::string GetSourcePath() const = 0;
+};
+
+class IKmdControl {
+public:
+    virtual ~IKmdControl() = default;
+    virtual CamResult ApplyMasks(uint32_t kmd_log_mask, uint32_t trace_mask) = 0;
+};
+
+class IFrameComposer {
+public:
+    virtual ~IFrameComposer() = default;
+    virtual CamResult ComposeDualJpeg(const domain::FrameBuffer& wide,
+                                      const domain::FrameBuffer& tele,
+                                      double wide_fps,
+                                      double tele_fps,
+                                      int target_width,
+                                      int target_height,
+                                      std::vector<uint8_t>& out_jpeg) = 0;
+
+    virtual CamResult EncodeSingleJpeg(const domain::FrameBuffer& frame,
+                                       const std::string& label,
+                                       double fps,
+                                       int target_width,
+                                       int target_height,
+                                       std::vector<uint8_t>& out_jpeg) = 0;
+};
+
+}  // namespace cam::ports

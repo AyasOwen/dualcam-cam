@@ -1,0 +1,111 @@
+#include <atomic>
+#include <csignal>
+#include <cstdint>
+#include <cstdlib>
+#include <iostream>
+#include <memory>
+#include <string>
+#include <thread>
+
+#include "adapters/inbound/http_mjpeg_server.hpp"
+#include "adapters/outbound/argus_gstreamer_source.hpp"
+#include "adapters/outbound/kmd_sysfs_adapter.hpp"
+#include "adapters/outbound/opencv_frame_composer.hpp"
+#include "adapters/outbound/txt_config_provider.hpp"
+#include "application/dual_camera_service.hpp"
+#include "cam_logger.hpp"
+
+namespace {
+
+std::atomic<bool> g_stop_requested{false};
+
+void SignalHandler(int) {
+    g_stop_requested.store(true, std::memory_order_relaxed);
+}
+
+void PrintUsage(const char* prog) {
+    std::cout << "Usage: " << prog << " [options]\n"
+              << "  --port <N>       HTTP MJPEG port (default: 8080)\n"
+              << "  --width <N>      Capture width per sensor (default: 1280)\n"
+              << "  --height <N>     Capture height per sensor (default: 720)\n"
+              << "  --fps <N>        Capture FPS (default: 30)\n"
+              << "  --config <path>  Override settings txt (default: /home/aa/Camera/config/cam_override_settings.txt)\n"
+              << "  --help           Show this help\n";
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    uint16_t port = 8080;
+    int width = 1280;
+    int height = 720;
+    int fps = 30;
+    std::string config_path = "/home/aa/Camera/config/cam_override_settings.txt";
+
+    for (int i = 1; i < argc; ++i) {
+        const std::string arg = argv[i];
+        if (arg == "--port" && i + 1 < argc) {
+            port = static_cast<uint16_t>(std::atoi(argv[++i]));
+        } else if (arg == "--width" && i + 1 < argc) {
+            width = std::atoi(argv[++i]);
+        } else if (arg == "--height" && i + 1 < argc) {
+            height = std::atoi(argv[++i]);
+        } else if (arg == "--fps" && i + 1 < argc) {
+            fps = std::atoi(argv[++i]);
+        } else if (arg == "--config" && i + 1 < argc) {
+            config_path = argv[++i];
+        } else if (arg == "--help" || arg == "-h") {
+            PrintUsage(argv[0]);
+            return 0;
+        }
+    }
+
+    std::signal(SIGINT, SignalHandler);
+    std::signal(SIGTERM, SignalHandler);
+
+    // Composition Root (Dependency Injection for Hexagonal Architecture)
+    auto wide_src = std::make_shared<cam::adapters::outbound::ArgusGStreamerSource>();
+    auto tele_src = std::make_shared<cam::adapters::outbound::ArgusGStreamerSource>();
+    auto cfg_provider = std::make_shared<cam::adapters::outbound::TxtConfigProvider>(config_path);
+    auto kmd_ctrl = std::make_shared<cam::adapters::outbound::KmdSysfsAdapter>();
+    auto composer = std::make_shared<cam::adapters::outbound::OpenCvFrameComposer>(80);
+
+    auto service = std::make_shared<cam::application::DualCameraService>(
+        wide_src, tele_src, cfg_provider, kmd_ctrl, composer);
+
+    cam::domain::CameraProfile wide_prof{
+        cam::domain::CameraId::WIDE, 0, width, height, fps, "CAM0: WIDE (120deg)"};
+    cam::domain::CameraProfile tele_prof{
+        cam::domain::CameraId::TELE, 1, width, height, fps, "CAM1: TELE (77deg+12mm)"};
+
+    CamResult init_res = service->Initialize(wide_prof, tele_prof);
+    if (CAM_FAILED(init_res)) {
+        UMD_LOG_ERR(UMD_LOG_STATUS, init_res, "DualCameraService initialization failed");
+        return 1;
+    }
+
+    if (CAM_IS_DEGRADED(init_res)) {
+        UMD_LOG(UMD_LOG_STATUS, "Continuing in DEGRADED mode (one camera available)");
+    }
+
+    (void)service->Start();
+
+    cam::adapters::inbound::HttpMjpegServer server(service, port);
+    CamResult srv_res = server.Start();
+    if (CAM_FAILED(srv_res)) {
+        UMD_LOG_ERR(UMD_LOG_STATUS, srv_res, "Failed to start HTTP server on port %u", port);
+        (void)service->Stop();
+        return 1;
+    }
+
+    std::cout << "Dual IMX219 preview running! Open http://<jetson-ip>:" << port
+              << "/ in your browser. Press Ctrl+C to stop.\n";
+
+    while (!g_stop_requested.load(std::memory_order_relaxed)) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+
+    (void)server.Stop();
+    (void)service->Stop();
+    return 0;
+}

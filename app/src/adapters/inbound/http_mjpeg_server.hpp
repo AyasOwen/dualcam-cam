@@ -1,0 +1,38 @@
+#pragma once
+
+#include <atomic>
+#include <cstdint>
+#include <memory>
+#include <thread>
+
+#include "application/dual_camera_service.hpp"
+
+namespace cam::adapters::inbound {
+
+class HttpMjpegServer {
+public:
+    HttpMjpegServer(std::shared_ptr<application::DualCameraService> service,
+                    uint16_t port = 8080);
+    ~HttpMjpegServer();
+
+    CamResult Start();
+    CamResult Stop();
+    uint16_t GetPort() const noexcept { return port_; }
+
+private:
+    void AcceptLoop();
+    void HandleClient(int client_fd);
+    void ServeHtmlIndex(int client_fd);
+    void ServeMjpegStream(int client_fd, domain::PreviewMode mode);
+    void ServeSnapshot(int client_fd);
+    void ServeReloadConfig(int client_fd);
+    static bool SendAll(int fd, const void* data, size_t len);
+
+    std::shared_ptr<application::DualCameraService> service_;
+    uint16_t port_;
+    int listen_fd_{-1};
+    std::atomic<bool> running_{false};
+    std::thread accept_thread_;
+};
+
+}  // namespace cam::adapters::inbound

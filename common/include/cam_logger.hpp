@@ -60,6 +60,19 @@ public:
                      domain, group, level, func, line, msg_buf);
     }
 
+    void LogErr(const char* domain, const char* group, CamResult res,
+                const char* func, int line, const char* fmt, ...) noexcept
+    {
+        char msg_buf[1024];
+        va_list args;
+        va_start(args, fmt);
+        std::vsnprintf(msg_buf, sizeof(msg_buf), fmt, args);
+        va_end(args);
+
+        Log(domain, group, "ERR", func, line, "[%s(%d)] %s",
+            CamResultToStr(res), static_cast<int>(res), msg_buf);
+    }
+
 private:
     LogManager() = default;
     std::atomic<uint32_t> umd_mask_{UMD_LOG_DEFAULT};
@@ -69,28 +82,27 @@ private:
 
 }  // namespace cam
 
-#define UMD_LOG(group_bit, fmt, ...)                                            \
+#define UMD_LOG(group_bit, ...)                                                 \
     do {                                                                        \
         if (::cam::LogManager::Instance().IsUmdEnabled(group_bit)) {            \
             ::cam::LogManager::Instance().Log(                                  \
                 "UMD", UmdLogGroupName(group_bit), "INFO",                      \
-                __func__, __LINE__, fmt, ##__VA_ARGS__);                        \
+                __func__, __LINE__, __VA_ARGS__);                               \
         }                                                                       \
     } while (0)
 
-#define UMD_LOG_ERR(group_bit, res, fmt, ...)                                   \
+#define UMD_LOG_ERR(group_bit, res, ...)                                        \
     do {                                                                        \
-        ::cam::LogManager::Instance().Log(                                      \
-            "UMD", UmdLogGroupName(group_bit), "ERR",                           \
-            __func__, __LINE__, "[%s(%d)] " fmt,                                \
-            CamResultToStr(res), static_cast<int>(res), ##__VA_ARGS__);         \
+        ::cam::LogManager::Instance().LogErr(                                   \
+            "UMD", UmdLogGroupName(group_bit), (res),                           \
+            __func__, __LINE__, __VA_ARGS__);                                   \
     } while (0)
 
-#define CAM_TRACE(trace_bit, fmt, ...)                                          \
+#define CAM_TRACE(trace_bit, ...)                                               \
     do {                                                                        \
         if (::cam::LogManager::Instance().IsTraceEnabled(trace_bit)) {          \
             ::cam::LogManager::Instance().Log(                                  \
                 "TRACE", TraceGroupName(trace_bit), "TRC",                      \
-                __func__, __LINE__, fmt, ##__VA_ARGS__);                        \
+                __func__, __LINE__, __VA_ARGS__);                               \
         }                                                                       \
     } while (0)

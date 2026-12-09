@@ -1,0 +1,241 @@
+#include "adapters/inbound/http_mjpeg_server.hpp"
+
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#include "cam_logger.hpp"
+
+namespace cam::adapters::inbound {
+
+HttpMjpegServer::HttpMjpegServer(
+    std::shared_ptr<application::DualCameraService> service,
+    uint16_t port)
+    : service_(std::move(service)), port_(port) {}
+
+HttpMjpegServer::~HttpMjpegServer() {
+    (void)Stop();
+}
+
+CamResult HttpMjpegServer::Start() {
+    if (running_.exchange(true)) {
+        return CAM_RESULT_SUCCESS;
+    }
+
+    listen_fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (listen_fd_ < 0) {
+        running_.store(false);
+        return CAM_RESULT_E_IO;
+    }
+
+    int opt = 1;
+    (void)::setsockopt(listen_fd_, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = INADDR_ANY;
+    addr.sin_port = htons(port_);
+
+    if (::bind(listen_fd_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
+        ::close(listen_fd_);
+        listen_fd_ = -1;
+        running_.store(false);
+        return CAM_RESULT_E_IO;
+    }
+
+    if (::listen(listen_fd_, 16) < 0) {
+        ::close(listen_fd_);
+        listen_fd_ = -1;
+        running_.store(false);
+        return CAM_RESULT_E_IO;
+    }
+
+    accept_thread_ = std::thread(&HttpMjpegServer::AcceptLoop, this);
+    UMD_LOG(UMD_LOG_STATUS, "HTTP MJPEG preview server listening on 0.0.0.0:%u", port_);
+    return CAM_RESULT_SUCCESS;
+}
+
+CamResult HttpMjpegServer::Stop() {
+    if (!running_.exchange(false)) {
+        return CAM_RESULT_SUCCESS;
+    }
+    if (listen_fd_ >= 0) {
+        ::shutdown(listen_fd_, SHUT_RDWR);
+        ::close(listen_fd_);
+        listen_fd_ = -1;
+    }
+    if (accept_thread_.joinable()) {
+        accept_thread_.join();
+    }
+    UMD_LOG(UMD_LOG_STATUS, "HTTP MJPEG preview server stopped");
+    return CAM_RESULT_SUCCESS;
+}
+
+bool HttpMjpegServer::SendAll(int fd, const void* data, size_t len) {
+    const auto* ptr = static_cast<const uint8_t*>(data);
+    size_t sent = 0;
+    while (sent < len) {
+        const ssize_t n = ::send(fd, ptr + sent, len - sent, MSG_NOSIGNAL);
+        if (n <= 0) return false;
+        sent += static_cast<size_t>(n);
+    }
+    return true;
+}
+
+void HttpMjpegServer::AcceptLoop() {
+    while (running_.load(std::memory_order_relaxed)) {
+        sockaddr_in client_addr{};
+        socklen_t client_len = sizeof(client_addr);
+        const int client_fd = ::accept(
+            listen_fd_, reinterpret_cast<sockaddr*>(&client_addr), &client_len);
+        if (client_fd < 0) {
+            if (!running_.load(std::memory_order_relaxed)) break;
+            continue;
+        }
+        std::thread(&HttpMjpegServer::HandleClient, this, client_fd).detach();
+    }
+}
+
+void HttpMjpegServer::HandleClient(int client_fd) {
+    char req_buf[1024];
+    const ssize_t n = ::recv(client_fd, req_buf, sizeof(req_buf) - 1, 0);
+    if (n <= 0) {
+        ::close(client_fd);
+        return;
+    }
+    req_buf[n] = '\0';
+
+    std::istringstream iss(req_buf);
+    std::string method, path;
+    iss >> method >> path;
+
+    CAM_TRACE(TRACE_MASK_HTTP_IO, "%s %s", method.c_str(), path.c_str());
+
+    if (path == "/" || path == "/index.html") {
+        ServeHtmlIndex(client_fd);
+    } else if (path == "/stream") {
+        ServeMjpegStream(client_fd, domain::PreviewMode::DUAL_SIDE_BY_SIDE);
+    } else if (path == "/stream/wide") {
+        ServeMjpegStream(client_fd, domain::PreviewMode::WIDE_ONLY);
+    } else if (path == "/stream/tele") {
+        ServeMjpegStream(client_fd, domain::PreviewMode::TELE_ONLY);
+    } else if (path == "/snapshot") {
+        ServeSnapshot(client_fd);
+    } else if (path == "/reload-config") {
+        ServeReloadConfig(client_fd);
+    } else {
+        const char* resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\n\r\nNot Found";
+        (void)SendAll(client_fd, resp, std::strlen(resp));
+    }
+
+    ::close(client_fd);
+}
+
+void HttpMjpegServer::ServeHtmlIndex(int client_fd) {
+    const std::string body =
+        "<!DOCTYPE html><html><head><meta charset='utf-8'>"
+        "<title>Orin Nano Dual IMX219 (Wide + Tele)</title>"
+        "<style>"
+        "body{margin:0;background:#111418;color:#e6edf3;font-family:sans-serif;text-align:center;}"
+        "header{padding:12px 20px;background:#1b2028;border-bottom:1px solid #2d333b;}"
+        ".bar{margin:12px 0;} .bar a,.bar button{color:#e6edf3;background:#238636;border:none;"
+        "padding:7px 14px;margin:0 6px;border-radius:6px;text-decoration:none;cursor:pointer;font-size:14px;}"
+        ".bar a.sec{background:#30363d;} img{max-width:96vw;border:1px solid #30363d;border-radius:6px;}"
+        "#status{margin-top:8px;font-size:13px;color:#8b949e;}"
+        "</style></head><body>"
+        "<header><h3>Jetson Orin Nano Dual IMX219 &mdash; CAM0 Wide (120&deg;) | CAM1 Tele (77&deg; + 12mm)</h3></header>"
+        "<div class='bar'>"
+        "<a href='/stream' target='_blank'>Dual Stream</a>"
+        "<a class='sec' href='/stream/wide' target='_blank'>Wide Only</a>"
+        "<a class='sec' href='/stream/tele' target='_blank'>Tele Only</a>"
+        "<a class='sec' href='/snapshot' target='_blank'>Snapshot JPEG</a>"
+        "<button onclick=\"fetch('/reload-config').then(r=>r.text()).then(t=>document.getElementById('status').innerText=t)\">Reload LogMask Config</button>"
+        "</div>"
+        "<img src='/stream' alt='Dual IMX219 Live Stream'/>"
+        "<div id='status'>Ready</div>"
+        "</body></html>";
+
+    std::ostringstream hdr;
+    hdr << "HTTP/1.1 200 OK\r\n"
+        << "Content-Type: text/html; charset=utf-8\r\n"
+        << "Content-Length: " << body.size() << "\r\n"
+        << "Connection: close\r\n\r\n";
+    const std::string header = hdr.str();
+    (void)SendAll(client_fd, header.data(), header.size());
+    (void)SendAll(client_fd, body.data(), body.size());
+}
+
+void HttpMjpegServer::ServeMjpegStream(int client_fd, domain::PreviewMode mode) {
+    const std::string header =
+        "HTTP/1.1 200 OK\r\n"
+        "Cache-Control: no-cache\r\n"
+        "Pragma: no-cache\r\n"
+        "Connection: close\r\n"
+        "Content-Type: multipart/x-mixed-replace; boundary=frame\r\n\r\n";
+    if (!SendAll(client_fd, header.data(), header.size())) {
+        return;
+    }
+
+    std::vector<uint8_t> jpeg;
+    while (running_.load(std::memory_order_relaxed)) {
+        CamResult res = service_->GetLatestJpeg(mode, jpeg);
+        if (CAM_SUCCEEDED(res) && !jpeg.empty()) {
+            char part_hdr[128];
+            const int hlen = std::snprintf(
+                part_hdr, sizeof(part_hdr),
+                "--frame\r\nContent-Type: image/jpeg\r\nContent-Length: %zu\r\n\r\n",
+                jpeg.size());
+            if (!SendAll(client_fd, part_hdr, static_cast<size_t>(hlen)) ||
+                !SendAll(client_fd, jpeg.data(), jpeg.size()) ||
+                !SendAll(client_fd, "\r\n", 2)) {
+                break;
+            }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(33));
+    }
+}
+
+void HttpMjpegServer::ServeSnapshot(int client_fd) {
+    std::vector<uint8_t> jpeg;
+    CamResult res = service_->GetLatestJpeg(domain::PreviewMode::DUAL_SIDE_BY_SIDE, jpeg);
+    if (CAM_FAILED(res) || jpeg.empty()) {
+        const char* resp = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 14\r\n\r\nFrameNotReady\n";
+        (void)SendAll(client_fd, resp, std::strlen(resp));
+        return;
+    }
+    char hdr[160];
+    const int hlen = std::snprintf(
+        hdr, sizeof(hdr),
+        "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
+        jpeg.size());
+    (void)SendAll(client_fd, hdr, static_cast<size_t>(hlen));
+    (void)SendAll(client_fd, jpeg.data(), jpeg.size());
+}
+
+void HttpMjpegServer::ServeReloadConfig(int client_fd) {
+    domain::OverrideSettings applied{};
+    CamResult res = service_->ReloadConfig(&applied);
+    char body[256];
+    const int blen = std::snprintf(
+        body, sizeof(body),
+        "{\"result\":\"%s\",\"kmdLogMask\":\"0x%04x\",\"umdLogMask\":\"0x%04x\",\"traceMask\":\"0x%04x\"}\n",
+        CamResultToStr(res), applied.kmd_log_mask, applied.umd_log_mask, applied.trace_mask);
+
+    char hdr[160];
+    const int hlen = std::snprintf(
+        hdr, sizeof(hdr),
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n",
+        blen);
+    (void)SendAll(client_fd, hdr, static_cast<size_t>(hlen));
+    (void)SendAll(client_fd, body, static_cast<size_t>(blen));
+}
+
+}  // namespace cam::adapters::inbound
