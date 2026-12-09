@@ -112,6 +112,14 @@ def parse_pftrace_atrace(path: str):
                         slices_raw.append((ts_us, pid, "B", parts[2]))
                 elif print_buf.startswith("E|"):
                     slices_raw.append((ts_us, pid, "E", ""))
+                elif print_buf.startswith("S|"):
+                    parts = print_buf.split("|", 3)
+                    if len(parts) == 4:
+                        slices_raw.append((ts_us, parts[3], "S", parts[2]))
+                elif print_buf.startswith("F|"):
+                    parts = print_buf.split("|", 3)
+                    if len(parts) == 4:
+                        slices_raw.append((ts_us, parts[3], "F", parts[2]))
 
     counters.sort(key=lambda x: x[0])
     slices_raw.sort(key=lambda x: x[0])
@@ -171,6 +179,12 @@ def analyze_counters(counters, slices_raw, target_fps: float = 60.0):
     pulse_widths_ms = defaultdict(list)
     sync_deltas_ms = []
     inflight_depths = []
+    drq_wait_counters = defaultdict(list)
+    drq_exec_counters = defaultdict(list)
+    hal3_latencies_ms = []
+    three_a_exp_deltas_us = []
+    three_a_gain_deltas = []
+    three_a_cct_deltas = []
 
     for ts_us, name, val in counters:
         if name == "Sync_Delta_us":
@@ -178,6 +192,26 @@ def analyze_counters(counters, slices_raw, target_fps: float = 60.0):
             continue
         if name == "InFlight_Req_Depth":
             inflight_depths.append(val)
+            continue
+        if name == "HAL3_ReqLatency_us":
+            hal3_latencies_ms.append(val / 1000.0)
+            continue
+        if name == "3A_Delta_Exp_us":
+            three_a_exp_deltas_us.append(val)
+            continue
+        if name == "3A_Delta_Gain_x100":
+            three_a_gain_deltas.append(val / 100.0)
+            continue
+        if name == "3A_Delta_Cct":
+            three_a_cct_deltas.append(val)
+            continue
+        if name.startswith("DRQ_Wait_") and name.endswith("_us"):
+            node = name[len("DRQ_Wait_"):-len("_us")]
+            drq_wait_counters[node].append(val / 1000.0)
+            continue
+        if name.startswith("DRQ_Exec_") and name.endswith("_us"):
+            node = name[len("DRQ_Exec_"):-len("_us")]
+            drq_exec_counters[node].append(val / 1000.0)
             continue
         if name in ("CAM0_Wide_Frame", "CAM1_Tele_Frame", "UMD_FrameOut"):
             if val > 0:
@@ -188,8 +222,9 @@ def analyze_counters(counters, slices_raw, target_fps: float = 60.0):
                 if 0.0 <= w_ms < 100.0:
                     pulse_widths_ms[name].append(w_ms)
 
-    # Reconstruct B/E slice durations per thread stack
+    # Reconstruct B/E slice durations per thread stack + S/F cross-thread async spans
     stacks = defaultdict(list)
+    async_starts = {}
     slice_durs = defaultdict(list)
     for ts_us, tid, ph, name in slices_raw:
         if ph == "B":
@@ -199,6 +234,14 @@ def analyze_counters(counters, slices_raw, target_fps: float = 60.0):
             dur_ms = (ts_us - start_us) / 1000.0
             if 0.0 <= dur_ms < 500.0:
                 slice_durs[sname].append(dur_ms)
+        elif ph == "S":
+            async_starts[(name, tid)] = ts_us
+        elif ph == "F":
+            start_us = async_starts.pop((name, tid), None)
+            if start_us is not None:
+                dur_ms = (ts_us - start_us) / 1000.0
+                if 0.0 <= dur_ms < 500.0:
+                    slice_durs[name].append(dur_ms)
 
     print("\n================ Perfetto Trace Quantitative Analysis ================")
     print(f"{'Track':<18} {'Frames':>6} {'FPS':>6} {'GapAvg':>8} {'GapP95':>8} {'GapMax':>8} {'PulseAvg':>9} {'PulseMax':>9}")
@@ -279,6 +322,34 @@ def analyze_counters(counters, slices_raw, target_fps: float = 60.0):
                 print(f"  [SLA FAIL] {k} P95 {p95_v:.3f}ms > 0.500ms (must be instant non-blocking!)")
                 all_pass = False
 
+    # CamX DRQ & HAL3 Per-Node Dependency Wait vs Exec Breakdown
+    all_drq_nodes = sorted(set(drq_wait_counters.keys()) | set(drq_exec_counters.keys()))
+    if all_drq_nodes or hal3_latencies_ms:
+        print("-" * 82)
+        print(f"{'DRQ Node':<18} {'Samples':>7} {'WaitAvg':>8} {'WaitP95':>8} {'ExecAvg':>8} {'ExecP95':>8} {'ExecMax':>8}")
+        for node in all_drq_nodes:
+            ws = sorted(drq_wait_counters.get(node, [0.0]))
+            es = sorted(drq_exec_counters.get(node, [0.0]))
+            print(
+                f"{node:<18} {len(es):>7} "
+                f"{sum(ws)/len(ws):>7.3f}ms {percentile(ws, 0.95):>7.3f}ms "
+                f"{sum(es)/len(es):>7.3f}ms {percentile(es, 0.95):>7.3f}ms {es[-1]:>7.3f}ms"
+            )
+        if hal3_latencies_ms:
+            hl = sorted(hal3_latencies_ms)
+            print(
+                f"HAL3 Pipeline Latency: samples={len(hl)} | avg={sum(hl)/len(hl):.3f}ms | "
+                f"p95={percentile(hl, 0.95):.3f}ms | max={hl[-1]:.3f}ms"
+            )
+        if three_a_exp_deltas_us:
+            abs_e = sorted(abs(x) for x in three_a_exp_deltas_us)
+            abs_g = sorted(abs(x) for x in three_a_gain_deltas) if three_a_gain_deltas else [0.0]
+            print(
+                f"Dual-Cam 3A Sync Delta: samples={len(abs_e)} | "
+                f"|exp_dt| p50={percentile(abs_e, 0.5):.0f}us p95={percentile(abs_e, 0.95):.0f}us | "
+                f"|gain_dt| p95={percentile(abs_g, 0.95):.2f}x"
+            )
+
     print("======================================================================")
     print(f"OVERALL SLA RESULT: {'PASS' if all_pass else 'FAIL'}")
     return all_pass
@@ -302,7 +373,7 @@ def main():
         subcmd = "systrace" if use_systrace else "trace"
         print(f"[test_trace_perf] Capturing {args.capture}s via `cam_diag.sh {subcmd}` (pure NV12 60fps)...")
         proc = subprocess.Popen(
-            [diag_sh, subcmd, str(args.capture), "0x007E"],
+            [diag_sh, subcmd, str(args.capture), "0x03FE"],
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,

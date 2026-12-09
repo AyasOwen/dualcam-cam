@@ -6,7 +6,9 @@
 #include <thread>
 
 #include "cam_chi/dual_camera_service.hpp"
+#include "cam_chi/three_a_sync_node.hpp"
 #include "cam_core/adapters/txt_config_provider.hpp"
+#include "cam_core/drq.hpp"
 #include "cam_core/sync_primitives.hpp"
 #include "cam_kmd_sync/frame_sync_engine.hpp"
 #include "cam_logger.hpp"
@@ -97,7 +99,7 @@ int main() {
     const std::string sample =
         "# comment line\n"
         "traceMask=0x0013; kmdLogMask=0x0137;\n"
-        "umdLogMask=0x190D # STATUS|STREAM|CONFIG|SYNC|POWER|PIPELINE\n";
+        "umdLogMask=0x990D # STATUS|STREAM|CONFIG|SYNC|POWER|PIPELINE|3A_SYNC\n";
     CamResult r = cam::adapters::outbound::TxtConfigProvider::ParseContent(sample, parsed);
     REQUIRE(CAM_SUCCEEDED(r));
     REQUIRE(parsed.trace_mask == 0x0013U);
@@ -214,6 +216,160 @@ int main() {
     std::this_thread::sleep_for(std::chrono::milliseconds(40));
     REQUIRE(result_callbacks.load() > 0);
     REQUIRE(CAM_SUCCEEDED(svc.Stop()));
+
+    // 6. CamX DRQ Diamond DAG: WaitDep vs Exec + Exact Blocker Attribution + Stall Dump
+    {
+        cam::core::DeferredRequestQueue drq("UnitTest_DRQ", 2);
+        REQUIRE(CAM_SUCCEEDED(drq.Start()));
+
+        auto f_root = std::make_shared<cam::core::CamFence>(100, "Root_Fence");
+        auto f_fast = std::make_shared<cam::core::CamFence>(100, "FastBranch_Fence");
+        auto f_slow = std::make_shared<cam::core::CamFence>(100, "SlowBranch_Fence");
+        auto f_join = std::make_shared<cam::core::CamFence>(100, "JoinDone_Fence");
+
+        std::mutex pmtx;
+        cam::core::Hal3RequestProfile hal3{};
+        hal3.request_id = 100;
+        hal3.submit_ts_us = cam::core::DeferredRequestQueue::SteadyNowUs();
+        cam::core::DrqNodeProfile join_prof{};
+
+        cam::core::DrqWorkItem fast_node{};
+        fast_node.request_id = 100;
+        fast_node.node_name = "FastBranch";
+        fast_node.wait_fences = {f_root};
+        fast_node.signal_fence = f_fast;
+        fast_node.work_fn = []() { return CAM_RESULT_SUCCESS; };
+        fast_node.on_complete = [&](const cam::core::DrqNodeProfile& p) {
+            std::lock_guard<std::mutex> l(pmtx);
+            hal3.nodes.push_back(p);
+        };
+
+        cam::core::DrqWorkItem slow_node{};
+        slow_node.request_id = 100;
+        slow_node.node_name = "SlowBranch";
+        slow_node.wait_fences = {f_root};
+        slow_node.signal_fence = f_slow;
+        slow_node.work_fn = []() {
+            std::this_thread::sleep_for(std::chrono::milliseconds(6));
+            return CAM_RESULT_SUCCESS;
+        };
+        slow_node.on_complete = [&](const cam::core::DrqNodeProfile& p) {
+            std::lock_guard<std::mutex> l(pmtx);
+            hal3.nodes.push_back(p);
+        };
+
+        cam::core::DrqWorkItem join_node{};
+        join_node.request_id = 100;
+        join_node.node_name = "JoinNode";
+        join_node.wait_fences = {f_fast, f_slow};
+        join_node.signal_fence = f_join;
+        join_node.work_fn = []() { return CAM_RESULT_SUCCESS; };
+        join_node.on_complete = [&](const cam::core::DrqNodeProfile& p) {
+            std::lock_guard<std::mutex> l(pmtx);
+            join_prof = p;
+            hal3.nodes.push_back(p);
+            hal3.Finalize(cam::core::DeferredRequestQueue::SteadyNowUs());
+            drq.RecordHal3Profile(hal3, 1);
+        };
+
+        REQUIRE(CAM_SUCCEEDED(drq.Submit(std::move(fast_node))));
+        REQUIRE(CAM_SUCCEEDED(drq.Submit(std::move(slow_node))));
+        REQUIRE(CAM_SUCCEEDED(drq.Submit(std::move(join_node))));
+        REQUIRE(CAM_SUCCEEDED(f_root->Signal(CAM_RESULT_SUCCESS)));
+        REQUIRE(CAM_SUCCEEDED(f_join->Wait(500)));
+
+        // JoinNode MUST accurately attribute its ~6ms wait to SlowBranch_Fence!
+        REQUIRE(join_prof.blocker_dep_name == "SlowBranch_Fence");
+        REQUIRE(join_prof.wait_dep_us >= 4000ULL);
+        REQUIRE(hal3.bottleneck_node == "JoinNode" || hal3.bottleneck_node == "SlowBranch");
+
+        // Verify Stall Watchdog DumpPendingStalls catches an unsignaled dependency
+        auto f_stuck = std::make_shared<cam::core::CamFence>(101, "MissingSensor_Fence");
+        auto f_stuck_done = std::make_shared<cam::core::CamFence>(101, "StuckDone_Fence");
+        cam::core::DrqWorkItem stuck_node{};
+        stuck_node.request_id = 101;
+        stuck_node.node_name = "StuckAlgoNode";
+        stuck_node.wait_fences = {f_stuck};
+        stuck_node.signal_fence = f_stuck_done;
+        stuck_node.work_fn = []() { return CAM_RESULT_SUCCESS; };
+        REQUIRE(CAM_SUCCEEDED(drq.Submit(std::move(stuck_node))));
+
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        const auto stalls = drq.DumpPendingStalls(5000ULL, false);
+        REQUIRE(stalls.size() == 1U);
+        REQUIRE(stalls[0].node_name == "StuckAlgoNode");
+        REQUIRE(stalls[0].unsignaled_deps.size() == 1U);
+        REQUIRE(stalls[0].unsignaled_deps[0] == "MissingSensor_Fence");
+
+        (void)f_stuck->Signal(CAM_RESULT_SUCCESS);
+        REQUIRE(CAM_SUCCEEDED(f_stuck_done->Wait(500)));
+        REQUIRE(CAM_SUCCEEDED(drq.Stop()));
+    }
+
+    // 7. Dual-Cam 3A Sync Controller: Master-Slave lock, deadband skip, unlock & graceful degradation
+    {
+        class Mock3ASource final : public cam::ports::ICameraSource {
+        public:
+            CamResult Open(const cam::domain::CameraProfile&) override { return CAM_RESULT_SUCCESS; }
+            CamResult ReadFrame(cam::domain::FrameBuffer&) override { return CAM_RESULT_SUCCESS; }
+            CamResult Close() override { return CAM_RESULT_SUCCESS; }
+            bool IsOpen() const override { return true; }
+            bool Supports3AControl() const override { return true; }
+            CamResult Apply3AControl(const cam::domain::Sensor3AControl& ctrl) override {
+                last_ctrl = ctrl;
+                ++apply_count;
+                return CAM_RESULT_SUCCESS;
+            }
+            cam::domain::Sensor3AControl last_ctrl{};
+            int apply_count{0};
+        };
+
+        auto slave_hw = std::make_shared<Mock3ASource>();
+        cam::application::ThreeASyncController ctrl(slave_hw, cam::domain::ThreeASyncMode::MASTER_SLAVE_ALL);
+
+        cam::domain::SyncedDualFrame pair{};
+        pair.wide.valid = true;
+        pair.tele.valid = true;
+        pair.wide.meta.exposure_ns = 10000000ULL;
+        pair.wide.meta.analog_gain = 4.0f;
+        pair.wide.meta.awb_valid = true;
+        pair.wide.meta.awb_gains[0] = 1.8f;
+        pair.wide.meta.awb_gains[3] = 1.5f;
+        pair.tele.meta.exposure_ns = 14000000ULL;
+        pair.tele.meta.analog_gain = 6.0f;
+
+        cam::application::ThreeASyncDecision dec{};
+        REQUIRE(CAM_SUCCEEDED(ctrl.ComputeMasterDecision(pair, dec)));
+        REQUIRE(dec.should_apply_hw);
+        REQUIRE(dec.exp_delta_us == 4000);
+        REQUIRE(CAM_SUCCEEDED(ctrl.ApplySlaveControl(dec)));
+        REQUIRE(slave_hw->apply_count == 1);
+        REQUIRE(slave_hw->last_ctrl.manual_ae);
+        REQUIRE(slave_hw->last_ctrl.manual_awb);
+        REQUIRE(slave_hw->last_ctrl.exposure_ns == 10000000ULL);
+
+        // Steady frame within deadband must NOT spam Argus repeat() IPC
+        pair.tele.meta.exposure_ns = 10050000ULL;
+        pair.tele.meta.analog_gain = 4.05f;
+        REQUIRE(CAM_SUCCEEDED(ctrl.ComputeMasterDecision(pair, dec)));
+        REQUIRE(!dec.should_apply_hw);
+        REQUIRE(dec.converged);
+
+        // Switching mode OFF must unlock Slave back to AUTO
+        REQUIRE(CAM_SUCCEEDED(ctrl.SetMode(cam::domain::ThreeASyncMode::OFF)));
+        REQUIRE(CAM_SUCCEEDED(ctrl.ComputeMasterDecision(pair, dec)));
+        REQUIRE(dec.should_apply_hw);
+        REQUIRE(!dec.target_ctrl.manual_ae);
+        REQUIRE(CAM_SUCCEEDED(ctrl.ApplySlaveControl(dec)));
+        REQUIRE(slave_hw->apply_count == 2);
+
+        // Graceful degradation when backend doesn't support HW 3A (e.g. GStreamer)
+        auto plain_src = std::make_shared<MockCameraSource>(true);
+        cam::application::ThreeASyncController degraded_ctrl(plain_src);
+        cam::application::ThreeASyncDecision dec2{};
+        REQUIRE(CAM_SUCCEEDED(degraded_ctrl.ComputeMasterDecision(pair, dec2)));
+        REQUIRE(degraded_ctrl.ApplySlaveControl(dec2) == CAM_RESULT_E_NOT_SUPPORTED);
+    }
 
     std::cout << "[test_camera_core] ALL TESTS PASSED!\n";
     return 0;

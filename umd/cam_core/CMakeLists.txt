@@ -13,6 +13,7 @@ add_library(cam_core SHARED
     src/libargus_source.cpp
     src/opencv_frame_composer.cpp
     src/yuv_file_storage.cpp
+    src/drq.cpp
 )
 
 set_target_properties(cam_core PROPERTIES

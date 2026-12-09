@@ -10,8 +10,10 @@
 #include <thread>
 #include <vector>
 
+#include "cam_chi/three_a_sync_node.hpp"
 #include "cam_core/adapters/yuv_file_storage.hpp"
 #include "cam_core/domain/camera_types.hpp"
+#include "cam_core/drq.hpp"
 #include "cam_core/pipeline.hpp"
 #include "cam_core/ports/camera_ports.hpp"
 #include "cam_core/sync_primitives.hpp"
@@ -85,6 +87,11 @@ public:
     CamResult SetPowerMode(domain::SensorPowerMode mode);
     domain::SensorPowerMode GetPowerMode() const;
 
+    // Sub-Plan 4B: Dual-Cam 3A Sync & CamX DRQ / HAL3 KPI observability
+    CamResult SetThreeASyncMode(domain::ThreeASyncMode mode);
+    domain::ThreeASyncStats GetThreeASyncStats() const;
+    core::DrqSnapshotStats GetDrqStats() const;
+
     CamResult ReloadConfig(domain::OverrideSettings* out_applied = nullptr);
     CamResult GetLatestJpeg(domain::PreviewMode mode,
                             std::vector<uint8_t>& out_jpeg) const;
@@ -104,12 +111,15 @@ private:
     static std::string NowTimestamp();
 
     std::shared_ptr<kmd_sync::FrameSyncEngine> sync_engine_;
+    std::shared_ptr<ports::ICameraSource> tele_source_;
+    std::unique_ptr<ThreeASyncController> three_a_sync_;
     std::shared_ptr<ports::IConfigProvider> config_provider_;
     std::shared_ptr<ports::IKmdControl> kmd_control_;
     std::shared_ptr<ports::IFrameComposer> frame_composer_;
     std::string capture_root_dir_;
     size_t pipeline_depth_;
 
+    core::DeferredRequestQueue drq_{"CamX_DRQ", 2};
     core::CamPipeline pipeline_{"DualCamNv12Pipeline"};
     adapters::outbound::Nv12VideoRecorder video_recorder_;
     core::BufferQueue<std::shared_ptr<domain::SyncedDualFrame>> video_queue_{8, "VideoRecBufQ"};

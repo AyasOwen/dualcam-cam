@@ -215,6 +215,44 @@ public:
         WriteJsonEventLocked(trace_bit, name, 'C', value);
     }
 
+    // Android atrace / Perfetto cross-thread Async Track Events (S|pid|name|cookie, F|pid|name|cookie)
+    // Used by CamX DRQ WaitDep spans and HAL3 end-to-end CaptureRequest spans across threads!
+    void TraceAsyncBegin(uint32_t trace_bit, const char* name, int64_t cookie) noexcept
+    {
+        if (!IsTraceEnabled(trace_bit)) return;
+
+        std::lock_guard<std::mutex> lock(trace_mutex_);
+        if (trace_marker_fd_ >= 0) {
+            char buf[256];
+            const int n = std::snprintf(buf, sizeof(buf), "S|%d|%s|%lld",
+                                        pid_, name, static_cast<long long>(cookie));
+            if (n > 0) {
+                const ssize_t wr = ::write(trace_marker_fd_, buf, static_cast<size_t>(n));
+                (void)wr;
+            }
+            return;
+        }
+        WriteJsonEventLocked(trace_bit, name, 'b', cookie);
+    }
+
+    void TraceAsyncEnd(uint32_t trace_bit, const char* name, int64_t cookie) noexcept
+    {
+        if (!IsTraceEnabled(trace_bit)) return;
+
+        std::lock_guard<std::mutex> lock(trace_mutex_);
+        if (trace_marker_fd_ >= 0) {
+            char buf[256];
+            const int n = std::snprintf(buf, sizeof(buf), "F|%d|%s|%lld",
+                                        pid_, name, static_cast<long long>(cookie));
+            if (n > 0) {
+                const ssize_t wr = ::write(trace_marker_fd_, buf, static_cast<size_t>(n));
+                (void)wr;
+            }
+            return;
+        }
+        WriteJsonEventLocked(trace_bit, name, 'e', cookie);
+    }
+
     void CloseFiles() noexcept
     {
         {
@@ -325,6 +363,12 @@ private:
             std::fprintf(trace_fp_,
                          "  {\"name\":\"%s\",\"cat\":\"%s\",\"ph\":\"C\",\"ts\":%llu,\"pid\":%d,\"args\":{\"val\":%lld}}",
                          name, TraceGroupName(trace_bit),
+                         static_cast<unsigned long long>(ts_us), pid_,
+                         static_cast<long long>(counter_val));
+        } else if (phase == 'b' || phase == 'e') {
+            std::fprintf(trace_fp_,
+                         "  {\"name\":\"%s\",\"cat\":\"%s\",\"ph\":\"%c\",\"ts\":%llu,\"pid\":%d,\"id\":%lld}",
+                         name, TraceGroupName(trace_bit), phase,
                          static_cast<unsigned long long>(ts_us), pid_,
                          static_cast<long long>(counter_val));
         } else {
@@ -487,3 +531,19 @@ private:
 #define CAM_TRACE_FRAME_PULSE(trace_bit, track_name, frame_seq)                 \
     ::cam::ScopedFramePulse CAM_TRACE_CONCAT(_cam_trace_pulse_, __LINE__)(      \
         (trace_bit), (track_name), (frame_seq))
+
+#define CAM_TRACE_ASYNC_BEGIN(trace_bit, name, cookie)                          \
+    do {                                                                        \
+        if (::cam::LogManager::Instance().IsTraceEnabled(trace_bit)) {          \
+            ::cam::LogManager::Instance().TraceAsyncBegin(                      \
+                (trace_bit), (name), static_cast<int64_t>(cookie));             \
+        }                                                                       \
+    } while (0)
+
+#define CAM_TRACE_ASYNC_END(trace_bit, name, cookie)                            \
+    do {                                                                        \
+        if (::cam::LogManager::Instance().IsTraceEnabled(trace_bit)) {          \
+            ::cam::LogManager::Instance().TraceAsyncEnd(                        \
+                (trace_bit), (name), static_cast<int64_t>(cookie));             \
+        }                                                                       \
+    } while (0)

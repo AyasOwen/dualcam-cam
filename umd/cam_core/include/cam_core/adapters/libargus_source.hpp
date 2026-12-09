@@ -25,6 +25,9 @@ public:
     CamResult Close() override;
     bool IsOpen() const override;
 
+    bool Supports3AControl() const override { return true; }
+    CamResult Apply3AControl(const domain::Sensor3AControl& ctrl) override;
+
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

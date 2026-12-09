@@ -46,9 +46,13 @@ extern "C" {
 #define UMD_LOG_FENCE     (1U << 10) /* 0x0400: Fence wait/signal/timeout */
 #define UMD_LOG_POWER     (1U << 11) /* 0x0800: Sensor power / warmup state */
 #define UMD_LOG_PIPELINE  (1U << 12) /* 0x1000: Pipeline & multi-stream lifecycle */
-#define UMD_LOG_ALL       (0x1FFFU)
+#define UMD_LOG_DRQ       (1U << 13) /* 0x2000: DRQ dependency wait/exec & stalls */
+#define UMD_LOG_HAL3      (1U << 14) /* 0x4000: HAL3/KPI per-request node bottleneck */
+#define UMD_LOG_3A_SYNC   (1U << 15) /* 0x8000: Dual-cam Master-Slave 3A Sync */
+#define UMD_LOG_ALL       (0xFFFFU)
 #define UMD_LOG_DEFAULT   (UMD_LOG_STATUS | UMD_LOG_STREAM | UMD_LOG_CONFIG | \
-                           UMD_LOG_SYNC | UMD_LOG_POWER | UMD_LOG_PIPELINE) /* 0x190D */
+                           UMD_LOG_SYNC | UMD_LOG_POWER | UMD_LOG_PIPELINE | \
+                           UMD_LOG_3A_SYNC) /* 0x990D */
 
 /* ============================================================================
  * 3. Trace One-Hot Mask (traceMask)
@@ -61,7 +65,10 @@ extern "C" {
 #define TRACE_MASK_SYNC       (1U << 4) /* 0x0010: FrameSync PTS matcher */
 #define TRACE_MASK_FENCE      (1U << 5) /* 0x0020: Fence wait / dependency */
 #define TRACE_MASK_PIPELINE   (1U << 6) /* 0x0040: Multi-stream pipeline dispatch */
-#define TRACE_MASK_ALL        (0x007FU)
+#define TRACE_MASK_DRQ        (1U << 7) /* 0x0080: DRQ node WaitDep vs Exec slices */
+#define TRACE_MASK_HAL3       (1U << 8) /* 0x0100: HAL3 request-to-result KPI */
+#define TRACE_MASK_3A         (1U << 9) /* 0x0200: Dual-cam 3A Sync & deltas */
+#define TRACE_MASK_ALL        (0x03FFU)
 #define TRACE_MASK_DEFAULT    (TRACE_MASK_NONE)
 
 /* Shared mask check helpers */
@@ -83,6 +90,9 @@ static inline const char *UmdLogGroupName(uint32_t bit)
     case UMD_LOG_FENCE:    return "FENCE";
     case UMD_LOG_POWER:    return "POWER";
     case UMD_LOG_PIPELINE: return "PIPELINE";
+    case UMD_LOG_DRQ:      return "DRQ";
+    case UMD_LOG_HAL3:     return "HAL3";
+    case UMD_LOG_3A_SYNC:  return "3A_SYNC";
     default:               return "OTHER";
     }
 }
@@ -97,6 +107,9 @@ static inline const char *TraceGroupName(uint32_t bit)
     case TRACE_MASK_SYNC:       return "SYNC";
     case TRACE_MASK_FENCE:      return "FENCE";
     case TRACE_MASK_PIPELINE:   return "PIPELINE";
+    case TRACE_MASK_DRQ:        return "DRQ";
+    case TRACE_MASK_HAL3:       return "HAL3";
+    case TRACE_MASK_3A:         return "3A";
     default:                    return "TRACE";
     }
 }

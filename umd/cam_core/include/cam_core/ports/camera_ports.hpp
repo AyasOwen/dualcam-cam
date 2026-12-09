@@ -11,6 +11,12 @@ public:
     virtual CamResult ReadFrame(domain::FrameBuffer& out_frame) = 0;
     virtual CamResult Close() = 0;
     virtual bool IsOpen() const = 0;
+
+    // Optional hardware 3A control port (compatibility-preserving default: E_UNSUPPORTED)
+    virtual bool Supports3AControl() const { return false; }
+    virtual CamResult Apply3AControl(const domain::Sensor3AControl& /*ctrl*/) {
+        return CAM_RESULT_E_NOT_SUPPORTED;
+    }
 };
 
 class IConfigProvider {

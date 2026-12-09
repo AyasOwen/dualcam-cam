@@ -1,6 +1,7 @@
 # libcam_chi.so (CHI-style UMD Orchestration & Algorithms: Dual-Cam, FrameSync, future Zoom/EIS/AI)
 add_library(cam_chi SHARED
     src/dual_camera_service.cpp
+    src/three_a_sync_node.cpp
 )
 
 set_target_properties(cam_chi PROPERTIES

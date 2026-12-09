@@ -42,10 +42,15 @@ Argus::ICameraProvider* GetSharedCameraProvider() {
 
 struct LibArgusSource::Impl {
     domain::CameraProfile profile{};
+    mutable std::mutex ctrl_mtx;
     Argus::UniqueObj<Argus::CaptureSession> capture_session;
     Argus::UniqueObj<Argus::OutputStream> output_stream;
     Argus::UniqueObj<EGLStream::FrameConsumer> frame_consumer;
     Argus::UniqueObj<Argus::Request> request;
+    Argus::Range<uint64_t> exp_range{100000ULL, 16666667ULL};
+    Argus::Range<float> gain_range{1.0f, 16.0f};
+    Argus::Range<float> isp_gain_range{1.0f, 8.0f};
+    uint64_t frame_dur_ns{16666667ULL};
     int dmabuf_fd{-1};
     NvBufSurface* nvbuf_surf{nullptr};
     bool mapped{false};
@@ -65,6 +70,7 @@ struct LibArgusSource::Impl {
     }
 
     void CloseAll() {
+        std::lock_guard<std::mutex> lock(ctrl_mtx);
         is_open = false;
         if (capture_session) {
             auto* iSession = Argus::interface_cast<Argus::ICaptureSession>(capture_session);
@@ -207,12 +213,19 @@ CamResult LibArgusSource::Open(const domain::CameraProfile& profile) {
         uint64_t clamped_dur = target_dur_ns;
         if (clamped_dur < dur_range.min()) clamped_dur = dur_range.min();
         if (clamped_dur > dur_range.max()) clamped_dur = dur_range.max();
+        impl_->frame_dur_ns = clamped_dur;
+        impl_->exp_range = iMode->getExposureTimeRange();
+        impl_->gain_range = iMode->getAnalogGainRange();
+        impl_->isp_gain_range = iCamProps->getIspDigitalGainRange();
         iSrcSettings->setFrameDurationRange(Argus::Range<uint64_t>(clamped_dur, clamped_dur));
         UMD_LOG(UMD_LOG_STREAM,
-                "LibArgus sensor-id=%d selected mode %ux%u, frame_dur=%llu ns (%.2f fps)",
+                "LibArgus sensor-id=%d selected mode %ux%u, frame_dur=%llu ns (%.2f fps), exp=[%llu..%llu]ns gain=[%.2f..%.2f]",
                 profile.sensor_id, iMode->getResolution().width(), iMode->getResolution().height(),
                 static_cast<unsigned long long>(clamped_dur),
-                1e9 / static_cast<double>(clamped_dur));
+                1e9 / static_cast<double>(clamped_dur),
+                static_cast<unsigned long long>(impl_->exp_range.min()),
+                static_cast<unsigned long long>(impl_->exp_range.max()),
+                impl_->gain_range.min(), impl_->gain_range.max());
     }
 
     if (iSession->repeat(impl_->request.get()) != Argus::STATUS_OK) {
@@ -267,6 +280,13 @@ CamResult LibArgusSource::ReadFrame(domain::FrameBuffer& out_frame) {
             meta.analog_gain = iMeta->getSensorAnalogGain();
             meta.isp_digital_gain = iMeta->getIspDigitalGain();
             meta.scene_lux = iMeta->getSceneLux();
+            const auto wb = iMeta->getAwbGains();
+            meta.awb_gains[0] = wb.r();
+            meta.awb_gains[1] = wb.gEven();
+            meta.awb_gains[2] = wb.gOdd();
+            meta.awb_gains[3] = wb.b();
+            meta.awb_cct = iMeta->getAwbCct();
+            meta.awb_valid = (wb.r() > 0.01f && wb.b() > 0.01f);
         }
     }
 
@@ -361,6 +381,76 @@ CamResult LibArgusSource::Close() {
 
 bool LibArgusSource::IsOpen() const {
     return impl_->is_open;
+}
+
+CamResult LibArgusSource::Apply3AControl(const domain::Sensor3AControl& ctrl) {
+    CAM_TRACE_SCOPE(TRACE_MASK_3A, "LibArgusSource::Apply3AControl");
+    std::lock_guard<std::mutex> lock(impl_->ctrl_mtx);
+    if (!impl_->is_open || !impl_->capture_session || !impl_->request) {
+        return CAM_RESULT_E_NOT_READY;
+    }
+
+    auto* iSession = Argus::interface_cast<Argus::ICaptureSession>(impl_->capture_session);
+    auto* iRequest = Argus::interface_cast<Argus::IRequest>(impl_->request);
+    if (!iSession || !iRequest) return CAM_RESULT_E_FAILED;
+
+    auto* iSrc = Argus::interface_cast<Argus::ISourceSettings>(iRequest->getSourceSettings());
+    auto* iAuto = Argus::interface_cast<Argus::IAutoControlSettings>(iRequest->getAutoControlSettings());
+    if (!iSrc || !iAuto) return CAM_RESULT_E_FAILED;
+
+    if (ctrl.manual_ae) {
+        uint64_t max_exp = impl_->exp_range.max();
+        if (impl_->frame_dur_ns > 500000ULL && max_exp > impl_->frame_dur_ns - 500000ULL) {
+            max_exp = impl_->frame_dur_ns - 500000ULL;
+        }
+        uint64_t exp = ctrl.exposure_ns;
+        if (exp < impl_->exp_range.min()) exp = impl_->exp_range.min();
+        if (exp > max_exp) exp = max_exp;
+
+        float gain = ctrl.analog_gain;
+        if (gain < impl_->gain_range.min()) gain = impl_->gain_range.min();
+        if (gain > impl_->gain_range.max()) gain = impl_->gain_range.max();
+
+        float isp_gain = ctrl.isp_digital_gain;
+        if (isp_gain < impl_->isp_gain_range.min()) isp_gain = impl_->isp_gain_range.min();
+        if (isp_gain > impl_->isp_gain_range.max()) isp_gain = impl_->isp_gain_range.max();
+
+        (void)iSrc->setExposureTimeRange(Argus::Range<uint64_t>(exp, exp));
+        (void)iSrc->setGainRange(Argus::Range<float>(gain, gain));
+        (void)iAuto->setIspDigitalGainRange(Argus::Range<float>(isp_gain, isp_gain));
+        (void)iAuto->setAeLock(true);
+    } else {
+        (void)iSrc->setExposureTimeRange(impl_->exp_range);
+        (void)iSrc->setGainRange(impl_->gain_range);
+        (void)iAuto->setIspDigitalGainRange(impl_->isp_gain_range);
+        (void)iAuto->setAeLock(false);
+    }
+
+    if (ctrl.manual_awb) {
+        auto clamp_wb = [](float v) {
+            if (v < 0.5f) return 0.5f;
+            if (v > 8.0f) return 8.0f;
+            return v;
+        };
+        (void)iAuto->setAwbMode(Argus::AWB_MODE_MANUAL);
+        (void)iAuto->setAwbLock(true);
+        (void)iAuto->setWbGains(Argus::BayerTuple<float>(
+            clamp_wb(ctrl.awb_gains[0]),
+            clamp_wb(ctrl.awb_gains[1]),
+            clamp_wb(ctrl.awb_gains[2]),
+            clamp_wb(ctrl.awb_gains[3])));
+    } else {
+        (void)iAuto->setAwbLock(false);
+        (void)iAuto->setAwbMode(Argus::AWB_MODE_AUTO);
+    }
+
+    if (iSession->repeat(impl_->request.get()) != Argus::STATUS_OK) {
+        UMD_LOG_ERR(UMD_LOG_3A_SYNC, CAM_RESULT_E_IO,
+                    "LibArgus repeat() failed applying 3A control to sensor-id=%d",
+                    impl_->profile.sensor_id);
+        return CAM_RESULT_E_IO;
+    }
+    return CAM_RESULT_SUCCESS;
 }
 
 }  // namespace cam::adapters::outbound

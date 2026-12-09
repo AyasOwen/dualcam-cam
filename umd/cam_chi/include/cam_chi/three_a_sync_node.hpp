@@ -1,0 +1,76 @@
+#pragma once
+
+#include <atomic>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+
+#include "cam_core/domain/camera_types.hpp"
+#include "cam_core/ports/camera_ports.hpp"
+#include "cam_result.h"
+
+namespace cam::application {
+
+struct ThreeASyncDecision {
+    bool should_apply_hw{false};
+    bool converged{false};
+    domain::Sensor3AControl target_ctrl{};
+    int64_t exp_delta_us{0};
+    float gain_delta{0.0f};
+    int32_t cct_delta{0};
+};
+
+/**
+ * @brief Dual-Cam Master-Slave 3A Synchronization Controller (CHI 3A Sync Node).
+ *
+ * Designed as two decoupled DRQ stages:
+ *   1. ComputeMasterDecision() [DRQ Node: 3ASyncMaster]:
+ *      Reads Master (Wide) 3A metadata, computes EMA-smoothed target & deadband/hysteresis
+ *      against Slave (Tele), emits Perfetto 3A delta counters.
+ *   2. ApplySlaveControl() [DRQ Node: 3ASyncSlave]:
+ *      Waits on Master3A_Fence, applies hardware exposure/gain/AWB to Slave via
+ *      ICameraSource::Apply3AControl() (degrading gracefully to E_NOT_SUPPORTED on
+ *      backends without hardware 3A control).
+ */
+class ThreeASyncController {
+public:
+    explicit ThreeASyncController(std::shared_ptr<ports::ICameraSource> slave_source,
+                                  domain::ThreeASyncMode initial_mode = domain::ThreeASyncMode::MASTER_SLAVE_ALL);
+
+    CamResult SetMode(domain::ThreeASyncMode mode);
+    domain::ThreeASyncMode GetMode() const noexcept;
+
+    // Reset hardware lock state when Slave sensor restarts (e.g. SINGLE_WIDE -> DUAL_SYNC)
+    void OnPowerModeChanged(domain::SensorPowerMode new_mode);
+
+    // Stage 1 (DRQ Node: 3ASyncMaster)
+    CamResult ComputeMasterDecision(const domain::SyncedDualFrame& frame,
+                                    ThreeASyncDecision& out_decision);
+
+    // Stage 2 (DRQ Node: 3ASyncSlave)
+    CamResult ApplySlaveControl(const ThreeASyncDecision& decision);
+
+    domain::ThreeASyncStats GetStats() const;
+
+private:
+    static uint64_t SteadyNowUs();
+
+    std::shared_ptr<ports::ICameraSource> slave_source_;
+    std::atomic<domain::ThreeASyncMode> mode_;
+
+    mutable std::mutex mtx_;
+    bool hw_locked_{false};
+    bool ema_initialized_{false};
+    uint64_t ema_exp_ns_{10000000ULL};
+    float ema_gain_{1.0f};
+    float ema_isp_gain_{1.0f};
+    float ema_awb_[4]{1.0f, 1.0f, 1.0f, 1.0f};
+
+    domain::Sensor3AControl last_applied_{};
+    uint64_t last_apply_ts_us_{0};
+    uint64_t unconverged_frames_{0};
+    uint64_t ctrl_seq_{0};
+    domain::ThreeASyncStats stats_{};
+};
+
+}  // namespace cam::application

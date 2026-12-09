@@ -109,6 +109,48 @@ struct FrameMetadata {
     float analog_gain{1.0f};
     float isp_digital_gain{1.0f};
     float scene_lux{0.0f};        // Scene illuminance estimate (for Night Scene gating)
+    float awb_gains[4]{1.0f, 1.0f, 1.0f, 1.0f};  // Bayer R, Ge, Go, B white balance gains
+    uint32_t awb_cct{0};          // Correlated Color Temperature (Kelvin)
+    bool awb_valid{false};
+};
+
+enum class ThreeASyncMode : int {
+    OFF               = 0,  // Independent 3A on Wide & Tele
+    MASTER_SLAVE_AE   = 1,  // Wide Master drives Tele exposure & gain
+    MASTER_SLAVE_ALL  = 2,  // Wide Master drives Tele exposure, gain & AWB gains
+};
+
+static inline const char* ThreeASyncModeToStr(ThreeASyncMode m) {
+    switch (m) {
+    case ThreeASyncMode::OFF:              return "OFF";
+    case ThreeASyncMode::MASTER_SLAVE_AE:  return "MASTER_SLAVE_AE";
+    case ThreeASyncMode::MASTER_SLAVE_ALL: return "MASTER_SLAVE_ALL";
+    default:                               return "UNKNOWN";
+    }
+}
+
+struct Sensor3AControl {
+    bool manual_ae{false};
+    bool manual_awb{false};
+    uint64_t exposure_ns{10000000ULL};
+    float analog_gain{1.0f};
+    float isp_digital_gain{1.0f};
+    float awb_gains[4]{1.0f, 1.0f, 1.0f, 1.0f};
+    uint64_t seq_id{0};
+};
+
+struct ThreeASyncStats {
+    ThreeASyncMode mode{ThreeASyncMode::MASTER_SLAVE_ALL};
+    bool hw_control_supported{false};
+    bool converged{false};
+    uint64_t sync_updates{0};
+    uint64_t skipped_deadband{0};
+    int64_t exp_delta_us{0};      // tele_exp - wide_exp (us)
+    float gain_delta{0.0f};       // tele_gain - wide_gain
+    int32_t cct_delta{0};         // tele_cct - wide_cct (K)
+    uint64_t last_apply_us{0};    // Last LibArgus repeat() IPC latency (us)
+    uint64_t target_exp_ns{0};
+    float target_gain{1.0f};
 };
 
 struct FrameBuffer {

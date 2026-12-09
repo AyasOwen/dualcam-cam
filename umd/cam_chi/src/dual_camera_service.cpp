@@ -19,7 +19,9 @@ DualCameraService::DualCameraService(
     std::string capture_root_dir,
     size_t pipeline_depth)
     : sync_engine_(std::make_shared<kmd_sync::FrameSyncEngine>(
-          std::move(wide_source), std::move(tele_source))),
+          std::move(wide_source), tele_source)),
+      tele_source_(tele_source),
+      three_a_sync_(std::make_unique<ThreeASyncController>(std::move(tele_source))),
       config_provider_(std::move(config_provider)),
       kmd_control_(std::move(kmd_control)),
       frame_composer_(std::move(frame_composer)),
@@ -206,10 +208,11 @@ CamResult DualCameraService::Start() {
     if (running_.exchange(true)) {
         return CAM_RESULT_SUCCESS;
     }
+    (void)drq_.Start();
     result_thread_ = std::thread(&DualCameraService::ResultDispatchLoop, this);
     submit_thread_ = std::thread(&DualCameraService::SubmitFeederLoop, this);
     UMD_LOG(UMD_LOG_STATUS,
-            "DualCameraService started (CamX async pipeline depth=%zu, pure NV12)",
+            "DualCameraService started (CamX async pipeline depth=%zu, DRQ 4-node DAG, pure NV12)",
             pipeline_depth_);
     return CAM_RESULT_SUCCESS;
 }
@@ -217,6 +220,7 @@ CamResult DualCameraService::Start() {
 CamResult DualCameraService::Stop() {
     (void)SetVideoStreamEnabled(false);
     if (!running_.exchange(false)) {
+        (void)drq_.Stop();
         if (sync_engine_) (void)sync_engine_->Stop();
         return CAM_RESULT_SUCCESS;
     }
@@ -228,6 +232,7 @@ CamResult DualCameraService::Stop() {
     if (result_thread_.joinable()) {
         result_thread_.join();
     }
+    (void)drq_.Stop();
     {
         std::lock_guard<std::mutex> lock(inflight_mtx_);
         while (!inflight_q_.empty()) {
@@ -266,40 +271,137 @@ void DualCameraService::SubmitFeederLoop() {
 void DualCameraService::ProcessResult(const InFlightRequest& inflight,
                                       CamResult sync_status,
                                       std::shared_ptr<domain::SyncedDualFrame> frame_ptr) {
-    // Non-blocking async result completion callback (<50us)!
+    // Non-blocking CamX DRQ DAG submission (<40us): constructs a 4-node dependency graph
+    // linked purely by CamFences so preview dispatch & Slave 3A HW IPC run in parallel!
     CAM_TRACE_SCOPE(TRACE_MASK_FRAME_PIPE, "CHI::ProcessResult");
 
-    (void)inflight.acquire_fence->Signal(sync_status);
+    const uint64_t req_id = inflight.req.request_id;
+    const uint64_t pipe_start_us = NowUs();
+    CAM_TRACE_ASYNC_BEGIN(TRACE_MASK_HAL3, "HAL3::RequestPipeline", req_id);
 
-    core::NodeDependency result_dep{"ResultDispatchNode", {inflight.acquire_fence}, inflight.complete_fence};
-    CamResult dep_res = result_dep.WaitAll(5);
-    CamResult final_status = CAM_FAILED(dep_res) ? dep_res : sync_status;
+    struct ReqDagCtx {
+        InFlightRequest inflight;
+        CamResult sync_status{CAM_RESULT_SUCCESS};
+        std::shared_ptr<domain::SyncedDualFrame> frame;
+        ThreeASyncDecision three_a_decision{};
+        std::mutex prof_mtx;
+        core::Hal3RequestProfile hal3_profile{};
 
-    if (!CAM_FAILED(final_status) && frame_ptr) {
-        frame_ptr->request_id = inflight.req.request_id;
-        CAM_TRACE_FRAME_PULSE(TRACE_MASK_FRAME_PIPE, "UMD_FrameOut", inflight.req.request_id);
-        (void)pipeline_.Dispatch(frame_ptr);
-    }
+        void AddNodeProfile(const core::DrqNodeProfile& p) {
+            std::lock_guard<std::mutex> lock(prof_mtx);
+            hal3_profile.nodes.push_back(p);
+        }
+    };
 
-    result_dep.SignalOut(final_status);
+    auto ctx = std::make_shared<ReqDagCtx>();
+    ctx->inflight = inflight;
+    ctx->sync_status = sync_status;
+    ctx->frame = std::move(frame_ptr);
+    ctx->hal3_profile.request_id = req_id;
+    ctx->hal3_profile.submit_ts_us = pipe_start_us;
 
-    ResultCallback cb;
-    {
-        std::lock_guard<std::mutex> lock(cb_mtx_);
-        cb = result_cb_;
-    }
-    if (cb) {
-        domain::CaptureResult res{};
-        res.request_id = inflight.req.request_id;
-        res.status = final_status;
-        if (frame_ptr) res.frame = *frame_ptr;
-        res.process_latency_us = NowUs() - inflight.submit_ts_us;
-        cb(res);
-    }
+    auto f_sync_frame = inflight.acquire_fence
+                            ? inflight.acquire_fence
+                            : std::make_shared<core::CamFence>(req_id, "SyncFrame_Fence");
+    auto f_master_3a = std::make_shared<core::CamFence>(req_id, "Master3A_Fence");
+    auto f_slave_3a = std::make_shared<core::CamFence>(req_id, "Slave3A_Fence");
+    auto f_dispatch = std::make_shared<core::CamFence>(req_id, "StreamDispatch_Fence");
+    auto f_complete = inflight.complete_fence
+                          ? inflight.complete_fence
+                          : std::make_shared<core::CamFence>(req_id, "HAL3_ResultDone_Fence");
+
+    // Node 1: 3ASyncMaster (waits on SyncFrame_Fence -> signals Master3A_Fence)
+    core::DrqWorkItem master_item{};
+    master_item.request_id = req_id;
+    master_item.node_name = "3ASyncMaster";
+    master_item.wait_fences = {f_sync_frame};
+    master_item.signal_fence = f_master_3a;
+    master_item.work_fn = [this, ctx]() -> CamResult {
+        if (!ctx->frame || !three_a_sync_) return CAM_RESULT_SUCCESS;
+        return three_a_sync_->ComputeMasterDecision(*ctx->frame, ctx->three_a_decision);
+    };
+    master_item.on_complete = [ctx](const core::DrqNodeProfile& p) {
+        ctx->AddNodeProfile(p);
+    };
+
+    // Node 2A (Parallel branch): StreamDispatch (waits on Master3A_Fence -> signals StreamDispatch_Fence)
+    core::DrqWorkItem dispatch_item{};
+    dispatch_item.request_id = req_id;
+    dispatch_item.node_name = "StreamDispatch";
+    dispatch_item.wait_fences = {f_master_3a};
+    dispatch_item.signal_fence = f_dispatch;
+    dispatch_item.work_fn = [this, ctx]() -> CamResult {
+        if (CAM_FAILED(ctx->sync_status) || !ctx->frame) return ctx->sync_status;
+        ctx->frame->request_id = ctx->inflight.req.request_id;
+        CAM_TRACE_FRAME_PULSE(TRACE_MASK_FRAME_PIPE, "UMD_FrameOut", ctx->inflight.req.request_id);
+        return pipeline_.Dispatch(ctx->frame);
+    };
+    dispatch_item.on_complete = [ctx](const core::DrqNodeProfile& p) {
+        ctx->AddNodeProfile(p);
+    };
+
+    // Node 2B (Parallel branch): 3ASyncSlave (waits on Master3A_Fence -> signals Slave3A_Fence)
+    core::DrqWorkItem slave_item{};
+    slave_item.request_id = req_id;
+    slave_item.node_name = "3ASyncSlave";
+    slave_item.wait_fences = {f_master_3a};
+    slave_item.signal_fence = f_slave_3a;
+    slave_item.work_fn = [this, ctx]() -> CamResult {
+        if (!three_a_sync_) return CAM_RESULT_SUCCESS;
+        CamResult r = three_a_sync_->ApplySlaveControl(ctx->three_a_decision);
+        // Non-Argus backends return E_NOT_SUPPORTED; treat as non-fatal degraded compatibility
+        return (r == CAM_RESULT_E_NOT_SUPPORTED) ? CAM_RESULT_SUCCESS : r;
+    };
+    slave_item.on_complete = [ctx](const core::DrqNodeProfile& p) {
+        ctx->AddNodeProfile(p);
+    };
+
+    // Node 3 (Join): Hal3ResultJoin (waits on BOTH Slave3A_Fence & StreamDispatch_Fence -> signals complete_fence)
+    core::DrqWorkItem join_item{};
+    join_item.request_id = req_id;
+    join_item.node_name = "Hal3ResultJoin";
+    join_item.wait_fences = {f_slave_3a, f_dispatch};
+    join_item.signal_fence = f_complete;
+    join_item.run_on_dep_error = true;
+    join_item.work_fn = [ctx]() -> CamResult {
+        return ctx->sync_status;
+    };
+    join_item.on_complete = [this, ctx, req_id](const core::DrqNodeProfile& p) {
+        ctx->AddNodeProfile(p);
+        {
+            std::lock_guard<std::mutex> lock(ctx->prof_mtx);
+            ctx->hal3_profile.Finalize(NowUs());
+        }
+        drq_.RecordHal3Profile(ctx->hal3_profile, 60);
+        CAM_TRACE_ASYNC_END(TRACE_MASK_HAL3, "HAL3::RequestPipeline", req_id);
+
+        ResultCallback cb;
+        {
+            std::lock_guard<std::mutex> lock(cb_mtx_);
+            cb = result_cb_;
+        }
+        if (cb) {
+            domain::CaptureResult res{};
+            res.request_id = req_id;
+            res.status = ctx->sync_status;
+            if (ctx->frame) res.frame = *ctx->frame;
+            res.process_latency_us = NowUs() - ctx->inflight.submit_ts_us;
+            cb(res);
+        }
+    };
+
+    // Submit all 4 nodes to DRQ first, then signal root SyncFrame_Fence to trigger DAG!
+    (void)drq_.Submit(std::move(master_item));
+    (void)drq_.Submit(std::move(dispatch_item));
+    (void)drq_.Submit(std::move(slave_item));
+    (void)drq_.Submit(std::move(join_item));
+
+    (void)f_sync_frame->Signal(sync_status);
 }
 
 void DualCameraService::ResultDispatchLoop() {
     (void)::pthread_setname_np(::pthread_self(), "CHI_ResultPipe");
+    uint64_t loop_cnt = 0;
 
     while (running_.load(std::memory_order_relaxed)) {
         // 1. Wait until at least one InFlightRequest exists
@@ -330,8 +432,13 @@ void DualCameraService::ResultDispatchLoop() {
         inflight_has_slot_cv_.notify_one();
         CAM_TRACE_COUNTER(TRACE_MASK_PIPELINE, "InFlight_Req_Depth", depth_after);
 
-        // 4. Fire non-blocking ProcessResult (<50us)
+        // 4. Fire non-blocking DRQ DAG submission (<40us)
         ProcessResult(inflight, sync_res, CAM_FAILED(sync_res) ? nullptr : std::move(frame_ptr));
+
+        // 5. Periodic DRQ stall watchdog (~1 Hz): dump any node stuck > 15ms on a fence
+        if ((++loop_cnt % 60ULL) == 0ULL) {
+            (void)drq_.DumpPendingStalls(15000ULL, true);
+        }
     }
 }
 
@@ -448,8 +555,24 @@ std::vector<core::StreamStatus> DualCameraService::GetStreamStatuses() const {
 CamResult DualCameraService::SetPowerMode(domain::SensorPowerMode mode) {
     if (!sync_engine_) return CAM_RESULT_E_NOT_READY;
     CamResult res = sync_engine_->SetPowerMode(mode);
+    if (three_a_sync_) {
+        three_a_sync_->OnPowerModeChanged(mode);
+    }
     degraded_.store(CAM_IS_DEGRADED(res), std::memory_order_relaxed);
     return res;
+}
+
+CamResult DualCameraService::SetThreeASyncMode(domain::ThreeASyncMode mode) {
+    if (!three_a_sync_) return CAM_RESULT_E_NOT_READY;
+    return three_a_sync_->SetMode(mode);
+}
+
+domain::ThreeASyncStats DualCameraService::GetThreeASyncStats() const {
+    return three_a_sync_ ? three_a_sync_->GetStats() : domain::ThreeASyncStats{};
+}
+
+core::DrqSnapshotStats DualCameraService::GetDrqStats() const {
+    return drq_.GetSnapshotStats();
 }
 
 domain::SensorPowerMode DualCameraService::GetPowerMode() const {

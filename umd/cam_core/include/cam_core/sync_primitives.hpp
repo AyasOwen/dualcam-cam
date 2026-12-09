@@ -5,6 +5,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -21,21 +22,52 @@ namespace cam::core {
  */
 class CamFence {
 public:
+    using SignalCallback = std::function<void(const std::string& tag, uint64_t signal_ts_us, CamResult status)>;
+
     explicit CamFence(uint64_t fence_id = 0, std::string tag = "fence")
         : fence_id_(fence_id), tag_(std::move(tag)) {}
 
     CamResult Signal(CamResult signal_status = CAM_RESULT_SUCCESS) {
+        std::vector<SignalCallback> cbs;
+        uint64_t ts_us = 0;
         {
             std::lock_guard<std::mutex> lock(mtx_);
             if (signaled_) return CAM_RESULT_SUCCESS;
+            ts_us = SteadyNowUs();
             signaled_ = true;
             status_ = signal_status;
+            signal_ts_us_ = ts_us;
+            cbs.swap(callbacks_);
         }
         cv_.notify_all();
+        for (auto& cb : cbs) {
+            if (cb) cb(tag_, ts_us, signal_status);
+        }
         UMD_LOG(UMD_LOG_FENCE, "signaled fence[%llu:%s] status=%s",
                 static_cast<unsigned long long>(fence_id_), tag_.c_str(),
                 CamResultToStr(signal_status));
         return CAM_RESULT_SUCCESS;
+    }
+
+    // Event-driven dependency registration used by DRQ (zero polling, deadlock-free)
+    void RegisterCallback(SignalCallback cb) {
+        if (!cb) return;
+        bool already = false;
+        uint64_t ts_us = 0;
+        CamResult st = CAM_RESULT_SUCCESS;
+        {
+            std::lock_guard<std::mutex> lock(mtx_);
+            if (signaled_) {
+                already = true;
+                ts_us = signal_ts_us_;
+                st = status_;
+            } else {
+                callbacks_.push_back(std::move(cb));
+            }
+        }
+        if (already) {
+            cb(tag_, ts_us, st);
+        }
     }
 
     CamResult Wait(uint32_t timeout_ms) {
@@ -59,16 +91,35 @@ public:
         return signaled_;
     }
 
+    uint64_t SignalTimestampUs() const {
+        std::lock_guard<std::mutex> lock(mtx_);
+        return signal_ts_us_;
+    }
+
+    CamResult Status() const {
+        std::lock_guard<std::mutex> lock(mtx_);
+        return status_;
+    }
+
     uint64_t Id() const noexcept { return fence_id_; }
     const std::string& Tag() const noexcept { return tag_; }
 
 private:
+    static uint64_t SteadyNowUs() {
+        return static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now().time_since_epoch())
+                .count());
+    }
+
     uint64_t fence_id_;
     std::string tag_;
     mutable std::mutex mtx_;
     std::condition_variable cv_;
     bool signaled_{false};
+    uint64_t signal_ts_us_{0};
     CamResult status_{CAM_RESULT_SUCCESS};
+    std::vector<SignalCallback> callbacks_;
 };
 
 /**

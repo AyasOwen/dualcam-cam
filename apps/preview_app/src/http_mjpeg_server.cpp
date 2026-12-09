@@ -143,6 +143,10 @@ void HttpMjpegServer::HandleClient(int client_fd) {
         ServeVideoStream(client_fd, path);
     } else if (path.rfind("/mode", 0) == 0) {
         ServeModeSwitch(client_fd, path);
+    } else if (path.rfind("/3a-sync", 0) == 0) {
+        ServeThreeASync(client_fd, path);
+    } else if (path == "/drq-stats") {
+        ServeDrqStats(client_fd);
     } else {
         const char* resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\n\r\nNot Found";
         (void)SendAll(client_fd, resp, std::strlen(resp));
@@ -175,6 +179,9 @@ void HttpMjpegServer::ServeHtmlIndex(int client_fd) {
         "<button onclick=\"fetch('/mode?m=dual').then(r=>r.text()).then(t=>document.getElementById('action').innerText=t)\">Dual Sync</button>"
         "<button onclick=\"fetch('/mode?m=wide').then(r=>r.text()).then(t=>document.getElementById('action').innerText=t)\">Single Wide</button>"
         "<button onclick=\"fetch('/mode?m=tele').then(r=>r.text()).then(t=>document.getElementById('action').innerText=t)\">Single Tele</button>"
+        "<button onclick=\"fetch('/3a-sync?mode=all').then(r=>r.text()).then(t=>document.getElementById('action').innerText=t)\">3A Sync ON</button>"
+        "<button onclick=\"fetch('/3a-sync?mode=off').then(r=>r.text()).then(t=>document.getElementById('action').innerText=t)\">3A Sync OFF</button>"
+        "<button onclick=\"fetch('/drq-stats').then(r=>r.text()).then(t=>document.getElementById('action').innerText=t)\">DRQ/HAL3 Stats</button>"
         "<button onclick=\"fetch('/reload-config').then(r=>r.text()).then(t=>document.getElementById('action').innerText=t)\">Reload LogMask</button>"
         "</div>"
         "<img src='/stream' alt='Dual IMX219 Live Stream'/>"
@@ -261,13 +268,16 @@ void HttpMjpegServer::ServeReloadConfig(int client_fd) {
 void HttpMjpegServer::ServeStats(int client_fd) {
     const auto st = service_->GetSyncStats();
     const auto mode = service_->GetPowerMode();
-    char body[512];
+    const auto a3 = service_->GetThreeASyncStats();
+    char body[768];
     const int blen = std::snprintf(
         body, sizeof(body),
         "{\"mode\":\"%s\",\"wideFps\":%.1f,\"teleFps\":%.1f,\"deltaMs\":%.3f,"
         "\"syncLocked\":%s,\"matchedPairs\":%llu,\"wideDrops\":%llu,\"teleDrops\":%llu,"
         "\"wideExpMs\":%.2f,\"teleExpMs\":%.2f,\"wideGain\":%.2f,\"teleGain\":%.2f,"
-        "\"readoutMs\":%.2f,\"wideLux\":%.1f}\n",
+        "\"readoutMs\":%.2f,\"wideLux\":%.1f,"
+        "\"threeASync\":\"%s\",\"threeAConverged\":%s,\"threeAUpdates\":%llu,"
+        "\"expDeltaUs\":%lld,\"gainDelta\":%.2f,\"cctDelta\":%d}\n",
         domain::SensorPowerModeToStr(mode), st.wide_fps, st.tele_fps,
         static_cast<double>(st.last_phase_delta_us) / 1000.0,
         st.sync_locked ? "true" : "false",
@@ -279,7 +289,13 @@ void HttpMjpegServer::ServeStats(int client_fd) {
         static_cast<double>(st.wide_meta.analog_gain),
         static_cast<double>(st.tele_meta.analog_gain),
         static_cast<double>(st.wide_meta.readout_time_ns) / 1e6,
-        static_cast<double>(st.wide_meta.scene_lux));
+        static_cast<double>(st.wide_meta.scene_lux),
+        domain::ThreeASyncModeToStr(a3.mode),
+        a3.converged ? "true" : "false",
+        static_cast<unsigned long long>(a3.sync_updates),
+        static_cast<long long>(a3.exp_delta_us),
+        static_cast<double>(a3.gain_delta),
+        a3.cct_delta);
 
     char hdr[160];
     const int hlen = std::snprintf(
@@ -367,6 +383,86 @@ void HttpMjpegServer::ServeStreams(int client_fd) {
             << ",\"name\":\"" << streams[i].name << "\""
             << ",\"enabled\":" << (streams[i].enabled ? "true" : "false")
             << ",\"frames\":" << streams[i].frames_delivered << "}";
+    }
+    oss << "]}\n";
+    const std::string body = oss.str();
+
+    char hdr[160];
+    const int hlen = std::snprintf(
+        hdr, sizeof(hdr),
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
+        body.size());
+    (void)SendAll(client_fd, hdr, static_cast<size_t>(hlen));
+    (void)SendAll(client_fd, body.data(), body.size());
+}
+
+void HttpMjpegServer::ServeThreeASync(int client_fd, const std::string& path) {
+    if (path.find("mode=off") != std::string::npos) {
+        (void)service_->SetThreeASyncMode(domain::ThreeASyncMode::OFF);
+    } else if (path.find("mode=ae_only") != std::string::npos ||
+               path.find("mode=ae") != std::string::npos) {
+        if (path.find("mode=all") != std::string::npos) {
+            (void)service_->SetThreeASyncMode(domain::ThreeASyncMode::MASTER_SLAVE_ALL);
+        } else {
+            (void)service_->SetThreeASyncMode(domain::ThreeASyncMode::MASTER_SLAVE_AE);
+        }
+    } else if (path.find("mode=all") != std::string::npos ||
+               path.find("mode=on") != std::string::npos) {
+        (void)service_->SetThreeASyncMode(domain::ThreeASyncMode::MASTER_SLAVE_ALL);
+    }
+
+    const auto a3 = service_->GetThreeASyncStats();
+    char body[512];
+    const int blen = std::snprintf(
+        body, sizeof(body),
+        "{\"mode\":\"%s\",\"hwSupported\":%s,\"converged\":%s,"
+        "\"syncUpdates\":%llu,\"skippedDeadband\":%llu,"
+        "\"expDeltaUs\":%lld,\"gainDelta\":%.3f,\"cctDelta\":%d,"
+        "\"lastApplyMs\":%.2f,\"targetExpMs\":%.2f,\"targetGain\":%.2f}\n",
+        domain::ThreeASyncModeToStr(a3.mode),
+        a3.hw_control_supported ? "true" : "false",
+        a3.converged ? "true" : "false",
+        static_cast<unsigned long long>(a3.sync_updates),
+        static_cast<unsigned long long>(a3.skipped_deadband),
+        static_cast<long long>(a3.exp_delta_us),
+        static_cast<double>(a3.gain_delta),
+        a3.cct_delta,
+        static_cast<double>(a3.last_apply_us) / 1000.0,
+        static_cast<double>(a3.target_exp_ns) / 1e6,
+        static_cast<double>(a3.target_gain));
+
+    char hdr[160];
+    const int hlen = std::snprintf(
+        hdr, sizeof(hdr),
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n",
+        blen);
+    (void)SendAll(client_fd, hdr, static_cast<size_t>(hlen));
+    (void)SendAll(client_fd, body, static_cast<size_t>(blen));
+}
+
+void HttpMjpegServer::ServeDrqStats(int client_fd) {
+    const auto d = service_->GetDrqStats();
+    std::ostringstream oss;
+    oss << "{\"pending\":" << d.pending_count
+        << ",\"submitted\":" << d.total_submitted
+        << ",\"completed\":" << d.total_completed
+        << ",\"stalls\":" << d.total_stalls
+        << ",\"lastHal3LatencyMs\":" << (static_cast<double>(d.last_hal3_latency_us) / 1000.0)
+        << ",\"bottleneckNode\":\"" << d.last_bottleneck_node << "\""
+        << ",\"bottleneckReason\":\"" << d.last_bottleneck_reason << "\""
+        << ",\"lastHal3Kpi\":\"" << d.last_hal3_kpi_line << "\""
+        << ",\"nodes\":[";
+    for (size_t i = 0; i < d.nodes.size(); ++i) {
+        if (i > 0) oss << ",";
+        const auto& n = d.nodes[i];
+        oss << "{\"name\":\"" << n.node_name << "\""
+            << ",\"count\":" << n.count
+            << ",\"avgWaitDepMs\":" << (n.avg_wait_dep_us / 1000.0)
+            << ",\"maxWaitDepMs\":" << (static_cast<double>(n.max_wait_dep_us) / 1000.0)
+            << ",\"avgSchedMs\":" << (n.avg_sched_us / 1000.0)
+            << ",\"avgExecMs\":" << (n.avg_exec_us / 1000.0)
+            << ",\"maxExecMs\":" << (static_cast<double>(n.max_exec_us) / 1000.0)
+            << ",\"lastBlocker\":\"" << n.last_blocker << "\"}";
     }
     oss << "]}\n";
     const std::string body = oss.str();
