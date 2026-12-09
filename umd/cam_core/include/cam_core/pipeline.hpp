@@ -28,7 +28,8 @@ struct StreamStatus {
  */
 class CamStream {
 public:
-    using ConsumerFn = std::function<CamResult(const domain::SyncedDualFrame&)>;
+    using FramePtr = std::shared_ptr<domain::SyncedDualFrame>;
+    using ConsumerFn = std::function<CamResult(const FramePtr&)>;
 
     explicit CamStream(domain::StreamConfig cfg, bool initially_enabled = false)
         : cfg_(std::move(cfg)), enabled_(initially_enabled) {}
@@ -50,7 +51,7 @@ public:
         consumer_ = std::move(fn);
     }
 
-    CamResult Deliver(const domain::SyncedDualFrame& frame) {
+    CamResult Deliver(const FramePtr& frame) {
         if (!IsEnabled()) return CAM_RESULT_SCENE_NOT_MATCHED;
 
         ConsumerFn fn;
@@ -138,7 +139,8 @@ public:
         return false;
     }
 
-    CamResult Dispatch(domain::SyncedDualFrame& frame) {
+    CamResult Dispatch(const std::shared_ptr<domain::SyncedDualFrame>& frame) {
+        if (!frame) return CAM_RESULT_E_INVALID_PARAM;
         CAM_TRACE_SCOPE(TRACE_MASK_PIPELINE, "CamPipeline::Dispatch");
         std::vector<std::shared_ptr<IPipelineNode>> nodes_copy;
         std::vector<std::shared_ptr<CamStream>> streams_copy;
@@ -150,7 +152,7 @@ public:
 
         for (auto& node : nodes_copy) {
             if (!node) continue;
-            CamResult nr = node->Process(frame);
+            CamResult nr = node->Process(*frame);
             if (CAM_FAILED(nr)) {
                 UMD_LOG_ERR(UMD_LOG_PIPELINE, nr, "Pipeline[%s] node %s failed",
                             name_.c_str(), node->Name());

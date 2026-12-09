@@ -1,0 +1,301 @@
+#!/usr/bin/env python3
+"""
+Automated Perfetto (.pftrace / .json) Capture & Performance SLA Test Script.
+
+Zero external dependencies: includes a lightweight Perfetto protobuf wire decoder
+that extracts nanosecond-accurate `atrace` counter pulses (`CAM0_Wide_Frame`,
+`CAM1_Tele_Frame`, `UMD_FrameOut`, `Sync_Delta_us`) directly from official `.pftrace`
+files (as well as `.json` traces), and samples process CPU% during capture.
+
+Usage:
+  ./scripts/test_trace_perf.py --capture 5          # Capture 5s .pftrace + analyze + SLA check
+  ./scripts/test_trace_perf.py --file <path>        # Analyze an existing .pftrace or .json file
+"""
+
+import argparse
+import glob
+import json
+import os
+import subprocess
+import sys
+import time
+from collections import defaultdict
+
+
+# ---------------------------------------------------------------------------
+# Lightweight Perfetto Protobuf Wire Decoder (FtraceEventBundle -> Print)
+#   Trace.packet(1) -> TracePacket.ftrace_events(1) ->
+#   FtraceEventBundle.event(2) -> FtraceEvent{ timestamp(1), print(32) } ->
+#   PrintFtraceEvent.buf(2)
+# ---------------------------------------------------------------------------
+def _read_varint(buf: bytes, pos: int):
+    result = 0
+    shift = 0
+    n = len(buf)
+    while pos < n:
+        b = buf[pos]
+        pos += 1
+        result |= (b & 0x7F) << shift
+        if not (b & 0x80):
+            return result, pos
+        shift += 7
+    return result, pos
+
+
+def _iter_fields(buf: bytes, start: int, end: int):
+    pos = start
+    while pos < end:
+        tag, pos = _read_varint(buf, pos)
+        field_num = tag >> 3
+        wire_type = tag & 0x07
+        if wire_type == 0:  # varint
+            val, pos = _read_varint(buf, pos)
+            yield field_num, 0, val, 0
+        elif wire_type == 1:  # 64-bit
+            yield field_num, 1, pos, pos + 8
+            pos += 8
+        elif wire_type == 2:  # length-delimited
+            length, pos = _read_varint(buf, pos)
+            yield field_num, 2, pos, pos + length
+            pos += length
+        elif wire_type == 5:  # 32-bit
+            yield field_num, 5, pos, pos + 4
+            pos += 4
+        else:
+            break
+
+
+def parse_pftrace_atrace(path: str):
+    """Extract (ts_us, name, val) for all atrace C|pid|name|val counter events."""
+    with open(path, "rb") as f:
+        data = f.read()
+
+    counters = []
+    # Trace.packet = 1
+    for fnum, wt, s, e in _iter_fields(data, 0, len(data)):
+        if fnum != 1 or wt != 2:
+            continue
+        # TracePacket.ftrace_events = 1
+        for pf, pwt, ps, pe in _iter_fields(data, s, e):
+            if pf != 1 or pwt != 2:
+                continue
+            # FtraceEventBundle.event = 2
+            for bf, bwt, bs, be in _iter_fields(data, ps, pe):
+                if bf != 2 or bwt != 2:
+                    continue
+                ts_ns = None
+                print_buf = None
+                for ef, ewt, es, ee in _iter_fields(data, bs, be):
+                    if ef == 1 and ewt == 0:
+                        ts_ns = es
+                    elif ef == 3 and ewt == 2:
+                        # PrintFtraceEvent.buf = 2
+                        for prf, prwt, prs, pre in _iter_fields(data, es, ee):
+                            if prf == 2 and prwt == 2:
+                                print_buf = data[prs:pre].decode("utf-8", errors="ignore").strip()
+                if ts_ns is not None and print_buf and print_buf.startswith("C|"):
+                    parts = print_buf.split("|")
+                    if len(parts) >= 4:
+                        try:
+                            counters.append((ts_ns / 1000.0, parts[2], int(parts[3])))
+                        except ValueError:
+                            pass
+    counters.sort(key=lambda x: x[0])
+    return counters
+
+
+def parse_json_atrace(path: str):
+    with open(path, "r", encoding="utf-8") as f:
+        evs = json.load(f).get("traceEvents", [])
+    counters = []
+    for e in evs:
+        if e.get("ph") == "C":
+            val = e.get("args", {}).get("val")
+            if isinstance(val, int):
+                counters.append((float(e["ts"]), e["name"], val))
+    counters.sort(key=lambda x: x[0])
+    return counters
+
+
+def sample_cpu_usage(duration_s: float):
+    """Sample CPU% of camera_preview_app and nvargus-daemon via ps."""
+    samples = defaultdict(list)
+    deadline = time.monotonic() + duration_s
+    while time.monotonic() < deadline:
+        try:
+            out = subprocess.check_output(
+                ["ps", "-eo", "comm,%cpu,rss", "--no-headers"],
+                text=True,
+                stderr=subprocess.DEVNULL,
+            )
+            for line in out.splitlines():
+                parts = line.split()
+                if len(parts) >= 3 and parts[0] in ("camera_preview_", "camera_preview_app", "nvargus-daemon"):
+                    name = "camera_preview_app" if parts[0].startswith("camera_preview") else parts[0]
+                    samples[name].append((float(parts[1]), int(parts[2]) / 1024.0))
+        except Exception:
+            pass
+        time.sleep(0.5)
+    return samples
+
+
+def percentile(sorted_vals, pct: float) -> float:
+    if not sorted_vals:
+        return 0.0
+    idx = int(pct * (len(sorted_vals) - 1))
+    return sorted_vals[idx]
+
+
+def analyze_counters(counters, target_fps: float = 60.0):
+    rising_ts = {}
+    pulse_starts = defaultdict(list)
+    pulse_widths_ms = defaultdict(list)
+    sync_deltas_ms = []
+
+    for ts_us, name, val in counters:
+        if name == "Sync_Delta_us":
+            sync_deltas_ms.append(val / 1000.0)
+            continue
+        if name in ("CAM0_Wide_Frame", "CAM1_Tele_Frame", "UMD_FrameOut"):
+            if val > 0:
+                rising_ts[name] = ts_us
+                pulse_starts[name].append((ts_us, val))
+            elif val == 0 and name in rising_ts:
+                w_ms = (ts_us - rising_ts.pop(name)) / 1000.0
+                if 0.0 <= w_ms < 100.0:
+                    pulse_widths_ms[name].append(w_ms)
+
+    print("\n================ Perfetto Trace Quantitative Analysis ================")
+    print(f"{'Track':<18} {'Frames':>6} {'FPS':>6} {'GapAvg':>8} {'GapP95':>8} {'GapMax':>8} {'PulseAvg':>9} {'PulseMax':>9}")
+    print("-" * 82)
+
+    all_pass = True
+    counts = {}
+
+    for track in ("CAM0_Wide_Frame", "CAM1_Tele_Frame", "UMD_FrameOut"):
+        pts = pulse_starts[track]
+        n = len(pts)
+        counts[track] = n
+        if n < 2:
+            print(f"{track:<18} {n:>6}  (insufficient samples)")
+            all_pass = False
+            continue
+        span_s = (pts[-1][0] - pts[0][0]) / 1e6
+        fps = (n - 1) / span_s if span_s > 0 else 0.0
+        gaps = sorted((pts[i][0] - pts[i - 1][0]) / 1000.0 for i in range(1, n))
+        widths = sorted(pulse_widths_ms[track]) if pulse_widths_ms[track] else [0.0]
+
+        g_avg = sum(gaps) / len(gaps)
+        g_p95 = percentile(gaps, 0.95)
+        g_max = gaps[-1]
+        w_avg = sum(widths) / len(widths)
+        w_max = widths[-1]
+
+        print(f"{track:<18} {n:>6} {fps:>6.1f} {g_avg:>7.2f}ms {g_p95:>7.2f}ms {g_max:>7.2f}ms {w_avg:>8.3f}ms {w_max:>8.3f}ms")
+
+        # SLA checks
+        if fps < target_fps * 0.96:
+            print(f"  [SLA FAIL] {track} FPS {fps:.1f} < {target_fps * 0.96:.1f}")
+            all_pass = False
+        if percentile(widths, 0.95) > 0.5:
+            print(f"  [SLA FAIL] {track} P95 pulse width {percentile(widths, 0.95):.3f}ms > 0.500ms (lock stall!)")
+            all_pass = False
+        if g_max > (1000.0 / target_fps) * 1.9:
+            print(f"  [SLA WARN] {track} max inter-frame gap {g_max:.2f}ms indicates a dropped/delayed frame")
+
+    if sync_deltas_ms:
+        abs_d = sorted(abs(x) for x in sync_deltas_ms)
+        avg_d = sum(sync_deltas_ms) / len(sync_deltas_ms)
+        print("-" * 82)
+        print(
+            f"Hardware PTS Sync_Delta_us: samples={len(sync_deltas_ms)} | "
+            f"signed_avg={avg_d:+.2f}ms | |dt| p50={percentile(abs_d, 0.5):.2f}ms | "
+            f"|dt| p95={percentile(abs_d, 0.95):.2f}ms | |dt| max={abs_d[-1]:.2f}ms"
+        )
+        if percentile(abs_d, 0.95) > 10.0:
+            print("  [SLA FAIL] |Sync_Delta| P95 > 10.0ms")
+            all_pass = False
+
+    if counts.get("CAM0_Wide_Frame", 0) > 0:
+        ratio = counts.get("UMD_FrameOut", 0) / counts["CAM0_Wide_Frame"]
+        print(f"UMD Delivery Ratio (UMD_FrameOut / CAM0_Wide_Frame): {ratio * 100:.1f}%")
+        if ratio < 0.97:
+            print("  [SLA FAIL] UMD delivery ratio < 97%")
+            all_pass = False
+
+    print("======================================================================")
+    print(f"OVERALL SLA RESULT: {'PASS' if all_pass else 'FAIL'}")
+    return all_pass
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Automated Perfetto Trace Capture & SLA Test")
+    parser.add_argument("--capture", type=int, default=0, help="Capture N seconds via cam_diag.sh before analyzing")
+    parser.add_argument("--file", type=str, default="", help="Existing .pftrace or .json file to analyze")
+    parser.add_argument("--target-fps", type=float, default=60.0, help="Expected FPS for SLA checks")
+    args = parser.parse_args()
+
+    root_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+    diag_sh = os.path.join(root_dir, "scripts", "cam_diag.sh")
+    trace_dir = os.path.join(root_dir, "logs", "trace")
+    target_file = args.file
+
+    cpu_samples = {}
+    if args.capture > 0:
+        use_systrace = os.access("/sys/kernel/tracing/trace_marker", os.W_OK)
+        subcmd = "systrace" if use_systrace else "trace"
+        print(f"[test_trace_perf] Capturing {args.capture}s via `cam_diag.sh {subcmd}` (pure NV12 60fps)...")
+        proc = subprocess.Popen(
+            [diag_sh, subcmd, str(args.capture), "0x007E"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        cpu_samples = sample_cpu_usage(args.capture + 1.0)
+        out, _ = proc.communicate(timeout=args.capture + 30)
+        if proc.returncode != 0:
+            print(out)
+            print("[test_trace_perf][ERROR] Capture failed.", file=sys.stderr)
+            sys.exit(1)
+
+        pattern = "cam_perfetto_*.pftrace" if use_systrace else "cam_trace_*.json"
+        files = sorted(glob.glob(os.path.join(trace_dir, pattern)), key=os.path.getmtime)
+        if not files:
+            print("[test_trace_perf][ERROR] No trace file found after capture.", file=sys.stderr)
+            sys.exit(1)
+        target_file = files[-1]
+        print(f"[test_trace_perf] Captured: {target_file} ({os.path.getsize(target_file) / 1024:.1f} KB)")
+
+    if not target_file:
+        files = sorted(
+            glob.glob(os.path.join(trace_dir, "cam_perfetto_*.pftrace"))
+            + glob.glob(os.path.join(trace_dir, "cam_trace_*.json")),
+            key=os.path.getmtime,
+        )
+        if not files:
+            print("No trace file found. Pass --capture 5 or --file <path>.", file=sys.stderr)
+            sys.exit(2)
+        target_file = files[-1]
+
+    print(f"[test_trace_perf] Parsing: {target_file}")
+    if target_file.endswith(".pftrace"):
+        counters = parse_pftrace_atrace(target_file)
+    else:
+        counters = parse_json_atrace(target_file)
+
+    print(f"[test_trace_perf] Extracted {len(counters)} atrace counter events.")
+    ok = analyze_counters(counters, target_fps=args.target_fps)
+
+    if cpu_samples:
+        print("\n=== Process CPU & RSS During Pure-NV12 60fps Capture ===")
+        for proc_name, vals in sorted(cpu_samples.items()):
+            avg_cpu = sum(v[0] for v in vals) / len(vals)
+            max_cpu = max(v[0] for v in vals)
+            avg_rss = sum(v[1] for v in vals) / len(vals)
+            print(f"  {proc_name:<20} avg_CPU={avg_cpu:5.1f}%  max_CPU={max_cpu:5.1f}%  RSS={avg_rss:6.1f} MB")
+
+    sys.exit(0 if ok else 1)
+
+
+if __name__ == "__main__":
+    main()

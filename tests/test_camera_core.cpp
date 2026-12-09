@@ -125,7 +125,7 @@ int main() {
     auto s_vid = test_pipe.AddStream(
         cam::domain::StreamConfig{2, cam::domain::StreamType::VIDEO, cam::domain::PixelFormat::NV12,
                                   1280, 720, 60, "Video"}, false);
-    cam::domain::SyncedDualFrame dummy_dual{};
+    auto dummy_dual = std::make_shared<cam::domain::SyncedDualFrame>();
     REQUIRE(CAM_SUCCEEDED(test_pipe.Dispatch(dummy_dual)));
     REQUIRE(s_prev->Status().frames_delivered == 1U);
     REQUIRE(s_vid->Status().frames_delivered == 0U);

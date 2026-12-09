@@ -110,10 +110,10 @@ CamResult DualCameraService::Initialize(const domain::CameraProfile& wide_profil
                              wide_profile_.width, wide_profile_.height, wide_profile_.fps,
                              "PreviewStream"},
         true);
-    preview_stream->SetConsumer([this](const domain::SyncedDualFrame& f) -> CamResult {
-        auto published = std::make_shared<domain::SyncedDualFrame>(f);
+    preview_stream->SetConsumer([this](const std::shared_ptr<domain::SyncedDualFrame>& f) -> CamResult {
+        // Zero-copy pointer swap (<1us)
         std::lock_guard<std::mutex> lock(frame_mutex_);
-        latest_frame_ = std::move(published);
+        latest_frame_ = f;
         return CAM_RESULT_SUCCESS;
     });
 
@@ -128,10 +128,10 @@ CamResult DualCameraService::Initialize(const domain::CameraProfile& wide_profil
                              wide_profile_.width, wide_profile_.height, wide_profile_.fps,
                              "VideoStream"},
         false);
-    video_stream->SetConsumer([this](const domain::SyncedDualFrame& f) -> CamResult {
-        // Non-blocking enqueue to dedicated disk writer thread so CHI_ReqPipe never stalls!
-        auto copy = std::make_shared<domain::SyncedDualFrame>(f);
-        return video_queue_.PushDropOldest(std::move(copy));
+    video_stream->SetConsumer([this](const std::shared_ptr<domain::SyncedDualFrame>& f) -> CamResult {
+        // Zero-copy shared_ptr push to dedicated disk writer thread
+        auto ptr = f;
+        return video_queue_.PushDropOldest(std::move(ptr));
     });
 
     (void)pipeline_.AddStream(
@@ -388,16 +388,17 @@ void DualCameraService::RequestLoop() {
             continue;
         }
 
-        // Dispatch pure NV12 SyncedDualFrame through CamPipeline to all enabled CamStreams
+        // Wrap once (move, zero pixel copy) and dispatch zero-copy shared_ptr through CamPipeline
+        auto frame_ptr = std::make_shared<domain::SyncedDualFrame>(std::move(res.frame));
         {
             CAM_TRACE_FRAME_PULSE(TRACE_MASK_FRAME_PIPE, "UMD_FrameOut", req.request_id);
             CAM_TRACE_SCOPE_FMT(TRACE_MASK_FRAME_PIPE,
                                 "UMD_FrameOut #%llu (NV12 W#%llu T#%llu dt=%.1fms)",
                                 static_cast<unsigned long long>(req.request_id),
-                                static_cast<unsigned long long>(res.frame.wide.seq),
-                                static_cast<unsigned long long>(res.frame.tele.seq),
-                                static_cast<double>(res.frame.phase_delta_us) / 1000.0);
-            (void)pipeline_.Dispatch(res.frame);
+                                static_cast<unsigned long long>(frame_ptr->wide.seq),
+                                static_cast<unsigned long long>(frame_ptr->tele.seq),
+                                static_cast<double>(frame_ptr->phase_delta_us) / 1000.0);
+            (void)pipeline_.Dispatch(frame_ptr);
         }
     }
 }
