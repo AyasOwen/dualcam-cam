@@ -1,4 +1,4 @@
-#include "adapters/outbound/kmd_sysfs_adapter.hpp"
+#include "cam_core/adapters/kmd_sysfs_adapter.hpp"
 
 #include <fstream>
 

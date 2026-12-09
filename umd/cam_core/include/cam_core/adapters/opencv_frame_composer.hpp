@@ -2,7 +2,7 @@
 
 #include <opencv2/core.hpp>
 
-#include "ports/camera_ports.hpp"
+#include "cam_core/ports/camera_ports.hpp"
 
 namespace cam::adapters::outbound {
 

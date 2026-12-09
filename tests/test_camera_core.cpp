@@ -3,8 +3,8 @@
 #include <memory>
 #include <string>
 
-#include "adapters/outbound/txt_config_provider.hpp"
-#include "application/dual_camera_service.hpp"
+#include "cam_core/adapters/txt_config_provider.hpp"
+#include "cam_chi/dual_camera_service.hpp"
 #include "cam_logger.hpp"
 
 #define REQUIRE(cond)                                                          \

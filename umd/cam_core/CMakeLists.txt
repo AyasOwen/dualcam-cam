@@ -1,0 +1,27 @@
+# libcam_core.so (CamX-style UMD Core: Domain, Ports, HW/Config/KMD Adapters)
+add_library(cam_core SHARED
+    src/txt_config_provider.cpp
+    src/kmd_sysfs_adapter.cpp
+    src/argus_gstreamer_source.cpp
+    src/opencv_frame_composer.cpp
+)
+
+set_target_properties(cam_core PROPERTIES
+    VERSION ${PROJECT_VERSION}
+    SOVERSION 0
+)
+
+target_include_directories(cam_core
+    PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+        $<BUILD_INTERFACE:${CMAKE_SOURCE_DIR}/common/include>
+        ${OpenCV_INCLUDE_DIRS}
+)
+
+target_compile_options(cam_core PRIVATE -Wall -Wextra -Wpedantic)
+target_link_libraries(cam_core
+    PUBLIC
+        Threads::Threads
+    PRIVATE
+        ${OpenCV_LIBS}
+)

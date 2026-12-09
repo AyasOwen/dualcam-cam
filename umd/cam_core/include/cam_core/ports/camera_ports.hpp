@@ -1,6 +1,6 @@
 #pragma once
 
-#include "domain/camera_types.hpp"
+#include "cam_core/domain/camera_types.hpp"
 
 namespace cam::ports {
 

@@ -1,4 +1,4 @@
-#include "adapters/outbound/txt_config_provider.hpp"
+#include "cam_core/adapters/txt_config_provider.hpp"
 
 #include <algorithm>
 #include <cctype>

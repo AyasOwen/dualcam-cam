@@ -1,4 +1,4 @@
-#include "adapters/inbound/http_mjpeg_server.hpp"
+#include "http_mjpeg_server.hpp"
 
 #include <arpa/inet.h>
 #include <netinet/in.h>

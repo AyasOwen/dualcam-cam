@@ -7,12 +7,12 @@
 #include <string>
 #include <thread>
 
-#include "adapters/inbound/http_mjpeg_server.hpp"
-#include "adapters/outbound/argus_gstreamer_source.hpp"
-#include "adapters/outbound/kmd_sysfs_adapter.hpp"
-#include "adapters/outbound/opencv_frame_composer.hpp"
-#include "adapters/outbound/txt_config_provider.hpp"
-#include "application/dual_camera_service.hpp"
+#include "http_mjpeg_server.hpp"
+#include "cam_core/adapters/argus_gstreamer_source.hpp"
+#include "cam_core/adapters/kmd_sysfs_adapter.hpp"
+#include "cam_core/adapters/opencv_frame_composer.hpp"
+#include "cam_core/adapters/txt_config_provider.hpp"
+#include "cam_chi/dual_camera_service.hpp"
 #include "cam_logger.hpp"
 
 namespace {

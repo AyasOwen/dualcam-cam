@@ -1,0 +1,33 @@
+cmake_minimum_required(VERSION 3.16)
+project(jetson_camera_platform VERSION 0.2.0 LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+
+# Unified output directories under build/{lib,bin}
+set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib")
+set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib")
+
+# Embed $ORIGIN/../lib RPATH so binaries find libcam_core.so & libcam_chi.so cleanly
+set(CMAKE_BUILD_RPATH "$ORIGIN/../lib")
+set(CMAKE_INSTALL_RPATH "$ORIGIN/../lib")
+
+find_package(OpenCV REQUIRED COMPONENTS core imgproc imgcodecs videoio)
+find_package(Threads REQUIRED)
+
+# 1. UMD Shared Libraries (CamX-style Core + CHI-style Multi-Cam/Algo)
+add_subdirectory(umd/cam_core)
+add_subdirectory(umd/cam_chi)
+
+# 2. Thin Client Apps (link .so only)
+add_subdirectory(apps/preview_app)
+
+# 3. Unit Tests
+enable_testing()
+add_executable(test_camera_core tests/test_camera_core.cpp)
+target_compile_options(test_camera_core PRIVATE -Wall -Wextra -Wpedantic)
+target_link_libraries(test_camera_core PRIVATE cam_chi cam_core)
+add_test(NAME test_camera_core COMMAND test_camera_core)

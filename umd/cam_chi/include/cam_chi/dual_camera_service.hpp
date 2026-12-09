@@ -6,8 +6,8 @@
 #include <thread>
 #include <vector>
 
-#include "domain/camera_types.hpp"
-#include "ports/camera_ports.hpp"
+#include "cam_core/domain/camera_types.hpp"
+#include "cam_core/ports/camera_ports.hpp"
 
 namespace cam::application {
 

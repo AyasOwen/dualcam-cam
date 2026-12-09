@@ -1,4 +1,4 @@
-#include "adapters/outbound/argus_gstreamer_source.hpp"
+#include "cam_core/adapters/argus_gstreamer_source.hpp"
 
 #include <chrono>
 #include <cstring>
@@ -9,6 +9,8 @@
 #include "cam_logger.hpp"
 
 namespace cam::adapters::outbound {
+
+ArgusGStreamerSource::ArgusGStreamerSource() = default;
 
 ArgusGStreamerSource::~ArgusGStreamerSource() {
     (void)Close();

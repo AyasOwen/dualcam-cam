@@ -2,13 +2,13 @@
 
 #include <opencv2/videoio.hpp>
 
-#include "ports/camera_ports.hpp"
+#include "cam_core/ports/camera_ports.hpp"
 
 namespace cam::adapters::outbound {
 
 class ArgusGStreamerSource final : public ports::ICameraSource {
 public:
-    ArgusGStreamerSource() = default;
+    ArgusGStreamerSource();
     ~ArgusGStreamerSource() override;
 
     CamResult Open(const domain::CameraProfile& profile) override;

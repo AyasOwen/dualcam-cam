@@ -11,35 +11,42 @@
 - 涉及系统级安装（`.ko`、`/boot/*.dtbo`、`/boot/extlinux/extlinux.conf`）必须全部收口到 `driver/scripts/install.sh` 与 `uninstall.sh`，先备份 `.orig.bak` 再修改，保证可逆。
 
 ### 1.2 语言与构建分层
-| 目录 | 语言 / 工具 | 职责 |
+| 目录 | 语言 / 构建工具 | 产物与职责 |
 | :--- | :--- | :--- |
-| `common/` | C / C++17 头文件 | 跨 KMD（内核 C）与 UMD（用户态 C++17）共享的 `CamResult`、`LogMask` 与日志宏 |
+| `common/` | C / C++17 头文件 | 跨 KMD 与 UMD 共享的 `CamResult`、`LogMask` 与日志/Perfetto Trace 宏 |
 | `config/` | `.txt` 纯文本 | 运行时外部覆盖配置（类似高通 `camxoverridesettings.txt`） |
-| `driver/` | C + DTS + Makefile + Bash | L4T OOT 内核模块（KMD）、自定义设备树 Overlay 与兼容性部署脚本 |
-| `app/` | C++17 + CMake | 核心用户态实时视觉应用（采集、预览、后续 Zoom / IMU EIS / TensorRT AI） |
-| `scripts/` | Bash (`set -euo pipefail`) | 端到端验证与运维工具脚本 |
+| `driver/` | C + DTS + Make (Kbuild) | **KMD 层**：L4T OOT 内核模块（`nv_imx219.ko`）、自定义设备树与部署脚本 |
+| `umd/cam_core/` | C++17 + CMake + Ninja | **UMD 核心动态库 (`libcam_core.so`)**：对标高通 `CamX`（Domain / Ports / 基础采集、配置与 KMD 适配器） |
+| `umd/cam_chi/` | C++17 + CMake + Ninja | **UMD 定制动态库 (`libcam_chi.so`)**：对标高通 `CHI`（多摄协同、FrameSync、未来 Zoom / EIS / AI 与场景决策） |
+| `apps/` | C++17 + CMake + Ninja | **顶层应用壳子**（如 `camera_preview_app`）：仅链接 `.so`，不包含核心相机算法 |
+| `scripts/` | Bash (`set -euo pipefail`) | 端到端验证与离线诊断工具脚本（`verify_cameras.sh`、`cam_diag.sh`） |
 
 ---
 
-## 2. 六边形架构规范（Hexagonal Architecture）
+## 2. 六边形架构与动态库分层规范（Hexagonal + CamX/CHI）
 
-用户态 `app/` 严格采用 **六边形架构（Ports & Adapters）**，依赖方向**只能由外向内**：
+用户态严格采用 **六边形架构（Ports & Adapters）+ 动态库分层（`.so`）**，依赖方向**只能由外向内**：
 
 ```text
-app/src/
-├── domain/        # 领域模型（纯数据结构与值对象，零外部框架/硬件依赖）
-├── ports/         # 端口接口（纯虚接口类 I*，仅依赖 domain/ 与 common/）
-├── application/   # 用例编排与核心业务服务（仅依赖 domain/、ports/ 与 common/）
-└── adapters/
-    ├── inbound/   # 驱动侧适配器（CLI / main.cpp 组装根、HTTP MJPEG Server、未来 gRPC/ROS2）
-    └── outbound/  # 被驱动侧适配器（Argus/GStreamer、TxtConfig、KmdSysfs、未来 IMU/TensorRT）
+umd/
+├── cam_core/              # -> build/lib/libcam_core.so (对标 CamX)
+│   ├── include/cam_core/
+│   │   ├── domain/        # 领域模型（纯数据结构与值对象，零硬件/I/O 依赖）
+│   │   ├── ports/         # 端口纯虚接口（I*，仅依赖 domain/ 与 common/）
+│   │   └── adapters/      # Outbound Adapters 公开头（Argus/GStreamer、TxtConfig、KmdSysfs、Composer）
+│   └── src/               # Outbound Adapters 实现
+└── cam_chi/               # -> build/lib/libcam_chi.so (对标 CHI)
+    ├── include/cam_chi/   # 多摄编排与算法公开接口（DualCameraService、未来 FrameSync/Zoom/EIS/AI）
+    └── src/               # 仅依赖 cam_core/domain、cam_core/ports 与 common/
+apps/
+└── preview_app/           # -> build/bin/camera_preview_app（Inbound Adapter：HTTP MJPEG + Composition Root）
 ```
 
 ### 强制约束
-1. **`domain/` 与 `application/` 禁止直接 `#include` 任何硬件/OS/第三方 I/O 头文件**（如 `<sys/socket.h>`、`<gst/gst.h>`、`nvargus`、sysfs 路径操作等）。
-2. 所有外部能力必须先在 `ports/` 定义纯虚接口（如 `ICameraSource`、`IConfigProvider`、`IKmdControl`），再在 `adapters/outbound/` 实现。
-3. 依赖注入统一在 `adapters/inbound/main.cpp`（Composition Root）完成组装。
-4. 跨层数据结构以 `domain/` 中定义的类型为准，禁止把底层 Adapter 私有句柄泄漏到 `application/`。
+1. **`umd/cam_chi/` 与 `umd/cam_core/domain/` 禁止直接 `#include` 任何硬件/OS/第三方 I/O 头文件**（如 `<sys/socket.h>`、`<gst/gst.h>`、`nvargus`、sysfs 路径操作等）。
+2. 所有外部能力必须先在 `cam_core/ports/` 定义纯虚接口（如 `ICameraSource`、`IConfigProvider`、`IKmdControl`），再在 `cam_core/src/` 实现并打包进 `libcam_core.so`。
+3. 所有多摄协同、帧同步、Zoom、EIS、AI 算法必须沉淀在 `umd/cam_chi/` 产出 `.so` 动态库（未来大型算法可独立拆分 `libchi_*.so` 插件），**严禁把核心算法塞进 `apps/`**。
+4. 依赖注入统一在 `apps/*/src/main.cpp`（Composition Root）完成组装；顶层使用 `cmake -G Ninja -S . -B build && cmake --build build` 统一构建。
 
 ---
 

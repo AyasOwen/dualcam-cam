@@ -1,4 +1,4 @@
-#include "adapters/outbound/opencv_frame_composer.hpp"
+#include "cam_core/adapters/opencv_frame_composer.hpp"
 
 #include <cstdio>
 

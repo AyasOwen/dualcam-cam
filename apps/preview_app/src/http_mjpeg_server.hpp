@@ -5,7 +5,7 @@
 #include <memory>
 #include <thread>
 
-#include "application/dual_camera_service.hpp"
+#include "cam_chi/dual_camera_service.hpp"
 
 namespace cam::adapters::inbound {
 
