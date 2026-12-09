@@ -127,7 +127,7 @@ capture_systrace() {
     fi
 
     cleanup_systrace() {
-        if [[ -n "${tracefs}" && -n "${orig_marker_perm}" ]]; then
+        if [[ "${EUID}" -eq 0 && -n "${tracefs}" && -n "${orig_marker_perm}" ]]; then
             chmod "${orig_marker_perm}" "${tracefs}/trace_marker" 2>/dev/null || true
         fi
         if [[ -f "${backup_cfg:-}" ]]; then
