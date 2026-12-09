@@ -554,6 +554,9 @@ std::vector<core::StreamStatus> DualCameraService::GetStreamStatuses() const {
 
 CamResult DualCameraService::SetPowerMode(domain::SensorPowerMode mode) {
     if (!sync_engine_) return CAM_RESULT_E_NOT_READY;
+    if (three_a_sync_) {
+        three_a_sync_->PreparePowerModeTransition(mode);
+    }
     CamResult res = sync_engine_->SetPowerMode(mode);
     if (three_a_sync_) {
         three_a_sync_->OnPowerModeChanged(mode);

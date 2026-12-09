@@ -142,13 +142,57 @@ domain::ThreeASyncMode ThreeASyncController::GetMode() const noexcept {
     return mode_.load(std::memory_order_relaxed);
 }
 
-void ThreeASyncController::OnPowerModeChanged(domain::SensorPowerMode new_mode) {
-    if (new_mode == domain::SensorPowerMode::SINGLE_WIDE) {
+void ThreeASyncController::PreparePowerModeTransition(domain::SensorPowerMode target_mode) {
+    if (!slave_source_) return;
+    if (target_mode == domain::SensorPowerMode::SINGLE_TELE) {
+        // Tele will run standalone without Wide Master: unlock Tele back to independent AUTO 3A
+        // and clear initial seed so it adapts freely to scene lighting.
+        slave_source_->SetInitial3ASeed(domain::Sensor3AControl{}, false);
+        bool was_locked = false;
+        {
+            std::lock_guard<std::mutex> lock(mtx_);
+            was_locked = hw_locked_;
+            hw_locked_ = false;
+            ema_initialized_ = false;
+            last_apply_ts_us_ = 0;
+            last_feedback_ts_us_ = 0;
+        }
+        if (was_locked && slave_source_->Supports3AControl()) {
+            domain::Sensor3AControl unlock{};
+            unlock.manual_ae = false;
+            unlock.manual_awb = false;
+            unlock.apply_ccm = false;
+            (void)slave_source_->Apply3AControl(unlock);
+            UMD_LOG(UMD_LOG_3A_SYNC, "Unlocked TELE to standalone AUTO 3A for SINGLE_TELE mode");
+        }
+    } else if (target_mode == domain::SensorPowerMode::DUAL_SYNC ||
+               target_mode == domain::SensorPowerMode::WARMUP_TELE) {
+        // Pre-seed Tele BEFORE LibArgus Open()->repeat() so Frame #1 boots already matched!
         std::lock_guard<std::mutex> lock(mtx_);
+        if (mode_.load(std::memory_order_relaxed) != domain::ThreeASyncMode::OFF &&
+            last_applied_.manual_ae) {
+            slave_source_->SetInitial3ASeed(last_applied_, true);
+        }
+    }
+}
+
+void ThreeASyncController::OnPowerModeChanged(domain::SensorPowerMode new_mode) {
+    std::lock_guard<std::mutex> lock(mtx_);
+    if (new_mode == domain::SensorPowerMode::SINGLE_WIDE) {
         hw_locked_ = false;
         last_apply_ts_us_ = 0;
         last_feedback_ts_us_ = 0;
         unconverged_frames_ = 0;
+    } else if (new_mode == domain::SensorPowerMode::DUAL_SYNC) {
+        // Reset EMA so fresh warmed-up Master metadata starts clean, while preserving
+        // learned cross-lens/cross-sensor physical trim (sens_ratio_, wb_trim_r_, wb_trim_b_).
+        ema_initialized_ = false;
+        last_apply_ts_us_ = 0;
+        last_feedback_ts_us_ = SteadyNowUs();  // Let first synced lock settle >=120ms before adapting trim
+        unconverged_frames_ = 0;
+        if (slave_source_) {
+            slave_source_->SetInitial3ASeed(domain::Sensor3AControl{}, false);
+        }
     }
 }
 

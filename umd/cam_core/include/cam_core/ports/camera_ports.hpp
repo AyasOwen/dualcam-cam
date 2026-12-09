@@ -21,6 +21,8 @@ public:
     virtual CamResult Apply3AControl(const domain::Sensor3AControl& /*ctrl*/) {
         return CAM_RESULT_E_NOT_SUPPORTED;
     }
+    // Pre-seed initial 3A settings applied BEFORE stream repeat() starts (prevents cold boot flash)
+    virtual void SetInitial3ASeed(const domain::Sensor3AControl& /*seed*/, bool /*enable*/) {}
 };
 
 class IConfigProvider {

@@ -43,7 +43,10 @@ public:
     CamResult SetMode(domain::ThreeASyncMode mode);
     domain::ThreeASyncMode GetMode() const noexcept;
 
-    // Reset hardware lock state when Slave sensor restarts (e.g. SINGLE_WIDE -> DUAL_SYNC)
+    // Prepare 3A state & pre-seed waking sensor BEFORE power transition (zero flash!)
+    void PreparePowerModeTransition(domain::SensorPowerMode target_mode);
+
+    // Finalize 3A state after power transition completes
     void OnPowerModeChanged(domain::SensorPowerMode new_mode);
 
     // Stage 1 (DRQ Node: 3ASyncMaster)

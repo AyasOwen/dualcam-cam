@@ -29,6 +29,7 @@ public:
     bool Supports3AControl() const override { return true; }
     domain::Sensor3ACapability Get3ACapability() const override;
     CamResult Apply3AControl(const domain::Sensor3AControl& ctrl) override;
+    void SetInitial3ASeed(const domain::Sensor3AControl& seed, bool enable) override;
 
 private:
     struct Impl;

@@ -5,6 +5,7 @@
 #include <unistd.h>
 
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 
 #include "cam_logger.hpp"
@@ -88,8 +89,9 @@ core::ByteBufferPool::Stats FrameSyncEngine::GetBufferPoolStats() const {
     return buf_pool_ ? buf_pool_->GetStats() : core::ByteBufferPool::Stats{};
 }
 
-void FrameSyncEngine::StartSensorThread(bool is_wide) {
+void FrameSyncEngine::StartSensorThread(bool is_wide, bool wait_warmup) {
     auto& running = is_wide ? wide_running_ : tele_running_;
+    auto& warmed = is_wide ? wide_warmed_ : tele_warmed_;
     auto& th = is_wide ? wide_thread_ : tele_thread_;
     auto& src = is_wide ? wide_source_ : tele_source_;
     auto& prof = is_wide ? wide_profile_ : tele_profile_;
@@ -108,21 +110,36 @@ void FrameSyncEngine::StartSensorThread(bool is_wide) {
                     is_wide ? "WIDE" : "TELE", prof.sensor_id);
         return;
     }
-    UMD_LOG(UMD_LOG_POWER, "sensor %s POWER ON (%dx%d@%dfps)",
-            is_wide ? "WIDE" : "TELE", prof.width, prof.height, prof.fps);
+    UMD_LOG(UMD_LOG_POWER, "sensor %s POWER ON (%dx%d@%dfps, warmup_gate=%d)",
+            is_wide ? "WIDE" : "TELE", prof.width, prof.height, prof.fps, wait_warmup ? 1 : 0);
 
+    warmed.store(!wait_warmup, std::memory_order_relaxed);
     running.store(true);
     th = std::thread(&FrameSyncEngine::ProducerLoop, this, is_wide);
+
+    if (wait_warmup) {
+        // Wait for newly woken sensor to flush cold dark boot frames & settle AE in background
+        // BEFORE exposing it to DUAL_SYNC preview (eliminates single->dual flicker!)
+        std::unique_lock<std::mutex> wl(warmup_mtx_);
+        const bool ok = warmup_cv_.wait_for(
+            wl, std::chrono::milliseconds(1300),
+            [&]() { return warmed.load(std::memory_order_relaxed) || !running.load(); });
+        UMD_LOG(UMD_LOG_POWER, "sensor %s warm-up %s",
+                is_wide ? "WIDE" : "TELE", ok ? "CONVERGED" : "TIMEOUT_CONTINUE");
+    }
 }
 
 void FrameSyncEngine::StopSensorThread(bool is_wide) {
     auto& running = is_wide ? wide_running_ : tele_running_;
+    auto& warmed = is_wide ? wide_warmed_ : tele_warmed_;
     auto& th = is_wide ? wide_thread_ : tele_thread_;
     auto& src = is_wide ? wide_source_ : tele_source_;
 
     if (!running.exchange(false)) {
         return;
     }
+    warmed.store(false, std::memory_order_relaxed);
+    warmup_cv_.notify_all();
     if (th.joinable()) {
         th.join();
     }
@@ -143,22 +160,38 @@ void FrameSyncEngine::StopSensorThread(bool is_wide) {
 CamResult FrameSyncEngine::SetPowerMode(domain::SensorPowerMode mode) {
     CAM_TRACE_SCOPE(TRACE_MASK_SYNC, "FrameSyncEngine::SetPowerMode");
     std::lock_guard<std::mutex> lock(lifecycle_mtx_);
-    const auto prev = power_mode_.exchange(mode);
+    const auto prev = power_mode_.load();
     UMD_LOG(UMD_LOG_POWER, "power mode transition: %s -> %s",
             domain::SensorPowerModeToStr(prev), domain::SensorPowerModeToStr(mode));
 
     if (!started_.load()) {
+        power_mode_.store(mode);
         return CAM_RESULT_SUCCESS;
     }
 
     const bool need_wide = (mode != domain::SensorPowerMode::SINGLE_TELE);
     const bool need_tele = (mode != domain::SensorPowerMode::SINGLE_WIDE);
+    const bool waking_wide = need_wide && !wide_running_.load();
+    const bool waking_tele = need_tele && !tele_running_.load();
+    // Gate warm-up when waking a cold sensor on hardware supporting real AE/exposure metadata
+    const bool hw_warmup_wide = waking_wide && wide_source_ && wide_source_->SupportsZeroCopy();
+    const bool hw_warmup_tele = waking_tele && tele_source_ && tele_source_->SupportsZeroCopy();
 
-    if (need_wide) StartSensorThread(true);
-    else StopSensorThread(true);
+    // 1. Start waking sensor(s) FIRST while keeping existing single-sensor preview uninterrupted!
+    if (waking_wide) StartSensorThread(true, hw_warmup_wide);
+    if (waking_tele) StartSensorThread(false, hw_warmup_tele);
 
-    if (need_tele) StartSensorThread(false);
-    else StopSensorThread(false);
+    // 2. Atomically switch active power_mode_ & flush stale pre-switch queues
+    {
+        std::lock_guard<std::mutex> ql(sync_mtx_);
+        wide_q_.clear();
+        tele_q_.clear();
+        power_mode_.store(mode);
+    }
+
+    // 3. Stop unneeded sensor(s) AFTER mode switched so preview never hits NO SIGNAL!
+    if (!need_wide) StopSensorThread(true);
+    if (!need_tele) StopSensorThread(false);
 
     ready_cv_.notify_all();
 
@@ -222,9 +255,14 @@ void FrameSyncEngine::ProducerLoop(bool is_wide) {
     }
 
     auto& running = is_wide ? wide_running_ : tele_running_;
+    auto& warmed = is_wide ? wide_warmed_ : tele_warmed_;
     auto& src = is_wide ? wide_source_ : tele_source_;
 
     uint64_t frames = 0;
+    uint64_t boot_frames = 0;
+    uint64_t prev_exp_ns = 0;
+    float prev_gain = 0.0f;
+    int stable_ae_streak = 0;
     uint64_t win_start = SteadyNowUs();
 
     const bool use_cpu_pool = !(src && src->SupportsZeroCopy());
@@ -233,6 +271,39 @@ void FrameSyncEngine::ProducerLoop(bool is_wide) {
         CamResult res = src->ReadFrame(*fb);
         if (CAM_FAILED(res)) {
             continue;
+        }
+
+        // Background warm-up gate: discard cold dark boot frames until sensor AE stabilizes
+        if (!warmed.load(std::memory_order_relaxed)) {
+            ++boot_frames;
+            const uint64_t cur_exp = fb->meta.exposure_ns;
+            const float cur_gain = fb->meta.analog_gain;
+            bool ae_steady = false;
+            if (prev_exp_ns > 0 && cur_exp > 0) {
+                const double exp_rel = std::fabs(static_cast<double>(cur_exp) - static_cast<double>(prev_exp_ns)) /
+                                       static_cast<double>(prev_exp_ns);
+                const float gain_diff = std::fabs(cur_gain - prev_gain);
+                ae_steady = (exp_rel < 0.01) && (gain_diff < 0.05f);
+            }
+            prev_exp_ns = cur_exp;
+            prev_gain = cur_gain;
+            stable_ae_streak = ae_steady ? (stable_ae_streak + 1) : 0;
+
+            // Pre-seeded Tele settles in ~8 frames; cold auto-AE Wide needs antibanding settle (~35-50 frames)
+            const uint64_t min_frames = is_wide ? 12ULL : 8ULL;
+            const int need_streak = is_wide ? 6 : 4;
+            const uint64_t max_frames = is_wide ? 55ULL : 30ULL;
+            if ((boot_frames >= min_frames && stable_ae_streak >= need_streak) ||
+                boot_frames >= max_frames) {
+                UMD_LOG(UMD_LOG_POWER,
+                        "sensor %s warm-up done after %llu frames (exp=%.2fms gain=%.2fx streak=%d)",
+                        is_wide ? "WIDE" : "TELE",
+                        static_cast<unsigned long long>(boot_frames),
+                        static_cast<double>(cur_exp) / 1e6, cur_gain, stable_ae_streak);
+                warmed.store(true, std::memory_order_relaxed);
+                warmup_cv_.notify_all();
+            }
+            continue;  // Do NOT push cold unconverged boot frames to FrameSync/Preview!
         }
 
         // Crisp vertical frame arrival pulse (0 -> seq -> 0) + instant event-driven sync check

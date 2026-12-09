@@ -72,7 +72,7 @@ private:
     FramePtr AcquirePooledFrameBuffer(bool use_cpu_pool);
     std::shared_ptr<domain::SyncedDualFrame> AllocatePooledSyncedFrame();
 
-    void StartSensorThread(bool is_wide);
+    void StartSensorThread(bool is_wide, bool wait_warmup = false);
     void StopSensorThread(bool is_wide);
     void ProducerLoop(bool is_wide);
     void EvaluateSyncInstant();
@@ -99,6 +99,10 @@ private:
 
     std::atomic<bool> wide_running_{false};
     std::atomic<bool> tele_running_{false};
+    std::atomic<bool> wide_warmed_{false};
+    std::atomic<bool> tele_warmed_{false};
+    mutable std::mutex warmup_mtx_;
+    std::condition_variable warmup_cv_;
     std::thread wide_thread_;
     std::thread tele_thread_;
 

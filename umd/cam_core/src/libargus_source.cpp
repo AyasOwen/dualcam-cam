@@ -75,6 +75,8 @@ struct LibArgusSource::Impl {
     Argus::Range<float> gain_range{1.0f, 16.0f};
     Argus::Range<float> isp_gain_range{1.0f, 8.0f};
     uint64_t frame_dur_ns{16666667ULL};
+    bool has_initial_seed{false};
+    domain::Sensor3AControl initial_seed{};
 
     // Zero-copy Pitch-Linear NvBufSurface hardware ring pool (shared via ref-counted FrameBuffer::native_owner)
     std::vector<std::shared_ptr<NvBufSlot>> ring_pool;
@@ -251,6 +253,63 @@ CamResult LibArgusSource::Open(const domain::CameraProfile& profile) {
                 static_cast<unsigned long long>(impl_->exp_range.min()),
                 static_cast<unsigned long long>(impl_->exp_range.max()),
                 impl_->gain_range.min(), impl_->gain_range.max());
+    }
+
+    // Set 50Hz antibanding upfront so auto-AE boots directly on 10ms mains grid
+    // instead of starting at 16.67ms and stepping ~1s later during SINGLE_TELE -> DUAL_SYNC!
+    {
+        auto* iAutoInit = Argus::interface_cast<Argus::IAutoControlSettings>(
+            iRequest->getAutoControlSettings());
+        if (iAutoInit) {
+            (void)iAutoInit->setAeAntibandingMode(Argus::AE_ANTIBANDING_MODE_50HZ);
+        }
+    }
+
+    // Apply pre-seeded 3A settings BEFORE repeat() starts so Frame #1 boots straight into
+    // converged exposure & white balance (zero cold-boot dark flash on warm-up)!
+    {
+        std::lock_guard<std::mutex> lock(impl_->ctrl_mtx);
+        if (impl_->has_initial_seed) {
+            auto* iAuto = Argus::interface_cast<Argus::IAutoControlSettings>(
+                iRequest->getAutoControlSettings());
+            const auto& seed = impl_->initial_seed;
+            if (iSrcSettings && iAuto && seed.manual_ae) {
+                uint64_t max_exp = impl_->exp_range.max();
+                if (impl_->frame_dur_ns > 500000ULL && max_exp > impl_->frame_dur_ns - 500000ULL) {
+                    max_exp = impl_->frame_dur_ns - 500000ULL;
+                }
+                uint64_t exp = seed.exposure_ns;
+                if (exp < impl_->exp_range.min()) exp = impl_->exp_range.min();
+                if (exp > max_exp) exp = max_exp;
+                float gain = seed.analog_gain;
+                if (gain < impl_->gain_range.min()) gain = impl_->gain_range.min();
+                if (gain > impl_->gain_range.max()) gain = impl_->gain_range.max();
+                float isp_g = seed.isp_digital_gain;
+                if (isp_g < impl_->isp_gain_range.min()) isp_g = impl_->isp_gain_range.min();
+                if (isp_g > impl_->isp_gain_range.max()) isp_g = impl_->isp_gain_range.max();
+                (void)iSrcSettings->setExposureTimeRange(Argus::Range<uint64_t>(exp, exp));
+                (void)iSrcSettings->setGainRange(Argus::Range<float>(gain, gain));
+                (void)iAuto->setIspDigitalGainRange(Argus::Range<float>(isp_g, isp_g));
+                (void)iAuto->setAeLock(false);
+            }
+            if (iAuto && seed.manual_awb) {
+                auto clamp_wb = [](float v) { return (v < 0.5f) ? 0.5f : ((v > 8.0f) ? 8.0f : v); };
+                (void)iAuto->setAwbLock(false);
+                (void)iAuto->setAwbMode(Argus::AWB_MODE_MANUAL);
+                (void)iAuto->setWbGains(Argus::BayerTuple<float>(
+                    clamp_wb(seed.awb_gains[0]), clamp_wb(seed.awb_gains[1]),
+                    clamp_wb(seed.awb_gains[2]), clamp_wb(seed.awb_gains[3])));
+                if (seed.apply_ccm) {
+                    std::vector<float> ccm_vec(seed.ccm, seed.ccm + 9);
+                    (void)iAuto->setColorCorrectionMatrixEnable(true);
+                    (void)iAuto->setColorCorrectionMatrix(ccm_vec);
+                }
+            }
+            UMD_LOG(UMD_LOG_3A_SYNC,
+                    "LibArgus sensor-id=%d pre-seeded initial 3A before repeat(): exp=%.2fms gain=%.2fx awb=(%.2f,%.2f)",
+                    profile.sensor_id, static_cast<double>(seed.exposure_ns) / 1e6,
+                    seed.analog_gain, seed.awb_gains[0], seed.awb_gains[3]);
+        }
     }
 
     if (iSession->repeat(impl_->request.get()) != Argus::STATUS_OK) {
@@ -459,6 +518,12 @@ CamResult LibArgusSource::Close() {
 
 bool LibArgusSource::IsOpen() const {
     return impl_->is_open;
+}
+
+void LibArgusSource::SetInitial3ASeed(const domain::Sensor3AControl& seed, bool enable) {
+    std::lock_guard<std::mutex> lock(impl_->ctrl_mtx);
+    impl_->initial_seed = seed;
+    impl_->has_initial_seed = enable;
 }
 
 domain::Sensor3ACapability LibArgusSource::Get3ACapability() const {
