@@ -3,7 +3,7 @@
 # Usage:
 #   cam_diag.sh grab-kmd                Capture camera-only KMD kernel logs -> ~/Camera/logs/kmd/
 #   cam_diag.sh trace [seconds] [mask]  Capture user-space Perfetto JSON trace -> ~/Camera/logs/trace/
-#   sudo cam_diag.sh systrace [sec]     Capture Qualcomm-grade ftrace + sched + cpu_freq + atrace -> ~/Camera/logs/trace/*.ftrace
+#   sudo cam_diag.sh systrace [sec]     Capture official Perfetto .pftrace via tracebox + config/perfetto_camera.pbtx
 #   cam_diag.sh dump                    Bundle KMD/UMD logs + Trace + config + snapshot -> ~/Camera/dumps/
 #   cam_diag.sh status                  Show active masks and latest log/trace file paths
 set -euo pipefail
@@ -87,9 +87,20 @@ capture_trace() {
 capture_systrace() {
     local duration="${1:-10}"
     local mask="${2:-0x003E}"
+    local tracebox="${ROOT_DIR}/tools/tracebox"
+    local pbtx_tpl="${ROOT_DIR}/config/perfetto_camera.pbtx"
 
+    if [[ ! -x "${tracebox}" ]]; then
+        echo "[cam_diag][ERROR] Perfetto tracebox not found at ${tracebox}." >&2
+        echo "Run: ${ROOT_DIR}/scripts/setup_perfetto.sh" >&2
+        return 1
+    fi
+    if [[ ! -f "${pbtx_tpl}" ]]; then
+        echo "[cam_diag][ERROR] Perfetto config not found: ${pbtx_tpl}" >&2
+        return 1
+    fi
     if [[ "${EUID}" -ne 0 ]]; then
-        echo "[cam_diag][ERROR] systrace requires root to access Linux ftrace (/sys/kernel/tracing)." >&2
+        echo "[cam_diag][ERROR] Perfetto ftrace capture needs root once (or permanent traced_probes daemon)." >&2
         echo "Run: sudo $0 systrace ${duration} ${mask}" >&2
         return 1
     fi
@@ -99,79 +110,55 @@ capture_systrace() {
         tracefs="/sys/kernel/tracing"
     elif [[ -d /sys/kernel/debug/tracing ]]; then
         tracefs="/sys/kernel/debug/tracing"
-    else
-        echo "[cam_diag][ERROR] tracefs not mounted (/sys/kernel/tracing not found)." >&2
-        return 1
     fi
 
-    local backup_cfg orig_marker_perm orig_buf_kb
+    local backup_cfg tmp_pbtx orig_marker_perm=""
     backup_cfg="$(mktemp)"
+    tmp_pbtx="$(mktemp)"
     cp -a "${CFG_FILE}" "${backup_cfg}"
-    orig_marker_perm="$(stat -c '%a' "${tracefs}/trace_marker" 2>/dev/null || echo 220)"
-    orig_buf_kb="$(cat "${tracefs}/buffer_size_kb" 2>/dev/null || echo 1408)"
 
-    local enabled_events=(
-        "sched/sched_switch"
-        "sched/sched_waking"
-        "power/cpu_frequency"
-        "power/cpu_idle"
-        "irq/irq_handler_entry"
-        "irq/irq_handler_exit"
-        "v4l2/v4l2_dqbuf"
-        "v4l2/v4l2_qbuf"
-    )
+    # Render duration_ms into temporary pbtx derived from config/perfetto_camera.pbtx
+    local dur_ms=$((duration * 1000))
+    sed -E "s/^[[:space:]]*duration_ms:[[:space:]]*[0-9]+/duration_ms: ${dur_ms}/" "${pbtx_tpl}" > "${tmp_pbtx}"
+
+    if [[ -n "${tracefs}" && -e "${tracefs}/trace_marker" ]]; then
+        orig_marker_perm="$(stat -c '%a' "${tracefs}/trace_marker" 2>/dev/null || echo 220)"
+    fi
 
     cleanup_systrace() {
-        echo 0 > "${tracefs}/tracing_on" 2>/dev/null || true
-        for ev in "${enabled_events[@]}"; do
-            [[ -w "${tracefs}/events/${ev}/enable" ]] && echo 0 > "${tracefs}/events/${ev}/enable" 2>/dev/null || true
-        done
-        chmod "${orig_marker_perm}" "${tracefs}/trace_marker" 2>/dev/null || true
-        echo "${orig_buf_kb}" > "${tracefs}/buffer_size_kb" 2>/dev/null || true
+        if [[ -n "${tracefs}" && -n "${orig_marker_perm}" ]]; then
+            chmod "${orig_marker_perm}" "${tracefs}/trace_marker" 2>/dev/null || true
+        fi
         if [[ -f "${backup_cfg:-}" ]]; then
             cp -a "${backup_cfg}" "${CFG_FILE}"
             rm -f "${backup_cfg}"
             curl --noproxy '*' -s "http://127.0.0.1:${PORT}/reload-config" >/dev/null 2>&1 || true
         fi
+        rm -f "${tmp_pbtx:-}"
     }
     trap cleanup_systrace EXIT
 
-    echo "[cam_diag] Configuring kernel ftrace (sched + wakeup + cpu_freq + irq + atrace)..."
-    echo 0 > "${tracefs}/tracing_on"
-    echo nop > "${tracefs}/current_tracer" 2>/dev/null || true
-    echo 16384 > "${tracefs}/buffer_size_kb" 2>/dev/null || true
-    echo mono > "${tracefs}/trace_clock" 2>/dev/null || true
-    : > "${tracefs}/trace"
+    # Allow non-root camera_preview_app to write Android atrace markers into trace_marker
+    if [[ -n "${tracefs}" && -e "${tracefs}/trace_marker" ]]; then
+        chmod 0755 "${tracefs}" 2>/dev/null || true
+        chmod 0666 "${tracefs}/trace_marker"
+    fi
 
-    for ev in "${enabled_events[@]}"; do
-        if [[ -w "${tracefs}/events/${ev}/enable" ]]; then
-            echo 1 > "${tracefs}/events/${ev}/enable"
-        fi
-    done
-
-    # Temporarily allow non-root camera_preview_app to write Android atrace lines into trace_marker
-    chmod 0666 "${tracefs}/trace_marker"
-    chmod 0755 "${tracefs}" 2>/dev/null || true
-
+    # Enable traceMask in cam_override_settings.txt and hot-reload camera_preview_app
     if grep -iqE '^[[:space:]]*traceMask[[:space:]]*=' "${CFG_FILE}"; then
         sed -i -E "s/^[[:space:]]*traceMask[[:space:]]*=[^;]*/traceMask=${mask}/I" "${CFG_FILE}"
     else
         echo "traceMask=${mask};" >> "${CFG_FILE}"
     fi
-
-    echo 1 > "${tracefs}/tracing_on"
     curl --noproxy '*' -sf "http://127.0.0.1:${PORT}/reload-config" >/dev/null 2>&1 || \
         echo "[cam_diag][WARN] camera_preview_app not reachable on :${PORT}; capturing kernel trace only."
 
-    echo "[cam_diag] Recording full system + camera trace for ${duration}s..."
-    sleep "${duration}"
-
-    echo 0 > "${tracefs}/tracing_on"
-
     local ts out_file
     ts="$(timestamp)"
-    out_file="${TRACE_DIR}/cam_systrace_${ts}.ftrace"
-    cat "${tracefs}/trace" > "${out_file}"
+    out_file="${TRACE_DIR}/cam_perfetto_${ts}.pftrace"
+
+    echo "[cam_diag] Running official Perfetto tracebox (${duration}s, config=${pbtx_tpl})..."
+    "${tracebox}" -c "${tmp_pbtx}" --txt -o "${out_file}"
 
     if [[ -n "${SUDO_USER:-}" ]]; then
         chown "${SUDO_USER}:${SUDO_USER}" "${out_file}" 2>/dev/null || true
@@ -180,11 +167,8 @@ capture_systrace() {
     cleanup_systrace
     trap - EXIT
 
-    echo "[cam_diag] Saved Qualcomm-style system Perfetto trace: ${out_file} ($(stat -c%s "${out_file}") bytes)"
-    echo "[cam_diag] Drag directly into https://ui.perfetto.dev to inspect:"
-    echo "           - CPU 0..5 utilization & frequency (MHz)"
-    echo "           - Running / Runnable / IO Sleeping & Wakeup arrows"
-    echo "           - CAM0_Wide_KMD, CAM1_Tele_KMD, CHI_ReqPipe frame needles (#seq) & Sync_Delta_us"
+    echo "[cam_diag] Saved official Perfetto binary trace: ${out_file} ($(stat -c%s "${out_file}") bytes)"
+    echo "[cam_diag] Drag directly into https://ui.perfetto.dev"
 }
 
 create_dump() {
@@ -200,7 +184,7 @@ create_dump() {
     local latest_kmd latest_umd latest_trace
     latest_kmd="$(ls -t "${KMD_DIR}"/cam_kmd_*.log 2>/dev/null | head -n 1 || true)"
     latest_umd="$(ls -t "${UMD_DIR}"/cam_umd_*.log 2>/dev/null | head -n 1 || true)"
-    latest_trace="$(ls -t "${TRACE_DIR}"/cam_systrace_*.ftrace "${TRACE_DIR}"/cam_trace_*.json 2>/dev/null | head -n 1 || true)"
+    latest_trace="$(ls -t "${TRACE_DIR}"/cam_perfetto_*.pftrace "${TRACE_DIR}"/cam_trace_*.json 2>/dev/null | head -n 1 || true)"
 
     [[ -n "${latest_kmd}" ]] && cp -a "${latest_kmd}" "${stage_dir}/kmd/"
     [[ -n "${latest_umd}" ]] && cp -a "${latest_umd}" "${stage_dir}/umd/"
@@ -233,7 +217,7 @@ show_status() {
     echo "KMD sysfs mask : kmd_log_mask=$(cat /sys/module/nv_imx219/parameters/kmd_log_mask 2>/dev/null || echo N/A), trace_mask=$(cat /sys/module/nv_imx219/parameters/trace_mask 2>/dev/null || echo N/A)"
     echo "Latest KMD log : $(ls -t "${KMD_DIR}"/cam_kmd_*.log 2>/dev/null | head -n 1 || echo '<none>')"
     echo "Latest UMD log : $(ls -t "${UMD_DIR}"/cam_umd_*.log 2>/dev/null | head -n 1 || echo '<none>')"
-    echo "Latest Trace   : $(ls -t "${TRACE_DIR}"/cam_systrace_*.ftrace "${TRACE_DIR}"/cam_trace_*.json 2>/dev/null | head -n 1 || echo '<none>')"
+    echo "Latest Trace   : $(ls -t "${TRACE_DIR}"/cam_perfetto_*.pftrace "${TRACE_DIR}"/cam_trace_*.json 2>/dev/null | head -n 1 || echo '<none>')"
     echo "Latest Dump    : $(ls -t "${DUMP_DIR}"/cam_dump_*.tar.gz 2>/dev/null | head -n 1 || echo '<none>')"
 }
 

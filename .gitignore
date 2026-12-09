@@ -18,9 +18,10 @@ Module.symvers
 app/build/
 build/
 
-# Runtime test captures, offline logs & dumps
+# Runtime test captures, offline logs, dumps & downloaded binaries
 logs/
 dumps/
+tools/tracebox
 *.jpg
 *.jpeg
 *.png
