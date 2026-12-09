@@ -407,6 +407,37 @@ private:
     char buf_[128]{};
 };
 
+/**
+ * @brief Qualcomm CAMX_TRACE_INT-style frame pulse counter (0 -> frame_seq -> 0).
+ * Renders in Perfetto as a flat 0 baseline with crisp vertical needles spaced by
+ * frame period (e.g. 16.67ms @ 60fps); hovering shows exact frame_seq, zooming in
+ * shows a rectangular pulse.
+ */
+class ScopedFramePulse {
+public:
+    ScopedFramePulse(uint32_t trace_bit, const char* track_name, uint64_t frame_seq) noexcept
+        : trace_bit_(trace_bit), track_name_(track_name),
+          enabled_(LogManager::Instance().IsTraceEnabled(trace_bit))
+    {
+        if (enabled_) {
+            const int64_t val = frame_seq > 0 ? static_cast<int64_t>(frame_seq) : 1;
+            LogManager::Instance().TraceCounter(trace_bit_, track_name_, val);
+        }
+    }
+
+    ~ScopedFramePulse() noexcept
+    {
+        if (enabled_) {
+            LogManager::Instance().TraceCounter(trace_bit_, track_name_, 0);
+        }
+    }
+
+private:
+    uint32_t trace_bit_;
+    const char* track_name_;
+    bool enabled_;
+};
+
 }  // namespace cam
 
 #define UMD_LOG(group_bit, ...)                                                 \
@@ -452,3 +483,7 @@ private:
                 (trace_bit), (name), static_cast<int64_t>(val));                \
         }                                                                       \
     } while (0)
+
+#define CAM_TRACE_FRAME_PULSE(trace_bit, track_name, frame_seq)                 \
+    ::cam::ScopedFramePulse CAM_TRACE_CONCAT(_cam_trace_pulse_, __LINE__)(      \
+        (trace_bit), (track_name), (frame_seq))

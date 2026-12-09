@@ -213,8 +213,9 @@ void DualCameraService::RequestLoop() {
             continue;
         }
 
-        // Sharp UMD output frame needle showing frame # and sync delta
+        // Qualcomm-style UMD output frame pulse needle (0 -> request_id -> 0)
         {
+            CAM_TRACE_FRAME_PULSE(TRACE_MASK_FRAME_PIPE, "UMD_FrameOut", req.request_id);
             CAM_TRACE_SCOPE_FMT(TRACE_MASK_FRAME_PIPE,
                                 "UMD_FrameOut #%llu (W#%llu T#%llu dt=%.1fms)",
                                 static_cast<unsigned long long>(req.request_id),

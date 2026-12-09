@@ -169,8 +169,12 @@ void FrameSyncEngine::ProducerLoop(bool is_wide) {
             continue;
         }
 
-        // Razor-sharp per-frame needle slice with exact frame sequence number
+        // Qualcomm-style vertical pulse needle on dedicated Counter Track (0 -> seq -> 0)
+        // plus thread slice for fine-grained microsecond inspection
         {
+            CAM_TRACE_FRAME_PULSE(TRACE_MASK_FRAME_PIPE,
+                                  is_wide ? "CAM0_Wide_Frame" : "CAM1_Tele_Frame",
+                                  fb.seq);
             CAM_TRACE_SCOPE_FMT(TRACE_MASK_FRAME_PIPE,
                                 is_wide ? "CAM0_Wide_Frame #%llu" : "CAM1_Tele_Frame #%llu",
                                 static_cast<unsigned long long>(fb.seq));
