@@ -14,7 +14,7 @@
 namespace cam::kmd_sync {
 
 struct FrameSyncConfig {
-    uint32_t sync_window_ms{10};   // Max |tele_pts - wide_pts| to accept a pair (10ms @ 60fps)
+    uint32_t sync_window_ms{12};   // Max |tele_pts - wide_pts| (<16.67ms @ 60fps, tolerates Gst IPC jitter)
     size_t queue_depth{4};         // Bounded pointer queue depth per sensor
 };
 

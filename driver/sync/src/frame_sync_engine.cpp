@@ -360,12 +360,16 @@ CamResult FrameSyncEngine::AcquireSyncedFrame(uint32_t timeout_ms,
 
     if (matched) {
         CAM_TRACE_COUNTER(TRACE_MASK_SYNC, "Sync_Delta_us", delta_us);
-        UMD_LOG(UMD_LOG_SYNC, "synced pair W#%llu T#%llu delta=%.2fms (drops W=%llu T=%llu)",
-                static_cast<unsigned long long>(out_frame.wide.seq),
-                static_cast<unsigned long long>(out_frame.tele.seq),
-                static_cast<double>(delta_us) / 1000.0,
-                static_cast<unsigned long long>(out_frame.stats.wide_queue_drops),
-                static_cast<unsigned long long>(out_frame.stats.tele_queue_drops));
+        // Hot-path log restraint (CODING_STANDARDS 4.3): log normal pairs every 120 frames (~2s @ 60fps)
+        if ((out_frame.stats.matched_pairs % 120U) == 1U) {
+            UMD_LOG(UMD_LOG_SYNC, "synced pair W#%llu T#%llu delta=%.2fms (pairs=%llu drops W=%llu T=%llu)",
+                    static_cast<unsigned long long>(out_frame.wide.seq),
+                    static_cast<unsigned long long>(out_frame.tele.seq),
+                    static_cast<double>(delta_us) / 1000.0,
+                    static_cast<unsigned long long>(out_frame.stats.matched_pairs),
+                    static_cast<unsigned long long>(out_frame.stats.wide_queue_drops),
+                    static_cast<unsigned long long>(out_frame.stats.tele_queue_drops));
+        }
         return CAM_RESULT_SUCCESS;
     }
 

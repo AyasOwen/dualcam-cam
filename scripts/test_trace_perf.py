@@ -66,11 +66,12 @@ def _iter_fields(buf: bytes, start: int, end: int):
 
 
 def parse_pftrace_atrace(path: str):
-    """Extract (ts_us, name, val) for all atrace C|pid|name|val counter events."""
+    """Extract atrace counter events AND B/E slices directly from official .pftrace."""
     with open(path, "rb") as f:
         data = f.read()
 
     counters = []
+    slices_raw = []  # (ts_us, tid, ph, name)
     # Trace.packet = 1
     for fnum, wt, s, e in _iter_fields(data, 0, len(data)):
         if fnum != 1 or wt != 2:
@@ -84,37 +85,55 @@ def parse_pftrace_atrace(path: str):
                 if bf != 2 or bwt != 2:
                     continue
                 ts_ns = None
+                pid = 0
                 print_buf = None
                 for ef, ewt, es, ee in _iter_fields(data, bs, be):
                     if ef == 1 and ewt == 0:
                         ts_ns = es
+                    elif ef == 2 and ewt == 0:
+                        pid = es
                     elif ef == 3 and ewt == 2:
-                        # PrintFtraceEvent.buf = 2
                         for prf, prwt, prs, pre in _iter_fields(data, es, ee):
                             if prf == 2 and prwt == 2:
                                 print_buf = data[prs:pre].decode("utf-8", errors="ignore").strip()
-                if ts_ns is not None and print_buf and print_buf.startswith("C|"):
+                if ts_ns is None or not print_buf:
+                    continue
+                ts_us = ts_ns / 1000.0
+                if print_buf.startswith("C|"):
                     parts = print_buf.split("|")
                     if len(parts) >= 4:
                         try:
-                            counters.append((ts_ns / 1000.0, parts[2], int(parts[3])))
+                            counters.append((ts_us, parts[2], int(parts[3])))
                         except ValueError:
                             pass
+                elif print_buf.startswith("B|"):
+                    parts = print_buf.split("|", 2)
+                    if len(parts) == 3:
+                        slices_raw.append((ts_us, pid, "B", parts[2]))
+                elif print_buf.startswith("E|"):
+                    slices_raw.append((ts_us, pid, "E", ""))
+
     counters.sort(key=lambda x: x[0])
-    return counters
+    slices_raw.sort(key=lambda x: x[0])
+    return counters, slices_raw
 
 
 def parse_json_atrace(path: str):
     with open(path, "r", encoding="utf-8") as f:
         evs = json.load(f).get("traceEvents", [])
     counters = []
+    slices_raw = []
     for e in evs:
-        if e.get("ph") == "C":
+        ph = e.get("ph")
+        if ph == "C":
             val = e.get("args", {}).get("val")
             if isinstance(val, int):
                 counters.append((float(e["ts"]), e["name"], val))
+        elif ph in ("B", "E"):
+            slices_raw.append((float(e["ts"]), int(e.get("tid", 0)), ph, e.get("name", "")))
     counters.sort(key=lambda x: x[0])
-    return counters
+    slices_raw.sort(key=lambda x: x[0])
+    return counters, slices_raw
 
 
 def sample_cpu_usage(duration_s: float):
@@ -146,15 +165,19 @@ def percentile(sorted_vals, pct: float) -> float:
     return sorted_vals[idx]
 
 
-def analyze_counters(counters, target_fps: float = 60.0):
+def analyze_counters(counters, slices_raw, target_fps: float = 60.0):
     rising_ts = {}
     pulse_starts = defaultdict(list)
     pulse_widths_ms = defaultdict(list)
     sync_deltas_ms = []
+    inflight_depths = []
 
     for ts_us, name, val in counters:
         if name == "Sync_Delta_us":
             sync_deltas_ms.append(val / 1000.0)
+            continue
+        if name == "InFlight_Req_Depth":
+            inflight_depths.append(val)
             continue
         if name in ("CAM0_Wide_Frame", "CAM1_Tele_Frame", "UMD_FrameOut"):
             if val > 0:
@@ -164,6 +187,18 @@ def analyze_counters(counters, target_fps: float = 60.0):
                 w_ms = (ts_us - rising_ts.pop(name)) / 1000.0
                 if 0.0 <= w_ms < 100.0:
                     pulse_widths_ms[name].append(w_ms)
+
+    # Reconstruct B/E slice durations per thread stack
+    stacks = defaultdict(list)
+    slice_durs = defaultdict(list)
+    for ts_us, tid, ph, name in slices_raw:
+        if ph == "B":
+            stacks[tid].append((name, ts_us))
+        elif ph == "E" and stacks[tid]:
+            sname, start_us = stacks[tid].pop()
+            dur_ms = (ts_us - start_us) / 1000.0
+            if 0.0 <= dur_ms < 500.0:
+                slice_durs[sname].append(dur_ms)
 
     print("\n================ Perfetto Trace Quantitative Analysis ================")
     print(f"{'Track':<18} {'Frames':>6} {'FPS':>6} {'GapAvg':>8} {'GapP95':>8} {'GapMax':>8} {'PulseAvg':>9} {'PulseMax':>9}")
@@ -223,6 +258,27 @@ def analyze_counters(counters, target_fps: float = 60.0):
             print("  [SLA FAIL] UMD delivery ratio < 97%")
             all_pass = False
 
+    if inflight_depths:
+        print(f"CamX InFlight_Req_Depth: min={min(inflight_depths)} max={max(inflight_depths)} avg={sum(inflight_depths)/len(inflight_depths):.2f}")
+
+    # CamX Async Request/Result Slice SLA checks
+    camx_slices = ["CHI::ProcessRequest", "CHI::ProcessResult", "CamPipeline::Dispatch", "NodeDependency::WaitAll"]
+    found_any = any(slice_durs.get(k) for k in camx_slices)
+    if found_any:
+        print("-" * 82)
+        print(f"{'CamX Async Slice':<28} {'Count':>6} {'Avg(ms)':>9} {'P95(ms)':>9} {'Max(ms)':>9}")
+        for k in camx_slices:
+            vals = sorted(slice_durs.get(k, []))
+            if not vals:
+                continue
+            avg_v = sum(vals) / len(vals)
+            p95_v = percentile(vals, 0.95)
+            max_v = vals[-1]
+            print(f"{k:<28} {len(vals):>6} {avg_v:>8.3f}ms {p95_v:>8.3f}ms {max_v:>8.3f}ms")
+            if k in ("CHI::ProcessRequest", "CHI::ProcessResult") and p95_v > 0.500:
+                print(f"  [SLA FAIL] {k} P95 {p95_v:.3f}ms > 0.500ms (must be async non-blocking!)")
+                all_pass = False
+
     print("======================================================================")
     print(f"OVERALL SLA RESULT: {'PASS' if all_pass else 'FAIL'}")
     return all_pass
@@ -279,12 +335,12 @@ def main():
 
     print(f"[test_trace_perf] Parsing: {target_file}")
     if target_file.endswith(".pftrace"):
-        counters = parse_pftrace_atrace(target_file)
+        counters, slices_raw = parse_pftrace_atrace(target_file)
     else:
-        counters = parse_json_atrace(target_file)
+        counters, slices_raw = parse_json_atrace(target_file)
 
-    print(f"[test_trace_perf] Extracted {len(counters)} atrace counter events.")
-    ok = analyze_counters(counters, target_fps=args.target_fps)
+    print(f"[test_trace_perf] Extracted {len(counters)} counter events, {len(slices_raw)} B/E slice markers.")
+    ok = analyze_counters(counters, slices_raw, target_fps=args.target_fps)
 
     if cpu_samples:
         print("\n=== Process CPU & RSS During Pure-NV12 60fps Capture ===")

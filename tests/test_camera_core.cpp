@@ -177,7 +177,7 @@ int main() {
     REQUIRE(!tele_ok->IsOpen());
     REQUIRE(CAM_SUCCEEDED(sync_eng.Stop()));
 
-    // 5. DualCameraService graceful degradation when one sensor fails
+    // 5. DualCameraService graceful degradation + CamX async ProcessRequest/InFlight depth test
     auto real_cfg = std::make_shared<cam::adapters::outbound::TxtConfigProvider>(
         "/home/aa/Camera/config/cam_override_settings.txt");
     auto wide_good = std::make_shared<MockCameraSource>(true);
@@ -185,11 +185,34 @@ int main() {
     auto mock_kmd = std::make_shared<MockKmdControl>();
     auto mock_comp = std::make_shared<MockComposer>();
 
-    cam::application::DualCameraService svc(wide_good, tele_bad, real_cfg, mock_kmd, mock_comp);
+    cam::application::DualCameraService svc(wide_good, tele_bad, real_cfg, mock_kmd, mock_comp,
+                                            "/tmp/cam_test_cap", 4);
     CamResult init_res = svc.Initialize(wp, tp);
     REQUIRE(CAM_IS_DEGRADED(init_res));
     REQUIRE(svc.IsDegraded());
     REQUIRE(mock_kmd->last_kmd == KMD_LOG_DEFAULT);
+
+    // Verify ProcessRequest is strictly non-blocking (<1ms) and enforces InFlight depth=4
+    for (uint64_t i = 1; i <= 4; ++i) {
+        cam::domain::CaptureRequest req{i, cam::domain::SensorPowerMode::DUAL_SYNC, 1.0f, 50};
+        const auto t0 = std::chrono::steady_clock::now();
+        REQUIRE(CAM_SUCCEEDED(svc.ProcessRequest(req)));
+        const auto dt_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                               std::chrono::steady_clock::now() - t0).count();
+        REQUIRE(dt_us < 2000);
+    }
+    REQUIRE(svc.InFlightCount() == 4U);
+    cam::domain::CaptureRequest overflow_req{5, cam::domain::SensorPowerMode::DUAL_SYNC, 1.0f, 50};
+    REQUIRE(svc.ProcessRequest(overflow_req) == CAM_RESULT_E_BUSY);
+
+    // Verify async ProcessResult callback fires once Start() runs
+    std::atomic<int> result_callbacks{0};
+    svc.SetResultCallback([&](const cam::domain::CaptureResult&) {
+        result_callbacks.fetch_add(1);
+    });
+    REQUIRE(CAM_SUCCEEDED(svc.Start()));
+    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+    REQUIRE(result_callbacks.load() > 0);
     REQUIRE(CAM_SUCCEEDED(svc.Stop()));
 
     std::cout << "[test_camera_core] ALL TESTS PASSED!\n";

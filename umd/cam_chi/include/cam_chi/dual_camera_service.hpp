@@ -1,6 +1,9 @@
 #pragma once
 
 #include <atomic>
+#include <condition_variable>
+#include <deque>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -25,23 +28,38 @@ struct SnapshotReport {
     int64_t phase_delta_us{0};
 };
 
+struct InFlightRequest {
+    domain::CaptureRequest req;
+    uint64_t submit_ts_us{0};
+    std::shared_ptr<core::CamFence> acquire_fence;
+    std::shared_ptr<core::CamFence> complete_fence;
+};
+
 /**
- * @brief CHI-layer Multi-Camera Usecase Service (libcam_chi.so).
+ * @brief Qualcomm CamX-style Asynchronous CHI Service (libcam_chi.so).
  *
- * Manages a CamX-style Multi-Stream CamPipeline (pure NV12 backbone):
- *   - PREVIEW_STREAM  (always on, zero-copy latest frame for on-demand preview)
- *   - SNAPSHOT_STREAM (on-demand still capture: saves raw NV12 + JPEG without stopping preview)
- *   - VIDEO_STREAM    (dynamically toggled recording stream via async writer queue)
- *   - ANALYSIS_STREAM (reserved for Phase 2~4 Zoom / IMU EIS / TensorRT AI)
+ * Strictly decouples submission from hardware wait and result delivery:
+ *   1. ProcessRequest(req): NON-BLOCKING (<50us). Validates, allocates fences,
+ *      enqueues into InFlightRequestQueue (depth=4), returns immediately.
+ *      Returns CAM_RESULT_E_BUSY if in-flight queue is full.
+ *   2. CHI_ResultPipe thread: awaits FrameSync hardware completion, pops head
+ *      InFlightRequest, signals acquire_fence, and invokes ProcessResult(res).
+ *   3. ProcessResult(res): NON-BLOCKING (<50us). Dispatches zero-copy NV12
+ *      through CamPipeline to enabled CamStreams, emits UMD_FrameOut needle,
+ *      signals complete_fence, and fires optional ResultCallback.
  */
 class DualCameraService {
 public:
+    static constexpr size_t kDefaultPipelineDepth = 4;
+    using ResultCallback = std::function<void(const domain::CaptureResult&)>;
+
     DualCameraService(std::shared_ptr<ports::ICameraSource> wide_source,
                       std::shared_ptr<ports::ICameraSource> tele_source,
                       std::shared_ptr<ports::IConfigProvider> config_provider,
                       std::shared_ptr<ports::IKmdControl> kmd_control,
                       std::shared_ptr<ports::IFrameComposer> frame_composer,
-                      std::string capture_root_dir = "/home/aa/Camera/captures");
+                      std::string capture_root_dir = "/home/aa/Camera/captures",
+                      size_t pipeline_depth = kDefaultPipelineDepth);
 
     ~DualCameraService();
 
@@ -50,11 +68,16 @@ public:
     CamResult Start();
     CamResult Stop();
 
-    // CamX/HAL3-style request/result entry point
+    // CamX/HAL3 asynchronous request submission (non-blocking, <50us)
     CamResult ProcessRequest(const domain::CaptureRequest& req,
-                             domain::CaptureResult& out_result);
+                             std::shared_ptr<core::CamFence>* out_complete_fence = nullptr);
 
-    // Multi-Stream control (Preview stays uninterrupted!)
+    // Optional external result observer (called asynchronously on CHI_ResultPipe)
+    void SetResultCallback(ResultCallback cb);
+
+    size_t InFlightCount() const;
+
+    // Multi-Stream control (Preview stays uninterrupted)
     CamResult TriggerSnapshot(SnapshotReport& out_report);
     CamResult SetVideoStreamEnabled(bool enable, std::string* out_prefix = nullptr);
     std::vector<core::StreamStatus> GetStreamStatuses() const;
@@ -71,7 +94,11 @@ public:
     bool IsDegraded() const noexcept { return degraded_.load(std::memory_order_relaxed); }
 
 private:
-    void RequestLoop();
+    void SubmitFeederLoop();
+    void ResultDispatchLoop();
+    void ProcessResult(const InFlightRequest& inflight,
+                       CamResult sync_status,
+                       std::shared_ptr<domain::SyncedDualFrame> frame_ptr);
     void VideoWriterLoop();
     static uint64_t NowUs();
     static std::string NowTimestamp();
@@ -81,12 +108,22 @@ private:
     std::shared_ptr<ports::IKmdControl> kmd_control_;
     std::shared_ptr<ports::IFrameComposer> frame_composer_;
     std::string capture_root_dir_;
+    size_t pipeline_depth_;
 
     core::CamPipeline pipeline_{"DualCamNv12Pipeline"};
     adapters::outbound::Nv12VideoRecorder video_recorder_;
     core::BufferQueue<std::shared_ptr<domain::SyncedDualFrame>> video_queue_{8, "VideoRecBufQ"};
     std::atomic<bool> video_writer_running_{false};
     std::thread video_writer_thread_;
+
+    // CamX In-Flight Request Queue (Pipeline Depth = 4)
+    mutable std::mutex inflight_mtx_;
+    std::condition_variable inflight_has_req_cv_;
+    std::condition_variable inflight_has_slot_cv_;
+    std::deque<InFlightRequest> inflight_q_;
+
+    mutable std::mutex cb_mtx_;
+    ResultCallback result_cb_;
 
     domain::CameraProfile wide_profile_;
     domain::CameraProfile tele_profile_;
@@ -100,7 +137,8 @@ private:
     std::atomic<uint64_t> next_request_id_{1};
     std::atomic<bool> running_{false};
     std::atomic<bool> degraded_{false};
-    std::thread request_thread_;
+    std::thread submit_thread_;
+    std::thread result_thread_;
 };
 
 }  // namespace cam::application

@@ -16,13 +16,15 @@ DualCameraService::DualCameraService(
     std::shared_ptr<ports::IConfigProvider> config_provider,
     std::shared_ptr<ports::IKmdControl> kmd_control,
     std::shared_ptr<ports::IFrameComposer> frame_composer,
-    std::string capture_root_dir)
+    std::string capture_root_dir,
+    size_t pipeline_depth)
     : sync_engine_(std::make_shared<kmd_sync::FrameSyncEngine>(
           std::move(wide_source), std::move(tele_source))),
       config_provider_(std::move(config_provider)),
       kmd_control_(std::move(kmd_control)),
       frame_composer_(std::move(frame_composer)),
-      capture_root_dir_(std::move(capture_root_dir)) {}
+      capture_root_dir_(std::move(capture_root_dir)),
+      pipeline_depth_(pipeline_depth > 0 ? pipeline_depth : kDefaultPipelineDepth) {}
 
 DualCameraService::~DualCameraService() {
     (void)Stop();
@@ -111,7 +113,6 @@ CamResult DualCameraService::Initialize(const domain::CameraProfile& wide_profil
                              "PreviewStream"},
         true);
     preview_stream->SetConsumer([this](const std::shared_ptr<domain::SyncedDualFrame>& f) -> CamResult {
-        // Zero-copy pointer swap (<1us)
         std::lock_guard<std::mutex> lock(frame_mutex_);
         latest_frame_ = f;
         return CAM_RESULT_SUCCESS;
@@ -129,7 +130,6 @@ CamResult DualCameraService::Initialize(const domain::CameraProfile& wide_profil
                              "VideoStream"},
         false);
     video_stream->SetConsumer([this](const std::shared_ptr<domain::SyncedDualFrame>& f) -> CamResult {
-        // Zero-copy shared_ptr push to dedicated disk writer thread
         auto ptr = f;
         return video_queue_.PushDropOldest(std::move(ptr));
     });
@@ -161,11 +161,184 @@ CamResult DualCameraService::Initialize(const domain::CameraProfile& wide_profil
     return CAM_RESULT_SUCCESS;
 }
 
+CamResult DualCameraService::ProcessRequest(
+    const domain::CaptureRequest& req,
+    std::shared_ptr<core::CamFence>* out_complete_fence) {
+    // True CamX non-blocking submission (<50us): NEVER blocks waiting for hardware!
+    CAM_TRACE_SCOPE(TRACE_MASK_FRAME_PIPE, "CHI::ProcessRequest");
+
+    InFlightRequest entry{};
+    entry.req = req;
+    entry.submit_ts_us = NowUs();
+    entry.acquire_fence = std::make_shared<core::CamFence>(req.request_id, "acquire_sync");
+    entry.complete_fence = std::make_shared<core::CamFence>(req.request_id, "result_done");
+
+    size_t depth_now = 0;
+    {
+        std::lock_guard<std::mutex> lock(inflight_mtx_);
+        if (inflight_q_.size() >= pipeline_depth_) {
+            return CAM_RESULT_E_BUSY;
+        }
+        inflight_q_.push_back(entry);
+        depth_now = inflight_q_.size();
+    }
+    inflight_has_req_cv_.notify_one();
+
+    CAM_TRACE_COUNTER(TRACE_MASK_PIPELINE, "InFlight_Req_Depth", depth_now);
+    if (out_complete_fence) {
+        *out_complete_fence = entry.complete_fence;
+    }
+    return CAM_RESULT_SUCCESS;
+}
+
+void DualCameraService::SetResultCallback(ResultCallback cb) {
+    std::lock_guard<std::mutex> lock(cb_mtx_);
+    result_cb_ = std::move(cb);
+}
+
+size_t DualCameraService::InFlightCount() const {
+    std::lock_guard<std::mutex> lock(inflight_mtx_);
+    return inflight_q_.size();
+}
+
+CamResult DualCameraService::Start() {
+    CAM_TRACE_SCOPE(TRACE_MASK_UMD_ENTRY, "DualCameraService::Start");
+    if (running_.exchange(true)) {
+        return CAM_RESULT_SUCCESS;
+    }
+    result_thread_ = std::thread(&DualCameraService::ResultDispatchLoop, this);
+    submit_thread_ = std::thread(&DualCameraService::SubmitFeederLoop, this);
+    UMD_LOG(UMD_LOG_STATUS,
+            "DualCameraService started (CamX async pipeline depth=%zu, pure NV12)",
+            pipeline_depth_);
+    return CAM_RESULT_SUCCESS;
+}
+
+CamResult DualCameraService::Stop() {
+    (void)SetVideoStreamEnabled(false);
+    if (!running_.exchange(false)) {
+        if (sync_engine_) (void)sync_engine_->Stop();
+        return CAM_RESULT_SUCCESS;
+    }
+    inflight_has_req_cv_.notify_all();
+    inflight_has_slot_cv_.notify_all();
+    if (submit_thread_.joinable()) {
+        submit_thread_.join();
+    }
+    if (result_thread_.joinable()) {
+        result_thread_.join();
+    }
+    {
+        std::lock_guard<std::mutex> lock(inflight_mtx_);
+        while (!inflight_q_.empty()) {
+            inflight_q_.front().complete_fence->Signal(CAM_RESULT_E_NOT_READY);
+            inflight_q_.pop_front();
+        }
+    }
+    if (sync_engine_) {
+        (void)sync_engine_->Stop();
+    }
+    UMD_LOG(UMD_LOG_STATUS, "DualCameraService stopped");
+    return CAM_RESULT_SUCCESS;
+}
+
+void DualCameraService::SubmitFeederLoop() {
+    (void)::pthread_setname_np(::pthread_self(), "CHI_ReqSubmit");
+
+    while (running_.load(std::memory_order_relaxed)) {
+        {
+            std::unique_lock<std::mutex> lock(inflight_mtx_);
+            inflight_has_slot_cv_.wait(lock, [this]() {
+                return inflight_q_.size() < pipeline_depth_ || !running_.load();
+            });
+            if (!running_.load()) break;
+        }
+
+        domain::CaptureRequest req{};
+        req.request_id = next_request_id_.fetch_add(1, std::memory_order_relaxed);
+        req.desired_mode = GetPowerMode();
+        req.timeout_ms = 60;
+
+        (void)ProcessRequest(req);
+    }
+}
+
+void DualCameraService::ProcessResult(const InFlightRequest& inflight,
+                                      CamResult sync_status,
+                                      std::shared_ptr<domain::SyncedDualFrame> frame_ptr) {
+    // Non-blocking async result completion callback (<50us)!
+    CAM_TRACE_SCOPE(TRACE_MASK_FRAME_PIPE, "CHI::ProcessResult");
+
+    (void)inflight.acquire_fence->Signal(sync_status);
+
+    core::NodeDependency result_dep{"ResultDispatchNode", {inflight.acquire_fence}, inflight.complete_fence};
+    CamResult dep_res = result_dep.WaitAll(5);
+    CamResult final_status = CAM_FAILED(dep_res) ? dep_res : sync_status;
+
+    if (!CAM_FAILED(final_status) && frame_ptr) {
+        frame_ptr->request_id = inflight.req.request_id;
+        CAM_TRACE_FRAME_PULSE(TRACE_MASK_FRAME_PIPE, "UMD_FrameOut", inflight.req.request_id);
+        (void)pipeline_.Dispatch(frame_ptr);
+    }
+
+    result_dep.SignalOut(final_status);
+
+    ResultCallback cb;
+    {
+        std::lock_guard<std::mutex> lock(cb_mtx_);
+        cb = result_cb_;
+    }
+    if (cb) {
+        domain::CaptureResult res{};
+        res.request_id = inflight.req.request_id;
+        res.status = final_status;
+        if (frame_ptr) res.frame = *frame_ptr;
+        res.process_latency_us = NowUs() - inflight.submit_ts_us;
+        cb(res);
+    }
+}
+
+void DualCameraService::ResultDispatchLoop() {
+    (void)::pthread_setname_np(::pthread_self(), "CHI_ResultPipe");
+
+    while (running_.load(std::memory_order_relaxed)) {
+        // 1. Wait until at least one InFlightRequest exists
+        InFlightRequest inflight{};
+        {
+            std::unique_lock<std::mutex> lock(inflight_mtx_);
+            inflight_has_req_cv_.wait(lock, [this]() {
+                return !inflight_q_.empty() || !running_.load();
+            });
+            if (!running_.load()) break;
+            inflight = inflight_q_.front();
+        }
+
+        // 2. Async hardware wait (OUTSIDE ProcessRequest & ProcessResult!)
+        auto frame_ptr = std::make_shared<domain::SyncedDualFrame>();
+        CamResult sync_res = sync_engine_->AcquireSyncedFrame(
+            inflight.req.timeout_ms, *frame_ptr);
+
+        // 3. Pop completed InFlightRequest & wake submitter immediately to keep depth=4
+        size_t depth_after = 0;
+        {
+            std::lock_guard<std::mutex> lock(inflight_mtx_);
+            if (!inflight_q_.empty()) {
+                inflight_q_.pop_front();
+            }
+            depth_after = inflight_q_.size();
+        }
+        inflight_has_slot_cv_.notify_one();
+        CAM_TRACE_COUNTER(TRACE_MASK_PIPELINE, "InFlight_Req_Depth", depth_after);
+
+        // 4. Fire non-blocking ProcessResult (<50us)
+        ProcessResult(inflight, sync_res, CAM_FAILED(sync_res) ? nullptr : std::move(frame_ptr));
+    }
+}
+
 CamResult DualCameraService::TriggerSnapshot(SnapshotReport& out_report) {
     CAM_TRACE_SCOPE(TRACE_MASK_PIPELINE, "CHI::SnapshotStream_Capture");
     out_report = SnapshotReport{};
 
-    // Arm snapshot stream momentarily for status/accounting without touching PreviewStream
     (void)pipeline_.SetStreamEnabled(domain::StreamType::SNAPSHOT, true);
 
     std::shared_ptr<domain::SyncedDualFrame> snap;
@@ -245,7 +418,6 @@ CamResult DualCameraService::SetVideoStreamEnabled(bool enable, std::string* out
         return CAM_RESULT_SUCCESS;
     }
 
-    // Disable video stream cleanly while PreviewStream keeps running!
     (void)pipeline_.SetStreamEnabled(domain::StreamType::VIDEO, false);
     if (video_writer_running_.exchange(false)) {
         video_queue_.Close();
@@ -284,58 +456,6 @@ domain::SensorPowerMode DualCameraService::GetPowerMode() const {
     return sync_engine_ ? sync_engine_->GetPowerMode() : domain::SensorPowerMode::DUAL_SYNC;
 }
 
-CamResult DualCameraService::Start() {
-    CAM_TRACE_SCOPE(TRACE_MASK_UMD_ENTRY, "DualCameraService::Start");
-    if (running_.exchange(true)) {
-        return CAM_RESULT_SUCCESS;
-    }
-    request_thread_ = std::thread(&DualCameraService::RequestLoop, this);
-    UMD_LOG(UMD_LOG_STATUS, "DualCameraService CHI request thread started (pure NV12 pipeline)");
-    return CAM_RESULT_SUCCESS;
-}
-
-CamResult DualCameraService::Stop() {
-    (void)SetVideoStreamEnabled(false);
-    if (!running_.exchange(false)) {
-        if (sync_engine_) (void)sync_engine_->Stop();
-        return CAM_RESULT_SUCCESS;
-    }
-    if (request_thread_.joinable()) {
-        request_thread_.join();
-    }
-    if (sync_engine_) {
-        (void)sync_engine_->Stop();
-    }
-    UMD_LOG(UMD_LOG_STATUS, "DualCameraService stopped");
-    return CAM_RESULT_SUCCESS;
-}
-
-CamResult DualCameraService::ProcessRequest(const domain::CaptureRequest& req,
-                                            domain::CaptureResult& out_result) {
-    CAM_TRACE_SCOPE(TRACE_MASK_FRAME_PIPE, "CHI::ProcessRequest");
-    const uint64_t t0 = NowUs();
-    out_result = domain::CaptureResult{};
-    out_result.request_id = req.request_id;
-
-    auto acquire_fence = std::make_shared<core::CamFence>(req.request_id, "acquire_sync");
-    core::NodeDependency dispatch_dep{"PipelineDispatchNode", {acquire_fence}, nullptr};
-
-    CamResult sync_res = sync_engine_->AcquireSyncedFrame(req.timeout_ms, out_result.frame);
-    out_result.frame.request_id = req.request_id;
-    (void)acquire_fence->Signal(sync_res);
-
-    CamResult dep_res = dispatch_dep.WaitAll(req.timeout_ms);
-    if (CAM_FAILED(dep_res)) {
-        out_result.status = dep_res;
-        out_result.process_latency_us = NowUs() - t0;
-        return dep_res;
-    }
-
-    out_result.status = sync_res;
-    out_result.process_latency_us = NowUs() - t0;
-    return sync_res;
-}
-
 domain::OverrideSettings DualCameraService::GetCurrentSettings() const {
     std::lock_guard<std::mutex> lock(settings_mutex_);
     return settings_;
@@ -371,36 +491,6 @@ CamResult DualCameraService::GetLatestJpeg(domain::PreviewMode mode,
     }
     return frame_composer_->ComposeDualJpeg(
         frame->wide, frame->tele, st.wide_fps, st.tele_fps, tile_w, tile_h, out_jpeg);
-}
-
-void DualCameraService::RequestLoop() {
-    (void)::pthread_setname_np(::pthread_self(), "CHI_ReqPipe");
-
-    while (running_.load(std::memory_order_relaxed)) {
-        domain::CaptureRequest req{};
-        req.request_id = next_request_id_.fetch_add(1, std::memory_order_relaxed);
-        req.desired_mode = GetPowerMode();
-        req.timeout_ms = 60;
-
-        domain::CaptureResult res{};
-        CamResult proc_res = ProcessRequest(req, res);
-        if (CAM_FAILED(proc_res)) {
-            continue;
-        }
-
-        // Wrap once (move, zero pixel copy) and dispatch zero-copy shared_ptr through CamPipeline
-        auto frame_ptr = std::make_shared<domain::SyncedDualFrame>(std::move(res.frame));
-        {
-            CAM_TRACE_FRAME_PULSE(TRACE_MASK_FRAME_PIPE, "UMD_FrameOut", req.request_id);
-            CAM_TRACE_SCOPE_FMT(TRACE_MASK_FRAME_PIPE,
-                                "UMD_FrameOut #%llu (NV12 W#%llu T#%llu dt=%.1fms)",
-                                static_cast<unsigned long long>(req.request_id),
-                                static_cast<unsigned long long>(frame_ptr->wide.seq),
-                                static_cast<unsigned long long>(frame_ptr->tele.seq),
-                                static_cast<double>(frame_ptr->phase_delta_us) / 1000.0);
-            (void)pipeline_.Dispatch(frame_ptr);
-        }
-    }
 }
 
 }  // namespace cam::application
