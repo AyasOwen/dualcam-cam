@@ -76,9 +76,9 @@ CamResult EvaluateNightScene(const FrameMeta& meta, NightParams* outParams);
 - 所有位掩码集中定义在 **`common/include/cam_logmask.h`**，各模块统一引用，禁止在业务代码中散落自定义魔数。
 - 每个模块组内采用**独热位编码（`1U << bit`）**，二进制每一位代表一个独立子功能开关（例如 `0b01` 开 `STATUS`，`0b10` 开 `AE`，`0b11` 同时开启两者）。
 - 当前划分的掩码域（后续新增子系统可按同样规则扩展）：
-  - `kmdLogMask`：内核驱动层（`ERR` / `PROBE` / `POWER` / `I2C` / `MODE` / `STREAM` / `EXPOSURE` / `GAIN`）
-  - `umdLogMask`：用户态核心与算法层（`STATUS` / `AE` / `STREAM` / `CONFIG` / `ZOOM` / `EIS` / `AI` / `PERF`）
-  - `traceMask`：关键函数进出与耗时打点（`KMD_ENTRY` / `UMD_ENTRY` / `FRAME_PIPE` / `HTTP_IO`）
+  - `kmdLogMask`：内核驱动层（`ERR` / `PROBE` / `POWER` / `I2C` / `MODE` / `STREAM` / `EXPOSURE` / `GAIN` / `SYNC`）
+  - `umdLogMask`：用户态核心与算法层（`STATUS` / `AE` / `STREAM` / `CONFIG` / `ZOOM` / `EIS` / `AI` / `PERF` / `SYNC` / `BUFQ` / `FENCE` / `POWER` / `PIPELINE` / `DRQ` / `HAL3` / `3A_SYNC`）
+  - `traceMask`：关键函数进出与耗时打点（`KMD_ENTRY` / `UMD_ENTRY` / `FRAME_PIPE` / `HTTP_IO` / `SYNC` / `FENCE` / `PIPELINE` / `DRQ` / `HAL3` / `3A` / `ZOOM`）
 
 ### 4.2 外部文本配置文件（`config/cam_override_settings.txt`）
 - 支持分号分隔（`traceMask=0xfff;kmdLogMask=0x12345;`）与逐行 `key=value` 两种写法，忽略 `#` 注释与空白，数值支持 `0x` 十六进制及十进制。
@@ -89,10 +89,11 @@ CamResult EvaluateNightScene(const FrameMeta& meta, NightParams* outParams);
 - **默认落盘文件、不刷终端**：所有抓取与运行日志默认存为独立文件，不污染终端输出。
 - **KMD（内核态）**：严格通过内核日志通道（`dev_info`/`dev_err` + `kmd_log_mask`），在 `probe` / `remove` / `power_on` / `power_off` / `set_mode` / `start_streaming` / `stop_streaming` / `set_exposure` / `set_gain` / 关键 I2C 错误处埋点；通过 `scripts/cam_diag.sh grab-kmd` 从内核日志仅过滤 Camera 相关条目单独保存至 `logs/kmd/cam_kmd_*.log`。
 - **UMD（用户态）**：`LogManager` 直接落盘至独立文件 `logs/umd/cam_umd_*.log`（按 10MB 轮转，零系统杂音，仅显式传 `--console-log` 时才回显终端）。
-- **Perfetto 全栈 Trace**：关键管线与针状帧号事件使用 `CAM_TRACE_SCOPE` / `CAM_TRACE_SCOPE_FMT` / `CAM_TRACE_COUNTER` 埋点，支持双模输出：
-  - 系统级模式（推荐）：`sudo scripts/cam_diag.sh systrace [sec]` 开启内核 `ftrace`（`sched_switch`、`sched_waking`、`cpu_frequency`、`cpu_idle`、`irq`）并将 `camera_preview_app` 的 Android `atrace`（`B|pid|name`、`E|pid`、`C|pid|name|val`）实时写入 `/sys/kernel/tracing/trace_marker`，输出 `logs/trace/cam_systrace_*.ftrace`；
-  - 无 root 降级模式：`scripts/cam_diag.sh trace [sec]` 输出 `logs/trace/cam_trace_*.json`；
-  - 两者均直接拖入 `https://ui.perfetto.dev` 可视化，并通过 `scripts/cam_diag.sh dump` 打包至 `dumps/`。
+- **Perfetto 全栈 Trace（官方 `tracebox` 精简配置）**：关键管线、跨线程异步 Span 与针状帧号事件使用 `CAM_TRACE_SCOPE` / `CAM_TRACE_ASYNC_BEGIN` / `CAM_TRACE_ASYNC_END` / `CAM_TRACE_COUNTER` 埋点（传感器出帧统一采用 `0 -> frame_seq -> 0` 竖针脉冲），支持双模输出：
+  - **标准系统级模式（推荐、配置 `tracefs` 权限后无需每次 `sudo`）**：`scripts/cam_diag.sh systrace [sec] [mask]` 调用官方 `tools/tracebox` 与精简配置 `config/perfetto_camera.pbtx`，仅抓取 Camera 进程 `atrace`（`/sys/kernel/tracing/trace_marker`）及必要调度/CPU 频点事件，输出原生 `logs/trace/cam_perfetto_*.pftrace`；
+  - **无权限降级模式**：`scripts/cam_diag.sh trace [sec] [mask]` 输出用户态 `logs/trace/cam_trace_*.json`；
+  - **自动化 SLA 回归**：`python3 scripts/test_trace_perf.py --capture 5` 自动检测 `trace_marker` 权限（优先 `systrace` 并传入 `0x07FE` 全掩码），解析帧率、Sync 偏差及 DRQ/HAL3 节点耗时；
+  - **可视化与归档**：`.pftrace` 与 `.json` 均可直接拖入 `https://ui.perfetto.dev` 可视化，并通过 `scripts/cam_diag.sh dump` 打包至 `dumps/`。
 - **热路径克制**：高频逐帧日志必须归入专用位（如 `KMD_LOG_I2C` / `UMD_LOG_PERF`），默认 `cam_override_settings.txt` 中保持关闭，避免刷屏拖慢帧率。
 
 ---
