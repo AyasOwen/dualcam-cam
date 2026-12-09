@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "cam_chi/three_a_sync_node.hpp"
+#include "cam_chi/zoom_sat_controller.hpp"
 #include "cam_core/adapters/yuv_file_storage.hpp"
 #include "cam_core/domain/camera_types.hpp"
 #include "cam_core/drq.hpp"
@@ -94,6 +95,12 @@ public:
     core::ByteBufferPool::Stats GetBufferPoolStats() const;
     uint64_t GetJpegCacheHits() const noexcept { return jpeg_cache_hits_.load(std::memory_order_relaxed); }
 
+    // Phase 5: Continuous SAT Zoom + Online Spatial Alignment
+    CamResult SetZoomRatio(float ratio);
+    CamResult SetSatPowerSave(bool enable);
+    void ResetZoomAlignment();
+    domain::ZoomSatStats GetZoomStats() const;
+
     CamResult ReloadConfig(domain::OverrideSettings* out_applied = nullptr);
     CamResult GetLatestJpeg(domain::PreviewMode mode,
                             std::vector<uint8_t>& out_jpeg) const;
@@ -115,13 +122,14 @@ private:
     std::shared_ptr<kmd_sync::FrameSyncEngine> sync_engine_;
     std::shared_ptr<ports::ICameraSource> tele_source_;
     std::unique_ptr<ThreeASyncController> three_a_sync_;
+    std::unique_ptr<ZoomSatController> zoom_sat_;
     std::shared_ptr<ports::IConfigProvider> config_provider_;
     std::shared_ptr<ports::IKmdControl> kmd_control_;
     std::shared_ptr<ports::IFrameComposer> frame_composer_;
     std::string capture_root_dir_;
     size_t pipeline_depth_;
 
-    core::DeferredRequestQueue drq_{"CamX_DRQ", 2};
+    core::DeferredRequestQueue drq_{"CamX_DRQ", 3};
     core::CamPipeline pipeline_{"DualCamNv12Pipeline"};
     adapters::outbound::Nv12VideoRecorder video_recorder_;
     core::BufferQueue<std::shared_ptr<domain::SyncedDualFrame>> video_queue_{8, "VideoRecBufQ"};
@@ -151,6 +159,7 @@ private:
     mutable uint64_t cached_wide_seq_{0};
     mutable uint64_t cached_tele_seq_{0};
     mutable domain::PreviewMode cached_mode_{domain::PreviewMode::DUAL_SIDE_BY_SIDE};
+    mutable float cached_zoom_{1.0f};
     mutable std::vector<uint8_t> cached_jpeg_;
     mutable std::atomic<uint64_t> jpeg_cache_hits_{0};
 

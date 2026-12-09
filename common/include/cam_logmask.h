@@ -51,8 +51,8 @@ extern "C" {
 #define UMD_LOG_3A_SYNC   (1U << 15) /* 0x8000: Dual-cam Master-Slave 3A Sync */
 #define UMD_LOG_ALL       (0xFFFFU)
 #define UMD_LOG_DEFAULT   (UMD_LOG_STATUS | UMD_LOG_STREAM | UMD_LOG_CONFIG | \
-                           UMD_LOG_SYNC | UMD_LOG_POWER | UMD_LOG_PIPELINE | \
-                           UMD_LOG_3A_SYNC) /* 0x990D */
+                           UMD_LOG_ZOOM | UMD_LOG_SYNC | UMD_LOG_POWER | \
+                           UMD_LOG_PIPELINE | UMD_LOG_3A_SYNC) /* 0x991D */
 
 /* ============================================================================
  * 3. Trace One-Hot Mask (traceMask)
@@ -68,7 +68,8 @@ extern "C" {
 #define TRACE_MASK_DRQ        (1U << 7) /* 0x0080: DRQ node WaitDep vs Exec slices */
 #define TRACE_MASK_HAL3       (1U << 8) /* 0x0100: HAL3 request-to-result KPI */
 #define TRACE_MASK_3A         (1U << 9) /* 0x0200: Dual-cam 3A Sync & deltas */
-#define TRACE_MASK_ALL        (0x03FFU)
+#define TRACE_MASK_ZOOM       (1U << 10)/* 0x0400: SAT Online Alignment & Zoom */
+#define TRACE_MASK_ALL        (0x07FFU)
 #define TRACE_MASK_DEFAULT    (TRACE_MASK_NONE)
 
 /* Shared mask check helpers */
@@ -110,6 +111,7 @@ static inline const char *TraceGroupName(uint32_t bit)
     case TRACE_MASK_DRQ:        return "DRQ";
     case TRACE_MASK_HAL3:       return "HAL3";
     case TRACE_MASK_3A:         return "3A";
+    case TRACE_MASK_ZOOM:       return "ZOOM";
     default:                    return "TRACE";
     }
 }

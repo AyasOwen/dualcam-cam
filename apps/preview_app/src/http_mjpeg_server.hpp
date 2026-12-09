@@ -33,6 +33,8 @@ private:
     void ServeStreams(int client_fd);
     void ServeThreeASync(int client_fd, const std::string& path);
     void ServeDrqStats(int client_fd);
+    void ServeZoom(int client_fd, const std::string& path);
+    void ServeSnapshotMode(int client_fd, domain::PreviewMode mode);
     static bool SendAll(int fd, const void* data, size_t len);
 
     std::shared_ptr<application::DualCameraService> service_;

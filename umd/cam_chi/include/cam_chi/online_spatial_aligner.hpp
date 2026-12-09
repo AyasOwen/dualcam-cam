@@ -1,0 +1,38 @@
+#pragma once
+
+#include <cstdint>
+#include <memory>
+#include <mutex>
+
+#include "cam_core/domain/camera_types.hpp"
+#include "cam_result.h"
+
+namespace cam::application {
+
+/**
+ * @brief Online Dynamic Spatial Alignment Engine for Unfixed Dual Cameras (SAT).
+ *
+ * Operates directly on zero-copy NV12 Y-planes (ZERO RGB conversion) at 320x180
+ * using ORB + Hamming Ratio Test + RANSAC 4-DoF Similarity Transform (scale, rot, dx, dy).
+ * Automatically detects manual camera displacement / bump and re-locks online without
+ * requiring a rigid mechanical mount or offline checkerboard extrinsic calibration.
+ */
+class OnlineSpatialAligner {
+public:
+    OnlineSpatialAligner();
+    ~OnlineSpatialAligner();
+
+    // Run one alignment step on a synced Wide+Tele NV12 pair (rate-limited internally)
+    CamResult Update(const domain::FrameBuffer& wide,
+                     const domain::FrameBuffer& tele,
+                     bool force_now = false);
+
+    void Reset();
+    domain::SpatialAlignment GetAlignment() const;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+}  // namespace cam::application

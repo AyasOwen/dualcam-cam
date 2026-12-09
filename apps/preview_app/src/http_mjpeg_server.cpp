@@ -129,8 +129,12 @@ void HttpMjpegServer::HandleClient(int client_fd) {
         ServeMjpegStream(client_fd, domain::PreviewMode::WIDE_ONLY);
     } else if (path == "/stream/tele") {
         ServeMjpegStream(client_fd, domain::PreviewMode::TELE_ONLY);
+    } else if (path == "/stream/zoom") {
+        ServeMjpegStream(client_fd, domain::PreviewMode::ZOOM_SAT);
     } else if (path == "/snapshot") {
         ServeSnapshot(client_fd);
+    } else if (path == "/snapshot/zoom") {
+        ServeSnapshotMode(client_fd, domain::PreviewMode::ZOOM_SAT);
     } else if (path == "/reload-config") {
         ServeReloadConfig(client_fd);
     } else if (path == "/stats") {
@@ -147,6 +151,8 @@ void HttpMjpegServer::HandleClient(int client_fd) {
         ServeThreeASync(client_fd, path);
     } else if (path == "/drq-stats") {
         ServeDrqStats(client_fd);
+    } else if (path.rfind("/zoom", 0) == 0) {
+        ServeZoom(client_fd, path);
     } else {
         const char* resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\n\r\nNot Found";
         (void)SendAll(client_fd, resp, std::strlen(resp));
@@ -170,12 +176,13 @@ void HttpMjpegServer::ServeHtmlIndex(int client_fd) {
         "<header><h3>Jetson Orin Nano Dual IMX219 &mdash; CAM0 Wide (120&deg;) | CAM1 Tele (77&deg; + 12mm)</h3></header>"
         "<div class='bar'>"
         "<a href='/stream' target='_blank'>Dual Stream</a>"
+        "<a class='sec' href='/stream/zoom' target='_blank'>SAT Zoom Stream</a>"
         "<a class='sec' href='/stream/wide' target='_blank'>Wide Only</a>"
         "<a class='sec' href='/stream/tele' target='_blank'>Tele Only</a>"
         "<a class='sec' href='/snapshot' target='_blank'>Snapshot JPEG</a>"
+        "<button onclick=\"document.getElementById('liveimg').src='/stream/zoom'\">View SAT Zoom</button>"
+        "<button onclick=\"document.getElementById('liveimg').src='/stream'\">View Dual</button>"
         "<button onclick=\"fetch('/capture-yuv').then(r=>r.text()).then(t=>document.getElementById('action').innerText=t)\">Capture NV12+JPG</button>"
-        "<button onclick=\"fetch('/video?action=start').then(r=>r.text()).then(t=>document.getElementById('action').innerText=t)\">Start Video Stream</button>"
-        "<button onclick=\"fetch('/video?action=stop').then(r=>r.text()).then(t=>document.getElementById('action').innerText=t)\">Stop Video Stream</button>"
         "<button onclick=\"fetch('/mode?m=dual').then(r=>r.text()).then(t=>document.getElementById('action').innerText=t)\">Dual Sync</button>"
         "<button onclick=\"fetch('/mode?m=wide').then(r=>r.text()).then(t=>document.getElementById('action').innerText=t)\">Single Wide</button>"
         "<button onclick=\"fetch('/mode?m=tele').then(r=>r.text()).then(t=>document.getElementById('action').innerText=t)\">Single Tele</button>"
@@ -184,7 +191,15 @@ void HttpMjpegServer::ServeHtmlIndex(int client_fd) {
         "<button onclick=\"fetch('/drq-stats').then(r=>r.text()).then(t=>document.getElementById('action').innerText=t)\">DRQ/HAL3 Stats</button>"
         "<button onclick=\"fetch('/reload-config').then(r=>r.text()).then(t=>document.getElementById('action').innerText=t)\">Reload LogMask</button>"
         "</div>"
-        "<img src='/stream' alt='Dual IMX219 Live Stream'/>"
+        "<div class='bar' style='color:#e6edf3;'>"
+        "SAT Continuous Zoom: <input id='zslider' type='range' min='1.0' max='4.0' step='0.05' value='1.0' style='width:280px;vertical-align:middle;' "
+        "oninput=\"document.getElementById('zval').innerText=parseFloat(this.value).toFixed(2)+'x';fetch('/zoom?ratio='+this.value).then(r=>r.text()).then(t=>document.getElementById('action').innerText=t)\"/> "
+        "<span id='zval'>1.00x</span> "
+        "<button onclick=\"fetch('/zoom?power_save=1').then(r=>r.text()).then(t=>document.getElementById('action').innerText=t)\">SAT PowerSave ON</button>"
+        "<button onclick=\"fetch('/zoom?power_save=0').then(r=>r.text()).then(t=>document.getElementById('action').innerText=t)\">SAT PowerSave OFF</button>"
+        "<button onclick=\"fetch('/zoom?recal=1').then(r=>r.text()).then(t=>document.getElementById('action').innerText=t)\">Re-Align</button>"
+        "</div>"
+        "<img id='liveimg' src='/stream' alt='Dual IMX219 Live Stream'/>"
         "<div id='status'>Loading sync stats...</div>"
         "<div id='action' style='margin-top:6px;font-size:12px;color:#58a6ff;'>Pipeline: NV12 PreviewStream Active</div>"
         "<script>setInterval(()=>fetch('/stats').then(r=>r.text()).then(t=>document.getElementById('status').innerText=t),1000);</script>"
@@ -231,8 +246,12 @@ void HttpMjpegServer::ServeMjpegStream(int client_fd, domain::PreviewMode mode) 
 }
 
 void HttpMjpegServer::ServeSnapshot(int client_fd) {
+    ServeSnapshotMode(client_fd, domain::PreviewMode::DUAL_SIDE_BY_SIDE);
+}
+
+void HttpMjpegServer::ServeSnapshotMode(int client_fd, domain::PreviewMode mode) {
     std::vector<uint8_t> jpeg;
-    CamResult res = service_->GetLatestJpeg(domain::PreviewMode::DUAL_SIDE_BY_SIDE, jpeg);
+    CamResult res = service_->GetLatestJpeg(mode, jpeg);
     if (CAM_FAILED(res) || jpeg.empty()) {
         const char* resp = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 14\r\n\r\nFrameNotReady\n";
         (void)SendAll(client_fd, resp, std::strlen(resp));
@@ -492,6 +511,55 @@ void HttpMjpegServer::ServeDrqStats(int client_fd) {
         body.size());
     (void)SendAll(client_fd, hdr, static_cast<size_t>(hlen));
     (void)SendAll(client_fd, body.data(), body.size());
+}
+
+void HttpMjpegServer::ServeZoom(int client_fd, const std::string& path) {
+    if (path.find("recal=1") != std::string::npos) {
+        service_->ResetZoomAlignment();
+    }
+    if (path.find("power_save=1") != std::string::npos) {
+        (void)service_->SetSatPowerSave(true);
+    } else if (path.find("power_save=0") != std::string::npos) {
+        (void)service_->SetSatPowerSave(false);
+    }
+    const auto rpos = path.find("ratio=");
+    if (rpos != std::string::npos) {
+        const float r = std::strtof(path.c_str() + rpos + 6, nullptr);
+        if (r >= 0.5f && r <= 10.0f) {
+            (void)service_->SetZoomRatio(r);
+        }
+    }
+
+    const auto z = service_->GetZoomStats();
+    const auto& al = z.alignment;
+    char body[640];
+    const int blen = std::snprintf(
+        body, sizeof(body),
+        "{\"zoomRatio\":%.2f,\"handoffZoom\":%.2f,\"blendAlpha\":%.2f,"
+        "\"activeCamera\":\"%s\",\"powerMode\":\"%s\",\"satPowerSave\":%s,"
+        "\"alignValid\":%s,\"alignLocked\":%s,\"scale\":%.3f,"
+        "\"dx\":%.1f,\"dy\":%.1f,\"rotDeg\":%.2f,\"inliers\":%d,\"inlierRatio\":%.2f,"
+        "\"updates\":%llu,\"recalCount\":%llu,\"lastAlignMs\":%.2f}\n",
+        static_cast<double>(z.zoom_ratio), static_cast<double>(z.handoff_zoom),
+        static_cast<double>(z.blend_alpha),
+        (z.active_camera == domain::CameraId::WIDE) ? "WIDE" : "TELE",
+        domain::SensorPowerModeToStr(z.power_mode),
+        z.sat_power_save ? "true" : "false",
+        al.valid ? "true" : "false", al.locked ? "true" : "false",
+        static_cast<double>(al.scale), static_cast<double>(al.dx),
+        static_cast<double>(al.dy), static_cast<double>(al.rot_deg),
+        al.inliers, static_cast<double>(al.inlier_ratio),
+        static_cast<unsigned long long>(al.updates),
+        static_cast<unsigned long long>(al.recal_count),
+        static_cast<double>(al.last_align_us) / 1000.0);
+
+    char hdr[160];
+    const int hlen = std::snprintf(
+        hdr, sizeof(hdr),
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n",
+        blen);
+    (void)SendAll(client_fd, hdr, static_cast<size_t>(hlen));
+    (void)SendAll(client_fd, body, static_cast<size_t>(blen));
 }
 
 }  // namespace cam::adapters::inbound

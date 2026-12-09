@@ -1,12 +1,17 @@
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <iostream>
 #include <memory>
 #include <string>
 #include <thread>
 
+#include <opencv2/imgproc.hpp>
+
 #include "cam_chi/dual_camera_service.hpp"
 #include "cam_chi/three_a_sync_node.hpp"
+#include "cam_chi/zoom_sat_controller.hpp"
 #include "cam_core/adapters/txt_config_provider.hpp"
 #include "cam_core/drq.hpp"
 #include "cam_core/sync_primitives.hpp"
@@ -99,7 +104,7 @@ int main() {
     const std::string sample =
         "# comment line\n"
         "traceMask=0x0013; kmdLogMask=0x0137;\n"
-        "umdLogMask=0x990D # STATUS|STREAM|CONFIG|SYNC|POWER|PIPELINE|3A_SYNC\n";
+        "umdLogMask=0x991D # STATUS|STREAM|CONFIG|ZOOM|SYNC|POWER|PIPELINE|3A_SYNC\n";
     CamResult r = cam::adapters::outbound::TxtConfigProvider::ParseContent(sample, parsed);
     REQUIRE(CAM_SUCCEEDED(r));
     REQUIRE(parsed.trace_mask == 0x0013U);
@@ -421,6 +426,112 @@ int main() {
         REQUIRE(cs.sens_ratio < 1.0f);
         REQUIRE(cs.wb_trim_b > 1.0f);
         REQUIRE(cs.wb_trim_r < 1.0f);
+    }
+
+    // 9. Phase 5: OnlineSpatialAligner (unfixed dual-cam 4-DoF + displacement self-healing) & ZoomSatController
+    {
+        const int W = 640, H = 360;
+        cv::Mat wide_y(H, W, CV_8UC1, cv::Scalar(40));
+        // Draw unique non-repeating geometric landmarks (deterministic LCG) so ORB descriptors are distinct
+        uint32_t seed = 1234567U;
+        auto next_rng = [&]() -> uint32_t {
+            seed = seed * 1664525U + 1013904223U;
+            return seed;
+        };
+        for (int i = 0; i < 65; ++i) {
+            const int x = 90 + static_cast<int>(next_rng() % (W - 180));
+            const int y = 55 + static_cast<int>(next_rng() % (H - 110));
+            const int rw = 12 + static_cast<int>(next_rng() % 38);
+            const int rh = 10 + static_cast<int>(next_rng() % 30);
+            const int lum = 120 + static_cast<int>(next_rng() % 130);
+            if (i % 3 == 0) {
+                cv::rectangle(wide_y, cv::Point(x, y), cv::Point(x + rw, y + rh), cv::Scalar(lum), -1);
+                cv::line(wide_y, cv::Point(x, y), cv::Point(x + rw, y + rh), cv::Scalar(20), 2);
+            } else if (i % 3 == 1) {
+                cv::circle(wide_y, cv::Point(x, y), 6 + (rw % 16), cv::Scalar(lum), -1);
+                cv::rectangle(wide_y, cv::Point(x - 4, y - 4), cv::Point(x + 8, y + 3), cv::Scalar(30), -1);
+            } else {
+                char txt[8];
+                std::snprintf(txt, sizeof(txt), "K%02d", i);
+                cv::putText(wide_y, txt, cv::Point(x, y), cv::FONT_HERSHEY_SIMPLEX,
+                            0.45 + (rw % 5) * 0.1, cv::Scalar(lum), 2);
+            }
+        }
+        cv::Mat uv_blank(H / 2, W, CV_8UC1, cv::Scalar(128));
+
+        // Build ground-truth similarity transform: scale=1.65x, rot=+2.5deg, center shift (+20, -10)
+        auto make_warped_tele = [&](float scale, float rot_deg, float shift_x, float shift_y) {
+            cv::Mat M = cv::getRotationMatrix2D(cv::Point2f(W * 0.5f, H * 0.5f), -rot_deg, scale);
+            M.at<double>(0, 2) += shift_x;
+            M.at<double>(1, 2) += shift_y;
+            cv::Mat tele_y;
+            cv::warpAffine(wide_y, tele_y, M, cv::Size(W, H), cv::INTER_LINEAR);
+            return tele_y;
+        };
+
+        auto wrap_nv12 = [&](const cv::Mat& y_mat) {
+            cam::domain::FrameBuffer fb{};
+            fb.valid = true;
+            fb.format = cam::domain::PixelFormat::NV12;
+            fb.width = W;
+            fb.height = H;
+            fb.stride = W;
+            fb.uv_stride = W;
+            fb.data.resize(static_cast<size_t>(W) * H * 3U / 2U);
+            std::memcpy(fb.data.data(), y_mat.data, static_cast<size_t>(W) * H);
+            std::memcpy(fb.data.data() + static_cast<size_t>(W) * H, uv_blank.data,
+                        static_cast<size_t>(W) * (H / 2));
+            return fb;
+        };
+
+        cam::application::OnlineSpatialAligner aligner;
+        auto wide_fb = wrap_nv12(wide_y);
+        auto tele_fb1 = wrap_nv12(make_warped_tele(1.65f, 2.5f, 20.0f, -10.0f));
+        REQUIRE(CAM_SUCCEEDED(aligner.Update(wide_fb, tele_fb1, true)));
+        const auto al1 = aligner.GetAlignment();
+        REQUIRE(al1.valid);
+        REQUIRE(al1.locked);
+        REQUIRE(std::fabs(al1.scale - 1.65f) < 0.12f);
+        REQUIRE(std::fabs(al1.rot_deg - 2.5f) < 2.0f);
+        REQUIRE(al1.inliers >= 12);
+
+        // Simulate bumping the unfixed Tele camera (+45px shift):
+        // 1 frame alone must NOT trigger false recal (parallax rejection), 3 consistent frames MUST!
+        auto tele_fb2 = wrap_nv12(make_warped_tele(1.65f, 2.5f, 65.0f, -10.0f));
+        REQUIRE(CAM_SUCCEEDED(aligner.Update(wide_fb, tele_fb2, true)));
+        REQUIRE(aligner.GetAlignment().recal_count == 0U);
+        REQUIRE(CAM_SUCCEEDED(aligner.Update(wide_fb, tele_fb2, true)));
+        REQUIRE(CAM_SUCCEEDED(aligner.Update(wide_fb, tele_fb2, true)));
+        const auto al2 = aligner.GetAlignment();
+        REQUIRE(al2.recal_count >= 1U);
+        REQUIRE(al2.dx > al1.dx + 25.0f);
+
+        // Verify ZoomSatController Early Warm-Up + Hysteresis power-save state machine
+        cam::application::ZoomSatController sat;
+        REQUIRE(CAM_SUCCEEDED(sat.SetPowerSaveEnabled(true)));
+        cam::domain::SyncedDualFrame pair{};
+        pair.wide = wide_fb;
+        pair.tele = tele_fb1;
+        REQUIRE(CAM_SUCCEEDED(sat.OnSyncedFrame(pair, true)));
+
+        REQUIRE(CAM_SUCCEEDED(sat.SetZoomRatio(1.0f)));
+        REQUIRE(sat.ComputeDesiredPowerMode(cam::domain::SensorPowerMode::DUAL_SYNC) ==
+                cam::domain::SensorPowerMode::SINGLE_WIDE);
+        REQUIRE(CAM_SUCCEEDED(sat.SetZoomRatio(1.50f)));
+        REQUIRE(sat.ComputeDesiredPowerMode(cam::domain::SensorPowerMode::SINGLE_WIDE) ==
+                cam::domain::SensorPowerMode::DUAL_SYNC);
+        REQUIRE(CAM_SUCCEEDED(sat.SetZoomRatio(2.80f)));
+        REQUIRE(sat.ComputeDesiredPowerMode(cam::domain::SensorPowerMode::DUAL_SYNC) ==
+                cam::domain::SensorPowerMode::SINGLE_TELE);
+        REQUIRE(CAM_SUCCEEDED(sat.SetZoomRatio(1.90f)));
+        REQUIRE(sat.ComputeDesiredPowerMode(cam::domain::SensorPowerMode::SINGLE_TELE) ==
+                cam::domain::SensorPowerMode::DUAL_SYNC);
+
+        // Verify aligned continuous zoom JPEG rendering works cleanly in fusion band
+        REQUIRE(CAM_SUCCEEDED(sat.SetZoomRatio(1.70f)));
+        std::vector<uint8_t> zoom_jpg;
+        REQUIRE(CAM_SUCCEEDED(sat.RenderZoomJpeg(pair, 640, 360, 80, zoom_jpg)));
+        REQUIRE(zoom_jpg.size() > 1000U);
     }
 
     std::cout << "[test_camera_core] ALL TESTS PASSED!\n";

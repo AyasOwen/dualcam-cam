@@ -2,6 +2,8 @@
 add_library(cam_chi SHARED
     src/dual_camera_service.cpp
     src/three_a_sync_node.cpp
+    src/online_spatial_aligner.cpp
+    src/zoom_sat_controller.cpp
 )
 
 set_target_properties(cam_chi PROPERTIES
@@ -20,4 +22,10 @@ target_link_libraries(cam_chi
         cam_kmd_sync
         cam_core
         Threads::Threads
+    PRIVATE
+        opencv_features2d
+        opencv_calib3d
+        opencv_imgcodecs
+        opencv_imgproc
+        opencv_core
 )

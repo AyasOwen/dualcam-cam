@@ -3,6 +3,7 @@
 #include <pthread.h>
 
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <ctime>
 
@@ -22,6 +23,7 @@ DualCameraService::DualCameraService(
           std::move(wide_source), tele_source)),
       tele_source_(tele_source),
       three_a_sync_(std::make_unique<ThreeASyncController>(std::move(tele_source))),
+      zoom_sat_(std::make_unique<ZoomSatController>()),
       config_provider_(std::move(config_provider)),
       kmd_control_(std::move(kmd_control)),
       frame_composer_(std::move(frame_composer)),
@@ -306,6 +308,7 @@ void DualCameraService::ProcessResult(const InFlightRequest& inflight,
     auto f_master_3a = std::make_shared<core::CamFence>(req_id, "Master3A_Fence");
     auto f_slave_3a = std::make_shared<core::CamFence>(req_id, "Slave3A_Fence");
     auto f_dispatch = std::make_shared<core::CamFence>(req_id, "StreamDispatch_Fence");
+    auto f_zoom_align = std::make_shared<core::CamFence>(req_id, "ZoomAlign_Fence");
     auto f_complete = inflight.complete_fence
                           ? inflight.complete_fence
                           : std::make_shared<core::CamFence>(req_id, "HAL3_ResultDone_Fence");
@@ -356,11 +359,26 @@ void DualCameraService::ProcessResult(const InFlightRequest& inflight,
         ctx->AddNodeProfile(p);
     };
 
-    // Node 3 (Join): Hal3ResultJoin (waits on BOTH Slave3A_Fence & StreamDispatch_Fence -> signals complete_fence)
+    // Node 2C (Parallel branch): ZoomSatAlign (waits on Master3A_Fence -> signals ZoomAlign_Fence)
+    core::DrqWorkItem zoom_item{};
+    zoom_item.request_id = req_id;
+    zoom_item.node_name = "ZoomSatAlign";
+    zoom_item.wait_fences = {f_master_3a};
+    zoom_item.signal_fence = f_zoom_align;
+    zoom_item.work_fn = [this, ctx]() -> CamResult {
+        if (!zoom_sat_ || !ctx->frame) return CAM_RESULT_SUCCESS;
+        CamResult r = zoom_sat_->OnSyncedFrame(*ctx->frame);
+        return CAM_IS_DEGRADED(r) ? CAM_RESULT_SUCCESS : r;
+    };
+    zoom_item.on_complete = [ctx](const core::DrqNodeProfile& p) {
+        ctx->AddNodeProfile(p);
+    };
+
+    // Node 3 (Join): Hal3ResultJoin (waits on all 3 parallel branches -> signals complete_fence)
     core::DrqWorkItem join_item{};
     join_item.request_id = req_id;
     join_item.node_name = "Hal3ResultJoin";
-    join_item.wait_fences = {f_slave_3a, f_dispatch};
+    join_item.wait_fences = {f_slave_3a, f_dispatch, f_zoom_align};
     join_item.signal_fence = f_complete;
     join_item.run_on_dep_error = true;
     join_item.work_fn = [ctx]() -> CamResult {
@@ -390,10 +408,11 @@ void DualCameraService::ProcessResult(const InFlightRequest& inflight,
         }
     };
 
-    // Submit all 4 nodes to DRQ first, then signal root SyncFrame_Fence to trigger DAG!
+    // Submit all 5 nodes to DRQ first, then signal root SyncFrame_Fence to trigger DAG!
     (void)drq_.Submit(std::move(master_item));
     (void)drq_.Submit(std::move(dispatch_item));
     (void)drq_.Submit(std::move(slave_item));
+    (void)drq_.Submit(std::move(zoom_item));
     (void)drq_.Submit(std::move(join_item));
 
     (void)f_sync_frame->Signal(sync_status);
@@ -582,6 +601,40 @@ core::ByteBufferPool::Stats DualCameraService::GetBufferPoolStats() const {
     return sync_engine_ ? sync_engine_->GetBufferPoolStats() : core::ByteBufferPool::Stats{};
 }
 
+CamResult DualCameraService::SetZoomRatio(float ratio) {
+    if (!zoom_sat_) return CAM_RESULT_E_NOT_READY;
+    CamResult r = zoom_sat_->SetZoomRatio(ratio);
+    if (zoom_sat_->IsPowerSaveEnabled()) {
+        const auto cur = GetPowerMode();
+        const auto desired = zoom_sat_->ComputeDesiredPowerMode(cur);
+        if (desired != cur) {
+            (void)SetPowerMode(desired);
+        }
+    }
+    return r;
+}
+
+CamResult DualCameraService::SetSatPowerSave(bool enable) {
+    if (!zoom_sat_) return CAM_RESULT_E_NOT_READY;
+    CamResult r = zoom_sat_->SetPowerSaveEnabled(enable);
+    if (enable) {
+        const auto cur = GetPowerMode();
+        const auto desired = zoom_sat_->ComputeDesiredPowerMode(cur);
+        if (desired != cur) {
+            (void)SetPowerMode(desired);
+        }
+    }
+    return r;
+}
+
+void DualCameraService::ResetZoomAlignment() {
+    if (zoom_sat_) zoom_sat_->ResetAlignment();
+}
+
+domain::ZoomSatStats DualCameraService::GetZoomStats() const {
+    return zoom_sat_ ? zoom_sat_->GetStats(GetPowerMode()) : domain::ZoomSatStats{};
+}
+
 domain::SensorPowerMode DualCameraService::GetPowerMode() const {
     return sync_engine_ ? sync_engine_->GetPowerMode() : domain::SensorPowerMode::DUAL_SYNC;
 }
@@ -608,10 +661,12 @@ CamResult DualCameraService::GetLatestJpeg(domain::PreviewMode mode,
 
     const uint64_t w_seq = frame->wide.seq;
     const uint64_t t_seq = frame->tele.seq;
+    const float cur_zoom = zoom_sat_ ? zoom_sat_->GetZoomRatio() : 1.0f;
     {
         std::lock_guard<std::mutex> lock(jpeg_cache_mtx_);
         if (!cached_jpeg_.empty() && cached_mode_ == mode &&
-            cached_wide_seq_ == w_seq && cached_tele_seq_ == t_seq) {
+            cached_wide_seq_ == w_seq && cached_tele_seq_ == t_seq &&
+            (mode != domain::PreviewMode::ZOOM_SAT || std::fabs(cached_zoom_ - cur_zoom) < 0.005f)) {
             out_jpeg = cached_jpeg_;
             jpeg_cache_hits_.fetch_add(1, std::memory_order_relaxed);
             return CAM_RESULT_SUCCESS;
@@ -624,7 +679,9 @@ CamResult DualCameraService::GetLatestJpeg(domain::PreviewMode mode,
     const auto& st = frame->stats;
 
     CamResult enc_res = CAM_RESULT_SUCCESS;
-    if (mode == domain::PreviewMode::WIDE_ONLY) {
+    if (mode == domain::PreviewMode::ZOOM_SAT && zoom_sat_) {
+        enc_res = zoom_sat_->RenderZoomJpeg(*frame, 960, 540, 80, out_jpeg);
+    } else if (mode == domain::PreviewMode::WIDE_ONLY) {
         enc_res = frame_composer_->EncodeSingleJpeg(
             frame->wide, wide_profile_.label, st.wide_fps, tile_w, tile_h, out_jpeg);
     } else if (mode == domain::PreviewMode::TELE_ONLY) {
@@ -640,6 +697,7 @@ CamResult DualCameraService::GetLatestJpeg(domain::PreviewMode mode,
         cached_mode_ = mode;
         cached_wide_seq_ = w_seq;
         cached_tele_seq_ = t_seq;
+        cached_zoom_ = cur_zoom;
         cached_jpeg_ = out_jpeg;
     }
     return enc_res;

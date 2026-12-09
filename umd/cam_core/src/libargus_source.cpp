@@ -255,6 +255,21 @@ CamResult LibArgusSource::Open(const domain::CameraProfile& profile) {
                 impl_->gain_range.min(), impl_->gain_range.max());
     }
 
+    // Configure zero-overhead hardware ISP FAST Denoise + FAST Edge Enhancement
+    // (pure hardware registers on Orin ISP: 0% CPU/GPU, 0 MB RAM, no FPS impact).
+    {
+        auto* iDenoise = Argus::interface_cast<Argus::IDenoiseSettings>(impl_->request);
+        if (iDenoise) {
+            (void)iDenoise->setDenoiseMode(Argus::DENOISE_MODE_FAST);
+            (void)iDenoise->setDenoiseStrength(0.25f);
+        }
+        auto* iEdge = Argus::interface_cast<Argus::IEdgeEnhanceSettings>(impl_->request);
+        if (iEdge) {
+            (void)iEdge->setEdgeEnhanceMode(Argus::EDGE_ENHANCE_MODE_FAST);
+            (void)iEdge->setEdgeEnhanceStrength(0.50f);
+        }
+    }
+
     // Set 50Hz antibanding upfront so auto-AE boots directly on 10ms mains grid
     // instead of starting at 16.67ms and stepping ~1s later during SINGLE_TELE -> DUAL_SYNC!
     {

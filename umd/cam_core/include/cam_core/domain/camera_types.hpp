@@ -19,6 +19,7 @@ enum class PreviewMode : int {
     DUAL_SIDE_BY_SIDE = 0,
     WIDE_ONLY         = 1,
     TELE_ONLY         = 2,
+    ZOOM_SAT          = 3,  // Continuous SAT Zoom (Wide -> Aligned Cross-Fade -> Tele)
 };
 
 /**
@@ -174,6 +175,36 @@ struct ThreeASyncStats {
     uint64_t last_apply_us{0};    // Last hardware repeat() IPC latency (us)
     uint64_t target_exp_ns{0};
     float target_gain{1.0f};
+};
+
+/**
+ * @brief Online Dynamic Spatial Alignment (4-DoF Similarity Transform Wide -> Tele).
+ * Enables seamless continuous zoom on unfixed dual cameras and self-heals upon bump/displacement!
+ */
+struct SpatialAlignment {
+    bool valid{false};
+    bool locked{false};
+    float scale{1.60f};       // Estimated optical Tele/Wide magnification ratio
+    float dx{0.0f};           // Normalized translation X (in Tele full-frame pixels)
+    float dy{0.0f};           // Normalized translation Y (in Tele full-frame pixels)
+    float rot_deg{0.0f};      // Relative roll angle (degrees)
+    int inliers{0};
+    float inlier_ratio{0.0f};
+    uint64_t updates{0};
+    uint64_t recal_count{0};  // Incremented whenever camera displacement triggers auto re-calibration
+    uint64_t last_align_us{0};
+    // 2x3 row-major affine matrix mapping Wide full-res pixel (xw, yw) -> Tele full-res pixel (xt, yt)
+    float affine_w2t[6]{1.60f, 0.0f, 0.0f, 0.0f, 1.60f, 0.0f};
+};
+
+struct ZoomSatStats {
+    float zoom_ratio{1.0f};
+    float handoff_zoom{1.75f};
+    float blend_alpha{0.0f};  // 0.0 = pure Wide, 0..1 = cross-fade transition, 1.0 = pure Tele
+    CameraId active_camera{CameraId::WIDE};
+    SensorPowerMode power_mode{SensorPowerMode::DUAL_SYNC};
+    bool sat_power_save{false};
+    SpatialAlignment alignment{};
 };
 
 struct FrameBuffer {

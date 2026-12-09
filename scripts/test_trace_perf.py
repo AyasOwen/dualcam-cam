@@ -318,6 +318,8 @@ def analyze_counters(counters, slices_raw, target_fps: float = 60.0):
         "Composer::CvtColor",
         "Composer::Resize",
         "Composer::JpegEncode",
+        "SAT::OnlineSpatialAlign",
+        "SAT::RenderZoomJpeg",
     ]
     found_any = any(slice_durs.get(k) for k in camx_slices)
     if found_any:
@@ -386,7 +388,7 @@ def main():
         subcmd = "systrace" if use_systrace else "trace"
         print(f"[test_trace_perf] Capturing {args.capture}s via `cam_diag.sh {subcmd}` (pure NV12 60fps)...")
         proc = subprocess.Popen(
-            [diag_sh, subcmd, str(args.capture), "0x03FE"],
+            [diag_sh, subcmd, str(args.capture), "0x07FE"],
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,

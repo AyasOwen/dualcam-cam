@@ -48,7 +48,7 @@ void BuildTileInto(const domain::FrameBuffer& frame,
                     cv::Mat src_y(frame.height, frame.width, CV_8UC1,
                                   const_cast<uint8_t*>(y_ptr), static_cast<size_t>(y_stride));
                     cv::Mat dst_y(target_height, target_width, CV_8UC1, small_nv12_buf.data());
-                    cv::resize(src_y, dst_y, cv::Size(target_width, target_height), 0, 0, cv::INTER_NEAREST);
+                    cv::resize(src_y, dst_y, cv::Size(target_width, target_height), 0, 0, cv::INTER_AREA);
 
                     cv::Mat src_uv(frame.height / 2, frame.width / 2, CV_8UC2,
                                    const_cast<uint8_t*>(uv_ptr), static_cast<size_t>(uv_stride));
