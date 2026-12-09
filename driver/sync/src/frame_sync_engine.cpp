@@ -1,5 +1,7 @@
 #include "cam_kmd_sync/frame_sync_engine.hpp"
 
+#include <pthread.h>
+
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -148,6 +150,9 @@ CamResult FrameSyncEngine::Stop() {
 }
 
 void FrameSyncEngine::ProducerLoop(bool is_wide) {
+    (void)::pthread_setname_np(::pthread_self(),
+                               is_wide ? "CAM0_Wide_KMD" : "CAM1_Tele_KMD");
+
     auto& running = is_wide ? wide_running_ : tele_running_;
     auto& src = is_wide ? wide_source_ : tele_source_;
     auto& q = is_wide ? wide_queue_ : tele_queue_;
@@ -157,17 +162,23 @@ void FrameSyncEngine::ProducerLoop(bool is_wide) {
 
     while (running.load(std::memory_order_relaxed)) {
         domain::FrameBuffer fb{};
-        {
-            CAM_TRACE_SCOPE(TRACE_MASK_FRAME_PIPE,
-                            is_wide ? "KMD_ProduceWide" : "KMD_ProduceTele");
-            CamResult res = src->ReadFrame(fb);
-            if (CAM_FAILED(res)) {
-                continue;
-            }
+        // Do NOT wrap the blocking MIPI/Argus wait in a slice so Perfetto shows
+        // clear 16.6ms gaps + thread Sleeping/IO state between frame needles!
+        CamResult res = src->ReadFrame(fb);
+        if (CAM_FAILED(res)) {
+            continue;
         }
 
-        // Non-blocking push: KMD producer NEVER waits for slow UMD consumers
-        (void)q.PushDropOldest(std::move(fb));
+        // Razor-sharp per-frame needle slice with exact frame sequence number
+        {
+            CAM_TRACE_SCOPE_FMT(TRACE_MASK_FRAME_PIPE,
+                                is_wide ? "CAM0_Wide_Frame #%llu" : "CAM1_Tele_Frame #%llu",
+                                static_cast<unsigned long long>(fb.seq));
+            (void)q.PushDropOldest(std::move(fb));
+            CAM_TRACE_COUNTER(TRACE_MASK_SYNC,
+                              is_wide ? "Wide_BufQ_Depth" : "Tele_BufQ_Depth",
+                              q.Size());
+        }
         ++frames;
 
         const uint64_t now = SteadyNowUs();
@@ -286,6 +297,7 @@ CamResult FrameSyncEngine::AcquireSyncedFrame(uint32_t timeout_ms,
             static_cast<unsigned long long>(wide_queue_.DropCount()),
             static_cast<unsigned long long>(tele_queue_.DropCount()));
 
+    CAM_TRACE_COUNTER(TRACE_MASK_SYNC, "Sync_Delta_us", delta_us);
     return locked ? CAM_RESULT_SUCCESS : CAM_RESULT_E_DEGRADED;
 }
 

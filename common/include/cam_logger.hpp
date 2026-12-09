@@ -1,5 +1,8 @@
 #pragma once
 
+#include <fcntl.h>
+#include <unistd.h>
+
 #include <atomic>
 #include <chrono>
 #include <cstdarg>
@@ -17,14 +20,14 @@
 namespace cam {
 
 /**
- * @brief UMD Offline File Logger + Perfetto-compatible Chrome Trace JSON writer.
+ * @brief UMD Offline File Logger + Dual-Mode Perfetto Tracer:
  *
- * - UMD logs are written strictly to dedicated files under <log_dir>/umd/
- *   (no terminal spam by default; optional console echo via SetConsoleOutput).
- * - KMD logs remain strictly in Linux kernel ring buffer (captured separately
- *   via cam_diag.sh grab-kmd into <log_dir>/kmd/).
- * - Perfetto traces are written as Chrome Trace Event JSON under <log_dir>/trace/
- *   and can be opened directly in https://ui.perfetto.dev.
+ *  1. Kernel ftrace `trace_marker` (Android atrace protocol: B|pid|name, E|pid, C|pid|name|val)
+ *     - Automatically opened when `/sys/kernel/tracing/trace_marker` is writable (e.g. during
+ *       `sudo cam_diag.sh systrace 10`). Shares the exact kernel monotonic clock with
+ *       sched_switch (Running/Runnable/IO Sleeping), sched_waking, cpu_frequency, and IRQs!
+ *  2. Chrome Trace Event JSON fallback (`<log_dir>/trace/cam_trace_*.json`)
+ *     - Always available without root via `cam_diag.sh trace 10`.
  */
 class LogManager {
 public:
@@ -47,6 +50,7 @@ public:
         base_log_dir_ = base_log_dir;
         echo_console_ = echo_console;
         max_file_bytes_ = max_file_bytes;
+        pid_ = static_cast<int>(::getpid());
 
         std::error_code ec;
         std::filesystem::create_directories(base_log_dir_ + "/umd", ec);
@@ -63,11 +67,14 @@ public:
     void SetTraceMask(uint32_t mask) noexcept
     {
         const uint32_t prev = trace_mask_.exchange(mask, std::memory_order_relaxed);
-        if (prev == 0U && mask != 0U) {
-            std::lock_guard<std::mutex> lock(trace_mutex_);
-            (void)OpenTraceFileLocked();
-        } else if (prev != 0U && mask == 0U) {
-            std::lock_guard<std::mutex> lock(trace_mutex_);
+        std::lock_guard<std::mutex> lock(trace_mutex_);
+        if (mask != 0U) {
+            TryOpenTraceMarkerLocked();
+            if (prev == 0U && trace_marker_fd_ < 0) {
+                (void)OpenTraceFileLocked();
+            }
+        } else if (prev != 0U) {
+            CloseTraceMarkerLocked();
             CloseTraceFileLocked();
         }
     }
@@ -81,6 +88,12 @@ public:
     bool IsTraceEnabled(uint32_t bit) const noexcept
     {
         return CAM_MASK_ENABLED(GetTraceMask(), bit);
+    }
+
+    bool IsKernelTraceMarkerActive() const noexcept
+    {
+        std::lock_guard<std::mutex> lock(trace_mutex_);
+        return trace_marker_fd_ >= 0;
     }
 
     std::string GetUmdLogPath() const
@@ -150,31 +163,56 @@ public:
             CamResultToStr(res), static_cast<int>(res), msg_buf);
     }
 
-    void TraceEvent(uint32_t trace_bit, const char* name, char phase) noexcept
+    void TraceBegin(uint32_t trace_bit, const char* name) noexcept
     {
         if (!IsTraceEnabled(trace_bit)) return;
 
-        const uint64_t ts_us = static_cast<uint64_t>(
-            std::chrono::duration_cast<std::chrono::microseconds>(
-                std::chrono::steady_clock::now().time_since_epoch())
-                .count());
-        const size_t tid = std::hash<std::thread::id>{}(std::this_thread::get_id()) & 0xFFFFU;
+        std::lock_guard<std::mutex> lock(trace_mutex_);
+        if (trace_marker_fd_ >= 0) {
+            char buf[256];
+            const int n = std::snprintf(buf, sizeof(buf), "B|%d|%s", pid_, name);
+            if (n > 0) {
+                const ssize_t wr = ::write(trace_marker_fd_, buf, static_cast<size_t>(n));
+                (void)wr;
+            }
+            return;
+        }
+        WriteJsonEventLocked(trace_bit, name, 'B', 0);
+    }
+
+    void TraceEnd(uint32_t trace_bit, const char* name) noexcept
+    {
+        if (!IsTraceEnabled(trace_bit)) return;
 
         std::lock_guard<std::mutex> lock(trace_mutex_);
-        if (!trace_fp_ && !base_log_dir_.empty()) {
-            (void)OpenTraceFileLocked();
+        if (trace_marker_fd_ >= 0) {
+            char buf[64];
+            const int n = std::snprintf(buf, sizeof(buf), "E|%d", pid_);
+            if (n > 0) {
+                const ssize_t wr = ::write(trace_marker_fd_, buf, static_cast<size_t>(n));
+                (void)wr;
+            }
+            return;
         }
-        if (!trace_fp_) return;
+        WriteJsonEventLocked(trace_bit, name, 'E', 0);
+    }
 
-        if (!trace_first_event_) {
-            std::fputs(",\n", trace_fp_);
+    void TraceCounter(uint32_t trace_bit, const char* name, int64_t value) noexcept
+    {
+        if (!IsTraceEnabled(trace_bit)) return;
+
+        std::lock_guard<std::mutex> lock(trace_mutex_);
+        if (trace_marker_fd_ >= 0) {
+            char buf[256];
+            const int n = std::snprintf(buf, sizeof(buf), "C|%d|%s|%lld",
+                                        pid_, name, static_cast<long long>(value));
+            if (n > 0) {
+                const ssize_t wr = ::write(trace_marker_fd_, buf, static_cast<size_t>(n));
+                (void)wr;
+            }
+            return;
         }
-        trace_first_event_ = false;
-        std::fprintf(trace_fp_,
-                     "  {\"name\":\"%s\",\"cat\":\"%s\",\"ph\":\"%c\",\"ts\":%llu,\"pid\":1,\"tid\":%zu}",
-                     name, TraceGroupName(trace_bit), phase,
-                     static_cast<unsigned long long>(ts_us), tid);
-        std::fflush(trace_fp_);
+        WriteJsonEventLocked(trace_bit, name, 'C', value);
     }
 
     void CloseFiles() noexcept
@@ -188,12 +226,13 @@ public:
         }
         {
             std::lock_guard<std::mutex> lock(trace_mutex_);
+            CloseTraceMarkerLocked();
             CloseTraceFileLocked();
         }
     }
 
 private:
-    LogManager() = default;
+    LogManager() : pid_(static_cast<int>(::getpid())) {}
 
     static std::string MakeTimestamp()
     {
@@ -206,6 +245,23 @@ private:
                       tm_now.tm_year + 1900, tm_now.tm_mon + 1, tm_now.tm_mday,
                       tm_now.tm_hour, tm_now.tm_min, tm_now.tm_sec);
         return std::string(buf);
+    }
+
+    void TryOpenTraceMarkerLocked() noexcept
+    {
+        if (trace_marker_fd_ >= 0) return;
+        trace_marker_fd_ = ::open("/sys/kernel/tracing/trace_marker", O_WRONLY | O_CLOEXEC);
+        if (trace_marker_fd_ < 0) {
+            trace_marker_fd_ = ::open("/sys/kernel/debug/tracing/trace_marker", O_WRONLY | O_CLOEXEC);
+        }
+    }
+
+    void CloseTraceMarkerLocked() noexcept
+    {
+        if (trace_marker_fd_ >= 0) {
+            ::close(trace_marker_fd_);
+            trace_marker_fd_ = -1;
+        }
     }
 
     CamResult OpenUmdLogFileLocked()
@@ -247,6 +303,40 @@ private:
         }
     }
 
+    void WriteJsonEventLocked(uint32_t trace_bit, const char* name, char phase,
+                              int64_t counter_val) noexcept
+    {
+        if (!trace_fp_ && !base_log_dir_.empty()) {
+            (void)OpenTraceFileLocked();
+        }
+        if (!trace_fp_) return;
+
+        const uint64_t ts_us = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now().time_since_epoch())
+                .count());
+        const size_t tid = std::hash<std::thread::id>{}(std::this_thread::get_id()) & 0xFFFFU;
+
+        if (!trace_first_event_) {
+            std::fputs(",\n", trace_fp_);
+        }
+        trace_first_event_ = false;
+        if (phase == 'C') {
+            std::fprintf(trace_fp_,
+                         "  {\"name\":\"%s\",\"cat\":\"%s\",\"ph\":\"C\",\"ts\":%llu,\"pid\":%d,\"args\":{\"val\":%lld}}",
+                         name, TraceGroupName(trace_bit),
+                         static_cast<unsigned long long>(ts_us), pid_,
+                         static_cast<long long>(counter_val));
+        } else {
+            std::fprintf(trace_fp_,
+                         "  {\"name\":\"%s\",\"cat\":\"%s\",\"ph\":\"%c\",\"ts\":%llu,\"pid\":%d,\"tid\":%zu}",
+                         name, TraceGroupName(trace_bit), phase,
+                         static_cast<unsigned long long>(ts_us), pid_, tid);
+        }
+        std::fflush(trace_fp_);
+    }
+
+    int pid_{0};
     std::atomic<uint32_t> umd_mask_{UMD_LOG_DEFAULT};
     std::atomic<uint32_t> trace_mask_{TRACE_MASK_DEFAULT};
 
@@ -259,6 +349,7 @@ private:
     bool echo_console_{false};
 
     mutable std::mutex trace_mutex_;
+    int trace_marker_fd_{-1};
     std::string trace_file_path_;
     std::FILE* trace_fp_{nullptr};
     bool trace_first_event_{true};
@@ -271,14 +362,14 @@ public:
           enabled_(LogManager::Instance().IsTraceEnabled(trace_bit))
     {
         if (enabled_) {
-            LogManager::Instance().TraceEvent(trace_bit_, name_, 'B');
+            LogManager::Instance().TraceBegin(trace_bit_, name_);
         }
     }
 
     ~ScopedTrace() noexcept
     {
         if (enabled_) {
-            LogManager::Instance().TraceEvent(trace_bit_, name_, 'E');
+            LogManager::Instance().TraceEnd(trace_bit_, name_);
         }
     }
 
@@ -286,6 +377,34 @@ private:
     uint32_t trace_bit_;
     const char* name_;
     bool enabled_;
+};
+
+class ScopedTraceFmt {
+public:
+    ScopedTraceFmt(uint32_t trace_bit, const char* fmt, ...) noexcept
+        : trace_bit_(trace_bit),
+          enabled_(LogManager::Instance().IsTraceEnabled(trace_bit))
+    {
+        if (enabled_) {
+            va_list args;
+            va_start(args, fmt);
+            std::vsnprintf(buf_, sizeof(buf_), fmt, args);
+            va_end(args);
+            LogManager::Instance().TraceBegin(trace_bit_, buf_);
+        }
+    }
+
+    ~ScopedTraceFmt() noexcept
+    {
+        if (enabled_) {
+            LogManager::Instance().TraceEnd(trace_bit_, buf_);
+        }
+    }
+
+private:
+    uint32_t trace_bit_;
+    bool enabled_;
+    char buf_[128]{};
 };
 
 }  // namespace cam
@@ -317,6 +436,19 @@ private:
 
 #define CAM_TRACE_CONCAT_IMPL(a, b) a##b
 #define CAM_TRACE_CONCAT(a, b) CAM_TRACE_CONCAT_IMPL(a, b)
+
 #define CAM_TRACE_SCOPE(trace_bit, name)                                        \
     ::cam::ScopedTrace CAM_TRACE_CONCAT(_cam_trace_scope_, __LINE__)(           \
         (trace_bit), (name))
+
+#define CAM_TRACE_SCOPE_FMT(trace_bit, ...)                                     \
+    ::cam::ScopedTraceFmt CAM_TRACE_CONCAT(_cam_trace_fmt_, __LINE__)(          \
+        (trace_bit), __VA_ARGS__)
+
+#define CAM_TRACE_COUNTER(trace_bit, name, val)                                 \
+    do {                                                                        \
+        if (::cam::LogManager::Instance().IsTraceEnabled(trace_bit)) {          \
+            ::cam::LogManager::Instance().TraceCounter(                         \
+                (trace_bit), (name), static_cast<int64_t>(val));                \
+        }                                                                       \
+    } while (0)

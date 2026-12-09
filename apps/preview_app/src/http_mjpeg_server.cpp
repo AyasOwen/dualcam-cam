@@ -2,6 +2,7 @@
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <pthread.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -91,6 +92,7 @@ bool HttpMjpegServer::SendAll(int fd, const void* data, size_t len) {
 }
 
 void HttpMjpegServer::AcceptLoop() {
+    (void)::pthread_setname_np(::pthread_self(), "HTTP_MjpegSrv");
     while (running_.load(std::memory_order_relaxed)) {
         sockaddr_in client_addr{};
         socklen_t client_len = sizeof(client_addr);

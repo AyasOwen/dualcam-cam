@@ -1,5 +1,7 @@
 #include "cam_chi/dual_camera_service.hpp"
 
+#include <pthread.h>
+
 #include <chrono>
 
 #include "cam_logger.hpp"
@@ -196,6 +198,8 @@ CamResult DualCameraService::GetLatestJpeg(domain::PreviewMode mode,
 }
 
 void DualCameraService::RequestLoop() {
+    (void)::pthread_setname_np(::pthread_self(), "CHI_ReqPipe");
+
     while (running_.load(std::memory_order_relaxed)) {
         domain::CaptureRequest req{};
         req.request_id = next_request_id_.fetch_add(1, std::memory_order_relaxed);
@@ -207,6 +211,16 @@ void DualCameraService::RequestLoop() {
         if (CAM_FAILED(proc_res)) {
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
             continue;
+        }
+
+        // Sharp UMD output frame needle showing frame # and sync delta
+        {
+            CAM_TRACE_SCOPE_FMT(TRACE_MASK_FRAME_PIPE,
+                                "UMD_FrameOut #%llu (W#%llu T#%llu dt=%.1fms)",
+                                static_cast<unsigned long long>(req.request_id),
+                                static_cast<unsigned long long>(res.frame.wide.seq),
+                                static_cast<unsigned long long>(res.frame.tele.seq),
+                                static_cast<double>(res.frame.phase_delta_us) / 1000.0);
         }
 
         const auto& st = res.frame.stats;

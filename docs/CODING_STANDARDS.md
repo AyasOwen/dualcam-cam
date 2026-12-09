@@ -89,7 +89,10 @@ CamResult EvaluateNightScene(const FrameMeta& meta, NightParams* outParams);
 - **默认落盘文件、不刷终端**：所有抓取与运行日志默认存为独立文件，不污染终端输出。
 - **KMD（内核态）**：严格通过内核日志通道（`dev_info`/`dev_err` + `kmd_log_mask`），在 `probe` / `remove` / `power_on` / `power_off` / `set_mode` / `start_streaming` / `stop_streaming` / `set_exposure` / `set_gain` / 关键 I2C 错误处埋点；通过 `scripts/cam_diag.sh grab-kmd` 从内核日志仅过滤 Camera 相关条目单独保存至 `logs/kmd/cam_kmd_*.log`。
 - **UMD（用户态）**：`LogManager` 直接落盘至独立文件 `logs/umd/cam_umd_*.log`（按 10MB 轮转，零系统杂音，仅显式传 `--console-log` 时才回显终端）。
-- **Perfetto Trace**：关键管线阶段使用 `CAM_TRACE_SCOPE(TRACE_xxx, "StageName")` 埋点，开启 `traceMask` 后自动写入 Perfetto 兼容的 `logs/trace/cam_trace_*.json`（可直接拖入 `https://ui.perfetto.dev` 查看微秒级火焰图），通过 `scripts/cam_diag.sh trace [sec]` 一键抓取，并通过 `scripts/cam_diag.sh dump` 打包全部离线诊断数据至 `dumps/`。
+- **Perfetto 全栈 Trace**：关键管线与针状帧号事件使用 `CAM_TRACE_SCOPE` / `CAM_TRACE_SCOPE_FMT` / `CAM_TRACE_COUNTER` 埋点，支持双模输出：
+  - 系统级模式（推荐）：`sudo scripts/cam_diag.sh systrace [sec]` 开启内核 `ftrace`（`sched_switch`、`sched_waking`、`cpu_frequency`、`cpu_idle`、`irq`）并将 `camera_preview_app` 的 Android `atrace`（`B|pid|name`、`E|pid`、`C|pid|name|val`）实时写入 `/sys/kernel/tracing/trace_marker`，输出 `logs/trace/cam_systrace_*.ftrace`；
+  - 无 root 降级模式：`scripts/cam_diag.sh trace [sec]` 输出 `logs/trace/cam_trace_*.json`；
+  - 两者均直接拖入 `https://ui.perfetto.dev` 可视化，并通过 `scripts/cam_diag.sh dump` 打包至 `dumps/`。
 - **热路径克制**：高频逐帧日志必须归入专用位（如 `KMD_LOG_I2C` / `UMD_LOG_PERF`），默认 `cam_override_settings.txt` 中保持关闭，避免刷屏拖慢帧率。
 
 ---
