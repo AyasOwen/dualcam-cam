@@ -18,7 +18,9 @@ Module.symvers
 app/build/
 build/
 
-# Runtime test captures & logs
+# Runtime test captures, offline logs & dumps
+logs/
+dumps/
 *.jpg
 *.jpeg
 *.png

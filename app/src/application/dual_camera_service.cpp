@@ -181,9 +181,11 @@ void DualCameraService::CaptureLoop() {
     double tele_fps = 0.0;
 
     while (running_.load(std::memory_order_relaxed)) {
+        CAM_TRACE_SCOPE(TRACE_MASK_FRAME_PIPE, "DualFrameCycle");
         const uint64_t t0 = NowUs();
 
         if (wide_source_->IsOpen()) {
+            CAM_TRACE_SCOPE(TRACE_MASK_FRAME_PIPE, "ReadWide");
             CamResult r = wide_source_->ReadFrame(wide_frame);
             if (CAM_SUCCEEDED(r)) {
                 ++wide_count;
@@ -195,6 +197,7 @@ void DualCameraService::CaptureLoop() {
         }
 
         if (tele_source_->IsOpen()) {
+            CAM_TRACE_SCOPE(TRACE_MASK_FRAME_PIPE, "ReadTele");
             CamResult r = tele_source_->ReadFrame(tele_frame);
             if (CAM_SUCCEEDED(r)) {
                 ++tele_count;
@@ -223,12 +226,16 @@ void DualCameraService::CaptureLoop() {
         const int tile_w = 640;
         const int tile_h = 360;
 
-        CamResult c_res = frame_composer_->ComposeDualJpeg(
-            wide_frame, tele_frame, wide_fps, tele_fps, tile_w, tile_h, dual_buf);
-        (void)frame_composer_->EncodeSingleJpeg(
-            wide_frame, wide_profile_.label, wide_fps, tile_w, tile_h, wide_buf);
-        (void)frame_composer_->EncodeSingleJpeg(
-            tele_frame, tele_profile_.label, tele_fps, tile_w, tile_h, tele_buf);
+        CamResult c_res = CAM_RESULT_E_FAILED;
+        {
+            CAM_TRACE_SCOPE(TRACE_MASK_FRAME_PIPE, "ComposeAndEncodeJpeg");
+            c_res = frame_composer_->ComposeDualJpeg(
+                wide_frame, tele_frame, wide_fps, tele_fps, tile_w, tile_h, dual_buf);
+            (void)frame_composer_->EncodeSingleJpeg(
+                wide_frame, wide_profile_.label, wide_fps, tile_w, tile_h, wide_buf);
+            (void)frame_composer_->EncodeSingleJpeg(
+                tele_frame, tele_profile_.label, tele_fps, tile_w, tile_h, tele_buf);
+        }
 
         if (CAM_SUCCEEDED(c_res)) {
             std::lock_guard<std::mutex> lock(jpeg_mutex_);

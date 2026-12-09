@@ -30,6 +30,8 @@ void PrintUsage(const char* prog) {
               << "  --height <N>     Capture height per sensor (default: 720)\n"
               << "  --fps <N>        Capture FPS (default: 30)\n"
               << "  --config <path>  Override settings txt (default: /home/aa/Camera/config/cam_override_settings.txt)\n"
+              << "  --log-dir <dir>  Offline log directory (default: /home/aa/Camera/logs)\n"
+              << "  --console-log    Also echo UMD logs to stderr (default: file only)\n"
               << "  --help           Show this help\n";
 }
 
@@ -41,6 +43,8 @@ int main(int argc, char** argv) {
     int height = 720;
     int fps = 30;
     std::string config_path = "/home/aa/Camera/config/cam_override_settings.txt";
+    std::string log_dir = "/home/aa/Camera/logs";
+    bool console_log = false;
 
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -54,6 +58,10 @@ int main(int argc, char** argv) {
             fps = std::atoi(argv[++i]);
         } else if (arg == "--config" && i + 1 < argc) {
             config_path = argv[++i];
+        } else if (arg == "--log-dir" && i + 1 < argc) {
+            log_dir = argv[++i];
+        } else if (arg == "--console-log") {
+            console_log = true;
         } else if (arg == "--help" || arg == "-h") {
             PrintUsage(argv[0]);
             return 0;
@@ -62,6 +70,8 @@ int main(int argc, char** argv) {
 
     std::signal(SIGINT, SignalHandler);
     std::signal(SIGTERM, SignalHandler);
+
+    (void)cam::LogManager::Instance().InitFileLogging(log_dir, console_log);
 
     // Composition Root (Dependency Injection for Hexagonal Architecture)
     auto wide_src = std::make_shared<cam::adapters::outbound::ArgusGStreamerSource>();
@@ -98,8 +108,8 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    std::cout << "Dual IMX219 preview running! Open http://<jetson-ip>:" << port
-              << "/ in your browser. Press Ctrl+C to stop.\n";
+    std::cout << "Dual IMX219 preview running on port " << port
+              << " | UMD log: " << cam::LogManager::Instance().GetUmdLogPath() << "\n";
 
     while (!g_stop_requested.load(std::memory_order_relaxed)) {
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
@@ -107,5 +117,6 @@ int main(int argc, char** argv) {
 
     (void)server.Stop();
     (void)service->Stop();
+    cam::LogManager::Instance().CloseFiles();
     return 0;
 }

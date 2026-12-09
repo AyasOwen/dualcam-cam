@@ -77,9 +77,11 @@ CamResult EvaluateNightScene(const FrameMeta& meta, NightParams* outParams);
 - **UMD 热生效**：`TxtConfigProvider` 在启动时读取，并支持运行时通过 `/reload-config`（或显式调用 `Reload()`）热重载，无需重启进程。
 - **KMD 热生效**：Linux 内核模块通过 `module_param(kmd_log_mask, uint, 0644)` 与 `module_param(trace_mask, uint, 0644)` 暴露 `/sys/module/nv_imx219/parameters/{kmd_log_mask,trace_mask}`；由 `KmdSysfsAdapter` 或 `driver/scripts/apply_logmask.sh` 将 `txt` 中的值同步到 sysfs，实现**改 txt 即刻生效、无需重编驱动或重启板卡**。
 
-### 4.3 埋点原则
-- **KMD**：在 `probe` / `remove` / `power_on` / `power_off` / `set_mode` / `start_streaming` / `stop_streaming` / `set_exposure` / `set_gain` / 关键 I2C 错误处使用 `KMD_LOG(dev, KMD_LOG_xxx, fmt, ...)` 埋点。
-- **UMD**：在服务启停、配置加载、相机开流/重连/降级、帧率统计与关键用例分支使用 `UMD_LOG(UMD_LOG_xxx, fmt, ...)` 与 `CAM_TRACE(TRACE_xxx, ...)`。
+### 4.3 埋点与离线落盘原则（KMD / UMD / Trace 严格分离）
+- **默认落盘文件、不刷终端**：所有抓取与运行日志默认存为独立文件，不污染终端输出。
+- **KMD（内核态）**：严格通过内核日志通道（`dev_info`/`dev_err` + `kmd_log_mask`），在 `probe` / `remove` / `power_on` / `power_off` / `set_mode` / `start_streaming` / `stop_streaming` / `set_exposure` / `set_gain` / 关键 I2C 错误处埋点；通过 `scripts/cam_diag.sh grab-kmd` 从内核日志仅过滤 Camera 相关条目单独保存至 `logs/kmd/cam_kmd_*.log`。
+- **UMD（用户态）**：`LogManager` 直接落盘至独立文件 `logs/umd/cam_umd_*.log`（按 10MB 轮转，零系统杂音，仅显式传 `--console-log` 时才回显终端）。
+- **Perfetto Trace**：关键管线阶段使用 `CAM_TRACE_SCOPE(TRACE_xxx, "StageName")` 埋点，开启 `traceMask` 后自动写入 Perfetto 兼容的 `logs/trace/cam_trace_*.json`（可直接拖入 `https://ui.perfetto.dev` 查看微秒级火焰图），通过 `scripts/cam_diag.sh trace [sec]` 一键抓取，并通过 `scripts/cam_diag.sh dump` 打包全部离线诊断数据至 `dumps/`。
 - **热路径克制**：高频逐帧日志必须归入专用位（如 `KMD_LOG_I2C` / `UMD_LOG_PERF`），默认 `cam_override_settings.txt` 中保持关闭，避免刷屏拖慢帧率。
 
 ---
