@@ -1,31 +1,32 @@
 #pragma once
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <thread>
 
 #include "cam_core/domain/camera_types.hpp"
 #include "cam_core/ports/camera_ports.hpp"
-#include "cam_core/sync_primitives.hpp"
 
 namespace cam::kmd_sync {
 
 struct FrameSyncConfig {
-    uint32_t sync_window_ms{20};   // Max |tele_pts - wide_pts| for locked pair
-    size_t queue_depth{4};         // Bounded BufferQueue depth per sensor
+    uint32_t sync_window_ms{10};   // Max |tele_pts - wide_pts| to accept a pair (10ms @ 60fps)
+    size_t queue_depth{4};         // Bounded pointer queue depth per sensor
 };
 
 /**
  * @brief KMD-domain user-space Frame Sync Engine (libcam_kmd_sync.so).
  *
- * Key guarantees:
- *  1. Decoupled free-running producer threads for Wide & Tele: sensor streaming
- *     NEVER blocks on slow UMD algorithms. Slow consumers drop oldest frames in BufferQueue.
- *  2. Hardware PTS nearest-neighbor frame matching with CamResult status & stats.
- *  3. Dynamic SensorPowerMode (SINGLE_WIDE / SINGLE_TELE / DUAL_SYNC / WARMUP_*):
- *     unused sensors are physically stopped to save power & bandwidth.
+ * Qualcomm-style decoupled zero-copy design:
+ *  1. Wide & Tele free-running producer threads push `shared_ptr<FrameBuffer>`
+ *     under a <1us lock (ZERO pixel memcpy under lock -> razor-sharp 16.67ms needles).
+ *  2. Event-driven non-stalling PTS alignment: compares head PTS of Wide & Tele;
+ *     if |delta| <= sync_window_ms -> pops & outputs pair immediately;
+ *     if either side is stale -> DROPS the stale frame immediately and aligns on next frame!
  */
 class FrameSyncEngine {
 public:
@@ -45,18 +46,13 @@ public:
     CamResult Start();
     CamResult Stop();
 
-    /**
-     * @brief Acquire a synchronized dual frame (or single frame in SINGLE_* mode).
-     * Returns:
-     *   CAM_RESULT_SUCCESS    : Paired within sync_window_ms (or single-cam OK in SINGLE_*)
-     *   CAM_RESULT_E_DEGRADED : Only one sensor produced a frame or phase exceeded window
-     *   CAM_RESULT_E_TIMEOUT  : Neither sensor delivered a frame within timeout_ms
-     */
     CamResult AcquireSyncedFrame(uint32_t timeout_ms, domain::SyncedDualFrame& out_frame);
 
     domain::SyncStats GetStats() const;
 
 private:
+    using FramePtr = std::shared_ptr<domain::FrameBuffer>;
+
     void StartSensorThread(bool is_wide);
     void StopSensorThread(bool is_wide);
     void ProducerLoop(bool is_wide);
@@ -69,8 +65,11 @@ private:
     domain::CameraProfile wide_profile_{};
     domain::CameraProfile tele_profile_{};
 
-    core::BufferQueue<domain::FrameBuffer> wide_queue_;
-    core::BufferQueue<domain::FrameBuffer> tele_queue_;
+    // Single lightweight mutex protecting ONLY pointer queues (<1us hold time)
+    mutable std::mutex sync_mtx_;
+    std::condition_variable sync_cv_;
+    std::deque<FramePtr> wide_q_;
+    std::deque<FramePtr> tele_q_;
 
     mutable std::mutex lifecycle_mtx_;
     std::atomic<bool> started_{false};
@@ -81,7 +80,6 @@ private:
     std::thread wide_thread_;
     std::thread tele_thread_;
 
-    mutable std::mutex stats_mtx_;
     domain::SyncStats stats_{};
 };
 

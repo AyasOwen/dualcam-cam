@@ -183,18 +183,31 @@ domain::SyncStats DualCameraService::GetSyncStats() const {
 
 CamResult DualCameraService::GetLatestJpeg(domain::PreviewMode mode,
                                            std::vector<uint8_t>& out_jpeg) const {
-    std::lock_guard<std::mutex> lock(jpeg_mutex_);
-    const std::vector<uint8_t>* src = &dual_jpeg_;
-    if (mode == domain::PreviewMode::WIDE_ONLY) {
-        src = &wide_jpeg_;
-    } else if (mode == domain::PreviewMode::TELE_ONLY) {
-        src = &tele_jpeg_;
+    std::shared_ptr<domain::SyncedDualFrame> frame;
+    {
+        std::lock_guard<std::mutex> lock(frame_mutex_);
+        frame = latest_frame_;
     }
-    if (src->empty()) {
+    if (!frame || !frame_composer_) {
         return CAM_RESULT_E_NOT_READY;
     }
-    out_jpeg = *src;
-    return CAM_RESULT_SUCCESS;
+
+    // Encode on-demand on HTTP client thread so CHI_ReqPipe stays <0.3ms at full 60fps!
+    CAM_TRACE_SCOPE(TRACE_MASK_HTTP_IO, "Preview::EncodeJpegOnDemand");
+    const int tile_w = 640;
+    const int tile_h = 360;
+    const auto& st = frame->stats;
+
+    if (mode == domain::PreviewMode::WIDE_ONLY) {
+        return frame_composer_->EncodeSingleJpeg(
+            frame->wide, wide_profile_.label, st.wide_fps, tile_w, tile_h, out_jpeg);
+    }
+    if (mode == domain::PreviewMode::TELE_ONLY) {
+        return frame_composer_->EncodeSingleJpeg(
+            frame->tele, tele_profile_.label, st.tele_fps, tile_w, tile_h, out_jpeg);
+    }
+    return frame_composer_->ComposeDualJpeg(
+        frame->wide, frame->tele, st.wide_fps, st.tele_fps, tile_w, tile_h, out_jpeg);
 }
 
 void DualCameraService::RequestLoop() {
@@ -209,50 +222,21 @@ void DualCameraService::RequestLoop() {
         domain::CaptureResult res{};
         CamResult proc_res = ProcessRequest(req, res);
         if (CAM_FAILED(proc_res)) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(10));
             continue;
         }
 
-        // Qualcomm-style UMD output frame pulse needle (0 -> request_id -> 0)
+        // Publish latest synced dual frame zero-copy; emit crisp UMD_FrameOut needle!
+        auto published = std::make_shared<domain::SyncedDualFrame>(std::move(res.frame));
         {
             CAM_TRACE_FRAME_PULSE(TRACE_MASK_FRAME_PIPE, "UMD_FrameOut", req.request_id);
             CAM_TRACE_SCOPE_FMT(TRACE_MASK_FRAME_PIPE,
                                 "UMD_FrameOut #%llu (W#%llu T#%llu dt=%.1fms)",
                                 static_cast<unsigned long long>(req.request_id),
-                                static_cast<unsigned long long>(res.frame.wide.seq),
-                                static_cast<unsigned long long>(res.frame.tele.seq),
-                                static_cast<double>(res.frame.phase_delta_us) / 1000.0);
-        }
-
-        const auto& st = res.frame.stats;
-        std::vector<uint8_t> dual_buf;
-        std::vector<uint8_t> wide_buf;
-        std::vector<uint8_t> tele_buf;
-
-        const int tile_w = 640;
-        const int tile_h = 360;
-
-        CamResult c_res = CAM_RESULT_E_FAILED;
-        {
-            CAM_TRACE_SCOPE(TRACE_MASK_FRAME_PIPE, "CHI::ProcessResult_Encode");
-            c_res = frame_composer_->ComposeDualJpeg(
-                res.frame.wide, res.frame.tele, st.wide_fps, st.tele_fps,
-                tile_w, tile_h, dual_buf);
-            if (res.frame.wide.valid) {
-                (void)frame_composer_->EncodeSingleJpeg(
-                    res.frame.wide, wide_profile_.label, st.wide_fps, tile_w, tile_h, wide_buf);
-            }
-            if (res.frame.tele.valid) {
-                (void)frame_composer_->EncodeSingleJpeg(
-                    res.frame.tele, tele_profile_.label, st.tele_fps, tile_w, tile_h, tele_buf);
-            }
-        }
-
-        if (CAM_SUCCEEDED(c_res)) {
-            std::lock_guard<std::mutex> lock(jpeg_mutex_);
-            dual_jpeg_ = std::move(dual_buf);
-            if (!wide_buf.empty()) wide_jpeg_ = std::move(wide_buf);
-            if (!tele_buf.empty()) tele_jpeg_ = std::move(tele_buf);
+                                static_cast<unsigned long long>(published->wide.seq),
+                                static_cast<unsigned long long>(published->tele.seq),
+                                static_cast<double>(published->phase_delta_us) / 1000.0);
+            std::lock_guard<std::mutex> lock(frame_mutex_);
+            latest_frame_ = std::move(published);
         }
     }
 }

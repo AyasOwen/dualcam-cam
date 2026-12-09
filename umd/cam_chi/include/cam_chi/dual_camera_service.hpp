@@ -65,10 +65,8 @@ private:
     mutable std::mutex settings_mutex_;
     domain::OverrideSettings settings_;
 
-    mutable std::mutex jpeg_mutex_;
-    std::vector<uint8_t> dual_jpeg_;
-    std::vector<uint8_t> wide_jpeg_;
-    std::vector<uint8_t> tele_jpeg_;
+    mutable std::mutex frame_mutex_;
+    std::shared_ptr<domain::SyncedDualFrame> latest_frame_;
 
     std::atomic<uint64_t> next_request_id_{1};
     std::atomic<bool> running_{false};
