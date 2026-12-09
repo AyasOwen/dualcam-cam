@@ -38,6 +38,8 @@ GstAppsinkSource::~GstAppsinkSource() {
 }
 
 std::string GstAppsinkSource::BuildPipeline(const domain::CameraProfile& profile) {
+    // Pure NV12 hardware pipeline: ZERO CPU videoconvert!
+    // nvarguscamerasrc (NVMM NV12) -> nvvidconv (HW VIC copy to system NV12) -> appsink
     std::ostringstream oss;
     oss << "nvarguscamerasrc sensor-id=" << profile.sensor_id
         << " ! video/x-raw(memory:NVMM), width=(int)" << profile.width
@@ -45,9 +47,7 @@ std::string GstAppsinkSource::BuildPipeline(const domain::CameraProfile& profile
         << ", format=(string)NV12, framerate=(fraction)" << profile.fps << "/1"
         << " ! nvvidconv flip-method=0"
         << " ! video/x-raw, width=(int)" << profile.width
-        << ", height=(int)" << profile.height << ", format=(string)BGRx"
-        << " ! videoconvert"
-        << " ! video/x-raw, format=(string)BGR"
+        << ", height=(int)" << profile.height << ", format=(string)NV12"
         << " ! appsink name=sink drop=true max-buffers=1 sync=false";
     return oss.str();
 }
@@ -160,18 +160,21 @@ CamResult GstAppsinkSource::ReadFrame(domain::FrameBuffer& out_frame) {
         hw_pts_us = static_cast<uint64_t>((base_time + pts) / 1000ULL);
     }
 
-    const size_t expected_bytes = static_cast<size_t>(width) * static_cast<size_t>(height) * 3U;
+    const size_t expected_bytes =
+        static_cast<size_t>(width) * static_cast<size_t>(height) * 3U / 2U;
     const size_t copy_bytes = map.size < expected_bytes ? map.size : expected_bytes;
 
     out_frame.camera_id = profile_.id;
+    out_frame.format = domain::PixelFormat::NV12;
     out_frame.width = width;
     out_frame.height = height;
-    out_frame.channels = 3;
+    out_frame.stride = width;
+    out_frame.channels = 1;
     out_frame.seq = ++seq_;
     out_frame.hw_pts_us = hw_pts_us;
     out_frame.capture_ts_us = capture_us;
-    out_frame.bgr_data.resize(copy_bytes);
-    std::memcpy(out_frame.bgr_data.data(), map.data, copy_bytes);
+    out_frame.data.resize(copy_bytes);
+    std::memcpy(out_frame.data.data(), map.data, copy_bytes);
     out_frame.valid = (copy_bytes == expected_bytes);
 
     gst_buffer_unmap(buffer, &map);

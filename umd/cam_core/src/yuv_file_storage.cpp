@@ -1,0 +1,151 @@
+#include "cam_core/adapters/yuv_file_storage.hpp"
+
+#include <chrono>
+#include <ctime>
+#include <filesystem>
+#include <fstream>
+
+#include "cam_logger.hpp"
+
+namespace cam::adapters::outbound {
+
+namespace {
+
+std::string NowTimestamp() {
+    const std::time_t tt = std::chrono::system_clock::to_time_t(
+        std::chrono::system_clock::now());
+    std::tm tm_now{};
+    localtime_r(&tt, &tm_now);
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "%04d%02d%02d_%02d%02d%02d",
+                  tm_now.tm_year + 1900, tm_now.tm_mon + 1, tm_now.tm_mday,
+                  tm_now.tm_hour, tm_now.tm_min, tm_now.tm_sec);
+    return std::string(buf);
+}
+
+}  // namespace
+
+CamResult YuvFileStorage::SaveFrameNv12(const domain::FrameBuffer& frame,
+                                        const std::string& file_path) {
+    if (!frame.valid || frame.data.empty()) {
+        return CAM_RESULT_E_NOT_READY;
+    }
+    std::error_code ec;
+    const auto parent = std::filesystem::path(file_path).parent_path();
+    if (!parent.empty()) {
+        std::filesystem::create_directories(parent, ec);
+    }
+
+    std::FILE* fp = std::fopen(file_path.c_str(), "wb");
+    if (!fp) return CAM_RESULT_E_IO;
+    const size_t written = std::fwrite(frame.data.data(), 1, frame.data.size(), fp);
+    std::fclose(fp);
+    if (written != frame.data.size()) {
+        return CAM_RESULT_E_IO;
+    }
+
+    // Write companion sidecar metadata for offline algorithm replay
+    std::ofstream meta(file_path + ".meta.txt");
+    if (meta.is_open()) {
+        meta << "format=" << domain::PixelFormatToStr(frame.format) << "\n"
+             << "width=" << frame.width << "\n"
+             << "height=" << frame.height << "\n"
+             << "stride=" << frame.stride << "\n"
+             << "seq=" << frame.seq << "\n"
+             << "hw_pts_us=" << frame.hw_pts_us << "\n"
+             << "bytes=" << frame.data.size() << "\n";
+    }
+    return CAM_RESULT_SUCCESS;
+}
+
+CamResult YuvFileStorage::SaveBytes(const std::vector<uint8_t>& bytes,
+                                    const std::string& file_path) {
+    if (bytes.empty()) return CAM_RESULT_E_INVALID_PARAM;
+    std::error_code ec;
+    const auto parent = std::filesystem::path(file_path).parent_path();
+    if (!parent.empty()) {
+        std::filesystem::create_directories(parent, ec);
+    }
+    std::FILE* fp = std::fopen(file_path.c_str(), "wb");
+    if (!fp) return CAM_RESULT_E_IO;
+    const size_t written = std::fwrite(bytes.data(), 1, bytes.size(), fp);
+    std::fclose(fp);
+    return written == bytes.size() ? CAM_RESULT_SUCCESS : CAM_RESULT_E_IO;
+}
+
+Nv12VideoRecorder::~Nv12VideoRecorder() {
+    (void)Stop();
+}
+
+CamResult Nv12VideoRecorder::Start(const std::string& output_dir,
+                                   int width, int height, int fps) {
+    std::lock_guard<std::mutex> lock(mtx_);
+    if (wide_fp_ || tele_fp_) {
+        return CAM_RESULT_SUCCESS;
+    }
+
+    std::error_code ec;
+    std::filesystem::create_directories(output_dir, ec);
+    if (ec) return CAM_RESULT_E_IO;
+
+    const std::string ts = NowTimestamp();
+    prefix_ = output_dir + "/video_" + ts + "_" + std::to_string(width) + "x" +
+              std::to_string(height) + "_" + std::to_string(fps) + "fps";
+
+    const std::string wide_path = prefix_ + "_cam0_wide.nv12";
+    const std::string tele_path = prefix_ + "_cam1_tele.nv12";
+
+    wide_fp_ = std::fopen(wide_path.c_str(), "wb");
+    tele_fp_ = std::fopen(tele_path.c_str(), "wb");
+    if (!wide_fp_ || !tele_fp_) {
+        if (wide_fp_) { std::fclose(wide_fp_); wide_fp_ = nullptr; }
+        if (tele_fp_) { std::fclose(tele_fp_); tele_fp_ = nullptr; }
+        return CAM_RESULT_E_IO;
+    }
+    frames_ = 0;
+    UMD_LOG(UMD_LOG_PIPELINE, "Nv12VideoRecorder STARTED: %s_{cam0_wide,cam1_tele}.nv12",
+            prefix_.c_str());
+    return CAM_RESULT_SUCCESS;
+}
+
+CamResult Nv12VideoRecorder::WriteDualFrame(const domain::SyncedDualFrame& frame) {
+    std::lock_guard<std::mutex> lock(mtx_);
+    if (!wide_fp_ && !tele_fp_) return CAM_RESULT_E_NOT_READY;
+
+    if (wide_fp_ && frame.wide.valid && !frame.wide.data.empty()) {
+        (void)std::fwrite(frame.wide.data.data(), 1, frame.wide.data.size(), wide_fp_);
+    }
+    if (tele_fp_ && frame.tele.valid && !frame.tele.data.empty()) {
+        (void)std::fwrite(frame.tele.data.data(), 1, frame.tele.data.size(), tele_fp_);
+    }
+    ++frames_;
+    return CAM_RESULT_SUCCESS;
+}
+
+CamResult Nv12VideoRecorder::Stop() {
+    std::lock_guard<std::mutex> lock(mtx_);
+    if (!wide_fp_ && !tele_fp_) return CAM_RESULT_SUCCESS;
+
+    if (wide_fp_) { std::fclose(wide_fp_); wide_fp_ = nullptr; }
+    if (tele_fp_) { std::fclose(tele_fp_); tele_fp_ = nullptr; }
+    UMD_LOG(UMD_LOG_PIPELINE, "Nv12VideoRecorder STOPPED: %s (frames=%llu)",
+            prefix_.c_str(), static_cast<unsigned long long>(frames_));
+    return CAM_RESULT_SUCCESS;
+}
+
+bool Nv12VideoRecorder::IsRecording() const {
+    std::lock_guard<std::mutex> lock(mtx_);
+    return (wide_fp_ != nullptr || tele_fp_ != nullptr);
+}
+
+std::string Nv12VideoRecorder::GetOutputPrefix() const {
+    std::lock_guard<std::mutex> lock(mtx_);
+    return prefix_;
+}
+
+uint64_t Nv12VideoRecorder::GetRecordedFrames() const {
+    std::lock_guard<std::mutex> lock(mtx_);
+    return frames_;
+}
+
+}  // namespace cam::adapters::outbound

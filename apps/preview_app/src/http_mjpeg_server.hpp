@@ -28,6 +28,9 @@ private:
     void ServeReloadConfig(int client_fd);
     void ServeStats(int client_fd);
     void ServeModeSwitch(int client_fd, const std::string& path);
+    void ServeCaptureYuv(int client_fd);
+    void ServeVideoStream(int client_fd, const std::string& path);
+    void ServeStreams(int client_fd);
     static bool SendAll(int fd, const void* data, size_t len);
 
     std::shared_ptr<application::DualCameraService> service_;

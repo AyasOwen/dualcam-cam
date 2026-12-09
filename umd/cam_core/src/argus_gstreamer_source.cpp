@@ -63,8 +63,10 @@ CamResult ArgusGStreamerSource::ReadFrame(domain::FrameBuffer& out_frame) {
 
     const size_t bytes = bgr.total() * bgr.elemSize();
     out_frame.camera_id = profile_.id;
+    out_frame.format = domain::PixelFormat::BGR;
     out_frame.width = bgr.cols;
     out_frame.height = bgr.rows;
+    out_frame.stride = bgr.cols * bgr.channels();
     out_frame.channels = bgr.channels();
     out_frame.seq = ++seq_;
     out_frame.hw_pts_us = static_cast<uint64_t>(
@@ -72,8 +74,8 @@ CamResult ArgusGStreamerSource::ReadFrame(domain::FrameBuffer& out_frame) {
             std::chrono::steady_clock::now().time_since_epoch())
             .count());
     out_frame.capture_ts_us = out_frame.hw_pts_us;
-    out_frame.bgr_data.resize(bytes);
-    std::memcpy(out_frame.bgr_data.data(), bgr.data, bytes);
+    out_frame.data.resize(bytes);
+    std::memcpy(out_frame.data.data(), bgr.data, bytes);
     out_frame.valid = true;
     return CAM_RESULT_SUCCESS;
 }

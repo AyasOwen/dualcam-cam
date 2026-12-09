@@ -97,14 +97,42 @@ int main() {
     const std::string sample =
         "# comment line\n"
         "traceMask=0x0013; kmdLogMask=0x0137;\n"
-        "umdLogMask=0x090D # STATUS|STREAM|CONFIG|SYNC|POWER\n";
+        "umdLogMask=0x190D # STATUS|STREAM|CONFIG|SYNC|POWER|PIPELINE\n";
     CamResult r = cam::adapters::outbound::TxtConfigProvider::ParseContent(sample, parsed);
     REQUIRE(CAM_SUCCEEDED(r));
     REQUIRE(parsed.trace_mask == 0x0013U);
     REQUIRE(parsed.kmd_log_mask == 0x0137U);
     REQUIRE(parsed.umd_log_mask == UMD_LOG_DEFAULT);
     REQUIRE(CAM_MASK_ENABLED(parsed.umd_log_mask, UMD_LOG_SYNC));
-    REQUIRE(CAM_MASK_ENABLED(parsed.umd_log_mask, UMD_LOG_POWER));
+    REQUIRE(CAM_MASK_ENABLED(parsed.umd_log_mask, UMD_LOG_PIPELINE));
+
+    // 1b. Verify pure NV12 FrameBuffer Y/UV plane math (1280x720 = 1,382,400 bytes)
+    cam::domain::FrameBuffer nv12_fb{};
+    nv12_fb.format = cam::domain::PixelFormat::NV12;
+    nv12_fb.width = 1280;
+    nv12_fb.height = 720;
+    nv12_fb.stride = 1280;
+    REQUIRE(nv12_fb.ExpectedBytes() == 1280U * 720U * 3U / 2U);
+    nv12_fb.data.resize(nv12_fb.ExpectedBytes(), 0x80);
+    REQUIRE(nv12_fb.YPlane() == nv12_fb.data.data());
+    REQUIRE(nv12_fb.UvPlane() == nv12_fb.data.data() + (1280U * 720U));
+
+    // 1c. Verify CamPipeline multi-stream dynamic enable/disable
+    cam::core::CamPipeline test_pipe("UnitTestPipe");
+    auto s_prev = test_pipe.AddStream(
+        cam::domain::StreamConfig{0, cam::domain::StreamType::PREVIEW, cam::domain::PixelFormat::NV12,
+                                  1280, 720, 60, "Preview"}, true);
+    auto s_vid = test_pipe.AddStream(
+        cam::domain::StreamConfig{2, cam::domain::StreamType::VIDEO, cam::domain::PixelFormat::NV12,
+                                  1280, 720, 60, "Video"}, false);
+    cam::domain::SyncedDualFrame dummy_dual{};
+    REQUIRE(CAM_SUCCEEDED(test_pipe.Dispatch(dummy_dual)));
+    REQUIRE(s_prev->Status().frames_delivered == 1U);
+    REQUIRE(s_vid->Status().frames_delivered == 0U);
+    REQUIRE(CAM_SUCCEEDED(test_pipe.SetStreamEnabled(cam::domain::StreamType::VIDEO, true)));
+    REQUIRE(CAM_SUCCEEDED(test_pipe.Dispatch(dummy_dual)));
+    REQUIRE(s_prev->Status().frames_delivered == 2U);
+    REQUIRE(s_vid->Status().frames_delivered == 1U);
 
     // 2. BufferQueue non-blocking drop-oldest semantics (KMD producer never stalls)
     cam::core::BufferQueue<int> bq(2, "TestBufQ");

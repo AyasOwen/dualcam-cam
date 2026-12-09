@@ -16,15 +16,27 @@ cv::Mat OpenCvFrameComposer::BuildTile(const domain::FrameBuffer& frame,
                                        int target_width,
                                        int target_height) {
     cv::Mat tile;
+    const size_t min_bytes = frame.ExpectedBytes();
     if (frame.valid && frame.width > 0 && frame.height > 0 &&
-        frame.bgr_data.size() >=
-            static_cast<size_t>(frame.width * frame.height * frame.channels)) {
-        cv::Mat raw(frame.height, frame.width, CV_8UC3,
-                    const_cast<uint8_t*>(frame.bgr_data.data()));
-        if (frame.width != target_width || frame.height != target_height) {
-            cv::resize(raw, tile, cv::Size(target_width, target_height));
+        min_bytes > 0 && frame.data.size() >= min_bytes) {
+        cv::Mat bgr;
+        if (frame.format == domain::PixelFormat::NV12) {
+            cv::Mat nv12(frame.height * 3 / 2, frame.width, CV_8UC1,
+                         const_cast<uint8_t*>(frame.data.data()));
+            cv::cvtColor(nv12, bgr, cv::COLOR_YUV2BGR_NV12);
+        } else if (frame.format == domain::PixelFormat::BGRX) {
+            cv::Mat bgrx(frame.height, frame.width, CV_8UC4,
+                         const_cast<uint8_t*>(frame.data.data()));
+            cv::cvtColor(bgrx, bgr, cv::COLOR_BGRA2BGR);
         } else {
-            tile = raw.clone();
+            bgr = cv::Mat(frame.height, frame.width, CV_8UC3,
+                          const_cast<uint8_t*>(frame.data.data()));
+        }
+
+        if (bgr.cols != target_width || bgr.rows != target_height) {
+            cv::resize(bgr, tile, cv::Size(target_width, target_height));
+        } else {
+            tile = bgr.clone();
         }
     } else {
         tile = cv::Mat(target_height, target_width, CV_8UC3, cv::Scalar(28, 28, 32));

@@ -135,6 +135,12 @@ void HttpMjpegServer::HandleClient(int client_fd) {
         ServeReloadConfig(client_fd);
     } else if (path == "/stats") {
         ServeStats(client_fd);
+    } else if (path == "/streams") {
+        ServeStreams(client_fd);
+    } else if (path == "/capture-yuv") {
+        ServeCaptureYuv(client_fd);
+    } else if (path.rfind("/video", 0) == 0) {
+        ServeVideoStream(client_fd, path);
     } else if (path.rfind("/mode", 0) == 0) {
         ServeModeSwitch(client_fd, path);
     } else {
@@ -163,13 +169,17 @@ void HttpMjpegServer::ServeHtmlIndex(int client_fd) {
         "<a class='sec' href='/stream/wide' target='_blank'>Wide Only</a>"
         "<a class='sec' href='/stream/tele' target='_blank'>Tele Only</a>"
         "<a class='sec' href='/snapshot' target='_blank'>Snapshot JPEG</a>"
-        "<button onclick=\"fetch('/mode?m=dual').then(r=>r.text()).then(t=>document.getElementById('status').innerText=t)\">Dual Sync</button>"
-        "<button onclick=\"fetch('/mode?m=wide').then(r=>r.text()).then(t=>document.getElementById('status').innerText=t)\">Single Wide (CAM1 Off)</button>"
-        "<button onclick=\"fetch('/mode?m=tele').then(r=>r.text()).then(t=>document.getElementById('status').innerText=t)\">Single Tele (CAM0 Off)</button>"
-        "<button onclick=\"fetch('/reload-config').then(r=>r.text()).then(t=>document.getElementById('status').innerText=t)\">Reload LogMask</button>"
+        "<button onclick=\"fetch('/capture-yuv').then(r=>r.text()).then(t=>document.getElementById('action').innerText=t)\">Capture NV12+JPG</button>"
+        "<button onclick=\"fetch('/video?action=start').then(r=>r.text()).then(t=>document.getElementById('action').innerText=t)\">Start Video Stream</button>"
+        "<button onclick=\"fetch('/video?action=stop').then(r=>r.text()).then(t=>document.getElementById('action').innerText=t)\">Stop Video Stream</button>"
+        "<button onclick=\"fetch('/mode?m=dual').then(r=>r.text()).then(t=>document.getElementById('action').innerText=t)\">Dual Sync</button>"
+        "<button onclick=\"fetch('/mode?m=wide').then(r=>r.text()).then(t=>document.getElementById('action').innerText=t)\">Single Wide</button>"
+        "<button onclick=\"fetch('/mode?m=tele').then(r=>r.text()).then(t=>document.getElementById('action').innerText=t)\">Single Tele</button>"
+        "<button onclick=\"fetch('/reload-config').then(r=>r.text()).then(t=>document.getElementById('action').innerText=t)\">Reload LogMask</button>"
         "</div>"
         "<img src='/stream' alt='Dual IMX219 Live Stream'/>"
         "<div id='status'>Loading sync stats...</div>"
+        "<div id='action' style='margin-top:6px;font-size:12px;color:#58a6ff;'>Pipeline: NV12 PreviewStream Active</div>"
         "<script>setInterval(()=>fetch('/stats').then(r=>r.text()).then(t=>document.getElementById('status').innerText=t),1000);</script>"
         "</body></html>";
 
@@ -293,6 +303,73 @@ void HttpMjpegServer::ServeModeSwitch(int client_fd, const std::string& path) {
         blen);
     (void)SendAll(client_fd, hdr, static_cast<size_t>(hlen));
     (void)SendAll(client_fd, body, static_cast<size_t>(blen));
+}
+
+void HttpMjpegServer::ServeCaptureYuv(int client_fd) {
+    application::SnapshotReport rep{};
+    CamResult res = service_->TriggerSnapshot(rep);
+    char body[768];
+    const int blen = std::snprintf(
+        body, sizeof(body),
+        "{\"result\":\"%s\",\"wideNv12\":\"%s\",\"teleNv12\":\"%s\",\"dualJpg\":\"%s\","
+        "\"wideSeq\":%llu,\"teleSeq\":%llu,\"deltaMs\":%.2f}\n",
+        CamResultToStr(res), rep.wide_nv12_path.c_str(), rep.tele_nv12_path.c_str(),
+        rep.dual_jpg_path.c_str(),
+        static_cast<unsigned long long>(rep.wide_seq),
+        static_cast<unsigned long long>(rep.tele_seq),
+        static_cast<double>(rep.phase_delta_us) / 1000.0);
+
+    char hdr[160];
+    const int hlen = std::snprintf(
+        hdr, sizeof(hdr),
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n",
+        blen);
+    (void)SendAll(client_fd, hdr, static_cast<size_t>(hlen));
+    (void)SendAll(client_fd, body, static_cast<size_t>(blen));
+}
+
+void HttpMjpegServer::ServeVideoStream(int client_fd, const std::string& path) {
+    const bool enable = (path.find("action=start") != std::string::npos);
+    std::string prefix;
+    CamResult res = service_->SetVideoStreamEnabled(enable, &prefix);
+    char body[512];
+    const int blen = std::snprintf(
+        body, sizeof(body),
+        "{\"result\":\"%s\",\"videoStream\":\"%s\",\"outputPrefix\":\"%s\"}\n",
+        CamResultToStr(res), enable ? "STARTED" : "STOPPED", prefix.c_str());
+
+    char hdr[160];
+    const int hlen = std::snprintf(
+        hdr, sizeof(hdr),
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n",
+        blen);
+    (void)SendAll(client_fd, hdr, static_cast<size_t>(hlen));
+    (void)SendAll(client_fd, body, static_cast<size_t>(blen));
+}
+
+void HttpMjpegServer::ServeStreams(int client_fd) {
+    const auto streams = service_->GetStreamStatuses();
+    std::ostringstream oss;
+    oss << "{\"pipeline\":\"DualCamNv12Pipeline\",\"streams\":[";
+    for (size_t i = 0; i < streams.size(); ++i) {
+        if (i > 0) oss << ",";
+        oss << "{\"id\":" << streams[i].stream_id
+            << ",\"type\":\"" << domain::StreamTypeToStr(streams[i].type) << "\""
+            << ",\"format\":\"" << domain::PixelFormatToStr(streams[i].format) << "\""
+            << ",\"name\":\"" << streams[i].name << "\""
+            << ",\"enabled\":" << (streams[i].enabled ? "true" : "false")
+            << ",\"frames\":" << streams[i].frames_delivered << "}";
+    }
+    oss << "]}\n";
+    const std::string body = oss.str();
+
+    char hdr[160];
+    const int hlen = std::snprintf(
+        hdr, sizeof(hdr),
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
+        body.size());
+    (void)SendAll(client_fd, hdr, static_cast<size_t>(hlen));
+    (void)SendAll(client_fd, body.data(), body.size());
 }
 
 }  // namespace cam::adapters::inbound

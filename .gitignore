@@ -21,7 +21,11 @@ build/
 # Runtime test captures, offline logs, dumps & downloaded binaries
 logs/
 dumps/
+captures/
 tools/tracebox
+*.nv12
+*.yuv
+*.meta.txt
 *.jpg
 *.jpeg
 *.png

@@ -8,6 +8,7 @@ add_library(cam_core SHARED
     src/argus_gstreamer_source.cpp
     src/gst_appsink_source.cpp
     src/opencv_frame_composer.cpp
+    src/yuv_file_storage.cpp
 )
 
 set_target_properties(cam_core PROPERTIES
