@@ -159,7 +159,6 @@ CamResult DeferredRequestQueue::Submit(DrqWorkItem item) {
     entry->entry_id = next_entry_id_.fetch_add(1, std::memory_order_relaxed);
     entry->item = std::move(item);
     entry->enqueue_ts_us = SteadyNowUs();
-    entry->wait_track_name = "DRQ_WaitDep::" + entry->item.node_name;
     total_submitted_.fetch_add(1, std::memory_order_relaxed);
 
     // Filter out null fences
@@ -187,6 +186,7 @@ CamResult DeferredRequestQueue::Submit(DrqWorkItem item) {
     CAM_TRACE_COUNTER(TRACE_MASK_DRQ, "DRQ_PendingDepth", pending_depth);
 
     if (LogManager::Instance().IsTraceEnabled(TRACE_MASK_DRQ)) {
+        entry->wait_track_name = "DRQ_WaitDep::" + entry->item.node_name;
         entry->wait_trace_active = true;
         CAM_TRACE_ASYNC_BEGIN(TRACE_MASK_DRQ, entry->wait_track_name.c_str(), entry->entry_id);
     }

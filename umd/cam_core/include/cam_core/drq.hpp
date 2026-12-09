@@ -165,7 +165,7 @@ private:
         uint64_t max_exec_us{0};
         std::string last_blocker{"NONE"};
     };
-    std::map<std::string, RollingNodeAcc> node_stats_;
+    std::unordered_map<std::string, RollingNodeAcc> node_stats_;
     std::string last_bottleneck_node_{"NONE"};
     std::string last_bottleneck_reason_{"NONE"};
     uint64_t last_hal3_latency_us_{0};

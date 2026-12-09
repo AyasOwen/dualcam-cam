@@ -11,6 +11,7 @@
 
 #include "cam_core/domain/camera_types.hpp"
 #include "cam_core/ports/camera_ports.hpp"
+#include "cam_core/sync_primitives.hpp"
 
 namespace cam::kmd_sync {
 
@@ -63,9 +64,13 @@ public:
     CamResult AcquireSyncedFrame(uint32_t timeout_ms, domain::SyncedDualFrame& out_frame);
 
     domain::SyncStats GetStats() const;
+    core::ByteBufferPool::Stats GetBufferPoolStats() const;
 
 private:
     using FramePtr = std::shared_ptr<domain::FrameBuffer>;
+
+    FramePtr AcquirePooledFrameBuffer();
+    std::shared_ptr<domain::SyncedDualFrame> AllocatePooledSyncedFrame();
 
     void StartSensorThread(bool is_wide);
     void StopSensorThread(bool is_wide);
@@ -98,6 +103,7 @@ private:
     std::thread tele_thread_;
 
     domain::SyncStats stats_{};
+    std::shared_ptr<core::ByteBufferPool> buf_pool_;
 };
 
 }  // namespace cam::kmd_sync

@@ -1,6 +1,8 @@
 #include "cam_kmd_sync/frame_sync_engine.hpp"
 
 #include <pthread.h>
+#include <sched.h>
+#include <unistd.h>
 
 #include <chrono>
 #include <cstdlib>
@@ -15,7 +17,8 @@ FrameSyncEngine::FrameSyncEngine(
     FrameSyncConfig cfg)
     : wide_source_(std::move(wide_source)),
       tele_source_(std::move(tele_source)),
-      cfg_(cfg) {}
+      cfg_(cfg),
+      buf_pool_(std::make_shared<core::ByteBufferPool>(24)) {}
 
 FrameSyncEngine::~FrameSyncEngine() {
     (void)Stop();
@@ -35,7 +38,51 @@ CamResult FrameSyncEngine::Configure(const domain::CameraProfile& wide_profile,
     }
     wide_profile_ = wide_profile;
     tele_profile_ = tele_profile;
+    if (buf_pool_ && wide_profile_.width > 0 && wide_profile_.height > 0) {
+        const size_t nv12_bytes = static_cast<size_t>(wide_profile_.width) *
+                                  static_cast<size_t>(wide_profile_.height) * 3U / 2U;
+        buf_pool_->Prewarm(12, nv12_bytes);
+    }
     return CAM_RESULT_SUCCESS;
+}
+
+FrameSyncEngine::FramePtr FrameSyncEngine::AcquirePooledFrameBuffer() {
+    auto pool = buf_pool_;
+    const size_t expected = (wide_profile_.width > 0 && wide_profile_.height > 0)
+                                ? (static_cast<size_t>(wide_profile_.width) *
+                                   static_cast<size_t>(wide_profile_.height) * 3U / 2U)
+                                : 0U;
+    auto* raw = new domain::FrameBuffer();
+    if (pool && expected > 0) {
+        raw->data = pool->Acquire(expected);
+    }
+    return std::shared_ptr<domain::FrameBuffer>(
+        raw, [pool](domain::FrameBuffer* fb) {
+            if (fb) {
+                if (pool && fb->data.capacity() > 0) {
+                    pool->Release(std::move(fb->data));
+                }
+                delete fb;
+            }
+        });
+}
+
+std::shared_ptr<domain::SyncedDualFrame> FrameSyncEngine::AllocatePooledSyncedFrame() {
+    auto pool = buf_pool_;
+    return std::shared_ptr<domain::SyncedDualFrame>(
+        new domain::SyncedDualFrame(), [pool](domain::SyncedDualFrame* sf) {
+            if (sf) {
+                if (pool) {
+                    if (sf->wide.data.capacity() > 0) pool->Release(std::move(sf->wide.data));
+                    if (sf->tele.data.capacity() > 0) pool->Release(std::move(sf->tele.data));
+                }
+                delete sf;
+            }
+        });
+}
+
+core::ByteBufferPool::Stats FrameSyncEngine::GetBufferPoolStats() const {
+    return buf_pool_ ? buf_pool_->GetStats() : core::ByteBufferPool::Stats{};
 }
 
 void FrameSyncEngine::StartSensorThread(bool is_wide) {
@@ -161,6 +208,15 @@ CamResult FrameSyncEngine::Stop() {
 void FrameSyncEngine::ProducerLoop(bool is_wide) {
     (void)::pthread_setname_np(::pthread_self(),
                                is_wide ? "CAM0_Wide_KMD" : "CAM1_Tele_KMD");
+    // Isolate CAM0 & CAM1 capture threads on distinct CPU cores (core 2 vs core 3)
+    // to prevent dual-camera scheduler collisions when 60fps streams run concurrently.
+    const long ncpu = ::sysconf(_SC_NPROCESSORS_ONLN);
+    if (ncpu >= 4) {
+        cpu_set_t cpuset;
+        CPU_ZERO(&cpuset);
+        CPU_SET(is_wide ? 2 : 3, &cpuset);
+        (void)::pthread_setaffinity_np(::pthread_self(), sizeof(cpu_set_t), &cpuset);
+    }
 
     auto& running = is_wide ? wide_running_ : tele_running_;
     auto& src = is_wide ? wide_source_ : tele_source_;
@@ -169,7 +225,7 @@ void FrameSyncEngine::ProducerLoop(bool is_wide) {
     uint64_t win_start = SteadyNowUs();
 
     while (running.load(std::memory_order_relaxed)) {
-        auto fb = std::make_shared<domain::FrameBuffer>();
+        auto fb = AcquirePooledFrameBuffer();
         CamResult res = src->ReadFrame(*fb);
         if (CAM_FAILED(res)) {
             continue;
@@ -243,7 +299,7 @@ void FrameSyncEngine::EvaluateSyncInstant() {
         // 1. Single-sensor modes: emit immediately without waiting for standby sensor
         if (mode == domain::SensorPowerMode::SINGLE_WIDE) {
             while (!wide_q_.empty()) {
-                auto out = std::make_shared<domain::SyncedDualFrame>();
+                auto out = AllocatePooledSyncedFrame();
                 out->power_mode = mode;
                 out->wide = std::move(*wide_q_.front());
                 wide_q_.pop_front();
@@ -252,7 +308,7 @@ void FrameSyncEngine::EvaluateSyncInstant() {
             }
         } else if (mode == domain::SensorPowerMode::SINGLE_TELE) {
             while (!tele_q_.empty()) {
-                auto out = std::make_shared<domain::SyncedDualFrame>();
+                auto out = AllocatePooledSyncedFrame();
                 out->power_mode = mode;
                 out->tele = std::move(*tele_q_.front());
                 tele_q_.pop_front();
@@ -262,7 +318,7 @@ void FrameSyncEngine::EvaluateSyncInstant() {
         } else if (!wide_running_.load() || !tele_running_.load()) {
             // Degraded fallback when one sensor failed to open
             while (!wide_q_.empty() || !tele_q_.empty()) {
-                auto out = std::make_shared<domain::SyncedDualFrame>();
+                auto out = AllocatePooledSyncedFrame();
                 out->power_mode = mode;
                 out->degraded = true;
                 if (!wide_q_.empty()) { out->wide = std::move(*wide_q_.front()); wide_q_.pop_front(); }
@@ -278,7 +334,7 @@ void FrameSyncEngine::EvaluateSyncInstant() {
                 const int64_t delta_us = t_sof - w_sof;
 
                 if (std::llabs(delta_us) <= window_us) {
-                    auto out = std::make_shared<domain::SyncedDualFrame>();
+                    auto out = AllocatePooledSyncedFrame();
                     out->power_mode = mode;
                     out->wide = std::move(*wide_q_.front());
                     out->tele = std::move(*tele_q_.front());

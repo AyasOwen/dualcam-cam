@@ -575,6 +575,10 @@ core::DrqSnapshotStats DualCameraService::GetDrqStats() const {
     return drq_.GetSnapshotStats();
 }
 
+core::ByteBufferPool::Stats DualCameraService::GetBufferPoolStats() const {
+    return sync_engine_ ? sync_engine_->GetBufferPoolStats() : core::ByteBufferPool::Stats{};
+}
+
 domain::SensorPowerMode DualCameraService::GetPowerMode() const {
     return sync_engine_ ? sync_engine_->GetPowerMode() : domain::SensorPowerMode::DUAL_SYNC;
 }
@@ -599,21 +603,43 @@ CamResult DualCameraService::GetLatestJpeg(domain::PreviewMode mode,
         return CAM_RESULT_E_NOT_READY;
     }
 
+    const uint64_t w_seq = frame->wide.seq;
+    const uint64_t t_seq = frame->tele.seq;
+    {
+        std::lock_guard<std::mutex> lock(jpeg_cache_mtx_);
+        if (!cached_jpeg_.empty() && cached_mode_ == mode &&
+            cached_wide_seq_ == w_seq && cached_tele_seq_ == t_seq) {
+            out_jpeg = cached_jpeg_;
+            jpeg_cache_hits_.fetch_add(1, std::memory_order_relaxed);
+            return CAM_RESULT_SUCCESS;
+        }
+    }
+
     CAM_TRACE_SCOPE(TRACE_MASK_HTTP_IO, "Preview::EncodeJpegOnDemand");
     const int tile_w = 640;
     const int tile_h = 360;
     const auto& st = frame->stats;
 
+    CamResult enc_res = CAM_RESULT_SUCCESS;
     if (mode == domain::PreviewMode::WIDE_ONLY) {
-        return frame_composer_->EncodeSingleJpeg(
+        enc_res = frame_composer_->EncodeSingleJpeg(
             frame->wide, wide_profile_.label, st.wide_fps, tile_w, tile_h, out_jpeg);
-    }
-    if (mode == domain::PreviewMode::TELE_ONLY) {
-        return frame_composer_->EncodeSingleJpeg(
+    } else if (mode == domain::PreviewMode::TELE_ONLY) {
+        enc_res = frame_composer_->EncodeSingleJpeg(
             frame->tele, tele_profile_.label, st.tele_fps, tile_w, tile_h, out_jpeg);
+    } else {
+        enc_res = frame_composer_->ComposeDualJpeg(
+            frame->wide, frame->tele, st.wide_fps, st.tele_fps, tile_w, tile_h, out_jpeg);
     }
-    return frame_composer_->ComposeDualJpeg(
-        frame->wide, frame->tele, st.wide_fps, st.tele_fps, tile_w, tile_h, out_jpeg);
+
+    if (CAM_SUCCEEDED(enc_res) && !out_jpeg.empty()) {
+        std::lock_guard<std::mutex> lock(jpeg_cache_mtx_);
+        cached_mode_ = mode;
+        cached_wide_seq_ = w_seq;
+        cached_tele_seq_ = t_seq;
+        cached_jpeg_ = out_jpeg;
+    }
+    return enc_res;
 }
 
 }  // namespace cam::application

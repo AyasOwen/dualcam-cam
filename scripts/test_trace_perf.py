@@ -304,8 +304,23 @@ def analyze_counters(counters, slices_raw, target_fps: float = 60.0):
     if inflight_depths:
         print(f"CamX InFlight_Req_Depth: min={min(inflight_depths)} max={max(inflight_depths)} avg={sum(inflight_depths)/len(inflight_depths):.2f}")
 
-    # CamX Async Request/Result & Event-Driven FrameSync Slice SLA checks
-    camx_slices = ["FrameSync::Evaluate", "CHI::ProcessRequest", "CHI::ProcessResult", "CamPipeline::Dispatch", "NodeDependency::WaitAll"]
+    # CamX Async Request/Result & LibArgus/Composer Sub-Stage Breakdown
+    camx_slices = [
+        "FrameSync::Evaluate",
+        "CHI::ProcessRequest",
+        "CHI::ProcessResult",
+        "CamPipeline::Dispatch",
+        "Argus::ReadMetadata",
+        "Argus::MapBufferDirect",
+        "Argus::CopyToNvBuf",
+        "Argus::SyncForCpu",
+        "Argus::MemcpyNV12",
+        "Preview::EncodeJpegOnDemand",
+        "Composer::Nv12Downscale",
+        "Composer::CvtColor",
+        "Composer::Resize",
+        "Composer::JpegEncode",
+    ]
     found_any = any(slice_durs.get(k) for k in camx_slices)
     if found_any:
         print("-" * 82)

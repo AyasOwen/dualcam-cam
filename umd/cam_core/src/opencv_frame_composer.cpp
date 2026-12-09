@@ -2,56 +2,116 @@
 
 #include <cstdio>
 
+#include <opencv2/core.hpp>
 #include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
+
+#include "cam_logger.hpp"
 
 namespace cam::adapters::outbound {
 
 OpenCvFrameComposer::OpenCvFrameComposer(int jpeg_quality)
-    : jpeg_quality_(jpeg_quality) {}
+    : jpeg_quality_(jpeg_quality) {
+    // Cap OpenCV internal worker threads so HTTP preview never wakes all 6 CPU cores
+    // and competes with real-time 60fps CAM0/CAM1 capture threads.
+    cv::setNumThreads(2);
+}
+
+namespace {
+
+void BuildTileInto(const domain::FrameBuffer& frame,
+                   const std::string& label,
+                   double fps,
+                   cv::Mat& dst_tile) {
+    const int target_width = dst_tile.cols;
+    const int target_height = dst_tile.rows;
+    const size_t min_bytes = frame.ExpectedBytes();
+
+    if (frame.valid && frame.width > 0 && frame.height > 0 &&
+        min_bytes > 0 && frame.data.size() >= min_bytes) {
+        if (frame.format == domain::PixelFormat::NV12) {
+            // Fast NV12-first downscale: shrink Y & UV BEFORE YUV->BGR so cvtColor processes
+            // 4x fewer pixels (640x360 instead of 1280x720) with zero 2.76MB temporary BGR alloc!
+            if ((target_width % 2 == 0) && (target_height % 2 == 0) &&
+                (target_width < frame.width || target_height < frame.height)) {
+                thread_local std::vector<uint8_t> small_nv12_buf;
+                const size_t sy_bytes = static_cast<size_t>(target_width) * static_cast<size_t>(target_height);
+                const size_t suv_bytes = sy_bytes / 2U;
+                if (small_nv12_buf.size() != sy_bytes + suv_bytes) {
+                    small_nv12_buf.resize(sy_bytes + suv_bytes);
+                }
+                {
+                    CAM_TRACE_SCOPE(TRACE_MASK_HTTP_IO, "Composer::Nv12Downscale");
+                    cv::Mat src_y(frame.height, frame.width, CV_8UC1,
+                                  const_cast<uint8_t*>(frame.data.data()));
+                    cv::Mat dst_y(target_height, target_width, CV_8UC1, small_nv12_buf.data());
+                    cv::resize(src_y, dst_y, cv::Size(target_width, target_height), 0, 0, cv::INTER_NEAREST);
+
+                    cv::Mat src_uv(frame.height / 2, frame.width / 2, CV_8UC2,
+                                   const_cast<uint8_t*>(frame.data.data() +
+                                                        static_cast<size_t>(frame.width) * frame.height));
+                    cv::Mat dst_uv(target_height / 2, target_width / 2, CV_8UC2,
+                                   small_nv12_buf.data() + sy_bytes);
+                    cv::resize(src_uv, dst_uv, cv::Size(target_width / 2, target_height / 2), 0, 0, cv::INTER_NEAREST);
+                }
+                {
+                    CAM_TRACE_SCOPE(TRACE_MASK_HTTP_IO, "Composer::CvtColor");
+                    cv::Mat small_nv12(target_height * 3 / 2, target_width, CV_8UC1, small_nv12_buf.data());
+                    cv::cvtColor(small_nv12, dst_tile, cv::COLOR_YUV2BGR_NV12);
+                }
+            } else {
+                cv::Mat bgr;
+                {
+                    CAM_TRACE_SCOPE(TRACE_MASK_HTTP_IO, "Composer::CvtColor");
+                    cv::Mat nv12(frame.height * 3 / 2, frame.width, CV_8UC1,
+                                 const_cast<uint8_t*>(frame.data.data()));
+                    cv::cvtColor(nv12, bgr, cv::COLOR_YUV2BGR_NV12);
+                }
+                if (bgr.cols != target_width || bgr.rows != target_height) {
+                    CAM_TRACE_SCOPE(TRACE_MASK_HTTP_IO, "Composer::Resize");
+                    cv::resize(bgr, dst_tile, cv::Size(target_width, target_height));
+                } else {
+                    bgr.copyTo(dst_tile);
+                }
+            }
+        } else if (frame.format == domain::PixelFormat::BGRX) {
+            cv::Mat bgr;
+            {
+                CAM_TRACE_SCOPE(TRACE_MASK_HTTP_IO, "Composer::CvtColor");
+                cv::Mat bgrx(frame.height, frame.width, CV_8UC4,
+                             const_cast<uint8_t*>(frame.data.data()));
+                cv::cvtColor(bgrx, bgr, cv::COLOR_BGRA2BGR);
+            }
+            cv::resize(bgr, dst_tile, cv::Size(target_width, target_height));
+        } else {
+            cv::Mat bgr(frame.height, frame.width, CV_8UC3,
+                        const_cast<uint8_t*>(frame.data.data()));
+            cv::resize(bgr, dst_tile, cv::Size(target_width, target_height));
+        }
+    } else {
+        dst_tile.setTo(cv::Scalar(28, 28, 32));
+        cv::putText(dst_tile, "NO SIGNAL / DEGRADED",
+                    cv::Point(target_width / 4, target_height / 2),
+                    cv::FONT_HERSHEY_SIMPLEX, 0.75, cv::Scalar(70, 90, 240), 2);
+    }
+
+    cv::rectangle(dst_tile, cv::Point(0, 0), cv::Point(target_width, 32),
+                  cv::Scalar(16, 18, 22), cv::FILLED);
+    char hud[128];
+    std::snprintf(hud, sizeof(hud), "%s | %.1f FPS", label.c_str(), fps);
+    cv::putText(dst_tile, hud, cv::Point(10, 22),
+                cv::FONT_HERSHEY_SIMPLEX, 0.58, cv::Scalar(80, 240, 140), 1, cv::LINE_AA);
+}
+
+}  // namespace
 
 cv::Mat OpenCvFrameComposer::BuildTile(const domain::FrameBuffer& frame,
                                        const std::string& label,
                                        double fps,
                                        int target_width,
                                        int target_height) {
-    cv::Mat tile;
-    const size_t min_bytes = frame.ExpectedBytes();
-    if (frame.valid && frame.width > 0 && frame.height > 0 &&
-        min_bytes > 0 && frame.data.size() >= min_bytes) {
-        cv::Mat bgr;
-        if (frame.format == domain::PixelFormat::NV12) {
-            cv::Mat nv12(frame.height * 3 / 2, frame.width, CV_8UC1,
-                         const_cast<uint8_t*>(frame.data.data()));
-            cv::cvtColor(nv12, bgr, cv::COLOR_YUV2BGR_NV12);
-        } else if (frame.format == domain::PixelFormat::BGRX) {
-            cv::Mat bgrx(frame.height, frame.width, CV_8UC4,
-                         const_cast<uint8_t*>(frame.data.data()));
-            cv::cvtColor(bgrx, bgr, cv::COLOR_BGRA2BGR);
-        } else {
-            bgr = cv::Mat(frame.height, frame.width, CV_8UC3,
-                          const_cast<uint8_t*>(frame.data.data()));
-        }
-
-        if (bgr.cols != target_width || bgr.rows != target_height) {
-            cv::resize(bgr, tile, cv::Size(target_width, target_height));
-        } else {
-            tile = bgr.clone();
-        }
-    } else {
-        tile = cv::Mat(target_height, target_width, CV_8UC3, cv::Scalar(28, 28, 32));
-        cv::putText(tile, "NO SIGNAL / DEGRADED",
-                    cv::Point(target_width / 4, target_height / 2),
-                    cv::FONT_HERSHEY_SIMPLEX, 0.75, cv::Scalar(70, 90, 240), 2);
-    }
-
-    // Translucent-like dark top HUD bar
-    cv::rectangle(tile, cv::Point(0, 0), cv::Point(target_width, 32),
-                  cv::Scalar(16, 18, 22), cv::FILLED);
-    char hud[128];
-    std::snprintf(hud, sizeof(hud), "%s | %.1f FPS", label.c_str(), fps);
-    cv::putText(tile, hud, cv::Point(10, 22),
-                cv::FONT_HERSHEY_SIMPLEX, 0.58, cv::Scalar(80, 240, 140), 1, cv::LINE_AA);
+    cv::Mat tile(target_height, target_width, CV_8UC3);
+    BuildTileInto(frame, label, fps, tile);
     return tile;
 }
 
@@ -62,15 +122,24 @@ CamResult OpenCvFrameComposer::ComposeDualJpeg(const domain::FrameBuffer& wide,
                                                int target_width,
                                                int target_height,
                                                std::vector<uint8_t>& out_jpeg) {
-    cv::Mat left = BuildTile(wide, "CAM0: WIDE (120deg)", wide_fps, target_width, target_height);
-    cv::Mat right = BuildTile(tele, "CAM1: TELE (77deg+12mm)", tele_fps, target_width, target_height);
+    // Write left/right tiles directly into a single combined canvas (eliminates hconcat copy)
+    thread_local cv::Mat combined;
+    if (combined.rows != target_height || combined.cols != target_width * 2 ||
+        combined.type() != CV_8UC3) {
+        combined.create(target_height, target_width * 2, CV_8UC3);
+    }
+    cv::Mat left_roi = combined(cv::Rect(0, 0, target_width, target_height));
+    cv::Mat right_roi = combined(cv::Rect(target_width, 0, target_width, target_height));
 
-    cv::Mat combined;
-    cv::hconcat(left, right, combined);
+    BuildTileInto(wide, "CAM0: WIDE (120deg)", wide_fps, left_roi);
+    BuildTileInto(tele, "CAM1: TELE (77deg+12mm)", tele_fps, right_roi);
 
     const std::vector<int> params = {cv::IMWRITE_JPEG_QUALITY, jpeg_quality_};
-    if (!cv::imencode(".jpg", combined, out_jpeg, params)) {
-        return CAM_RESULT_E_FAILED;
+    {
+        CAM_TRACE_SCOPE(TRACE_MASK_HTTP_IO, "Composer::JpegEncode");
+        if (!cv::imencode(".jpg", combined, out_jpeg, params)) {
+            return CAM_RESULT_E_FAILED;
+        }
     }
     return CAM_RESULT_SUCCESS;
 }
@@ -81,10 +150,17 @@ CamResult OpenCvFrameComposer::EncodeSingleJpeg(const domain::FrameBuffer& frame
                                                 int target_width,
                                                 int target_height,
                                                 std::vector<uint8_t>& out_jpeg) {
-    cv::Mat tile = BuildTile(frame, label, fps, target_width, target_height);
+    thread_local cv::Mat tile;
+    if (tile.rows != target_height || tile.cols != target_width || tile.type() != CV_8UC3) {
+        tile.create(target_height, target_width, CV_8UC3);
+    }
+    BuildTileInto(frame, label, fps, tile);
     const std::vector<int> params = {cv::IMWRITE_JPEG_QUALITY, jpeg_quality_};
-    if (!cv::imencode(".jpg", tile, out_jpeg, params)) {
-        return CAM_RESULT_E_FAILED;
+    {
+        CAM_TRACE_SCOPE(TRACE_MASK_HTTP_IO, "Composer::JpegEncode");
+        if (!cv::imencode(".jpg", tile, out_jpeg, params)) {
+            return CAM_RESULT_E_FAILED;
+        }
     }
     return CAM_RESULT_SUCCESS;
 }

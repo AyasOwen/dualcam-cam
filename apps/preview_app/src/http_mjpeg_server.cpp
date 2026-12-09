@@ -442,11 +442,17 @@ void HttpMjpegServer::ServeThreeASync(int client_fd, const std::string& path) {
 
 void HttpMjpegServer::ServeDrqStats(int client_fd) {
     const auto d = service_->GetDrqStats();
+    const auto pool = service_->GetBufferPoolStats();
     std::ostringstream oss;
     oss << "{\"pending\":" << d.pending_count
         << ",\"submitted\":" << d.total_submitted
         << ",\"completed\":" << d.total_completed
         << ",\"stalls\":" << d.total_stalls
+        << ",\"bufferPool\":{\"hits\":" << pool.hits
+        << ",\"misses\":" << pool.misses
+        << ",\"returns\":" << pool.returns
+        << ",\"pooledNow\":" << pool.pooled_now << "}"
+        << ",\"jpegCacheHits\":" << service_->GetJpegCacheHits()
         << ",\"lastHal3LatencyMs\":" << (static_cast<double>(d.last_hal3_latency_us) / 1000.0)
         << ",\"bottleneckNode\":\"" << d.last_bottleneck_node << "\""
         << ",\"bottleneckReason\":\"" << d.last_bottleneck_reason << "\""

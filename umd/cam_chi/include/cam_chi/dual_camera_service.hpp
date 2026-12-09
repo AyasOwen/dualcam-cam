@@ -91,6 +91,8 @@ public:
     CamResult SetThreeASyncMode(domain::ThreeASyncMode mode);
     domain::ThreeASyncStats GetThreeASyncStats() const;
     core::DrqSnapshotStats GetDrqStats() const;
+    core::ByteBufferPool::Stats GetBufferPoolStats() const;
+    uint64_t GetJpegCacheHits() const noexcept { return jpeg_cache_hits_.load(std::memory_order_relaxed); }
 
     CamResult ReloadConfig(domain::OverrideSettings* out_applied = nullptr);
     CamResult GetLatestJpeg(domain::PreviewMode mode,
@@ -143,6 +145,14 @@ private:
 
     mutable std::mutex frame_mutex_;
     std::shared_ptr<domain::SyncedDualFrame> latest_frame_;
+
+    // Coalesced JPEG cache keyed by (wide_seq, tele_seq, preview_mode)
+    mutable std::mutex jpeg_cache_mtx_;
+    mutable uint64_t cached_wide_seq_{0};
+    mutable uint64_t cached_tele_seq_{0};
+    mutable domain::PreviewMode cached_mode_{domain::PreviewMode::DUAL_SIDE_BY_SIDE};
+    mutable std::vector<uint8_t> cached_jpeg_;
+    mutable std::atomic<uint64_t> jpeg_cache_hits_{0};
 
     std::atomic<uint64_t> next_request_id_{1};
     std::atomic<bool> running_{false};
