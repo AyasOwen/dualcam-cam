@@ -1,0 +1,28 @@
+# Kernel module build artifacts
+*.ko
+*.o
+*.o.d
+*.mod
+*.mod.c
+*.mod.o
+*.cmd
+.*.cmd
+modules.order
+Module.symvers
+.tmp_versions/
+
+# Compiled Device Tree overlays
+*.dtbo
+
+# CMake / C++ build directories
+app/build/
+build/
+
+# Runtime test captures & logs
+*.jpg
+*.jpeg
+*.png
+*.raw
+*.mp4
+*.log
+*.orig.bak

@@ -1,0 +1,26 @@
+# ==============================================================================
+# CamX/CHI-Style Runtime Override Settings (~/Camera/config/cam_override_settings.txt)
+# ==============================================================================
+# Syntax:
+#   - Supports both semicolon-separated (key=0x...;key2=0x...;) and line-by-line.
+#   - Supports hexadecimal (0x...) and decimal values.
+#   - Lines starting with '#' are comments.
+#
+# kmdLogMask (Kernel Driver nv_imx219.ko -> /sys/module/nv_imx219/parameters/kmd_log_mask):
+#   0x0001 (bit0) = ERR      | 0x0002 (bit1) = PROBE    | 0x0004 (bit2) = POWER
+#   0x0008 (bit3) = I2C      | 0x0010 (bit4) = MODE     | 0x0020 (bit5) = STREAM
+#   0x0040 (bit6) = EXPOSURE | 0x0080 (bit7) = GAIN
+#
+# umdLogMask (Userspace C++17 App):
+#   0x0001 (bit0) = STATUS   | 0x0002 (bit1) = AE       | 0x0004 (bit2) = STREAM
+#   0x0008 (bit3) = CONFIG   | 0x0010 (bit4) = ZOOM     | 0x0020 (bit5) = EIS
+#   0x0040 (bit6) = AI       | 0x0080 (bit7) = PERF
+#
+# traceMask (Function / Pipeline Tracing):
+#   0x0001 (bit0) = KMD_ENTRY | 0x0002 (bit1) = UMD_ENTRY
+#   0x0004 (bit2) = FRAME_PIPE| 0x0008 (bit3) = HTTP_IO
+# ==============================================================================
+
+traceMask=0x0000;
+kmdLogMask=0x0037;
+umdLogMask=0x000D;

@@ -1,0 +1,90 @@
+/* SPDX-License-Identifier: GPL-2.0 */
+#ifndef CAM_COMMON_LOGMASK_H_
+#define CAM_COMMON_LOGMASK_H_
+
+#ifdef __KERNEL__
+#include <linux/types.h>
+#else
+#include <stdint.h>
+#endif
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* ============================================================================
+ * 1. KMD (Kernel Mode Driver) One-Hot LogMask (kmdLogMask)
+ * ============================================================================ */
+#define KMD_LOG_NONE      (0U)
+#define KMD_LOG_ERR       (1U << 0)  /* 0x0001: Error & failure paths */
+#define KMD_LOG_PROBE     (1U << 1)  /* 0x0002: Sensor probe / remove / DT bind */
+#define KMD_LOG_POWER     (1U << 2)  /* 0x0004: Power on/off, regulator, clock */
+#define KMD_LOG_I2C       (1U << 3)  /* 0x0008: I2C register read/write (verbose) */
+#define KMD_LOG_MODE      (1U << 4)  /* 0x0010: Sensor mode / resolution / fps */
+#define KMD_LOG_STREAM    (1U << 5)  /* 0x0020: Stream start / stop */
+#define KMD_LOG_EXPOSURE  (1U << 6)  /* 0x0040: Exposure / frame-length control */
+#define KMD_LOG_GAIN      (1U << 7)  /* 0x0080: Analog / digital gain control */
+#define KMD_LOG_ALL       (0x00FFU)
+#define KMD_LOG_DEFAULT   (KMD_LOG_ERR | KMD_LOG_PROBE | KMD_LOG_POWER | \
+                           KMD_LOG_MODE | KMD_LOG_STREAM) /* 0x0037 */
+
+/* ============================================================================
+ * 2. UMD (User Mode Driver / App) One-Hot LogMask (umdLogMask)
+ * ============================================================================ */
+#define UMD_LOG_NONE      (0U)
+#define UMD_LOG_STATUS    (1U << 0)  /* 0x0001 (0b0001): Lifecycle & status */
+#define UMD_LOG_AE        (1U << 1)  /* 0x0002 (0b0010): Auto Exposure (reserved) */
+#define UMD_LOG_STREAM    (1U << 2)  /* 0x0004 (0b0100): Capture / preview stream */
+#define UMD_LOG_CONFIG    (1U << 3)  /* 0x0008 (0b1000): Override config & sysfs */
+#define UMD_LOG_ZOOM      (1U << 4)  /* 0x0010: Wide+Tele Zoom (Phase 2) */
+#define UMD_LOG_EIS       (1U << 5)  /* 0x0020: IMU + EIS (Phase 3) */
+#define UMD_LOG_AI        (1U << 6)  /* 0x0040: TensorRT AI (Phase 4) */
+#define UMD_LOG_PERF      (1U << 7)  /* 0x0080: FPS & latency profiling */
+#define UMD_LOG_ALL       (0x00FFU)
+#define UMD_LOG_DEFAULT   (UMD_LOG_STATUS | UMD_LOG_STREAM | UMD_LOG_CONFIG) /* 0x000D */
+
+/* ============================================================================
+ * 3. Trace One-Hot Mask (traceMask)
+ * ============================================================================ */
+#define TRACE_MASK_NONE       (0U)
+#define TRACE_MASK_KMD_ENTRY  (1U << 0) /* 0x0001: KMD function entry/exit */
+#define TRACE_MASK_UMD_ENTRY  (1U << 1) /* 0x0002: UMD function entry/exit */
+#define TRACE_MASK_FRAME_PIPE (1U << 2) /* 0x0004: Per-frame pipeline timing */
+#define TRACE_MASK_HTTP_IO    (1U << 3) /* 0x0008: HTTP MJPEG client I/O */
+#define TRACE_MASK_ALL        (0x000FU)
+#define TRACE_MASK_DEFAULT    (TRACE_MASK_NONE)
+
+/* Shared mask check helpers */
+#define CAM_MASK_ENABLED(active_mask, bit) (((active_mask) & (bit)) != 0U)
+
+static inline const char *UmdLogGroupName(uint32_t bit)
+{
+    switch (bit) {
+    case UMD_LOG_STATUS: return "STATUS";
+    case UMD_LOG_AE:     return "AE";
+    case UMD_LOG_STREAM: return "STREAM";
+    case UMD_LOG_CONFIG: return "CONFIG";
+    case UMD_LOG_ZOOM:   return "ZOOM";
+    case UMD_LOG_EIS:    return "EIS";
+    case UMD_LOG_AI:     return "AI";
+    case UMD_LOG_PERF:   return "PERF";
+    default:             return "OTHER";
+    }
+}
+
+static inline const char *TraceGroupName(uint32_t bit)
+{
+    switch (bit) {
+    case TRACE_MASK_KMD_ENTRY:  return "KMD_ENTRY";
+    case TRACE_MASK_UMD_ENTRY:  return "UMD_ENTRY";
+    case TRACE_MASK_FRAME_PIPE: return "FRAME_PIPE";
+    case TRACE_MASK_HTTP_IO:    return "HTTP_IO";
+    default:                    return "TRACE";
+    }
+}
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* CAM_COMMON_LOGMASK_H_ */

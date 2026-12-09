@@ -1,0 +1,108 @@
+# Camera 项目架构与编码规范（CODING_STANDARDS）
+
+> 本文档为 `/home/aa/Camera` 项目的**唯一规范事实来源（Single Source of Truth）**。后续所有模块开发（含主 Agent 与子 Agent）必须严格遵循本文档的架构边界、返回值约定、日志掩码体系与脚本兼容性规范。
+
+---
+
+## 1. 工作空间边界与语言分层
+
+### 1.1 工作空间边界
+- 所有源码、配置、脚本、文档与构建产物严格限定在 `/home/aa/Camera` 内，**禁止修改 `~/` 下任何其他目录**。
+- 涉及系统级安装（`.ko`、`/boot/*.dtbo`、`/boot/extlinux/extlinux.conf`）必须全部收口到 `driver/scripts/install.sh` 与 `uninstall.sh`，先备份 `.orig.bak` 再修改，保证可逆。
+
+### 1.2 语言与构建分层
+| 目录 | 语言 / 工具 | 职责 |
+| :--- | :--- | :--- |
+| `common/` | C / C++17 头文件 | 跨 KMD（内核 C）与 UMD（用户态 C++17）共享的 `CamResult`、`LogMask` 与日志宏 |
+| `config/` | `.txt` 纯文本 | 运行时外部覆盖配置（类似高通 `camxoverridesettings.txt`） |
+| `driver/` | C + DTS + Makefile + Bash | L4T OOT 内核模块（KMD）、自定义设备树 Overlay 与兼容性部署脚本 |
+| `app/` | C++17 + CMake | 核心用户态实时视觉应用（采集、预览、后续 Zoom / IMU EIS / TensorRT AI） |
+| `scripts/` | Bash (`set -euo pipefail`) | 端到端验证与运维工具脚本 |
+
+---
+
+## 2. 六边形架构规范（Hexagonal Architecture）
+
+用户态 `app/` 严格采用 **六边形架构（Ports & Adapters）**，依赖方向**只能由外向内**：
+
+```text
+app/src/
+├── domain/        # 领域模型（纯数据结构与值对象，零外部框架/硬件依赖）
+├── ports/         # 端口接口（纯虚接口类 I*，仅依赖 domain/ 与 common/）
+├── application/   # 用例编排与核心业务服务（仅依赖 domain/、ports/ 与 common/）
+└── adapters/
+    ├── inbound/   # 驱动侧适配器（CLI / main.cpp 组装根、HTTP MJPEG Server、未来 gRPC/ROS2）
+    └── outbound/  # 被驱动侧适配器（Argus/GStreamer、TxtConfig、KmdSysfs、未来 IMU/TensorRT）
+```
+
+### 强制约束
+1. **`domain/` 与 `application/` 禁止直接 `#include` 任何硬件/OS/第三方 I/O 头文件**（如 `<sys/socket.h>`、`<gst/gst.h>`、`nvargus`、sysfs 路径操作等）。
+2. 所有外部能力必须先在 `ports/` 定义纯虚接口（如 `ICameraSource`、`IConfigProvider`、`IKmdControl`），再在 `adapters/outbound/` 实现。
+3. 依赖注入统一在 `adapters/inbound/main.cpp`（Composition Root）完成组装。
+4. 跨层数据结构以 `domain/` 中定义的类型为准，禁止把底层 Adapter 私有句柄泄漏到 `application/`。
+
+---
+
+## 3. CamX/CHI 风格返回值规范（`CamResult`）
+
+所有非平凡业务函数、端口方法与驱动辅助函数统一返回 `CamResult`（定义于 `common/include/cam_result.h`），通过输出参数或上下文结构体传递数据：
+
+```cpp
+CamResult EvaluateNightScene(const FrameMeta& meta, NightParams* outParams);
+```
+
+### 3.1 返回值分类与处理约定
+- **成功（`== CAM_RESULT_SUCCESS`）**：正常推进主流程。
+- **错误（`< 0`，如 `CAM_RESULT_E_FAILED` / `E_TIMEOUT` / `E_INVALID_PARAM` / `E_IO` / `E_NOT_READY`）**：
+  - 调用方必须检查返回值（可用 `CAM_FAILED(res)` / `CAM_SUCCEEDED(res)`）。
+  - 按对应模块 LogMask 打印错误原因与错误码字符串 `CamResultToStr(res)`，然后决定：向上透传错误，或触发降级策略。
+- **可控非致命状态（`> 0`）**：
+  - `CAM_RESULT_E_DEGRADED`：局部能力降级但主流程可继续（例如双摄中一路超时，另一路正常出图并叠加降级提示占位）。
+  - `CAM_RESULT_SCENE_NOT_MATCHED`：场景未命中（例如夜景检测返回此值，调用方据此跳过夜景算法管线，不视为系统故障）。
+
+---
+
+## 4. CamX/CHI 风格独热位掩码日志规范（`LogMask`）
+
+### 4.1 独立文件与独热编码（One-Hot Bitmask）
+- 所有位掩码集中定义在 **`common/include/cam_logmask.h`**，各模块统一引用，禁止在业务代码中散落自定义魔数。
+- 每个模块组内采用**独热位编码（`1U << bit`）**，二进制每一位代表一个独立子功能开关（例如 `0b01` 开 `STATUS`，`0b10` 开 `AE`，`0b11` 同时开启两者）。
+- 当前划分的掩码域（后续新增子系统可按同样规则扩展）：
+  - `kmdLogMask`：内核驱动层（`ERR` / `PROBE` / `POWER` / `I2C` / `MODE` / `STREAM` / `EXPOSURE` / `GAIN`）
+  - `umdLogMask`：用户态核心与算法层（`STATUS` / `AE` / `STREAM` / `CONFIG` / `ZOOM` / `EIS` / `AI` / `PERF`）
+  - `traceMask`：关键函数进出与耗时打点（`KMD_ENTRY` / `UMD_ENTRY` / `FRAME_PIPE` / `HTTP_IO`）
+
+### 4.2 外部文本配置文件（`config/cam_override_settings.txt`）
+- 支持分号分隔（`traceMask=0xfff;kmdLogMask=0x12345;`）与逐行 `key=value` 两种写法，忽略 `#` 注释与空白，数值支持 `0x` 十六进制及十进制。
+- **UMD 热生效**：`TxtConfigProvider` 在启动时读取，并支持运行时通过 `/reload-config`（或显式调用 `Reload()`）热重载，无需重启进程。
+- **KMD 热生效**：Linux 内核模块通过 `module_param(kmd_log_mask, uint, 0644)` 与 `module_param(trace_mask, uint, 0644)` 暴露 `/sys/module/nv_imx219/parameters/{kmd_log_mask,trace_mask}`；由 `KmdSysfsAdapter` 或 `driver/scripts/apply_logmask.sh` 将 `txt` 中的值同步到 sysfs，实现**改 txt 即刻生效、无需重编驱动或重启板卡**。
+
+### 4.3 埋点原则
+- **KMD**：在 `probe` / `remove` / `power_on` / `power_off` / `set_mode` / `start_streaming` / `stop_streaming` / `set_exposure` / `set_gain` / 关键 I2C 错误处使用 `KMD_LOG(dev, KMD_LOG_xxx, fmt, ...)` 埋点。
+- **UMD**：在服务启停、配置加载、相机开流/重连/降级、帧率统计与关键用例分支使用 `UMD_LOG(UMD_LOG_xxx, fmt, ...)` 与 `CAM_TRACE(TRACE_xxx, ...)`。
+- **热路径克制**：高频逐帧日志必须归入专用位（如 `KMD_LOG_I2C` / `UMD_LOG_PERF`），默认 `cam_override_settings.txt` 中保持关闭，避免刷屏拖慢帧率。
+
+---
+
+## 5. 脚本兼容性与可复现性规范
+
+所有安装、构建与验证脚本（`driver/Makefile`、`driver/scripts/*.sh`、`scripts/*.sh`）必须遵守：
+1. **严格模式**：Bash 脚本统一以 `#!/usr/bin/env bash` 和 `set -euo pipefail` 开头。
+2. **零硬编码环境**：动态获取 `KVER=$(uname -r)`、`/etc/nv_tegra_release`、`KDIR=/lib/modules/${KVER}/build`、`OOT_DIR=/usr/src/nvidia/nvidia-oot` 以及本机 `/boot/extlinux/extlinux.conf` 中的 `PARTUUID` 与内核启动参数。
+3. **幂等与可演练**：系统修改脚本必须支持 `--check`（环境兼容性检查）与 `--dry-run`（仅预览不落盘），并通过标记区块（`# BEGIN ...` / `# END ...`）保证重复执行幂等、卸载脚本可完整回滚。
+4. **安全门禁**：安装脚本绝不擅自触发 `reboot`，由调用方确认后手动或显式执行。
+
+---
+
+## 6. Git 版本管理与提交规范
+
+1. **仓库边界**：`/home/aa/Camera` 为独立 Git 仓库，所有构建产物（`*.ko`、`*.o`、`*.mod*`、`*.dtbo`、`app/build/`、临时抓图等）均通过 `.gitignore` 排除，严禁提交二进制编译产物。
+2. **原子提交（每次修改必提交）**：每完成一个独立子任务、功能变更、规范更新或 Bug 修复，必须立即执行 `git status` 检查并通过 `git commit` 生成清晰记录，不将无关改动混入同一提交。
+3. **Commit Message 约定（Conventional Commits）**：
+   - `docs:` 文档与规范更新（如 `docs: add Git workflow rule to CODING_STANDARDS`）
+   - `feat:` 新增功能/驱动/脚本（如 `feat(driver): integrate kmdLogMask into nv_imx219`）
+   - `fix:` 缺陷修复
+   - `refactor:` 架构或代码重构
+   - `chore:` 构建/配置/忽略文件维护
+4. **提交前自检**：提交前需确认无越界文件、无未验证的破坏性改动，并通过对应层级的编译或 `--dry-run` 校验。
+
