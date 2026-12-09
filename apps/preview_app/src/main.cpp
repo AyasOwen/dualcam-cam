@@ -8,7 +8,7 @@
 #include <thread>
 
 #include "http_mjpeg_server.hpp"
-#include "cam_core/adapters/argus_gstreamer_source.hpp"
+#include "cam_core/adapters/gst_appsink_source.hpp"
 #include "cam_core/adapters/kmd_sysfs_adapter.hpp"
 #include "cam_core/adapters/opencv_frame_composer.hpp"
 #include "cam_core/adapters/txt_config_provider.hpp"
@@ -73,9 +73,9 @@ int main(int argc, char** argv) {
 
     (void)cam::LogManager::Instance().InitFileLogging(log_dir, console_log);
 
-    // Composition Root (Dependency Injection for Hexagonal Architecture)
-    auto wide_src = std::make_shared<cam::adapters::outbound::ArgusGStreamerSource>();
-    auto tele_src = std::make_shared<cam::adapters::outbound::ArgusGStreamerSource>();
+    // Composition Root: wire native GstAppsinkSource (hardware PTS) into CHI/KMD-Sync
+    auto wide_src = std::make_shared<cam::adapters::outbound::GstAppsinkSource>();
+    auto tele_src = std::make_shared<cam::adapters::outbound::GstAppsinkSource>();
     auto cfg_provider = std::make_shared<cam::adapters::outbound::TxtConfigProvider>(config_path);
     auto kmd_ctrl = std::make_shared<cam::adapters::outbound::KmdSysfsAdapter>();
     auto composer = std::make_shared<cam::adapters::outbound::OpenCvFrameComposer>(80);

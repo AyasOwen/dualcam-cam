@@ -131,6 +131,10 @@ void HttpMjpegServer::HandleClient(int client_fd) {
         ServeSnapshot(client_fd);
     } else if (path == "/reload-config") {
         ServeReloadConfig(client_fd);
+    } else if (path == "/stats") {
+        ServeStats(client_fd);
+    } else if (path.rfind("/mode", 0) == 0) {
+        ServeModeSwitch(client_fd, path);
     } else {
         const char* resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\n\r\nNot Found";
         (void)SendAll(client_fd, resp, std::strlen(resp));
@@ -157,10 +161,14 @@ void HttpMjpegServer::ServeHtmlIndex(int client_fd) {
         "<a class='sec' href='/stream/wide' target='_blank'>Wide Only</a>"
         "<a class='sec' href='/stream/tele' target='_blank'>Tele Only</a>"
         "<a class='sec' href='/snapshot' target='_blank'>Snapshot JPEG</a>"
-        "<button onclick=\"fetch('/reload-config').then(r=>r.text()).then(t=>document.getElementById('status').innerText=t)\">Reload LogMask Config</button>"
+        "<button onclick=\"fetch('/mode?m=dual').then(r=>r.text()).then(t=>document.getElementById('status').innerText=t)\">Dual Sync</button>"
+        "<button onclick=\"fetch('/mode?m=wide').then(r=>r.text()).then(t=>document.getElementById('status').innerText=t)\">Single Wide (CAM1 Off)</button>"
+        "<button onclick=\"fetch('/mode?m=tele').then(r=>r.text()).then(t=>document.getElementById('status').innerText=t)\">Single Tele (CAM0 Off)</button>"
+        "<button onclick=\"fetch('/reload-config').then(r=>r.text()).then(t=>document.getElementById('status').innerText=t)\">Reload LogMask</button>"
         "</div>"
         "<img src='/stream' alt='Dual IMX219 Live Stream'/>"
-        "<div id='status'>Ready</div>"
+        "<div id='status'>Loading sync stats...</div>"
+        "<script>setInterval(()=>fetch('/stats').then(r=>r.text()).then(t=>document.getElementById('status').innerText=t),1000);</script>"
         "</body></html>";
 
     std::ostringstream hdr;
@@ -228,6 +236,53 @@ void HttpMjpegServer::ServeReloadConfig(int client_fd) {
         body, sizeof(body),
         "{\"result\":\"%s\",\"kmdLogMask\":\"0x%04x\",\"umdLogMask\":\"0x%04x\",\"traceMask\":\"0x%04x\"}\n",
         CamResultToStr(res), applied.kmd_log_mask, applied.umd_log_mask, applied.trace_mask);
+
+    char hdr[160];
+    const int hlen = std::snprintf(
+        hdr, sizeof(hdr),
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n",
+        blen);
+    (void)SendAll(client_fd, hdr, static_cast<size_t>(hlen));
+    (void)SendAll(client_fd, body, static_cast<size_t>(blen));
+}
+
+void HttpMjpegServer::ServeStats(int client_fd) {
+    const auto st = service_->GetSyncStats();
+    const auto mode = service_->GetPowerMode();
+    char body[384];
+    const int blen = std::snprintf(
+        body, sizeof(body),
+        "{\"mode\":\"%s\",\"wideFps\":%.1f,\"teleFps\":%.1f,\"deltaMs\":%.2f,"
+        "\"syncLocked\":%s,\"matchedPairs\":%llu,\"wideDrops\":%llu,\"teleDrops\":%llu}\n",
+        domain::SensorPowerModeToStr(mode), st.wide_fps, st.tele_fps,
+        static_cast<double>(st.last_phase_delta_us) / 1000.0,
+        st.sync_locked ? "true" : "false",
+        static_cast<unsigned long long>(st.matched_pairs),
+        static_cast<unsigned long long>(st.wide_queue_drops),
+        static_cast<unsigned long long>(st.tele_queue_drops));
+
+    char hdr[160];
+    const int hlen = std::snprintf(
+        hdr, sizeof(hdr),
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n",
+        blen);
+    (void)SendAll(client_fd, hdr, static_cast<size_t>(hlen));
+    (void)SendAll(client_fd, body, static_cast<size_t>(blen));
+}
+
+void HttpMjpegServer::ServeModeSwitch(int client_fd, const std::string& path) {
+    domain::SensorPowerMode target = domain::SensorPowerMode::DUAL_SYNC;
+    if (path.find("m=wide") != std::string::npos) {
+        target = domain::SensorPowerMode::SINGLE_WIDE;
+    } else if (path.find("m=tele") != std::string::npos) {
+        target = domain::SensorPowerMode::SINGLE_TELE;
+    }
+    CamResult res = service_->SetPowerMode(target);
+    char body[192];
+    const int blen = std::snprintf(
+        body, sizeof(body),
+        "{\"result\":\"%s\",\"mode\":\"%s\"}\n",
+        CamResultToStr(res), domain::SensorPowerModeToStr(service_->GetPowerMode()));
 
     char hdr[160];
     const int hlen = std::snprintf(

@@ -24,7 +24,8 @@ extern "C" {
 #define KMD_LOG_STREAM    (1U << 5)  /* 0x0020: Stream start / stop */
 #define KMD_LOG_EXPOSURE  (1U << 6)  /* 0x0040: Exposure / frame-length control */
 #define KMD_LOG_GAIN      (1U << 7)  /* 0x0080: Analog / digital gain control */
-#define KMD_LOG_ALL       (0x00FFU)
+#define KMD_LOG_SYNC      (1U << 8)  /* 0x0100: Frame sync / VTS phase control */
+#define KMD_LOG_ALL       (0x01FFU)
 #define KMD_LOG_DEFAULT   (KMD_LOG_ERR | KMD_LOG_PROBE | KMD_LOG_POWER | \
                            KMD_LOG_MODE | KMD_LOG_STREAM) /* 0x0037 */
 
@@ -40,8 +41,13 @@ extern "C" {
 #define UMD_LOG_EIS       (1U << 5)  /* 0x0020: IMU + EIS (Phase 3) */
 #define UMD_LOG_AI        (1U << 6)  /* 0x0040: TensorRT AI (Phase 4) */
 #define UMD_LOG_PERF      (1U << 7)  /* 0x0080: FPS & latency profiling */
-#define UMD_LOG_ALL       (0x00FFU)
-#define UMD_LOG_DEFAULT   (UMD_LOG_STATUS | UMD_LOG_STREAM | UMD_LOG_CONFIG) /* 0x000D */
+#define UMD_LOG_SYNC      (1U << 8)  /* 0x0100: FrameSync PTS match & drops */
+#define UMD_LOG_BUFQ      (1U << 9)  /* 0x0200: BufferQueue acquire/drop */
+#define UMD_LOG_FENCE     (1U << 10) /* 0x0400: Fence wait/signal/timeout */
+#define UMD_LOG_POWER     (1U << 11) /* 0x0800: Sensor power / warmup state */
+#define UMD_LOG_ALL       (0x0FFFU)
+#define UMD_LOG_DEFAULT   (UMD_LOG_STATUS | UMD_LOG_STREAM | UMD_LOG_CONFIG | \
+                           UMD_LOG_SYNC | UMD_LOG_POWER) /* 0x090D */
 
 /* ============================================================================
  * 3. Trace One-Hot Mask (traceMask)
@@ -51,7 +57,9 @@ extern "C" {
 #define TRACE_MASK_UMD_ENTRY  (1U << 1) /* 0x0002: UMD function entry/exit */
 #define TRACE_MASK_FRAME_PIPE (1U << 2) /* 0x0004: Per-frame pipeline timing */
 #define TRACE_MASK_HTTP_IO    (1U << 3) /* 0x0008: HTTP MJPEG client I/O */
-#define TRACE_MASK_ALL        (0x000FU)
+#define TRACE_MASK_SYNC       (1U << 4) /* 0x0010: FrameSync PTS matcher */
+#define TRACE_MASK_FENCE      (1U << 5) /* 0x0020: Fence wait / dependency */
+#define TRACE_MASK_ALL        (0x003FU)
 #define TRACE_MASK_DEFAULT    (TRACE_MASK_NONE)
 
 /* Shared mask check helpers */
@@ -68,6 +76,10 @@ static inline const char *UmdLogGroupName(uint32_t bit)
     case UMD_LOG_EIS:    return "EIS";
     case UMD_LOG_AI:     return "AI";
     case UMD_LOG_PERF:   return "PERF";
+    case UMD_LOG_SYNC:   return "SYNC";
+    case UMD_LOG_BUFQ:   return "BUFQ";
+    case UMD_LOG_FENCE:  return "FENCE";
+    case UMD_LOG_POWER:  return "POWER";
     default:             return "OTHER";
     }
 }
@@ -79,6 +91,8 @@ static inline const char *TraceGroupName(uint32_t bit)
     case TRACE_MASK_UMD_ENTRY:  return "UMD_ENTRY";
     case TRACE_MASK_FRAME_PIPE: return "FRAME_PIPE";
     case TRACE_MASK_HTTP_IO:    return "HTTP_IO";
+    case TRACE_MASK_SYNC:       return "SYNC";
+    case TRACE_MASK_FENCE:      return "FENCE";
     default:                    return "TRACE";
     }
 }

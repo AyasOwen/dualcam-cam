@@ -15,7 +15,8 @@
 | :--- | :--- | :--- |
 | `common/` | C / C++17 头文件 | 跨 KMD 与 UMD 共享的 `CamResult`、`LogMask` 与日志/Perfetto Trace 宏 |
 | `config/` | `.txt` 纯文本 | 运行时外部覆盖配置（类似高通 `camxoverridesettings.txt`） |
-| `driver/` | C + DTS + Make (Kbuild) | **KMD 层**：L4T OOT 内核模块（`nv_imx219.ko`）、自定义设备树与部署脚本 |
+| `driver/` | C + DTS + Make (Kbuild) | **KMD 内核层**：极简稳定 L4T OOT 模块（`nv_imx219.ko`）、自定义设备树与部署脚本 |
+| `driver/sync/` | C++17 + CMake + Ninja | **KMD 驱动控制动态库 (`libcam_kmd_sync.so`)**：逻辑属 KMD 域、形态为用户态 `.so`（FrameSync / 未来 3A Sync / 传感器启停），便于安全高频 Debug |
 | `umd/cam_core/` | C++17 + CMake + Ninja | **UMD 核心动态库 (`libcam_core.so`)**：对标高通 `CamX`（Domain / Ports / 基础采集、配置与 KMD 适配器） |
 | `umd/cam_chi/` | C++17 + CMake + Ninja | **UMD 定制动态库 (`libcam_chi.so`)**：对标高通 `CHI`（多摄协同、FrameSync、未来 Zoom / EIS / AI 与场景决策） |
 | `apps/` | C++17 + CMake + Ninja | **顶层应用壳子**（如 `camera_preview_app`）：仅链接 `.so`，不包含核心相机算法 |

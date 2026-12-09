@@ -1,8 +1,12 @@
 # libcam_core.so (CamX-style UMD Core: Domain, Ports, HW/Config/KMD Adapters)
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(GST REQUIRED gstreamer-1.0 gstreamer-app-1.0)
+
 add_library(cam_core SHARED
     src/txt_config_provider.cpp
     src/kmd_sysfs_adapter.cpp
     src/argus_gstreamer_source.cpp
+    src/gst_appsink_source.cpp
     src/opencv_frame_composer.cpp
 )
 
@@ -16,6 +20,8 @@ target_include_directories(cam_core
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
         $<BUILD_INTERFACE:${CMAKE_SOURCE_DIR}/common/include>
         ${OpenCV_INCLUDE_DIRS}
+    PRIVATE
+        ${GST_INCLUDE_DIRS}
 )
 
 target_compile_options(cam_core PRIVATE -Wall -Wextra -Wpedantic)
@@ -24,4 +30,5 @@ target_link_libraries(cam_core
         Threads::Threads
     PRIVATE
         ${OpenCV_LIBS}
+        ${GST_LIBRARIES}
 )

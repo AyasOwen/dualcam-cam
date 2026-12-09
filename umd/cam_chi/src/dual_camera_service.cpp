@@ -12,8 +12,8 @@ DualCameraService::DualCameraService(
     std::shared_ptr<ports::IConfigProvider> config_provider,
     std::shared_ptr<ports::IKmdControl> kmd_control,
     std::shared_ptr<ports::IFrameComposer> frame_composer)
-    : wide_source_(std::move(wide_source)),
-      tele_source_(std::move(tele_source)),
+    : sync_engine_(std::make_shared<kmd_sync::FrameSyncEngine>(
+          std::move(wide_source), std::move(tele_source))),
       config_provider_(std::move(config_provider)),
       kmd_control_(std::move(kmd_control)),
       frame_composer_(std::move(frame_composer)) {}
@@ -29,7 +29,7 @@ uint64_t DualCameraService::NowUs() {
 }
 
 CamResult DualCameraService::ReloadConfig(domain::OverrideSettings* out_applied) {
-    CAM_TRACE(TRACE_MASK_UMD_ENTRY, "enter");
+    CAM_TRACE_SCOPE(TRACE_MASK_UMD_ENTRY, "DualCameraService::ReloadConfig");
     if (!config_provider_) {
         UMD_LOG_ERR(UMD_LOG_CONFIG, CAM_RESULT_E_INVALID_PARAM, "config_provider is null");
         return CAM_RESULT_E_INVALID_PARAM;
@@ -71,50 +71,33 @@ CamResult DualCameraService::ReloadConfig(domain::OverrideSettings* out_applied)
 
 CamResult DualCameraService::Initialize(const domain::CameraProfile& wide_profile,
                                         const domain::CameraProfile& tele_profile) {
-    CAM_TRACE(TRACE_MASK_UMD_ENTRY, "enter");
+    CAM_TRACE_SCOPE(TRACE_MASK_UMD_ENTRY, "DualCameraService::Initialize");
     wide_profile_ = wide_profile;
     tele_profile_ = tele_profile;
 
-    // Step 1: Load runtime override settings (non-fatal if missing; falls back to defaults)
     CamResult cfg_res = ReloadConfig();
     if (CAM_FAILED(cfg_res)) {
         UMD_LOG(UMD_LOG_STATUS, "using default LogMask settings due to config load error (%s)",
                 CamResultToStr(cfg_res));
     }
 
-    if (!wide_source_ || !tele_source_ || !frame_composer_) {
+    if (!sync_engine_ || !frame_composer_) {
         UMD_LOG_ERR(UMD_LOG_STATUS, CAM_RESULT_E_INVALID_PARAM, "missing required port");
         return CAM_RESULT_E_INVALID_PARAM;
     }
 
-    // Step 2: Open Wide (CAM0) & Tele (CAM1) with graceful degradation if one camera fails
-    CamResult wide_res = wide_source_->Open(wide_profile_);
-    if (CAM_FAILED(wide_res)) {
-        UMD_LOG_ERR(UMD_LOG_STREAM, wide_res, "failed to open WIDE camera (sensor-id=%d)",
-                    wide_profile_.sensor_id);
-    } else {
-        UMD_LOG(UMD_LOG_STATUS, "opened WIDE camera (sensor-id=%d, %dx%d@%dfps)",
-                wide_profile_.sensor_id, wide_profile_.width,
-                wide_profile_.height, wide_profile_.fps);
+    CamResult conf_res = sync_engine_->Configure(wide_profile_, tele_profile_);
+    if (CAM_FAILED(conf_res)) {
+        return conf_res;
     }
 
-    CamResult tele_res = tele_source_->Open(tele_profile_);
-    if (CAM_FAILED(tele_res)) {
-        UMD_LOG_ERR(UMD_LOG_STREAM, tele_res, "failed to open TELE camera (sensor-id=%d)",
-                    tele_profile_.sensor_id);
-    } else {
-        UMD_LOG(UMD_LOG_STATUS, "opened TELE camera (sensor-id=%d, %dx%d@%dfps)",
-                tele_profile_.sensor_id, tele_profile_.width,
-                tele_profile_.height, tele_profile_.fps);
+    CamResult start_res = sync_engine_->Start();
+    if (CAM_FAILED(start_res)) {
+        UMD_LOG_ERR(UMD_LOG_STATUS, start_res, "FrameSyncEngine failed to start both sensors");
+        return start_res;
     }
 
-    if (CAM_FAILED(wide_res) && CAM_FAILED(tele_res)) {
-        UMD_LOG_ERR(UMD_LOG_STATUS, CAM_RESULT_E_FAILED,
-                    "both WIDE and TELE cameras failed to open");
-        return CAM_RESULT_E_FAILED;
-    }
-
-    if (CAM_FAILED(wide_res) || CAM_FAILED(tele_res)) {
+    if (CAM_IS_DEGRADED(start_res)) {
         degraded_.store(true, std::memory_order_relaxed);
         UMD_LOG(UMD_LOG_STATUS, "running in DEGRADED single-camera mode");
         return CAM_RESULT_E_DEGRADED;
@@ -124,32 +107,76 @@ CamResult DualCameraService::Initialize(const domain::CameraProfile& wide_profil
     return CAM_RESULT_SUCCESS;
 }
 
+CamResult DualCameraService::SetPowerMode(domain::SensorPowerMode mode) {
+    if (!sync_engine_) return CAM_RESULT_E_NOT_READY;
+    CamResult res = sync_engine_->SetPowerMode(mode);
+    degraded_.store(CAM_IS_DEGRADED(res), std::memory_order_relaxed);
+    return res;
+}
+
+domain::SensorPowerMode DualCameraService::GetPowerMode() const {
+    return sync_engine_ ? sync_engine_->GetPowerMode() : domain::SensorPowerMode::DUAL_SYNC;
+}
+
 CamResult DualCameraService::Start() {
-    CAM_TRACE(TRACE_MASK_UMD_ENTRY, "enter");
+    CAM_TRACE_SCOPE(TRACE_MASK_UMD_ENTRY, "DualCameraService::Start");
     if (running_.exchange(true)) {
         return CAM_RESULT_SUCCESS;
     }
-    capture_thread_ = std::thread(&DualCameraService::CaptureLoop, this);
-    UMD_LOG(UMD_LOG_STATUS, "DualCameraService capture thread started");
+    request_thread_ = std::thread(&DualCameraService::RequestLoop, this);
+    UMD_LOG(UMD_LOG_STATUS, "DualCameraService CHI request thread started");
     return CAM_RESULT_SUCCESS;
 }
 
 CamResult DualCameraService::Stop() {
     if (!running_.exchange(false)) {
+        if (sync_engine_) (void)sync_engine_->Stop();
         return CAM_RESULT_SUCCESS;
     }
-    if (capture_thread_.joinable()) {
-        capture_thread_.join();
+    if (request_thread_.joinable()) {
+        request_thread_.join();
     }
-    if (wide_source_) (void)wide_source_->Close();
-    if (tele_source_) (void)tele_source_->Close();
+    if (sync_engine_) {
+        (void)sync_engine_->Stop();
+    }
     UMD_LOG(UMD_LOG_STATUS, "DualCameraService stopped");
     return CAM_RESULT_SUCCESS;
+}
+
+CamResult DualCameraService::ProcessRequest(const domain::CaptureRequest& req,
+                                            domain::CaptureResult& out_result) {
+    CAM_TRACE_SCOPE(TRACE_MASK_FRAME_PIPE, "CHI::ProcessRequest");
+    const uint64_t t0 = NowUs();
+    out_result = domain::CaptureResult{};
+    out_result.request_id = req.request_id;
+
+    // Reserve CamX-style fence/dependency handshake for downstream algo nodes
+    auto acquire_fence = std::make_shared<core::CamFence>(req.request_id, "acquire_sync");
+    core::NodeDependency compose_dep{"ComposeNode", {acquire_fence}, nullptr};
+
+    CamResult sync_res = sync_engine_->AcquireSyncedFrame(req.timeout_ms, out_result.frame);
+    out_result.frame.request_id = req.request_id;
+    (void)acquire_fence->Signal(sync_res);
+
+    CamResult dep_res = compose_dep.WaitAll(req.timeout_ms);
+    if (CAM_FAILED(dep_res)) {
+        out_result.status = dep_res;
+        out_result.process_latency_us = NowUs() - t0;
+        return dep_res;
+    }
+
+    out_result.status = sync_res;
+    out_result.process_latency_us = NowUs() - t0;
+    return sync_res;
 }
 
 domain::OverrideSettings DualCameraService::GetCurrentSettings() const {
     std::lock_guard<std::mutex> lock(settings_mutex_);
     return settings_;
+}
+
+domain::SyncStats DualCameraService::GetSyncStats() const {
+    return sync_engine_ ? sync_engine_->GetStats() : domain::SyncStats{};
 }
 
 CamResult DualCameraService::GetLatestJpeg(domain::PreviewMode mode,
@@ -168,57 +195,21 @@ CamResult DualCameraService::GetLatestJpeg(domain::PreviewMode mode,
     return CAM_RESULT_SUCCESS;
 }
 
-void DualCameraService::CaptureLoop() {
-    domain::FrameBuffer wide_frame{};
-    domain::FrameBuffer tele_frame{};
-    wide_frame.camera_id = domain::CameraId::WIDE;
-    tele_frame.camera_id = domain::CameraId::TELE;
-
-    uint64_t wide_count = 0;
-    uint64_t tele_count = 0;
-    uint64_t window_start_us = NowUs();
-    double wide_fps = 0.0;
-    double tele_fps = 0.0;
-
+void DualCameraService::RequestLoop() {
     while (running_.load(std::memory_order_relaxed)) {
-        CAM_TRACE_SCOPE(TRACE_MASK_FRAME_PIPE, "DualFrameCycle");
-        const uint64_t t0 = NowUs();
+        domain::CaptureRequest req{};
+        req.request_id = next_request_id_.fetch_add(1, std::memory_order_relaxed);
+        req.desired_mode = GetPowerMode();
+        req.timeout_ms = 60;
 
-        if (wide_source_->IsOpen()) {
-            CAM_TRACE_SCOPE(TRACE_MASK_FRAME_PIPE, "ReadWide");
-            CamResult r = wide_source_->ReadFrame(wide_frame);
-            if (CAM_SUCCEEDED(r)) {
-                ++wide_count;
-            } else {
-                wide_frame.valid = false;
-            }
-        } else {
-            wide_frame.valid = false;
+        domain::CaptureResult res{};
+        CamResult proc_res = ProcessRequest(req, res);
+        if (CAM_FAILED(proc_res)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            continue;
         }
 
-        if (tele_source_->IsOpen()) {
-            CAM_TRACE_SCOPE(TRACE_MASK_FRAME_PIPE, "ReadTele");
-            CamResult r = tele_source_->ReadFrame(tele_frame);
-            if (CAM_SUCCEEDED(r)) {
-                ++tele_count;
-            } else {
-                tele_frame.valid = false;
-            }
-        } else {
-            tele_frame.valid = false;
-        }
-
-        const uint64_t now = NowUs();
-        const double elapsed_sec = static_cast<double>(now - window_start_us) / 1e6;
-        if (elapsed_sec >= 1.0) {
-            wide_fps = static_cast<double>(wide_count) / elapsed_sec;
-            tele_fps = static_cast<double>(tele_count) / elapsed_sec;
-            wide_count = 0;
-            tele_count = 0;
-            window_start_us = now;
-            UMD_LOG(UMD_LOG_PERF, "FPS: wide=%.1f, tele=%.1f", wide_fps, tele_fps);
-        }
-
+        const auto& st = res.frame.stats;
         std::vector<uint8_t> dual_buf;
         std::vector<uint8_t> wide_buf;
         std::vector<uint8_t> tele_buf;
@@ -228,13 +219,18 @@ void DualCameraService::CaptureLoop() {
 
         CamResult c_res = CAM_RESULT_E_FAILED;
         {
-            CAM_TRACE_SCOPE(TRACE_MASK_FRAME_PIPE, "ComposeAndEncodeJpeg");
+            CAM_TRACE_SCOPE(TRACE_MASK_FRAME_PIPE, "CHI::ProcessResult_Encode");
             c_res = frame_composer_->ComposeDualJpeg(
-                wide_frame, tele_frame, wide_fps, tele_fps, tile_w, tile_h, dual_buf);
-            (void)frame_composer_->EncodeSingleJpeg(
-                wide_frame, wide_profile_.label, wide_fps, tile_w, tile_h, wide_buf);
-            (void)frame_composer_->EncodeSingleJpeg(
-                tele_frame, tele_profile_.label, tele_fps, tile_w, tile_h, tele_buf);
+                res.frame.wide, res.frame.tele, st.wide_fps, st.tele_fps,
+                tile_w, tile_h, dual_buf);
+            if (res.frame.wide.valid) {
+                (void)frame_composer_->EncodeSingleJpeg(
+                    res.frame.wide, wide_profile_.label, st.wide_fps, tile_w, tile_h, wide_buf);
+            }
+            if (res.frame.tele.valid) {
+                (void)frame_composer_->EncodeSingleJpeg(
+                    res.frame.tele, tele_profile_.label, st.tele_fps, tile_w, tile_h, tele_buf);
+            }
         }
 
         if (CAM_SUCCEEDED(c_res)) {
@@ -242,14 +238,6 @@ void DualCameraService::CaptureLoop() {
             dual_jpeg_ = std::move(dual_buf);
             if (!wide_buf.empty()) wide_jpeg_ = std::move(wide_buf);
             if (!tele_buf.empty()) tele_jpeg_ = std::move(tele_buf);
-        }
-
-        const uint64_t pipe_us = NowUs() - t0;
-        CAM_TRACE(TRACE_MASK_FRAME_PIPE, "frame pipe took %llu us",
-                  static_cast<unsigned long long>(pipe_us));
-
-        if (!wide_frame.valid && !tele_frame.valid) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(30));
         }
     }
 }

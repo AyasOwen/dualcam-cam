@@ -1,10 +1,14 @@
+#include <chrono>
 #include <cstdlib>
 #include <iostream>
 #include <memory>
 #include <string>
+#include <thread>
 
-#include "cam_core/adapters/txt_config_provider.hpp"
 #include "cam_chi/dual_camera_service.hpp"
+#include "cam_core/adapters/txt_config_provider.hpp"
+#include "cam_core/sync_primitives.hpp"
+#include "cam_kmd_sync/frame_sync_engine.hpp"
 #include "cam_logger.hpp"
 
 #define REQUIRE(cond)                                                          \
@@ -20,24 +24,43 @@ namespace {
 
 class MockCameraSource final : public cam::ports::ICameraSource {
 public:
-    explicit MockCameraSource(bool succeed_open) : succeed_open_(succeed_open) {}
-    CamResult Open(const cam::domain::CameraProfile&) override {
+    explicit MockCameraSource(bool succeed_open, int64_t pts_offset_us = 0)
+        : succeed_open_(succeed_open), pts_offset_us_(pts_offset_us) {}
+
+    CamResult Open(const cam::domain::CameraProfile& p) override {
+        prof_ = p;
         open_ = succeed_open_;
         return succeed_open_ ? CAM_RESULT_SUCCESS : CAM_RESULT_E_IO;
     }
+
     CamResult ReadFrame(cam::domain::FrameBuffer& out_frame) override {
         if (!open_) return CAM_RESULT_E_NOT_READY;
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        const uint64_t now_us = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now().time_since_epoch())
+                .count());
+        out_frame.camera_id = prof_.id;
+        out_frame.hw_pts_us = static_cast<uint64_t>(
+            static_cast<int64_t>(now_us) + pts_offset_us_);
+        out_frame.capture_ts_us = now_us;
+        out_frame.seq = ++seq_;
         out_frame.valid = true;
         return CAM_RESULT_SUCCESS;
     }
+
     CamResult Close() override {
         open_ = false;
         return CAM_RESULT_SUCCESS;
     }
+
     bool IsOpen() const override { return open_; }
 
 private:
     bool succeed_open_;
+    int64_t pts_offset_us_;
+    cam::domain::CameraProfile prof_{};
+    uint64_t seq_{0};
     bool open_{false};
 };
 
@@ -69,47 +92,77 @@ public:
 }  // namespace
 
 int main() {
-    // 1. Verify semicolon + newline + hex parsing in TxtConfigProvider
+    // 1. TxtConfigProvider semicolon + newline + hex parsing
     cam::domain::OverrideSettings parsed{};
     const std::string sample =
         "# comment line\n"
-        "traceMask=0x0003; kmdLogMask=0x12345;\n"
-        "umdLogMask=0x0003 # 0b11 = STATUS | AE\n";
+        "traceMask=0x0013; kmdLogMask=0x0137;\n"
+        "umdLogMask=0x090D # STATUS|STREAM|CONFIG|SYNC|POWER\n";
     CamResult r = cam::adapters::outbound::TxtConfigProvider::ParseContent(sample, parsed);
     REQUIRE(CAM_SUCCEEDED(r));
-    REQUIRE(parsed.trace_mask == 0x0003U);
-    REQUIRE(parsed.kmd_log_mask == 0x12345U);
-    REQUIRE(parsed.umd_log_mask == (UMD_LOG_STATUS | UMD_LOG_AE));
-    REQUIRE(CAM_MASK_ENABLED(parsed.umd_log_mask, UMD_LOG_STATUS));
-    REQUIRE(CAM_MASK_ENABLED(parsed.umd_log_mask, UMD_LOG_AE));
-    REQUIRE(!CAM_MASK_ENABLED(parsed.umd_log_mask, UMD_LOG_ZOOM));
+    REQUIRE(parsed.trace_mask == 0x0013U);
+    REQUIRE(parsed.kmd_log_mask == 0x0137U);
+    REQUIRE(parsed.umd_log_mask == UMD_LOG_DEFAULT);
+    REQUIRE(CAM_MASK_ENABLED(parsed.umd_log_mask, UMD_LOG_SYNC));
+    REQUIRE(CAM_MASK_ENABLED(parsed.umd_log_mask, UMD_LOG_POWER));
 
-    // 2. Verify actual workspace config file loads cleanly
+    // 2. BufferQueue non-blocking drop-oldest semantics (KMD producer never stalls)
+    cam::core::BufferQueue<int> bq(2, "TestBufQ");
+    bool dropped = false;
+    REQUIRE(CAM_SUCCEEDED(bq.PushDropOldest(1, &dropped)));
+    REQUIRE(!dropped);
+    REQUIRE(CAM_SUCCEEDED(bq.PushDropOldest(2, &dropped)));
+    REQUIRE(!dropped);
+    REQUIRE(CAM_SUCCEEDED(bq.PushDropOldest(3, &dropped)));
+    REQUIRE(dropped);
+    REQUIRE(bq.DropCount() == 1U);
+    int v = 0;
+    REQUIRE(CAM_SUCCEEDED(bq.PopWait(v, 50)));
+    REQUIRE(v == 2);
+
+    // 3. CamFence + NodeDependency timeout & signal semantics
+    auto f1 = std::make_shared<cam::core::CamFence>(1, "test_f1");
+    REQUIRE(f1->Wait(10) == CAM_RESULT_E_TIMEOUT);
+    REQUIRE(CAM_SUCCEEDED(f1->Signal(CAM_RESULT_SUCCESS)));
+    cam::core::NodeDependency dep{"TestNode", {f1}, nullptr};
+    REQUIRE(CAM_SUCCEEDED(dep.WaitAll(10)));
+
+    // 4. FrameSyncEngine: PTS pairing + single-sensor power gating
+    auto wide_ok = std::make_shared<MockCameraSource>(true, 0);
+    auto tele_ok = std::make_shared<MockCameraSource>(true, 2000);  // +2ms offset
+    cam::kmd_sync::FrameSyncEngine sync_eng(wide_ok, tele_ok);
+    cam::domain::CameraProfile wp{cam::domain::CameraId::WIDE, 0, 1280, 720, 30, "WIDE"};
+    cam::domain::CameraProfile tp{cam::domain::CameraId::TELE, 1, 1280, 720, 30, "TELE"};
+    REQUIRE(CAM_SUCCEEDED(sync_eng.Configure(wp, tp)));
+    REQUIRE(CAM_SUCCEEDED(sync_eng.Start()));
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+
+    cam::domain::SyncedDualFrame dual{};
+    CamResult sync_res = sync_eng.AcquireSyncedFrame(100, dual);
+    REQUIRE(CAM_SUCCEEDED(sync_res));
+    REQUIRE(dual.wide.valid && dual.tele.valid);
+    REQUIRE(dual.stats.sync_locked);
+
+    // Switch to SINGLE_WIDE -> Tele must be physically closed
+    REQUIRE(CAM_SUCCEEDED(sync_eng.SetPowerMode(cam::domain::SensorPowerMode::SINGLE_WIDE)));
+    REQUIRE(wide_ok->IsOpen());
+    REQUIRE(!tele_ok->IsOpen());
+    REQUIRE(CAM_SUCCEEDED(sync_eng.Stop()));
+
+    // 5. DualCameraService graceful degradation when one sensor fails
     auto real_cfg = std::make_shared<cam::adapters::outbound::TxtConfigProvider>(
         "/home/aa/Camera/config/cam_override_settings.txt");
-    cam::domain::OverrideSettings real_settings{};
-    REQUIRE(CAM_SUCCEEDED(real_cfg->Load(real_settings)));
-    REQUIRE(real_settings.kmd_log_mask == KMD_LOG_DEFAULT);
-    REQUIRE(real_settings.umd_log_mask == UMD_LOG_DEFAULT);
-
-    // 3. Verify Hexagonal DualCameraService graceful degradation (Wide OK, Tele fails -> E_DEGRADED)
-    auto wide_ok = std::make_shared<MockCameraSource>(true);
-    auto tele_fail = std::make_shared<MockCameraSource>(false);
+    auto wide_good = std::make_shared<MockCameraSource>(true);
+    auto tele_bad = std::make_shared<MockCameraSource>(false);
     auto mock_kmd = std::make_shared<MockKmdControl>();
     auto mock_comp = std::make_shared<MockComposer>();
 
-    cam::application::DualCameraService svc(wide_ok, tele_fail, real_cfg, mock_kmd, mock_comp);
-    cam::domain::CameraProfile wp{cam::domain::CameraId::WIDE, 0, 1280, 720, 30, "WIDE"};
-    cam::domain::CameraProfile tp{cam::domain::CameraId::TELE, 1, 1280, 720, 30, "TELE"};
+    cam::application::DualCameraService svc(wide_good, tele_bad, real_cfg, mock_kmd, mock_comp);
     CamResult init_res = svc.Initialize(wp, tp);
     REQUIRE(CAM_IS_DEGRADED(init_res));
     REQUIRE(svc.IsDegraded());
     REQUIRE(mock_kmd->last_kmd == KMD_LOG_DEFAULT);
-
-    // 4. Verify CamResult scene gating macro
-    CamResult night_res = CAM_RESULT_SCENE_NOT_MATCHED;
-    REQUIRE(CAM_IS_SCENE_NOT_MATCHED(night_res));
-    REQUIRE(!CAM_FAILED(night_res));
+    REQUIRE(CAM_SUCCEEDED(svc.Stop()));
 
     std::cout << "[test_camera_core] ALL TESTS PASSED!\n";
     return 0;

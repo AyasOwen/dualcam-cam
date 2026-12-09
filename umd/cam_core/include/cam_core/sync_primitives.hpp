@@ -1,0 +1,197 @@
+#pragma once
+
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <deque>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <vector>
+
+#include "cam_logger.hpp"
+#include "cam_result.h"
+
+namespace cam::core {
+
+/**
+ * @brief Qualcomm CamX/CSLFence-inspired synchronization primitive for UMD pipeline nodes.
+ * Supports non-blocking Signal() and bounded Wait(timeout_ms) returning CamResult.
+ */
+class CamFence {
+public:
+    explicit CamFence(uint64_t fence_id = 0, std::string tag = "fence")
+        : fence_id_(fence_id), tag_(std::move(tag)) {}
+
+    CamResult Signal(CamResult signal_status = CAM_RESULT_SUCCESS) {
+        {
+            std::lock_guard<std::mutex> lock(mtx_);
+            if (signaled_) return CAM_RESULT_SUCCESS;
+            signaled_ = true;
+            status_ = signal_status;
+        }
+        cv_.notify_all();
+        UMD_LOG(UMD_LOG_FENCE, "signaled fence[%llu:%s] status=%s",
+                static_cast<unsigned long long>(fence_id_), tag_.c_str(),
+                CamResultToStr(signal_status));
+        return CAM_RESULT_SUCCESS;
+    }
+
+    CamResult Wait(uint32_t timeout_ms) {
+        CAM_TRACE_SCOPE(TRACE_MASK_FENCE, "CamFence::Wait");
+        std::unique_lock<std::mutex> lock(mtx_);
+        if (!signaled_) {
+            const bool ok = cv_.wait_for(
+                lock, std::chrono::milliseconds(timeout_ms),
+                [this]() { return signaled_; });
+            if (!ok) {
+                UMD_LOG(UMD_LOG_FENCE, "timeout waiting fence[%llu:%s] (%u ms)",
+                        static_cast<unsigned long long>(fence_id_), tag_.c_str(), timeout_ms);
+                return CAM_RESULT_E_TIMEOUT;
+            }
+        }
+        return status_;
+    }
+
+    bool IsSignaled() const {
+        std::lock_guard<std::mutex> lock(mtx_);
+        return signaled_;
+    }
+
+    uint64_t Id() const noexcept { return fence_id_; }
+    const std::string& Tag() const noexcept { return tag_; }
+
+private:
+    uint64_t fence_id_;
+    std::string tag_;
+    mutable std::mutex mtx_;
+    std::condition_variable cv_;
+    bool signaled_{false};
+    CamResult status_{CAM_RESULT_SUCCESS};
+};
+
+/**
+ * @brief Node input/output fence dependency descriptor (CamX Pipeline Node Dependency).
+ */
+struct NodeDependency {
+    std::string node_name;
+    std::vector<std::shared_ptr<CamFence>> wait_fences;
+    std::shared_ptr<CamFence> signal_fence;
+
+    CamResult WaitAll(uint32_t timeout_ms) const {
+        CAM_TRACE_SCOPE(TRACE_MASK_FENCE, "NodeDependency::WaitAll");
+        for (const auto& f : wait_fences) {
+            if (!f) continue;
+            CamResult res = f->Wait(timeout_ms);
+            if (CAM_FAILED(res)) {
+                return res;
+            }
+        }
+        return CAM_RESULT_SUCCESS;
+    }
+
+    void SignalOut(CamResult res = CAM_RESULT_SUCCESS) const {
+        if (signal_fence) {
+            (void)signal_fence->Signal(res);
+        }
+    }
+};
+
+/**
+ * @brief Non-blocking producer / bounded consumer BufferQueue (CamX BufferQ style).
+ *
+ * Producer (KMD / capture thread) calls PushDropOldest() and NEVER blocks on slow
+ * UMD algorithms. If UMD falls behind, oldest buffered frames are dropped cleanly
+ * and counted so KMD keeps streaming at full sensor FPS.
+ */
+template <typename T>
+class BufferQueue {
+public:
+    explicit BufferQueue(size_t capacity = 4, std::string name = "bufq")
+        : capacity_(capacity > 0 ? capacity : 1), name_(std::move(name)) {}
+
+    CamResult PushDropOldest(T&& item, bool* out_dropped_oldest = nullptr) {
+        bool dropped = false;
+        {
+            std::lock_guard<std::mutex> lock(mtx_);
+            if (closed_) return CAM_RESULT_E_NOT_READY;
+            if (queue_.size() >= capacity_) {
+                queue_.pop_front();
+                ++drop_count_;
+                dropped = true;
+            }
+            queue_.push_back(std::move(item));
+        }
+        if (dropped) {
+            UMD_LOG(UMD_LOG_BUFQ, "[%s] consumer slow -> dropped oldest frame (total_drops=%llu)",
+                    name_.c_str(), static_cast<unsigned long long>(drop_count_.load()));
+        }
+        if (out_dropped_oldest) *out_dropped_oldest = dropped;
+        cv_.notify_one();
+        return CAM_RESULT_SUCCESS;
+    }
+
+    CamResult PopWait(T& out_item, uint32_t timeout_ms) {
+        std::unique_lock<std::mutex> lock(mtx_);
+        const bool ok = cv_.wait_for(
+            lock, std::chrono::milliseconds(timeout_ms),
+            [this]() { return !queue_.empty() || closed_; });
+        if (!ok) return CAM_RESULT_E_TIMEOUT;
+        if (queue_.empty()) return CAM_RESULT_E_NOT_READY;
+        out_item = std::move(queue_.front());
+        queue_.pop_front();
+        return CAM_RESULT_SUCCESS;
+    }
+
+    CamResult SnapshotAll(std::vector<T>& out_items) const {
+        std::lock_guard<std::mutex> lock(mtx_);
+        if (queue_.empty()) return CAM_RESULT_E_NOT_READY;
+        out_items.assign(queue_.begin(), queue_.end());
+        return CAM_RESULT_SUCCESS;
+    }
+
+    CamResult PeekLatest(T& out_item) const {
+        std::lock_guard<std::mutex> lock(mtx_);
+        if (queue_.empty()) return CAM_RESULT_E_NOT_READY;
+        out_item = queue_.back();
+        return CAM_RESULT_SUCCESS;
+    }
+
+    void Clear() {
+        std::lock_guard<std::mutex> lock(mtx_);
+        queue_.clear();
+    }
+
+    void Close() {
+        {
+            std::lock_guard<std::mutex> lock(mtx_);
+            closed_ = true;
+        }
+        cv_.notify_all();
+    }
+
+    void Reset() {
+        std::lock_guard<std::mutex> lock(mtx_);
+        closed_ = false;
+        queue_.clear();
+    }
+
+    uint64_t DropCount() const noexcept { return drop_count_.load(std::memory_order_relaxed); }
+
+    size_t Size() const {
+        std::lock_guard<std::mutex> lock(mtx_);
+        return queue_.size();
+    }
+
+private:
+    size_t capacity_;
+    std::string name_;
+    mutable std::mutex mtx_;
+    std::condition_variable cv_;
+    std::deque<T> queue_;
+    bool closed_{false};
+    std::atomic<uint64_t> drop_count_{0};
+};
+
+}  // namespace cam::core

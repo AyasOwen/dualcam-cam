@@ -16,6 +16,7 @@ target_include_directories(cam_chi
 target_compile_options(cam_chi PRIVATE -Wall -Wextra -Wpedantic)
 target_link_libraries(cam_chi
     PUBLIC
+        cam_kmd_sync
         cam_core
         Threads::Threads
 )

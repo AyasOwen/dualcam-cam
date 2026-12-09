@@ -9,18 +9,20 @@
 # kmdLogMask (Kernel Driver nv_imx219.ko -> /sys/module/nv_imx219/parameters/kmd_log_mask):
 #   0x0001 (bit0) = ERR      | 0x0002 (bit1) = PROBE    | 0x0004 (bit2) = POWER
 #   0x0008 (bit3) = I2C      | 0x0010 (bit4) = MODE     | 0x0020 (bit5) = STREAM
-#   0x0040 (bit6) = EXPOSURE | 0x0080 (bit7) = GAIN
+#   0x0040 (bit6) = EXPOSURE | 0x0080 (bit7) = GAIN     | 0x0100 (bit8) = SYNC
 #
-# umdLogMask (Userspace C++17 App):
+# umdLogMask (Userspace UMD / CHI / KMD-Sync .so):
 #   0x0001 (bit0) = STATUS   | 0x0002 (bit1) = AE       | 0x0004 (bit2) = STREAM
 #   0x0008 (bit3) = CONFIG   | 0x0010 (bit4) = ZOOM     | 0x0020 (bit5) = EIS
-#   0x0040 (bit6) = AI       | 0x0080 (bit7) = PERF
+#   0x0040 (bit6) = AI       | 0x0080 (bit7) = PERF     | 0x0100 (bit8) = SYNC
+#   0x0200 (bit9) = BUFQ     | 0x0400 (bit10)= FENCE    | 0x0800 (bit11)= POWER
 #
-# traceMask (Function / Pipeline Tracing):
+# traceMask (Perfetto Function / Pipeline Tracing):
 #   0x0001 (bit0) = KMD_ENTRY | 0x0002 (bit1) = UMD_ENTRY
 #   0x0004 (bit2) = FRAME_PIPE| 0x0008 (bit3) = HTTP_IO
+#   0x0010 (bit4) = SYNC      | 0x0020 (bit5) = FENCE
 # ==============================================================================
 
 traceMask=0x0000;
 kmdLogMask=0x0037;
-umdLogMask=0x000D;
+umdLogMask=0x090D;
