@@ -87,7 +87,7 @@ create_dump() {
     local ts stage_dir out_tar
     ts="$(timestamp)"
     stage_dir="$(mktemp -d)"
-    trap 'rm -rf "${stage_dir}"' EXIT
+    trap 'rm -rf "${stage_dir:-}"' EXIT
 
     mkdir -p "${stage_dir}/kmd" "${stage_dir}/umd" "${stage_dir}/trace" "${stage_dir}/config"
 
@@ -118,6 +118,8 @@ create_dump() {
 
     out_tar="${DUMP_DIR}/cam_dump_${ts}.tar.gz"
     tar -czf "${out_tar}" -C "${stage_dir}" .
+    rm -rf "${stage_dir}"
+    trap - EXIT
     echo "[cam_diag] Created camera offline dump: ${out_tar} ($(stat -c%s "${out_tar}") bytes)"
 }
 
