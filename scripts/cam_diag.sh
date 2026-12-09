@@ -99,17 +99,18 @@ capture_systrace() {
         echo "[cam_diag][ERROR] Perfetto config not found: ${pbtx_tpl}" >&2
         return 1
     fi
-    if [[ "${EUID}" -ne 0 ]]; then
-        echo "[cam_diag][ERROR] Perfetto ftrace capture needs root once (or permanent traced_probes daemon)." >&2
-        echo "Run: sudo $0 systrace ${duration} ${mask}" >&2
-        return 1
-    fi
-
     local tracefs=""
     if [[ -d /sys/kernel/tracing ]]; then
         tracefs="/sys/kernel/tracing"
     elif [[ -d /sys/kernel/debug/tracing ]]; then
         tracefs="/sys/kernel/debug/tracing"
+    fi
+
+    if [[ "${EUID}" -ne 0 && ( -z "${tracefs}" || ! -w "${tracefs}/trace_marker" ) ]]; then
+        echo "[cam_diag][ERROR] Perfetto ftrace needs root OR one-time ownership on tracefs." >&2
+        echo "Option 1: sudo $0 systrace ${duration} ${mask}" >&2
+        echo "Option 2 (no sudo needed afterwards): sudo chown -R \$USER /sys/kernel/tracing && $0 systrace ${duration} ${mask}" >&2
+        return 1
     fi
 
     local backup_cfg tmp_pbtx orig_marker_perm=""
