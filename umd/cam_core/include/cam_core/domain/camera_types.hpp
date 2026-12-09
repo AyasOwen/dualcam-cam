@@ -110,8 +110,8 @@ struct FrameBuffer {
     int stride{0};             // Row pitch in bytes (defaults to width for NV12, width*3 for BGR)
     int channels{3};
     uint64_t seq{0};
-    uint64_t hw_pts_us{0};     // Hardware/Argus GstBuffer PTS (us)
-    uint64_t capture_ts_us{0}; // Host steady_clock arrival timestamp (us)
+    uint64_t sof_ts_us{0};     // Start-of-Frame hardware/Argus PTS (us)
+    uint64_t eof_ts_us{0};     // End-of-Frame / host delivery timestamp (us)
     bool valid{false};
     std::vector<uint8_t> data; // Contiguous raw buffer (NV12: Y then UV; or BGR/RAW10)
 

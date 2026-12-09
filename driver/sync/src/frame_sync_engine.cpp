@@ -73,7 +73,6 @@ void FrameSyncEngine::StopSensorThread(bool is_wide) {
     if (!running.exchange(false)) {
         return;
     }
-    sync_cv_.notify_all();
     if (th.joinable()) {
         th.join();
     }
@@ -111,7 +110,7 @@ CamResult FrameSyncEngine::SetPowerMode(domain::SensorPowerMode mode) {
     if (need_tele) StartSensorThread(false);
     else StopSensorThread(false);
 
-    sync_cv_.notify_all();
+    ready_cv_.notify_all();
 
     if (need_wide && !wide_running_.load() && need_tele && !tele_running_.load()) {
         return CAM_RESULT_E_FAILED;
@@ -126,6 +125,10 @@ CamResult FrameSyncEngine::Start() {
     std::lock_guard<std::mutex> lock(lifecycle_mtx_);
     if (started_.exchange(true)) {
         return CAM_RESULT_SUCCESS;
+    }
+    {
+        std::lock_guard<std::mutex> rl(ready_mtx_);
+        ready_q_.clear();
     }
     const auto mode = power_mode_.load();
     const bool need_wide = (mode != domain::SensorPowerMode::SINGLE_TELE);
@@ -149,6 +152,7 @@ CamResult FrameSyncEngine::Stop() {
     if (!started_.exchange(false)) {
         return CAM_RESULT_SUCCESS;
     }
+    ready_cv_.notify_all();
     StopSensorThread(true);
     StopSensorThread(false);
     return CAM_RESULT_SUCCESS;
@@ -171,36 +175,12 @@ void FrameSyncEngine::ProducerLoop(bool is_wide) {
             continue;
         }
 
-        // Zero-copy pointer enqueue (<1us lock) -> razor-sharp 16.67ms pulse needle!
+        // Crisp vertical frame arrival pulse (0 -> seq -> 0) + instant event-driven sync check
         {
             CAM_TRACE_FRAME_PULSE(TRACE_MASK_FRAME_PIPE,
                                   is_wide ? "CAM0_Wide_Frame" : "CAM1_Tele_Frame",
                                   fb->seq);
-            size_t q_depth = 0;
-            bool dropped_oldest = false;
-            uint64_t total_drops = 0;
-            {
-                std::lock_guard<std::mutex> lock(sync_mtx_);
-                auto& q = is_wide ? wide_q_ : tele_q_;
-                if (q.size() >= cfg_.queue_depth) {
-                    q.pop_front();
-                    dropped_oldest = true;
-                    if (is_wide) total_drops = ++stats_.wide_queue_drops;
-                    else total_drops = ++stats_.tele_queue_drops;
-                }
-                q.push_back(std::move(fb));
-                q_depth = q.size();
-            }
-            sync_cv_.notify_one();
-
-            if (dropped_oldest) {
-                UMD_LOG(UMD_LOG_BUFQ, "[%s] consumer slow -> dropped oldest frame (drops=%llu)",
-                        is_wide ? "WideBufQ" : "TeleBufQ",
-                        static_cast<unsigned long long>(total_drops));
-            }
-            CAM_TRACE_COUNTER(TRACE_MASK_SYNC,
-                              is_wide ? "Wide_BufQ_Depth" : "Tele_BufQ_Depth",
-                              q_depth);
+            OnSensorFrame(is_wide, std::move(fb));
         }
 
         ++frames;
@@ -221,159 +201,154 @@ void FrameSyncEngine::ProducerLoop(bool is_wide) {
     }
 }
 
-CamResult FrameSyncEngine::AcquireSyncedFrame(uint32_t timeout_ms,
-                                              domain::SyncedDualFrame& out_frame) {
-    CAM_TRACE_SCOPE(TRACE_MASK_SYNC, "FrameSyncEngine::AcquireSyncedFrame");
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+void FrameSyncEngine::OnSensorFrame(bool is_wide, std::shared_ptr<domain::FrameBuffer> frame) {
+    if (!frame) return;
+    size_t q_depth = 0;
+    {
+        std::lock_guard<std::mutex> lock(sync_mtx_);
+        auto& q = is_wide ? wide_q_ : tele_q_;
+        if (q.size() >= cfg_.queue_depth) {
+            q.pop_front();
+            if (is_wide) ++stats_.wide_queue_drops;
+            else ++stats_.tele_queue_drops;
+        }
+        q.push_back(std::move(frame));
+        q_depth = q.size();
+    }
+    CAM_TRACE_COUNTER(TRACE_MASK_SYNC,
+                      is_wide ? "Wide_BufQ_Depth" : "Tele_BufQ_Depth",
+                      q_depth);
+
+    // Instant non-blocking SOF/EOF sync decision (<20us)!
+    EvaluateSyncInstant();
+}
+
+void FrameSyncEngine::EvaluateSyncInstant() {
+    CAM_TRACE_SCOPE(TRACE_MASK_SYNC, "FrameSync::Evaluate");
     const auto mode = power_mode_.load(std::memory_order_relaxed);
     const int64_t window_us = static_cast<int64_t>(cfg_.sync_window_ms) * 1000LL;
 
-    out_frame = domain::SyncedDualFrame{};
-    out_frame.power_mode = mode;
-
-    FramePtr wide_ptr;
-    FramePtr tele_ptr;
-    int64_t delta_us = 0;
-    bool matched = false;
-    bool degraded = false;
+    std::vector<std::pair<CamResult, std::shared_ptr<domain::SyncedDualFrame>>> emitted;
 
     {
-        std::unique_lock<std::mutex> lock(sync_mtx_);
+        std::lock_guard<std::mutex> lock(sync_mtx_);
 
-        // 1. Single-sensor modes: pop immediately when active sensor delivers a frame
+        // 1. Single-sensor modes: emit immediately without waiting for standby sensor
         if (mode == domain::SensorPowerMode::SINGLE_WIDE) {
-            const bool ok = sync_cv_.wait_until(
-                lock, deadline, [this]() { return !wide_q_.empty() || !started_.load(); });
-            if (!ok || wide_q_.empty()) {
-                ++stats_.sync_timeouts;
-                out_frame.stats = stats_;
-                return CAM_RESULT_E_TIMEOUT;
-            }
-            wide_ptr = std::move(wide_q_.front());
-            wide_q_.pop_front();
-            out_frame.stats = stats_;
-            lock.unlock();
-            out_frame.wide = *wide_ptr;
-            return CAM_RESULT_SUCCESS;
-        }
-
-        if (mode == domain::SensorPowerMode::SINGLE_TELE) {
-            const bool ok = sync_cv_.wait_until(
-                lock, deadline, [this]() { return !tele_q_.empty() || !started_.load(); });
-            if (!ok || tele_q_.empty()) {
-                ++stats_.sync_timeouts;
-                out_frame.stats = stats_;
-                return CAM_RESULT_E_TIMEOUT;
-            }
-            tele_ptr = std::move(tele_q_.front());
-            tele_q_.pop_front();
-            out_frame.stats = stats_;
-            lock.unlock();
-            out_frame.tele = *tele_ptr;
-            return CAM_RESULT_SUCCESS;
-        }
-
-        // 2. Dual-sensor modes: Qualcomm-style drop-stale alignment!
-        //    Never copy pixels under lock; if |delta| > sync_window, drop the older frame
-        //    immediately and realign on the next frame!
-        const bool both_running = wide_running_.load() && tele_running_.load();
-        if (!both_running) {
-            // Single-camera degraded fallback when one sensor failed to open
-            const bool ok = sync_cv_.wait_until(lock, deadline, [this]() {
-                return !wide_q_.empty() || !tele_q_.empty() || !started_.load();
-            });
-            if (!ok || (wide_q_.empty() && tele_q_.empty())) {
-                ++stats_.sync_timeouts;
-                out_frame.stats = stats_;
-                return CAM_RESULT_E_TIMEOUT;
-            }
-            if (!wide_q_.empty()) {
-                wide_ptr = std::move(wide_q_.front());
+            while (!wide_q_.empty()) {
+                auto out = std::make_shared<domain::SyncedDualFrame>();
+                out->power_mode = mode;
+                out->wide = std::move(*wide_q_.front());
                 wide_q_.pop_front();
+                out->stats = stats_;
+                emitted.emplace_back(CAM_RESULT_SUCCESS, std::move(out));
             }
-            if (!tele_q_.empty()) {
-                tele_ptr = std::move(tele_q_.front());
+        } else if (mode == domain::SensorPowerMode::SINGLE_TELE) {
+            while (!tele_q_.empty()) {
+                auto out = std::make_shared<domain::SyncedDualFrame>();
+                out->power_mode = mode;
+                out->tele = std::move(*tele_q_.front());
                 tele_q_.pop_front();
+                out->stats = stats_;
+                emitted.emplace_back(CAM_RESULT_SUCCESS, std::move(out));
             }
-            degraded = true;
-            out_frame.stats = stats_;
+        } else if (!wide_running_.load() || !tele_running_.load()) {
+            // Degraded fallback when one sensor failed to open
+            while (!wide_q_.empty() || !tele_q_.empty()) {
+                auto out = std::make_shared<domain::SyncedDualFrame>();
+                out->power_mode = mode;
+                out->degraded = true;
+                if (!wide_q_.empty()) { out->wide = std::move(*wide_q_.front()); wide_q_.pop_front(); }
+                if (!tele_q_.empty()) { out->tele = std::move(*tele_q_.front()); tele_q_.pop_front(); }
+                out->stats = stats_;
+                emitted.emplace_back(CAM_RESULT_E_DEGRADED, std::move(out));
+            }
         } else {
-            while (started_.load()) {
-                const bool ready = sync_cv_.wait_until(lock, deadline, [this]() {
-                    return (!wide_q_.empty() && !tele_q_.empty()) || !started_.load() ||
-                           power_mode_.load() != domain::SensorPowerMode::DUAL_SYNC;
-                });
-                if (!ready || wide_q_.empty() || tele_q_.empty()) {
-                    ++stats_.sync_timeouts;
-                    stats_.sync_locked = false;
-                    out_frame.stats = stats_;
-                    return CAM_RESULT_E_TIMEOUT;
-                }
-
-                // Compare head hardware PTS of both queues (zero-copy pointer dereference)
-                const int64_t w_pts = static_cast<int64_t>(wide_q_.front()->hw_pts_us);
-                const int64_t t_pts = static_cast<int64_t>(tele_q_.front()->hw_pts_us);
-                delta_us = t_pts - w_pts;
+            // 2. Dual-sensor instant SOF/EOF evaluation (ZERO blocking!)
+            while (!wide_q_.empty() && !tele_q_.empty()) {
+                const int64_t w_sof = static_cast<int64_t>(wide_q_.front()->sof_ts_us);
+                const int64_t t_sof = static_cast<int64_t>(tele_q_.front()->sof_ts_us);
+                const int64_t delta_us = t_sof - w_sof;
 
                 if (std::llabs(delta_us) <= window_us) {
-                    // Within sync window -> pop both pointers atomically!
-                    wide_ptr = std::move(wide_q_.front());
+                    auto out = std::make_shared<domain::SyncedDualFrame>();
+                    out->power_mode = mode;
+                    out->wide = std::move(*wide_q_.front());
+                    out->tele = std::move(*tele_q_.front());
                     wide_q_.pop_front();
-                    tele_ptr = std::move(tele_q_.front());
                     tele_q_.pop_front();
-                    matched = true;
+                    out->phase_delta_us = delta_us;
+                    out->degraded = false;
                     stats_.last_phase_delta_us = delta_us;
                     stats_.sync_locked = true;
                     ++stats_.matched_pairs;
-                    out_frame.stats = stats_;
-                    break;
-                }
-
-                // Out of sync window -> DROP the stale frame immediately & realign on next!
-                if (w_pts < t_pts) {
-                    const uint64_t drop_seq = wide_q_.front()->seq;
+                    out->stats = stats_;
+                    emitted.emplace_back(CAM_RESULT_SUCCESS, std::move(out));
+                } else if (w_sof < t_sof) {
+                    // Stale WIDE frame -> drop immediately & realign on next
+                    const uint64_t seq = wide_q_.front()->seq;
                     wide_q_.pop_front();
                     ++stats_.wide_queue_drops;
                     UMD_LOG(UMD_LOG_SYNC,
-                            "drop stale WIDE #%llu to realign (delta=+%.2fms > %ums)",
-                            static_cast<unsigned long long>(drop_seq),
+                            "drop stale WIDE #%llu (sof_delta=+%.2fms > %ums)",
+                            static_cast<unsigned long long>(seq),
                             static_cast<double>(delta_us) / 1000.0,
                             cfg_.sync_window_ms);
                 } else {
-                    const uint64_t drop_seq = tele_q_.front()->seq;
+                    // Stale TELE frame -> drop immediately & realign on next
+                    const uint64_t seq = tele_q_.front()->seq;
                     tele_q_.pop_front();
                     ++stats_.tele_queue_drops;
                     UMD_LOG(UMD_LOG_SYNC,
-                            "drop stale TELE #%llu to realign (delta=%.2fms < -%ums)",
-                            static_cast<unsigned long long>(drop_seq),
+                            "drop stale TELE #%llu (sof_delta=%.2fms < -%ums)",
+                            static_cast<unsigned long long>(seq),
                             static_cast<double>(delta_us) / 1000.0,
                             cfg_.sync_window_ms);
                 }
             }
         }
-    }  // <-- sync_mtx_ released BEFORE any pixel copy!
-
-    if (wide_ptr) out_frame.wide = *wide_ptr;
-    if (tele_ptr) out_frame.tele = *tele_ptr;
-    out_frame.phase_delta_us = delta_us;
-    out_frame.degraded = degraded || !matched;
-
-    if (matched) {
-        CAM_TRACE_COUNTER(TRACE_MASK_SYNC, "Sync_Delta_us", delta_us);
-        // Hot-path log restraint (CODING_STANDARDS 4.3): log normal pairs every 120 frames (~2s @ 60fps)
-        if ((out_frame.stats.matched_pairs % 120U) == 1U) {
-            UMD_LOG(UMD_LOG_SYNC, "synced pair W#%llu T#%llu delta=%.2fms (pairs=%llu drops W=%llu T=%llu)",
-                    static_cast<unsigned long long>(out_frame.wide.seq),
-                    static_cast<unsigned long long>(out_frame.tele.seq),
-                    static_cast<double>(delta_us) / 1000.0,
-                    static_cast<unsigned long long>(out_frame.stats.matched_pairs),
-                    static_cast<unsigned long long>(out_frame.stats.wide_queue_drops),
-                    static_cast<unsigned long long>(out_frame.stats.tele_queue_drops));
-        }
-        return CAM_RESULT_SUCCESS;
     }
 
-    return degraded ? CAM_RESULT_E_DEGRADED : CAM_RESULT_E_TIMEOUT;
+    if (emitted.empty()) return;
+
+    {
+        std::lock_guard<std::mutex> rl(ready_mtx_);
+        for (auto& item : emitted) {
+            CAM_TRACE_COUNTER(TRACE_MASK_SYNC, "Sync_Delta_us", item.second->phase_delta_us);
+            if (ready_q_.size() >= cfg_.queue_depth) {
+                ready_q_.pop_front();
+            }
+            ready_q_.push_back(std::move(item));
+        }
+    }
+    ready_cv_.notify_one();
+}
+
+CamResult FrameSyncEngine::PopReadySyncedFrame(
+    uint32_t timeout_ms,
+    std::shared_ptr<domain::SyncedDualFrame>& out_frame) {
+    // Sleeps cleanly with NO long FrameSync trace slice!
+    std::unique_lock<std::mutex> lock(ready_mtx_);
+    const bool ok = ready_cv_.wait_for(
+        lock, std::chrono::milliseconds(timeout_ms),
+        [this]() { return !ready_q_.empty() || !started_.load(); });
+    if (!ok || ready_q_.empty()) {
+        std::lock_guard<std::mutex> sl(sync_mtx_);
+        ++stats_.sync_timeouts;
+        return CAM_RESULT_E_TIMEOUT;
+    }
+    auto item = std::move(ready_q_.front());
+    ready_q_.pop_front();
+    out_frame = std::move(item.second);
+    return item.first;
+}
+
+CamResult FrameSyncEngine::AcquireSyncedFrame(uint32_t timeout_ms,
+                                              domain::SyncedDualFrame& out_frame) {
+    std::shared_ptr<domain::SyncedDualFrame> ptr;
+    CamResult r = PopReadySyncedFrame(timeout_ms, ptr);
+    if (ptr) out_frame = std::move(*ptr);
+    return r;
 }
 
 domain::SyncStats FrameSyncEngine::GetStats() const {

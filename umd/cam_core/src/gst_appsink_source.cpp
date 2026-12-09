@@ -171,8 +171,8 @@ CamResult GstAppsinkSource::ReadFrame(domain::FrameBuffer& out_frame) {
     out_frame.stride = width;
     out_frame.channels = 1;
     out_frame.seq = ++seq_;
-    out_frame.hw_pts_us = hw_pts_us;
-    out_frame.capture_ts_us = capture_us;
+    out_frame.sof_ts_us = hw_pts_us;
+    out_frame.eof_ts_us = capture_us;
     out_frame.data.resize(copy_bytes);
     std::memcpy(out_frame.data.data(), map.data, copy_bytes);
     out_frame.valid = (copy_bytes == expected_bytes);

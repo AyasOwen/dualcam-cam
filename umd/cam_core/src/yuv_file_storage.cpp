@@ -52,7 +52,8 @@ CamResult YuvFileStorage::SaveFrameNv12(const domain::FrameBuffer& frame,
              << "height=" << frame.height << "\n"
              << "stride=" << frame.stride << "\n"
              << "seq=" << frame.seq << "\n"
-             << "hw_pts_us=" << frame.hw_pts_us << "\n"
+             << "sof_ts_us=" << frame.sof_ts_us << "\n"
+             << "eof_ts_us=" << frame.eof_ts_us << "\n"
              << "bytes=" << frame.data.size() << "\n";
     }
     return CAM_RESULT_SUCCESS;

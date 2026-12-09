@@ -313,10 +313,10 @@ void DualCameraService::ResultDispatchLoop() {
             inflight = inflight_q_.front();
         }
 
-        // 2. Async hardware wait (OUTSIDE ProcessRequest & ProcessResult!)
-        auto frame_ptr = std::make_shared<domain::SyncedDualFrame>();
-        CamResult sync_res = sync_engine_->AcquireSyncedFrame(
-            inflight.req.timeout_ms, *frame_ptr);
+        // 2. Sleep cleanly until event-driven FrameSync::Evaluate pushes a matched pair
+        std::shared_ptr<domain::SyncedDualFrame> frame_ptr;
+        CamResult sync_res = sync_engine_->PopReadySyncedFrame(
+            inflight.req.timeout_ms, frame_ptr);
 
         // 3. Pop completed InFlightRequest & wake submitter immediately to keep depth=4
         size_t depth_after = 0;

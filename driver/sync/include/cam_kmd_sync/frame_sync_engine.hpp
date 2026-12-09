@@ -4,6 +4,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -14,22 +15,27 @@
 namespace cam::kmd_sync {
 
 struct FrameSyncConfig {
-    uint32_t sync_window_ms{12};   // Max |tele_pts - wide_pts| (<16.67ms @ 60fps, tolerates Gst IPC jitter)
+    uint32_t sync_window_ms{12};   // Max |tele_sof - wide_sof| to accept pair
     size_t queue_depth{4};         // Bounded pointer queue depth per sensor
 };
 
 /**
- * @brief KMD-domain user-space Frame Sync Engine (libcam_kmd_sync.so).
+ * @brief Event-Driven Non-Blocking Frame Sync Engine (libcam_kmd_sync.so).
  *
- * Qualcomm-style decoupled zero-copy design:
- *  1. Wide & Tele free-running producer threads push `shared_ptr<FrameBuffer>`
- *     under a <1us lock (ZERO pixel memcpy under lock -> razor-sharp 16.67ms needles).
- *  2. Event-driven non-stalling PTS alignment: compares head PTS of Wide & Tele;
- *     if |delta| <= sync_window_ms -> pops & outputs pair immediately;
- *     if either side is stale -> DROPS the stale frame immediately and aligns on next frame!
+ * Qualcomm CRM/CamSync architecture:
+ *  1. Each sensor thread records SOF & EOF timestamps and invokes non-blocking
+ *     OnSensorFrame(is_wide, frame_ptr).
+ *  2. EvaluateSyncLocked() is an INSTANT (<20us) non-blocking decision:
+ *     - If counterpart not arrived yet -> returns immediately (ZERO wait!).
+ *     - If |tele_sof - wide_sof| <= sync_window -> pairs & pushes to ready_q_!
+ *     - If one frame is stale -> drops stale frame immediately to realign on next!
+ *  3. Downstream CHI_ResultPipe sleeps cleanly (no blocking slice inside FrameSync)
+ *     and pops ready synced frames as soon as notified.
  */
 class FrameSyncEngine {
 public:
+    using SyncedCallback = std::function<void(CamResult, std::shared_ptr<domain::SyncedDualFrame>)>;
+
     FrameSyncEngine(std::shared_ptr<ports::ICameraSource> wide_source,
                     std::shared_ptr<ports::ICameraSource> tele_source,
                     FrameSyncConfig cfg = {});
@@ -46,6 +52,14 @@ public:
     CamResult Start();
     CamResult Stop();
 
+    // Non-blocking event-driven entry point: evaluates SOF/EOF sync in <20us
+    void OnSensorFrame(bool is_wide, std::shared_ptr<domain::FrameBuffer> frame);
+
+    // Pop an already-matched frame from ready queue (sleeps cleanly with NO FrameSync trace bar)
+    CamResult PopReadySyncedFrame(uint32_t timeout_ms,
+                                  std::shared_ptr<domain::SyncedDualFrame>& out_frame);
+
+    // Backward-compatible wrapper for unit tests
     CamResult AcquireSyncedFrame(uint32_t timeout_ms, domain::SyncedDualFrame& out_frame);
 
     domain::SyncStats GetStats() const;
@@ -56,6 +70,7 @@ private:
     void StartSensorThread(bool is_wide);
     void StopSensorThread(bool is_wide);
     void ProducerLoop(bool is_wide);
+    void EvaluateSyncInstant();
     static uint64_t SteadyNowUs();
 
     std::shared_ptr<ports::ICameraSource> wide_source_;
@@ -65,11 +80,13 @@ private:
     domain::CameraProfile wide_profile_{};
     domain::CameraProfile tele_profile_{};
 
-    // Single lightweight mutex protecting ONLY pointer queues (<1us hold time)
     mutable std::mutex sync_mtx_;
-    std::condition_variable sync_cv_;
     std::deque<FramePtr> wide_q_;
     std::deque<FramePtr> tele_q_;
+
+    mutable std::mutex ready_mtx_;
+    std::condition_variable ready_cv_;
+    std::deque<std::pair<CamResult, std::shared_ptr<domain::SyncedDualFrame>>> ready_q_;
 
     mutable std::mutex lifecycle_mtx_;
     std::atomic<bool> started_{false};

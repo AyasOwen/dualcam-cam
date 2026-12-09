@@ -41,9 +41,9 @@ public:
                 std::chrono::steady_clock::now().time_since_epoch())
                 .count());
         out_frame.camera_id = prof_.id;
-        out_frame.hw_pts_us = static_cast<uint64_t>(
+        out_frame.sof_ts_us = static_cast<uint64_t>(
             static_cast<int64_t>(now_us) + pts_offset_us_);
-        out_frame.capture_ts_us = now_us;
+        out_frame.eof_ts_us = now_us;
         out_frame.seq = ++seq_;
         out_frame.valid = true;
         return CAM_RESULT_SUCCESS;

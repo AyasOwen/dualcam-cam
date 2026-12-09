@@ -261,8 +261,8 @@ def analyze_counters(counters, slices_raw, target_fps: float = 60.0):
     if inflight_depths:
         print(f"CamX InFlight_Req_Depth: min={min(inflight_depths)} max={max(inflight_depths)} avg={sum(inflight_depths)/len(inflight_depths):.2f}")
 
-    # CamX Async Request/Result Slice SLA checks
-    camx_slices = ["CHI::ProcessRequest", "CHI::ProcessResult", "CamPipeline::Dispatch", "NodeDependency::WaitAll"]
+    # CamX Async Request/Result & Event-Driven FrameSync Slice SLA checks
+    camx_slices = ["FrameSync::Evaluate", "CHI::ProcessRequest", "CHI::ProcessResult", "CamPipeline::Dispatch", "NodeDependency::WaitAll"]
     found_any = any(slice_durs.get(k) for k in camx_slices)
     if found_any:
         print("-" * 82)
@@ -275,8 +275,8 @@ def analyze_counters(counters, slices_raw, target_fps: float = 60.0):
             p95_v = percentile(vals, 0.95)
             max_v = vals[-1]
             print(f"{k:<28} {len(vals):>6} {avg_v:>8.3f}ms {p95_v:>8.3f}ms {max_v:>8.3f}ms")
-            if k in ("CHI::ProcessRequest", "CHI::ProcessResult") and p95_v > 0.500:
-                print(f"  [SLA FAIL] {k} P95 {p95_v:.3f}ms > 0.500ms (must be async non-blocking!)")
+            if k in ("FrameSync::Evaluate", "CHI::ProcessRequest", "CHI::ProcessResult") and p95_v > 0.500:
+                print(f"  [SLA FAIL] {k} P95 {p95_v:.3f}ms > 0.500ms (must be instant non-blocking!)")
                 all_pass = False
 
     print("======================================================================")
