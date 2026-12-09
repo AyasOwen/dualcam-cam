@@ -20,6 +20,7 @@ DTBO_DST="/boot/${DTBO_NAME}"
 
 EXTLINUX="/boot/extlinux/extlinux.conf"
 EXTLINUX_BAK="${EXTLINUX}.orig.bak"
+BASE_DTB="$(ls /boot/dtb/kernel_*.dtb 2>/dev/null | head -n 1 || true)"
 BEGIN_MARK="# BEGIN CAMERA_DUAL_IMX219"
 END_MARK="# END CAMERA_DUAL_IMX219"
 BOOT_LABEL="dual-imx219"
@@ -105,6 +106,24 @@ check_environment() {
         ok=1
     fi
 
+    if [[ -n "${BASE_DTB}" && -f "${BASE_DTB}" ]]; then
+        log "  FDT  : ${BASE_DTB}"
+        if command -v fdtoverlay >/dev/null 2>&1 && [[ -f "${DTBO_SRC}" ]]; then
+            local tmp_merged
+            tmp_merged="$(mktemp)"
+            if fdtoverlay -i "${BASE_DTB}" -o "${tmp_merged}" "${DTBO_SRC}" >/dev/null 2>&1; then
+                log "  OK   : fdtoverlay dry-merge PASSED"
+            else
+                err "fdtoverlay failed to merge ${DTBO_SRC} onto ${BASE_DTB}"
+                ok=1
+            fi
+            rm -f "${tmp_merged}"
+        fi
+    else
+        err "Base DTB not found under /boot/dtb/kernel_*.dtb (required by UEFI for OVERLAYS)"
+        ok=1
+    fi
+
     return "${ok}"
 }
 
@@ -138,6 +157,7 @@ build_extlinux_preview() {
         echo "LABEL ${BOOT_LABEL}"
         echo "      MENU LABEL Dual IMX219 Wide+Tele (Camera/driver)"
         echo "      LINUX ${p_linux}"
+        echo "      FDT ${BASE_DTB}"
         if [[ -n "${p_initrd}" ]]; then
             echo "      INITRD ${p_initrd}"
         fi
