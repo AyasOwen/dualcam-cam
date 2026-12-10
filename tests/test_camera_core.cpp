@@ -726,6 +726,33 @@ int main() {
         REQUIRE(tap_tele->roi_set);
         REQUIRE(std::fabs(tap_tele->roi_x - 0.70f) < 0.001f);
         REQUIRE(CAM_SUCCEEDED(tap_svc.ResetAeRegion()));
+
+        // Verify A_w2t aligned-overlap YUV sampling eliminates Wide vs Tele FOV-content bias:
+        // Wide has bright ceiling (Y=220) in top 30% & mid scene (Y=100) in center;
+        // Tele zooms 2x onto the center (Y=115, i.e. +15 brighter on the same physical object!).
+        // Without alignment, Wide's unaligned 70% mean (~135) > Tele (115), wrongly reporting y_delta < 0!
+        // With A_w2t alignment, ComputeMasterDecision MUST measure true matched-object y_delta = +15!
+        cam::domain::SyncedDualFrame ov_pair{};
+        ov_pair.wide = make_nv12_frame(320, 180, 100, 128, 128);
+        for (int y = 0; y < 60; ++y) {
+            std::memset(ov_pair.wide.data.data() + static_cast<size_t>(y) * 320U, 220, 320U);
+        }
+        ov_pair.tele = make_nv12_frame(320, 180, 115, 128, 128);
+        ov_pair.wide.meta.exposure_ns = ov_pair.tele.meta.exposure_ns = 10000000ULL;
+        ov_pair.wide.meta.analog_gain = ov_pair.tele.meta.analog_gain = 4.0f;
+        ov_pair.wide.meta.isp_digital_gain = ov_pair.tele.meta.isp_digital_gain = 1.0f;
+
+        cam::domain::SpatialAlignment al_2x{};
+        al_2x.valid = true;
+        al_2x.scale = 2.0f;
+        // Maps Wide center [80..240, 45..135] -> Tele [0..320, 0..180]
+        al_2x.affine_w2t[0] = 2.0f; al_2x.affine_w2t[1] = 0.0f; al_2x.affine_w2t[2] = -160.0f;
+        al_2x.affine_w2t[3] = 0.0f; al_2x.affine_w2t[4] = 2.0f; al_2x.affine_w2t[5] = -90.0f;
+
+        cam::application::ThreeASyncController ov_ctrl(slew_slave);
+        cam::application::ThreeASyncDecision ov_dec{};
+        REQUIRE(CAM_SUCCEEDED(ov_ctrl.ComputeMasterDecision(ov_pair, ov_dec, &al_2x)));
+        REQUIRE(ov_dec.y_delta > 12.0f && ov_dec.y_delta < 18.0f);  // Exact +15 matched-object delta!
     }
 
     // 11. Sub-Plan B: Sparse Glare ROI Clustering (Top-K <= 4, area <= 20%) & ROI-Only Dichromatic Removal

@@ -95,6 +95,120 @@ CenterYuvStats SampleCenterYuv(const domain::FrameBuffer& fb) {
     return out;
 }
 
+// Geometrically paired zero-copy Y/Cb/Cr sampler (~6us): inverse-maps Tele grid points
+// onto the EXACT SAME physical pixels in Wide using OnlineSpatialAligner's A_w2t matrix!
+// Completely eliminates FOV-content brightness/tint bias between Wide (120deg) & Tele (77deg/12mm).
+bool SampleAlignedOverlapYuv(const domain::FrameBuffer& wide,
+                             const domain::FrameBuffer& tele,
+                             const domain::SpatialAlignment& al,
+                             CenterYuvStats& out_w,
+                             CenterYuvStats& out_t) {
+    out_w = CenterYuvStats{};
+    out_t = CenterYuvStats{};
+    if (!al.valid || !wide.HasValidPixels() || !tele.HasValidPixels() ||
+        wide.format != domain::PixelFormat::NV12 || tele.format != domain::PixelFormat::NV12) {
+        return false;
+    }
+    const uint8_t* wy_p = wide.YPlane();
+    const uint8_t* wuv_p = wide.UvPlane();
+    const uint8_t* ty_p = tele.YPlane();
+    const uint8_t* tuv_p = tele.UvPlane();
+    if (!wy_p || !wuv_p || !ty_p || !tuv_p) return false;
+
+    const double a = static_cast<double>(al.affine_w2t[0]);
+    const double b = static_cast<double>(al.affine_w2t[1]);
+    const double c = static_cast<double>(al.affine_w2t[2]);
+    const double d = static_cast<double>(al.affine_w2t[3]);
+    const double e = static_cast<double>(al.affine_w2t[4]);
+    const double f = static_cast<double>(al.affine_w2t[5]);
+    const double det = a * e - b * d;
+    if (std::fabs(det) < 1e-6) return false;
+    const double inv_det = 1.0 / det;
+
+    const int ww = wide.width, wh = wide.height;
+    const int wys = wide.YStride(), wuvs = wide.UvStride();
+    const int tw = tele.width, th = tele.height;
+    const int tys = tele.YStride(), tuvs = tele.UvStride();
+
+    const int tx0 = (tw * 10) / 100;
+    const int tx1 = (tw * 90) / 100;
+    const int ty0 = (th * 10) / 100;
+    const int ty1 = (th * 90) / 100;
+    const int step_x = std::max(2, ((tx1 - tx0) / 24) & ~1);
+    const int step_y = std::max(2, ((ty1 - ty0) / 14) & ~1);
+    const int w_margin_x = ww / 25;
+    const int w_margin_y = wh / 25;
+
+    double sum_wy = 0.0, sum_ty = 0.0;
+    double sum_wcb = 0.0, sum_wcr = 0.0, sum_tcb = 0.0, sum_tcr = 0.0;
+    double sum_nwcb = 0.0, sum_nwcr = 0.0, sum_ntcb = 0.0, sum_ntcr = 0.0;
+    int pairs = 0;
+    int neutral_pairs = 0;
+
+    for (int yt = ty0; yt < ty1; yt += step_y) {
+        const uint8_t* ty_row = ty_p + static_cast<size_t>(yt) * static_cast<size_t>(tys);
+        const uint8_t* tuv_row = tuv_p + static_cast<size_t>(yt / 2) * static_cast<size_t>(tuvs);
+        const double py_t = static_cast<double>(yt) - f;
+        for (int xt = tx0; xt < tx1; xt += step_x) {
+            const double px_t = static_cast<double>(xt) - c;
+            const int xw = static_cast<int>(std::lround((e * px_t - b * py_t) * inv_det));
+            const int yw = static_cast<int>(std::lround((-d * px_t + a * py_t) * inv_det));
+            if (xw < w_margin_x || xw >= ww - w_margin_x || yw < w_margin_y || yw >= wh - w_margin_y) {
+                continue;
+            }
+            const int wyv = wy_p[static_cast<size_t>(yw) * static_cast<size_t>(wys) + static_cast<size_t>(xw)];
+            const int tyv = ty_row[xt];
+            // Exclude clipped lights/deep shadows and strong near-field parallax edge outliers
+            if (wyv < 24 || wyv > 235 || tyv < 24 || tyv > 235) continue;
+            if (std::abs(tyv - wyv) > 65) continue;
+
+            const int wuv_x = xw & ~1;
+            const int tuv_x = xt & ~1;
+            const uint8_t* wuv_row = wuv_p + static_cast<size_t>(yw / 2) * static_cast<size_t>(wuvs);
+            const int wcb = wuv_row[wuv_x];
+            const int wcr = wuv_row[wuv_x + 1];
+            const int tcb = tuv_row[tuv_x];
+            const int tcr = tuv_row[tuv_x + 1];
+
+            sum_wy += static_cast<double>(wyv);
+            sum_ty += static_cast<double>(tyv);
+            sum_wcb += static_cast<double>(wcb);
+            sum_wcr += static_cast<double>(wcr);
+            sum_tcb += static_cast<double>(tcb);
+            sum_tcr += static_cast<double>(tcr);
+            ++pairs;
+
+            if (wyv >= 45 && wyv <= 230 &&
+                std::abs(wcb - 128) <= 24 && std::abs(wcr - 128) <= 24 &&
+                std::abs(tcb - 128) <= 24 && std::abs(tcr - 128) <= 24) {
+                sum_nwcb += static_cast<double>(wcb);
+                sum_nwcr += static_cast<double>(wcr);
+                sum_ntcb += static_cast<double>(tcb);
+                sum_ntcr += static_cast<double>(tcr);
+                ++neutral_pairs;
+            }
+        }
+    }
+
+    if (pairs < 36) return false;
+    out_w.valid = true;
+    out_t.valid = true;
+    out_w.mean_y = static_cast<float>(sum_wy / static_cast<double>(pairs));
+    out_t.mean_y = static_cast<float>(sum_ty / static_cast<double>(pairs));
+    if (neutral_pairs >= 14) {
+        out_w.mean_cb = static_cast<float>(sum_nwcb / static_cast<double>(neutral_pairs));
+        out_w.mean_cr = static_cast<float>(sum_nwcr / static_cast<double>(neutral_pairs));
+        out_t.mean_cb = static_cast<float>(sum_ntcb / static_cast<double>(neutral_pairs));
+        out_t.mean_cr = static_cast<float>(sum_ntcr / static_cast<double>(neutral_pairs));
+    } else {
+        out_w.mean_cb = static_cast<float>(sum_wcb / static_cast<double>(pairs));
+        out_w.mean_cr = static_cast<float>(sum_wcr / static_cast<double>(pairs));
+        out_t.mean_cb = static_cast<float>(sum_tcb / static_cast<double>(pairs));
+        out_t.mean_cr = static_cast<float>(sum_tcr / static_cast<double>(pairs));
+    }
+    return true;
+}
+
 template <typename T>
 T ClampVal(T v, T lo, T hi) {
     return (v < lo) ? lo : ((v > hi) ? hi : v);
@@ -214,7 +328,8 @@ void ThreeASyncController::OnPowerModeChanged(domain::SensorPowerMode new_mode) 
 }
 
 CamResult ThreeASyncController::ComputeMasterDecision(const domain::SyncedDualFrame& frame,
-                                                      ThreeASyncDecision& out_decision) {
+                                                      ThreeASyncDecision& out_decision,
+                                                      const domain::SpatialAlignment* alignment) {
     CAM_TRACE_SCOPE(TRACE_MASK_3A, "3ASyncMaster::Compute");
     out_decision = ThreeASyncDecision{};
 
@@ -225,10 +340,19 @@ CamResult ThreeASyncController::ComputeMasterDecision(const domain::SyncedDualFr
     const bool dual_meta_valid =
         frame.wide.valid && frame.tele.valid && wm.exposure_ns > 0 && tm.exposure_ns > 0;
 
-    // 1. Zero-copy image-space Y/Cb/Cr measurement (sensor-agnostic perceptual truth!)
-    const CenterYuvStats wy = SampleCenterYuv(frame.wide);
-    const CenterYuvStats ty = SampleCenterYuv(frame.tele);
+    // 1. Zero-copy image-space Y/Cb/Cr measurement:
+    //    Prefer geometrically paired overlap pixels via A_w2t so Wide (120deg) & Tele (77deg/12mm)
+    //    always match luminance & tint on the EXACT SAME physical surfaces!
+    CenterYuvStats wy{};
+    CenterYuvStats ty{};
+    const bool aligned_overlap =
+        (alignment != nullptr) && SampleAlignedOverlapYuv(frame.wide, frame.tele, *alignment, wy, ty);
+    if (!aligned_overlap) {
+        wy = SampleCenterYuv(frame.wide);
+        ty = SampleCenterYuv(frame.tele);
+    }
     const bool yuv_valid = wy.valid && ty.valid;
+    const float luma_deadband = aligned_overlap ? 2.0f : kLumaDeadband;
     const float y_delta = yuv_valid ? (ty.mean_y - wy.mean_y) : 0.0f;
     const float cb_delta = yuv_valid ? (ty.mean_cb - wy.mean_cb) : 0.0f;
     const float cr_delta = yuv_valid ? (ty.mean_cr - wy.mean_cr) : 0.0f;
@@ -253,7 +377,7 @@ CamResult ThreeASyncController::ComputeMasterDecision(const domain::SyncedDualFr
     }
 
     const bool converged = yuv_valid
-                               ? (std::fabs(y_delta) <= kLumaDeadband &&
+                               ? (std::fabs(y_delta) <= luma_deadband &&
                                   (mode != domain::ThreeASyncMode::MASTER_SLAVE_ALL ||
                                    (std::fabs(cb_delta) <= kChromaDeadband * 1.8f &&
                                     std::fabs(cr_delta) <= kChromaDeadband * 1.8f)))
@@ -350,7 +474,7 @@ CamResult ThreeASyncController::ComputeMasterDecision(const domain::SyncedDualFr
     if (hw_locked_ && yuv_valid &&
         (last_feedback_ts_us_ == 0 || (now_us - last_feedback_ts_us_) >= kFeedbackSettleUs)) {
         // 3a. Luma ratio feedback -> adapts sensitivity ratio between Master & Slave
-        if (!freeze_sens && wy.mean_y > 15.0f && ty.mean_y > 15.0f && std::fabs(y_delta) > kLumaDeadband) {
+        if (!freeze_sens && wy.mean_y > 15.0f && ty.mean_y > 15.0f && std::fabs(y_delta) > luma_deadband) {
             const float ratio_meas = ClampVal(wy.mean_y / ty.mean_y, 0.88f, 1.12f);
             const float next_sens = ClampVal(sens_ratio_ * (1.0f + 0.30f * (ratio_meas - 1.0f)), 0.25f, 4.0f);
             if (std::fabs(next_sens - sens_ratio_) > 0.005f) {

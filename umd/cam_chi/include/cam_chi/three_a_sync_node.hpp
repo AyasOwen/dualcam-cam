@@ -53,9 +53,11 @@ public:
     // Pause Slave 3A tracking & EMA across AEB burst + sensor I2C settle window (zero Tele flash!)
     void SetAebSuspended(bool suspended);
 
-    // Stage 1 (DRQ Node: 3ASyncMaster)
+    // Stage 1 (DRQ Node: 3ASyncMaster). Optional SpatialAlignment enables exact
+    // matched-object overlap sampling (eliminates Wide 120deg vs Tele 77deg/12mm FOV bias!)
     CamResult ComputeMasterDecision(const domain::SyncedDualFrame& frame,
-                                    ThreeASyncDecision& out_decision);
+                                    ThreeASyncDecision& out_decision,
+                                    const domain::SpatialAlignment* alignment = nullptr);
 
     // Stage 2 (DRQ Node: 3ASyncSlave)
     CamResult ApplySlaveControl(const ThreeASyncDecision& decision);
