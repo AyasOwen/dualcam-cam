@@ -6,6 +6,8 @@
 #include <mutex>
 #include <vector>
 
+#include <opencv2/core.hpp>
+
 #include "cam_chi/online_spatial_aligner.hpp"
 #include "cam_core/domain/camera_types.hpp"
 #include "cam_core/ports/camera_ports.hpp"
@@ -27,7 +29,22 @@ public:
     ZoomSatController();
 
     CamResult SetZoomRatio(float ratio);
-    float GetZoomRatio() const noexcept { return zoom_ratio_.load(std::memory_order_relaxed); }
+    float GetZoomRatio() const noexcept;
+    float GetTargetZoomRatio() const noexcept { return target_zoom_.load(std::memory_order_relaxed); }
+
+    CamResult SetSmoothDurationMs(uint32_t smooth_ms);
+    uint32_t GetSmoothDurationMs() const noexcept { return smooth_ms_.load(std::memory_order_relaxed); }
+
+    CamResult SetAntiGhostEnabled(bool enable);
+    bool IsAntiGhostEnabled() const noexcept { return anti_ghost_.load(std::memory_order_relaxed); }
+
+    // Pure algorithmic anti-ghosting transition blend (exposed for unit testing)
+    static CamResult BlendTransitionAntiGhost(const cv::Mat& wide_view,
+                                              const cv::Mat& tele_view,
+                                              const cv::Mat& tele_valid_small,
+                                              float global_alpha,
+                                              cv::Mat& out_canvas,
+                                              float* out_ghost_ratio = nullptr);
 
     CamResult SetPowerSaveEnabled(bool enable);
     bool IsPowerSaveEnabled() const noexcept { return power_save_.load(std::memory_order_relaxed); }
@@ -52,6 +69,7 @@ public:
     domain::ZoomSatStats GetStats(domain::SensorPowerMode current_power_mode) const;
 
 private:
+    static uint64_t SteadyNowUs();
     static float ClampZoom(float z);
     void ComputeHandoffParams(const domain::SpatialAlignment& al,
                               float& out_start,
@@ -59,9 +77,14 @@ private:
                               float& out_scale) const;
 
     OnlineSpatialAligner aligner_;
-    std::atomic<float> zoom_ratio_{1.0f};
+    std::atomic<float> target_zoom_{1.0f};
+    std::atomic<uint32_t> smooth_ms_{180};
+    std::atomic<bool> anti_ghost_{true};
     std::atomic<bool> power_save_{false};
+    mutable std::atomic<float> last_ghost_ratio_{0.0f};
     mutable std::mutex state_mtx_;
+    float ramp_start_zoom_{1.0f};
+    uint64_t ramp_start_us_{0};
     float learned_scale_{1.65f};
 };
 

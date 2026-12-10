@@ -174,10 +174,16 @@ void HttpMjpegServer::ServeHtmlIndex(int client_fd) {
         "<style>"
         "body{margin:0;background:#111418;color:#e6edf3;font-family:sans-serif;text-align:center;}"
         "header{padding:12px 20px;background:#1b2028;border-bottom:1px solid #2d333b;}"
-        ".bar{margin:12px 0;} .bar a,.bar button{color:#e6edf3;background:#238636;border:none;"
-        "padding:7px 14px;margin:0 6px;border-radius:6px;text-decoration:none;cursor:pointer;font-size:14px;}"
-        ".bar a.sec{background:#30363d;} img{max-width:96vw;border:1px solid #30363d;border-radius:6px;}"
-        "#status{margin-top:8px;font-size:13px;color:#8b949e;}"
+        ".bar{margin:10px 0;} .bar a,.bar button{color:#e6edf3;background:#238636;border:none;"
+        "padding:6px 12px;margin:2px 4px;border-radius:6px;text-decoration:none;cursor:pointer;font-size:13px;}"
+        ".bar a.sec,.bar button.sec{background:#30363d;} .bar button.preset{background:#1f6feb;font-weight:bold;}"
+        ".badges{display:flex;flex-wrap:wrap;justify-content:center;gap:8px;margin:8px auto;max-width:96vw;}"
+        ".badge{padding:4px 10px;border-radius:12px;font-size:12px;font-weight:600;background:#21262d;border:1px solid #30363d;color:#c9d1d9;}"
+        ".badge.hdr{background:#5a1e02;border-color:#d29922;color:#f0c040;}"
+        ".badge.glare{background:#0d3a23;border-color:#3fb950;color:#7ee787;}"
+        ".badge.low{background:#1c2541;border-color:#58a6ff;color:#79c0ff;}"
+        "img{max-width:96vw;border:1px solid #30363d;border-radius:6px;}"
+        "#status{margin-top:8px;font-size:12px;color:#8b949e;}"
         "</style></head><body>"
         "<header><h3>Jetson Orin Nano Dual IMX219 &mdash; CAM0 Wide (120&deg;) | CAM1 Tele (77&deg; + 12mm)</h3></header>"
         "<div class='bar'>"
@@ -201,20 +207,34 @@ void HttpMjpegServer::ServeHtmlIndex(int client_fd) {
         "<button onclick=\"fetch('/reload-config').then(r=>r.text()).then(t=>document.getElementById('action').innerText=t)\">Reload LogMask</button>"
         "</div>"
         "<div class='bar' style='color:#e6edf3;'>"
-        "SAT Continuous Zoom: <input id='zslider' type='range' min='1.0' max='4.0' step='0.05' value='1.0' style='width:280px;vertical-align:middle;' "
-        "oninput=\"document.getElementById('zval').innerText=parseFloat(this.value).toFixed(2)+'x';fetch('/zoom?ratio='+this.value).then(r=>r.text()).then(t=>document.getElementById('action').innerText=t)\"/> "
+        "SAT Smooth Zoom: "
+        "<button class='preset' onclick='setZoom(1.0)'>1.0x</button>"
+        "<button class='preset' onclick='setZoom(1.8)'>1.8x</button>"
+        "<button class='preset' onclick='setZoom(2.5)'>2.5x</button>"
+        "<button class='preset' onclick='setZoom(4.0)'>4.0x</button>"
+        "<input id='zslider' type='range' min='1.0' max='4.0' step='0.05' value='1.0' style='width:240px;vertical-align:middle;' "
+        "oninput=\"setZoom(parseFloat(this.value))\"/> "
         "<span id='zval'>1.00x</span> "
-        "<button onclick=\"fetch('/zoom?power_save=1').then(r=>r.text()).then(t=>document.getElementById('action').innerText=t)\">SAT PowerSave ON</button>"
-        "<button onclick=\"fetch('/zoom?power_save=0').then(r=>r.text()).then(t=>document.getElementById('action').innerText=t)\">SAT PowerSave OFF</button>"
-        "<button onclick=\"fetch('/zoom?recal=1').then(r=>r.text()).then(t=>document.getElementById('action').innerText=t)\">Re-Align</button>"
-        "<button onclick=\"fetch('/ae-roi?reset=1').then(r=>r.json()).then(d=>{document.getElementById('aebox').style.display='none';document.getElementById('action').innerText=JSON.stringify(d);})\">Reset AE ROI</button>"
-        "<button onclick=\"fetch('/scene?highlight_ae=1').then(r=>r.text()).then(t=>document.getElementById('action').innerText=t)\">Highlight AE ON</button>"
-        "<button onclick=\"fetch('/scene?highlight_ae=0').then(r=>r.text()).then(t=>document.getElementById('action').innerText=t)\">Highlight AE OFF</button>"
-        "<button onclick=\"fetch('/scene?glare=auto').then(r=>r.text()).then(t=>document.getElementById('action').innerText=t)\">Glare AUTO</button>"
-        "<button onclick=\"fetch('/scene?glare=force').then(r=>r.text()).then(t=>document.getElementById('action').innerText=t)\">Glare FORCE</button>"
-        "<button onclick=\"fetch('/scene?glare=off').then(r=>r.text()).then(t=>document.getElementById('action').innerText=t)\">Glare OFF</button>"
-        "<button onclick=\"fetch('/scene?overlay=1').then(r=>r.text()).then(t=>document.getElementById('action').innerText=t)\">ROI Box ON</button>"
-        "<button onclick=\"fetch('/scene?overlay=0').then(r=>r.text()).then(t=>document.getElementById('action').innerText=t)\">ROI Box OFF</button>"
+        "<button class='sec' onclick=\"fetch('/zoom?anti_ghost=1').then(r=>r.text()).then(t=>document.getElementById('action').innerText=t)\">Anti-Ghost ON</button>"
+        "<button class='sec' onclick=\"fetch('/zoom?anti_ghost=0').then(r=>r.text()).then(t=>document.getElementById('action').innerText=t)\">Anti-Ghost OFF</button>"
+        "<button class='sec' onclick=\"fetch('/zoom?power_save=1').then(r=>r.text()).then(t=>document.getElementById('action').innerText=t)\">SAT PowerSave ON</button>"
+        "<button class='sec' onclick=\"fetch('/zoom?power_save=0').then(r=>r.text()).then(t=>document.getElementById('action').innerText=t)\">SAT PowerSave OFF</button>"
+        "<button class='sec' onclick=\"fetch('/zoom?recal=1').then(r=>r.text()).then(t=>document.getElementById('action').innerText=t)\">Re-Align</button>"
+        "<button class='sec' onclick=\"fetch('/ae-roi?reset=1').then(r=>r.json()).then(d=>{document.getElementById('aebox').style.display='none';document.getElementById('action').innerText=JSON.stringify(d);})\">Reset AE ROI</button>"
+        "<button class='sec' onclick=\"fetch('/scene?highlight_ae=1').then(r=>r.text()).then(t=>document.getElementById('action').innerText=t)\">Highlight AE ON</button>"
+        "<button class='sec' onclick=\"fetch('/scene?highlight_ae=0').then(r=>r.text()).then(t=>document.getElementById('action').innerText=t)\">Highlight AE OFF</button>"
+        "<button class='sec' onclick=\"fetch('/scene?glare=auto').then(r=>r.text()).then(t=>document.getElementById('action').innerText=t)\">Glare AUTO</button>"
+        "<button class='sec' onclick=\"fetch('/scene?glare=force').then(r=>r.text()).then(t=>document.getElementById('action').innerText=t)\">Glare FORCE</button>"
+        "<button class='sec' onclick=\"fetch('/scene?glare=off').then(r=>r.text()).then(t=>document.getElementById('action').innerText=t)\">Glare OFF</button>"
+        "<button class='sec' onclick=\"fetch('/scene?overlay=1').then(r=>r.text()).then(t=>document.getElementById('action').innerText=t)\">ROI Box ON</button>"
+        "<button class='sec' onclick=\"fetch('/scene?overlay=0').then(r=>r.text()).then(t=>document.getElementById('action').innerText=t)\">ROI Box OFF</button>"
+        "</div>"
+        "<div class='badges'>"
+        "<span id='b_scene' class='badge'>Scene: NORMAL</span>"
+        "<span id='b_hl' class='badge'>HL: 0.0%</span>"
+        "<span id='b_ev' class='badge'>EV: +0.00</span>"
+        "<span id='b_glare' class='badge'>Glare: AUTO (0 ROIs)</span>"
+        "<span id='b_photo' class='badge'>Photo AUTO: ZSL</span>"
         "</div>"
         "<div id='viewwrap' style='position:relative;display:inline-block;'>"
         "<img id='liveimg' src='/stream' alt='Dual IMX219 Live Stream' style='display:block;cursor:crosshair;' onclick='tapAe(event)'/>"
@@ -224,6 +244,11 @@ void HttpMjpegServer::ServeHtmlIndex(int client_fd) {
         "<div id='status'>Loading sync stats...</div>"
         "<div id='action' style='margin-top:6px;font-size:12px;color:#58a6ff;'>Pipeline: NV12 PreviewStream Active (Click image for Tap-to-AE)</div>"
         "<script>"
+        "function setZoom(z){"
+        "document.getElementById('zslider').value=z;"
+        "document.getElementById('zval').innerText=z.toFixed(2)+'x';"
+        "fetch('/zoom?ratio='+z.toFixed(2)).then(r=>r.text()).then(t=>document.getElementById('action').innerText=t);"
+        "}"
         "function tapAe(e){"
         "const img=document.getElementById('liveimg');const r=img.getBoundingClientRect();"
         "let rx=(e.clientX-r.left)/r.width,ry=(e.clientY-r.top)/r.height;"
@@ -240,6 +265,13 @@ void HttpMjpegServer::ServeHtmlIndex(int client_fd) {
         "setInterval(()=>{"
         "fetch('/stats').then(r=>r.text()).then(t=>document.getElementById('status').innerText=t);"
         "fetch('/scene').then(r=>r.json()).then(s=>{"
+        "const bs=document.getElementById('b_scene');"
+        "bs.innerText='Scene: '+s.decision;"
+        "bs.className='badge '+(s.decision==='HIGHLIGHT_HDR'?'hdr':(s.decision==='SPECULAR_GLARE'?'glare':(s.decision==='LOW_LIGHT'?'low':'')));"
+        "document.getElementById('b_hl').innerText='HL: '+s.highlightOverflowPct.toFixed(1)+'% | DR: '+s.drSpan.toFixed(0);"
+        "document.getElementById('b_ev').innerText='EV: '+(s.activeEvOffset>=0?'+':'')+s.activeEvOffset.toFixed(2);"
+        "document.getElementById('b_glare').innerText='Glare: '+s.glareMode+' ('+s.glareRoiCount+' ROIs)';"
+        "document.getElementById('b_photo').innerText='Photo AUTO: '+(s.decision==='HIGHLIGHT_HDR'?'AEB HDR':'ZSL');"
         "document.getElementById('scene_bar').innerText="
         "'Scene: '+s.decision+' | HL: '+(s.highlightOverflowPct).toFixed(1)+'% | SH: '+(s.shadowUnderexpPct).toFixed(1)+"
         "'% | DR: '+s.drSpan.toFixed(0)+' | EV: '+s.activeEvOffset.toFixed(2)+' | Glare: '+s.glareMode+'('+s.glareRoiCount+' ROIs,'+s.glareAreaPct.toFixed(1)+'%) | AE-ROI: '+(s.aeRoiActive?'CUSTOM':'AUTO')+' | eval: '+s.evalUs+'us';"
@@ -571,6 +603,18 @@ void HttpMjpegServer::ServeZoom(int client_fd, const std::string& path) {
     } else if (path.find("power_save=0") != std::string::npos) {
         (void)service_->SetSatPowerSave(false);
     }
+    if (path.find("anti_ghost=1") != std::string::npos) {
+        (void)service_->SetZoomAntiGhost(true);
+    } else if (path.find("anti_ghost=0") != std::string::npos) {
+        (void)service_->SetZoomAntiGhost(false);
+    }
+    const auto smpos = path.find("smooth_ms=");
+    if (smpos != std::string::npos) {
+        const long ms = std::strtol(path.c_str() + smpos + 10, nullptr, 10);
+        if (ms >= 0 && ms <= 2000) {
+            (void)service_->SetZoomSmoothMs(static_cast<uint32_t>(ms));
+        }
+    }
     const auto rpos = path.find("ratio=");
     if (rpos != std::string::npos) {
         const float r = std::strtof(path.c_str() + rpos + 6, nullptr);
@@ -581,16 +625,20 @@ void HttpMjpegServer::ServeZoom(int client_fd, const std::string& path) {
 
     const auto z = service_->GetZoomStats();
     const auto& al = z.alignment;
-    char body[640];
+    char body[768];
     const int blen = std::snprintf(
         body, sizeof(body),
-        "{\"zoomRatio\":%.2f,\"handoffZoom\":%.2f,\"blendAlpha\":%.2f,"
+        "{\"zoomRatio\":%.2f,\"targetZoom\":%.2f,\"handoffZoom\":%.2f,\"blendAlpha\":%.2f,"
+        "\"smoothMs\":%u,\"antiGhost\":%s,\"ghostRatioPct\":%.1f,"
         "\"activeCamera\":\"%s\",\"powerMode\":\"%s\",\"satPowerSave\":%s,"
         "\"alignValid\":%s,\"alignLocked\":%s,\"scale\":%.3f,"
         "\"dx\":%.1f,\"dy\":%.1f,\"rotDeg\":%.2f,\"inliers\":%d,\"inlierRatio\":%.2f,"
         "\"updates\":%llu,\"recalCount\":%llu,\"lastAlignMs\":%.2f}\n",
-        static_cast<double>(z.zoom_ratio), static_cast<double>(z.handoff_zoom),
+        static_cast<double>(z.zoom_ratio), static_cast<double>(z.target_zoom),
+        static_cast<double>(z.handoff_zoom),
         static_cast<double>(z.blend_alpha),
+        z.smooth_ms, z.anti_ghost_enabled ? "true" : "false",
+        static_cast<double>(z.last_ghost_ratio * 100.0f),
         (z.active_camera == domain::CameraId::WIDE) ? "WIDE" : "TELE",
         domain::SensorPowerModeToStr(z.power_mode),
         z.sat_power_save ? "true" : "false",

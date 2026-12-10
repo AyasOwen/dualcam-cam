@@ -308,8 +308,12 @@ struct SpatialAlignment {
 
 struct ZoomSatStats {
     float zoom_ratio{1.0f};
+    float target_zoom{1.0f};
     float handoff_zoom{1.75f};
     float blend_alpha{0.0f};  // 0.0 = pure Wide, 0..1 = cross-fade transition, 1.0 = pure Tele
+    uint32_t smooth_ms{180};
+    bool anti_ghost_enabled{true};
+    float last_ghost_ratio{0.0f};
     CameraId active_camera{CameraId::WIDE};
     SensorPowerMode power_mode{SensorPowerMode::DUAL_SYNC};
     bool sat_power_save{false};

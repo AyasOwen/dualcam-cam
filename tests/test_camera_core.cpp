@@ -911,6 +911,44 @@ int main() {
         REQUIRE(CAM_SUCCEEDED(photo_svc.Stop()));
     }
 
+    // 13. Sub-Plan D: SAT Anti-Ghosting Fusion (parallax suppression) & S-Curve Smooth Zoom
+    {
+        cam::application::ZoomSatController sat_d;
+        REQUIRE(CAM_SUCCEEDED(sat_d.SetSmoothDurationMs(120)));
+        REQUIRE(CAM_SUCCEEDED(sat_d.SetZoomRatio(1.0f)));
+        std::this_thread::sleep_for(std::chrono::milliseconds(130));
+        REQUIRE(std::fabs(sat_d.GetZoomRatio() - 1.0f) < 0.01f);
+
+        REQUIRE(CAM_SUCCEEDED(sat_d.SetZoomRatio(3.0f)));
+        std::this_thread::sleep_for(std::chrono::milliseconds(55));
+        const float z_mid = sat_d.GetZoomRatio();
+        REQUIRE(z_mid > 1.15f && z_mid < 2.85f);  // Smoothly interpolating along S-Curve
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        REQUIRE(std::fabs(sat_d.GetZoomRatio() - 3.0f) < 0.02f);  // Converged cleanly
+
+        // Anti-ghosting fusion test: identical background + parallax-mismatched foreground box
+        cv::Mat w_view(180, 320, CV_8UC3, cv::Scalar(100, 100, 100));
+        cv::Mat t_view(180, 320, CV_8UC3, cv::Scalar(100, 100, 100));
+        // Shifted foreground object -> wide has bright red box on left, tele has dark blue at same spot
+        cv::rectangle(w_view, cv::Rect(110, 50, 90, 80), cv::Scalar(20, 20, 235), cv::FILLED);
+        cv::rectangle(t_view, cv::Rect(110, 50, 90, 80), cv::Scalar(230, 40, 20), cv::FILLED);
+
+        cv::Mat blended;
+        float ghost_ratio = 0.0f;
+        // Dominant lens = TELE (global_alpha = 0.65) -> mismatched box snaps strongly toward Tele (blue)!
+        REQUIRE(CAM_SUCCEEDED(cam::application::ZoomSatController::BlendTransitionAntiGhost(
+            w_view, t_view, cv::Mat(), 0.65f, blended, &ghost_ratio)));
+        REQUIRE(ghost_ratio > 0.05f);
+        const cv::Vec3b px_tele_dom = blended.at<cv::Vec3b>(90, 155);
+        REQUIRE(px_tele_dom[0] > 180 && px_tele_dom[2] < 70);  // Snapped cleanly to Tele, not muddy 50/50 purple!
+
+        // Dominant lens = WIDE (global_alpha = 0.35) -> mismatched box snaps strongly toward Wide (red)!
+        REQUIRE(CAM_SUCCEEDED(cam::application::ZoomSatController::BlendTransitionAntiGhost(
+            w_view, t_view, cv::Mat(), 0.35f, blended, &ghost_ratio)));
+        const cv::Vec3b px_wide_dom = blended.at<cv::Vec3b>(90, 155);
+        REQUIRE(px_wide_dom[2] > 180 && px_wide_dom[0] < 70);  // Snapped cleanly to Wide!
+    }
+
     std::cout << "[test_camera_core] ALL TESTS PASSED!\n";
     return 0;
 }
