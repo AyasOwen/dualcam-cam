@@ -153,6 +153,10 @@ void HttpMjpegServer::HandleClient(int client_fd) {
         ServeDrqStats(client_fd);
     } else if (path.rfind("/zoom", 0) == 0) {
         ServeZoom(client_fd, path);
+    } else if (path.rfind("/scene", 0) == 0) {
+        ServeScene(client_fd, path);
+    } else if (path.rfind("/ae-roi", 0) == 0) {
+        ServeAeRoi(client_fd, path);
     } else {
         const char* resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\n\r\nNot Found";
         (void)SendAll(client_fd, resp, std::strlen(resp));
@@ -198,11 +202,40 @@ void HttpMjpegServer::ServeHtmlIndex(int client_fd) {
         "<button onclick=\"fetch('/zoom?power_save=1').then(r=>r.text()).then(t=>document.getElementById('action').innerText=t)\">SAT PowerSave ON</button>"
         "<button onclick=\"fetch('/zoom?power_save=0').then(r=>r.text()).then(t=>document.getElementById('action').innerText=t)\">SAT PowerSave OFF</button>"
         "<button onclick=\"fetch('/zoom?recal=1').then(r=>r.text()).then(t=>document.getElementById('action').innerText=t)\">Re-Align</button>"
+        "<button onclick=\"fetch('/ae-roi?reset=1').then(r=>r.json()).then(d=>{document.getElementById('aebox').style.display='none';document.getElementById('action').innerText=JSON.stringify(d);})\">Reset AE ROI</button>"
+        "<button onclick=\"fetch('/scene?highlight_ae=1').then(r=>r.text()).then(t=>document.getElementById('action').innerText=t)\">Highlight AE ON</button>"
+        "<button onclick=\"fetch('/scene?highlight_ae=0').then(r=>r.text()).then(t=>document.getElementById('action').innerText=t)\">Highlight AE OFF</button>"
         "</div>"
-        "<img id='liveimg' src='/stream' alt='Dual IMX219 Live Stream'/>"
+        "<div id='viewwrap' style='position:relative;display:inline-block;'>"
+        "<img id='liveimg' src='/stream' alt='Dual IMX219 Live Stream' style='display:block;cursor:crosshair;' onclick='tapAe(event)'/>"
+        "<div id='aebox' style='display:none;position:absolute;border:2px solid #f0c040;box-shadow:0 0 6px #000;pointer-events:none;'></div>"
+        "</div>"
+        "<div id='scene_bar' style='margin-top:6px;font-size:13px;color:#7ee787;'>Scene: Loading...</div>"
         "<div id='status'>Loading sync stats...</div>"
-        "<div id='action' style='margin-top:6px;font-size:12px;color:#58a6ff;'>Pipeline: NV12 PreviewStream Active</div>"
-        "<script>setInterval(()=>fetch('/stats').then(r=>r.text()).then(t=>document.getElementById('status').innerText=t),1000);</script>"
+        "<div id='action' style='margin-top:6px;font-size:12px;color:#58a6ff;'>Pipeline: NV12 PreviewStream Active (Click image for Tap-to-AE)</div>"
+        "<script>"
+        "function tapAe(e){"
+        "const img=document.getElementById('liveimg');const r=img.getBoundingClientRect();"
+        "let rx=(e.clientX-r.left)/r.width,ry=(e.clientY-r.top)/r.height;"
+        "const isDual=img.src.endsWith('/stream');"
+        "let nx=rx;let boxL=rx-0.10,boxW=0.20;"
+        "if(isDual){nx=(rx<0.5)?(rx*2.0):((rx-0.5)*2.0);boxW=0.10;boxL=rx-0.05;}"
+        "const box=document.getElementById('aebox');"
+        "box.style.left=(Math.max(0,Math.min(1-boxW,boxL))*100)+'%';"
+        "box.style.top=(Math.max(0,Math.min(0.8,ry-0.10))*100)+'%';"
+        "box.style.width=(boxW*100)+'%';box.style.height='20%';box.style.display='block';"
+        "fetch('/ae-roi?x='+nx.toFixed(3)+'&y='+ry.toFixed(3)+'&size=0.20&weight=1.0')"
+        ".then(res=>res.text()).then(t=>document.getElementById('action').innerText=t);"
+        "}"
+        "setInterval(()=>{"
+        "fetch('/stats').then(r=>r.text()).then(t=>document.getElementById('status').innerText=t);"
+        "fetch('/scene').then(r=>r.json()).then(s=>{"
+        "document.getElementById('scene_bar').innerText="
+        "'Scene: '+s.decision+' | HL: '+(s.highlightOverflowPct).toFixed(1)+'% | SH: '+(s.shadowUnderexpPct).toFixed(1)+"
+        "'% | DR: '+s.drSpan.toFixed(0)+' | EV: '+s.activeEvOffset.toFixed(2)+' | AE-ROI: '+(s.aeRoiActive?'CUSTOM':'AUTO')+' | eval: '+s.evalUs+'us';"
+        "}).catch(()=>{});"
+        "},1000);"
+        "</script>"
         "</body></html>";
 
     std::ostringstream hdr;
@@ -269,11 +302,13 @@ void HttpMjpegServer::ServeSnapshotMode(int client_fd, domain::PreviewMode mode)
 void HttpMjpegServer::ServeReloadConfig(int client_fd) {
     domain::OverrideSettings applied{};
     CamResult res = service_->ReloadConfig(&applied);
-    char body[256];
+    char body[384];
     const int blen = std::snprintf(
         body, sizeof(body),
-        "{\"result\":\"%s\",\"kmdLogMask\":\"0x%04x\",\"umdLogMask\":\"0x%04x\",\"traceMask\":\"0x%04x\"}\n",
-        CamResultToStr(res), applied.kmd_log_mask, applied.umd_log_mask, applied.trace_mask);
+        "{\"result\":\"%s\",\"kmdLogMask\":\"0x%04x\",\"umdLogMask\":\"0x%05x\","
+        "\"umdVerboseMask\":\"0x%05x\",\"traceMask\":\"0x%04x\",\"hal3SummaryEveryN\":%u}\n",
+        CamResultToStr(res), applied.kmd_log_mask, applied.umd_log_mask,
+        applied.umd_verbose_mask, applied.trace_mask, applied.hal3_summary_every_n);
 
     char hdr[160];
     const int hlen = std::snprintf(
@@ -435,7 +470,7 @@ void HttpMjpegServer::ServeThreeASync(int client_fd, const std::string& path) {
     }
 
     const auto a3 = service_->GetThreeASyncStats();
-    char body[640];
+    char body[768];
     const int blen = std::snprintf(
         body, sizeof(body),
         "{\"mode\":\"%s\",\"hwSupported\":%s,\"converged\":%s,"
@@ -443,7 +478,8 @@ void HttpMjpegServer::ServeThreeASync(int client_fd, const std::string& path) {
         "\"expDeltaUs\":%lld,\"gainDelta\":%.3f,\"cctDelta\":%d,"
         "\"yDelta\":%.2f,\"cbDelta\":%.2f,\"crDelta\":%.2f,"
         "\"sensRatio\":%.3f,\"wbTrimR\":%.3f,\"wbTrimB\":%.3f,"
-        "\"lastApplyMs\":%.2f,\"targetExpMs\":%.2f,\"targetGain\":%.2f}\n",
+        "\"lastApplyMs\":%.2f,\"targetExpMs\":%.2f,\"targetGain\":%.2f,"
+        "\"maxSlewEv\":%.2f,\"slewClamped\":%s,\"sensFrozen\":%s}\n",
         domain::ThreeASyncModeToStr(a3.mode),
         a3.hw_control_supported ? "true" : "false",
         a3.converged ? "true" : "false",
@@ -460,7 +496,10 @@ void HttpMjpegServer::ServeThreeASync(int client_fd, const std::string& path) {
         static_cast<double>(a3.wb_trim_b),
         static_cast<double>(a3.last_apply_us) / 1000.0,
         static_cast<double>(a3.target_exp_ns) / 1e6,
-        static_cast<double>(a3.target_gain));
+        static_cast<double>(a3.target_gain),
+        static_cast<double>(a3.max_slew_ev_per_step),
+        a3.slew_clamped ? "true" : "false",
+        a3.sens_ratio_frozen ? "true" : "false");
 
     char hdr[160];
     const int hlen = std::snprintf(
@@ -552,6 +591,101 @@ void HttpMjpegServer::ServeZoom(int client_fd, const std::string& path) {
         static_cast<unsigned long long>(al.updates),
         static_cast<unsigned long long>(al.recal_count),
         static_cast<double>(al.last_align_us) / 1000.0);
+
+    char hdr[160];
+    const int hlen = std::snprintf(
+        hdr, sizeof(hdr),
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n",
+        blen);
+    (void)SendAll(client_fd, hdr, static_cast<size_t>(hlen));
+    (void)SendAll(client_fd, body, static_cast<size_t>(blen));
+}
+
+void HttpMjpegServer::ServeScene(int client_fd, const std::string& path) {
+    if (path.find("enable=1") != std::string::npos) {
+        (void)service_->SetSceneEnabled(true);
+    } else if (path.find("enable=0") != std::string::npos) {
+        (void)service_->SetSceneEnabled(false);
+    }
+    if (path.find("highlight_ae=1") != std::string::npos) {
+        (void)service_->SetHighlightAeEnabled(true);
+    } else if (path.find("highlight_ae=0") != std::string::npos) {
+        (void)service_->SetHighlightAeEnabled(false);
+    }
+
+    const auto s = service_->GetSceneState();
+    char body[768];
+    const int blen = std::snprintf(
+        body, sizeof(body),
+        "{\"enabled\":%s,\"highlightAeEnabled\":%s,\"decision\":\"%s\",\"candidate\":\"%s\","
+        "\"streak\":%u,\"highlightOverflowPct\":%.2f,\"shadowUnderexpPct\":%.2f,"
+        "\"p05\":%.1f,\"p98\":%.1f,\"drSpan\":%.1f,\"meanY\":%.1f,"
+        "\"specularPct\":%.2f,\"targetEvOffset\":%.2f,\"activeEvOffset\":%.2f,"
+        "\"aeRoiActive\":%s,\"aeRoiX\":%.3f,\"aeRoiY\":%.3f,\"aeRoiSize\":%.2f,"
+        "\"evalUs\":%llu,\"evalCount\":%llu,\"transitions\":%llu}\n",
+        s.enabled ? "true" : "false",
+        s.highlight_ae_enabled ? "true" : "false",
+        domain::SceneDecisionToStr(s.decision),
+        domain::SceneDecisionToStr(s.candidate),
+        s.candidate_streak,
+        static_cast<double>(s.metrics.highlight_overflow_ratio * 100.0f),
+        static_cast<double>(s.metrics.shadow_underexp_ratio * 100.0f),
+        static_cast<double>(s.metrics.p05_y),
+        static_cast<double>(s.metrics.p98_y),
+        static_cast<double>(s.metrics.dynamic_range_span),
+        static_cast<double>(s.metrics.mean_y),
+        static_cast<double>(s.metrics.specular_candidate_ratio * 100.0f),
+        static_cast<double>(s.target_ev_offset),
+        static_cast<double>(s.active_ev_offset),
+        s.ae_region.active ? "true" : "false",
+        static_cast<double>(s.ae_region.norm_x),
+        static_cast<double>(s.ae_region.norm_y),
+        static_cast<double>(s.ae_region.box_size),
+        static_cast<unsigned long long>(s.metrics.eval_us),
+        static_cast<unsigned long long>(s.eval_count),
+        static_cast<unsigned long long>(s.transition_count));
+
+    char hdr[160];
+    const int hlen = std::snprintf(
+        hdr, sizeof(hdr),
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n",
+        blen);
+    (void)SendAll(client_fd, hdr, static_cast<size_t>(hlen));
+    (void)SendAll(client_fd, body, static_cast<size_t>(blen));
+}
+
+void HttpMjpegServer::ServeAeRoi(int client_fd, const std::string& path) {
+    CamResult res = CAM_RESULT_SUCCESS;
+    if (path.find("reset=1") != std::string::npos) {
+        res = service_->ResetAeRegion();
+    } else {
+        auto parse_param = [&](const char* key, float def_val) -> float {
+            const std::string pat = std::string(key) + "=";
+            const auto pos = path.find(pat);
+            if (pos == std::string::npos) return def_val;
+            return std::strtof(path.c_str() + pos + pat.size(), nullptr);
+        };
+        if (path.find("x=") != std::string::npos && path.find("y=") != std::string::npos) {
+            const float x = parse_param("x", 0.5f);
+            const float y = parse_param("y", 0.5f);
+            const float sz = parse_param("size", 0.20f);
+            const float w = parse_param("weight", 1.0f);
+            res = service_->SetAeRegion(x, y, sz, w);
+        }
+    }
+
+    const auto s = service_->GetSceneState();
+    char body[320];
+    const int blen = std::snprintf(
+        body, sizeof(body),
+        "{\"result\":\"%s\",\"active\":%s,\"x\":%.3f,\"y\":%.3f,\"size\":%.2f,\"weight\":%.2f,\"activeEvOffset\":%.2f}\n",
+        CamResultToStr(res),
+        s.ae_region.active ? "true" : "false",
+        static_cast<double>(s.ae_region.norm_x),
+        static_cast<double>(s.ae_region.norm_y),
+        static_cast<double>(s.ae_region.box_size),
+        static_cast<double>(s.ae_region.weight),
+        static_cast<double>(s.active_ev_offset));
 
     char hdr[160];
     const int hlen = std::snprintf(

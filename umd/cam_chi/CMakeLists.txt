@@ -2,6 +2,7 @@
 add_library(cam_chi SHARED
     src/dual_camera_service.cpp
     src/three_a_sync_node.cpp
+    src/scene_analyzer.cpp
     src/online_spatial_aligner.cpp
     src/zoom_sat_controller.cpp
 )

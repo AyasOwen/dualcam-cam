@@ -47,29 +47,37 @@ extern "C" {
 #define UMD_LOG_POWER     (1U << 11) /* 0x0800: Sensor power / warmup state */
 #define UMD_LOG_PIPELINE  (1U << 12) /* 0x1000: Pipeline & multi-stream lifecycle */
 #define UMD_LOG_DRQ       (1U << 13) /* 0x2000: DRQ dependency wait/exec & stalls */
-#define UMD_LOG_HAL3      (1U << 14) /* 0x4000: HAL3/KPI per-request node bottleneck */
-#define UMD_LOG_3A_SYNC   (1U << 15) /* 0x8000: Dual-cam Master-Slave 3A Sync */
-#define UMD_LOG_ALL       (0xFFFFU)
+#define UMD_LOG_HAL3      (1U << 14) /* 0x04000: HAL3/KPI per-request node bottleneck & frame summary */
+#define UMD_LOG_3A_SYNC   (1U << 15) /* 0x08000: Dual-cam Master-Slave 3A Sync */
+#define UMD_LOG_SCENE     (1U << 16) /* 0x10000: SceneAnalyzer & Highlight-Weighted AE */
+#define UMD_LOG_GLARE     (1U << 17) /* 0x20000: Specular glare ROI detection & removal */
+#define UMD_LOG_CAPTURE   (1U << 18) /* 0x40000: ZSL still capture & AEB Mertens HDR */
+#define UMD_LOG_ALL       (0x7FFFFU)
 #define UMD_LOG_DEFAULT   (UMD_LOG_STATUS | UMD_LOG_STREAM | UMD_LOG_CONFIG | \
                            UMD_LOG_ZOOM | UMD_LOG_SYNC | UMD_LOG_POWER | \
-                           UMD_LOG_PIPELINE | UMD_LOG_3A_SYNC) /* 0x991D */
+                           UMD_LOG_PIPELINE | UMD_LOG_HAL3 | UMD_LOG_3A_SYNC | \
+                           UMD_LOG_SCENE | UMD_LOG_CAPTURE) /* 0x5D91D */
+#define UMD_VERBOSE_DEFAULT (UMD_LOG_NONE)
 
 /* ============================================================================
  * 3. Trace One-Hot Mask (traceMask)
  * ============================================================================ */
 #define TRACE_MASK_NONE       (0U)
-#define TRACE_MASK_KMD_ENTRY  (1U << 0) /* 0x0001: KMD function entry/exit */
-#define TRACE_MASK_UMD_ENTRY  (1U << 1) /* 0x0002: UMD function entry/exit */
-#define TRACE_MASK_FRAME_PIPE (1U << 2) /* 0x0004: Per-frame pipeline timing */
-#define TRACE_MASK_HTTP_IO    (1U << 3) /* 0x0008: HTTP MJPEG client I/O */
-#define TRACE_MASK_SYNC       (1U << 4) /* 0x0010: FrameSync PTS matcher */
-#define TRACE_MASK_FENCE      (1U << 5) /* 0x0020: Fence wait / dependency */
-#define TRACE_MASK_PIPELINE   (1U << 6) /* 0x0040: Multi-stream pipeline dispatch */
-#define TRACE_MASK_DRQ        (1U << 7) /* 0x0080: DRQ node WaitDep vs Exec slices */
-#define TRACE_MASK_HAL3       (1U << 8) /* 0x0100: HAL3 request-to-result KPI */
-#define TRACE_MASK_3A         (1U << 9) /* 0x0200: Dual-cam 3A Sync & deltas */
-#define TRACE_MASK_ZOOM       (1U << 10)/* 0x0400: SAT Online Alignment & Zoom */
-#define TRACE_MASK_ALL        (0x07FFU)
+#define TRACE_MASK_KMD_ENTRY  (1U << 0)  /* 0x0001: KMD function entry/exit */
+#define TRACE_MASK_UMD_ENTRY  (1U << 1)  /* 0x0002: UMD function entry/exit */
+#define TRACE_MASK_FRAME_PIPE (1U << 2)  /* 0x0004: Per-frame pipeline timing */
+#define TRACE_MASK_HTTP_IO    (1U << 3)  /* 0x0008: HTTP MJPEG client I/O */
+#define TRACE_MASK_SYNC       (1U << 4)  /* 0x0010: FrameSync PTS matcher */
+#define TRACE_MASK_FENCE      (1U << 5)  /* 0x0020: Fence wait / dependency */
+#define TRACE_MASK_PIPELINE   (1U << 6)  /* 0x0040: Multi-stream pipeline dispatch */
+#define TRACE_MASK_DRQ        (1U << 7)  /* 0x0080: DRQ node WaitDep vs Exec slices */
+#define TRACE_MASK_HAL3       (1U << 8)  /* 0x0100: HAL3 request-to-result KPI */
+#define TRACE_MASK_3A         (1U << 9)  /* 0x0200: Dual-cam 3A Sync & deltas */
+#define TRACE_MASK_ZOOM       (1U << 10) /* 0x0400: SAT Online Alignment & Zoom */
+#define TRACE_MASK_SCENE      (1U << 11) /* 0x0800: SceneAnalyzer & Highlight AE */
+#define TRACE_MASK_GLARE      (1U << 12) /* 0x1000: ROI Glare detection & removal */
+#define TRACE_MASK_CAPTURE    (1U << 13) /* 0x2000: ZSL / AEB Mertens HDR capture */
+#define TRACE_MASK_ALL        (0x3FFFU)
 #define TRACE_MASK_DEFAULT    (TRACE_MASK_NONE)
 
 /* Shared mask check helpers */
@@ -94,6 +102,9 @@ static inline const char *UmdLogGroupName(uint32_t bit)
     case UMD_LOG_DRQ:      return "DRQ";
     case UMD_LOG_HAL3:     return "HAL3";
     case UMD_LOG_3A_SYNC:  return "3A_SYNC";
+    case UMD_LOG_SCENE:    return "SCENE";
+    case UMD_LOG_GLARE:    return "GLARE";
+    case UMD_LOG_CAPTURE:  return "CAPTURE";
     default:               return "OTHER";
     }
 }
@@ -112,6 +123,9 @@ static inline const char *TraceGroupName(uint32_t bit)
     case TRACE_MASK_HAL3:       return "HAL3";
     case TRACE_MASK_3A:         return "3A";
     case TRACE_MASK_ZOOM:       return "ZOOM";
+    case TRACE_MASK_SCENE:      return "SCENE";
+    case TRACE_MASK_GLARE:      return "GLARE";
+    case TRACE_MASK_CAPTURE:    return "CAPTURE";
     default:                    return "TRACE";
     }
 }

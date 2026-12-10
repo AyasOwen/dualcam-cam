@@ -42,6 +42,7 @@ public:
 
     CamResult SetMode(domain::ThreeASyncMode mode);
     domain::ThreeASyncMode GetMode() const noexcept;
+    void SetMaxSlewEvPerStep(float max_ev);
 
     // Prepare 3A state & pre-seed waking sensor BEFORE power transition (zero flash!)
     void PreparePowerModeTransition(domain::SensorPowerMode target_mode);
@@ -78,6 +79,8 @@ private:
     float sens_ratio_{1.0f};
     float wb_trim_r_{1.0f};
     float wb_trim_b_{1.0f};
+    float max_slew_ev_per_step_{0.20f};
+    bool last_slew_clamped_{false};
     uint64_t last_feedback_ts_us_{0};
 
     domain::Sensor3AControl last_applied_{};

@@ -142,6 +142,14 @@ domain::ThreeASyncMode ThreeASyncController::GetMode() const noexcept {
     return mode_.load(std::memory_order_relaxed);
 }
 
+void ThreeASyncController::SetMaxSlewEvPerStep(float max_ev) {
+    std::lock_guard<std::mutex> lock(mtx_);
+    max_slew_ev_per_step_ = ClampVal(max_ev, 0.05f, 2.0f);
+    stats_.max_slew_ev_per_step = max_slew_ev_per_step_;
+    UMD_LOG(UMD_LOG_3A_SYNC, "3A Sync slew-rate damping set to %.2f EV/step",
+            static_cast<double>(max_slew_ev_per_step_));
+}
+
 void ThreeASyncController::PreparePowerModeTransition(domain::SensorPowerMode target_mode) {
     if (!slave_source_) return;
     if (target_mode == domain::SensorPowerMode::SINGLE_TELE) {
@@ -282,7 +290,8 @@ CamResult ThreeASyncController::ComputeMasterDecision(const domain::SyncedDualFr
         return CAM_RESULT_SUCCESS;
     }
 
-    // 2. Smooth Master 3A & CCM with EMA (alpha = 0.5)
+    // 2. Smooth Master 3A & CCM with damped EMA (alpha = 0.30) to suppress abrupt flicker
+    constexpr double kEmaAlpha = 0.30;
     if (!ema_initialized_) {
         ema_exp_ns_ = wm.exposure_ns;
         ema_gain_ = wm.analog_gain;
@@ -290,12 +299,14 @@ CamResult ThreeASyncController::ComputeMasterDecision(const domain::SyncedDualFr
         for (int i = 0; i < 4; ++i) ema_awb_[i] = wm.awb_gains[i];
         ema_initialized_ = true;
     } else {
-        ema_exp_ns_ = (ema_exp_ns_ + wm.exposure_ns) / 2ULL;
-        ema_gain_ = 0.5f * (ema_gain_ + wm.analog_gain);
-        ema_isp_gain_ = 0.5f * (ema_isp_gain_ + wm.isp_digital_gain);
+        ema_exp_ns_ = static_cast<uint64_t>(
+            (1.0 - kEmaAlpha) * static_cast<double>(ema_exp_ns_) +
+            kEmaAlpha * static_cast<double>(wm.exposure_ns));
+        ema_gain_ = static_cast<float>((1.0 - kEmaAlpha) * ema_gain_ + kEmaAlpha * wm.analog_gain);
+        ema_isp_gain_ = static_cast<float>((1.0 - kEmaAlpha) * ema_isp_gain_ + kEmaAlpha * wm.isp_digital_gain);
         if (wm.awb_valid) {
             for (int i = 0; i < 4; ++i) {
-                ema_awb_[i] = 0.5f * (ema_awb_[i] + wm.awb_gains[i]);
+                ema_awb_[i] = static_cast<float>((1.0 - kEmaAlpha) * ema_awb_[i] + kEmaAlpha * wm.awb_gains[i]);
             }
         }
     }
@@ -305,7 +316,7 @@ CamResult ThreeASyncController::ComputeMasterDecision(const domain::SyncedDualFr
             ccm_initialized_ = true;
         } else {
             for (int i = 0; i < 9; ++i) {
-                ema_ccm_[i] = 0.5f * (ema_ccm_[i] + wm.ccm[i]);
+                ema_ccm_[i] = static_cast<float>((1.0 - kEmaAlpha) * ema_ccm_[i] + kEmaAlpha * wm.ccm[i]);
             }
         }
     }
@@ -316,13 +327,15 @@ CamResult ThreeASyncController::ComputeMasterDecision(const domain::SyncedDualFr
         return CAM_RESULT_SUCCESS;
     }
 
-    // 3. Sensor-Agnostic Closed-Loop Y/Cb/Cr Adaptation (runs only after previous I2C settled!)
-    //    Automatically compensates for different lenses (120deg vs 77deg / F1.4 12mm) or swapped sensors!
+    // 3. Sensor-Agnostic Closed-Loop Y/Cb/Cr Adaptation (runs only after previous I2C settled
+    //    AND paused while slew-rate damping is catching up so transient lag never corrupts sens_ratio!)
     bool trim_adjusted = false;
+    const bool freeze_sens = last_slew_clamped_;
+    stats_.sens_ratio_frozen = freeze_sens;
     if (hw_locked_ && yuv_valid &&
         (last_feedback_ts_us_ == 0 || (now_us - last_feedback_ts_us_) >= kFeedbackSettleUs)) {
         // 3a. Luma ratio feedback -> adapts sensitivity ratio between Master & Slave
-        if (wy.mean_y > 15.0f && ty.mean_y > 15.0f && std::fabs(y_delta) > kLumaDeadband) {
+        if (!freeze_sens && wy.mean_y > 15.0f && ty.mean_y > 15.0f && std::fabs(y_delta) > kLumaDeadband) {
             const float ratio_meas = ClampVal(wy.mean_y / ty.mean_y, 0.88f, 1.12f);
             const float next_sens = ClampVal(sens_ratio_ * (1.0f + 0.30f * (ratio_meas - 1.0f)), 0.25f, 4.0f);
             if (std::fabs(next_sens - sens_ratio_) > 0.005f) {
@@ -371,21 +384,59 @@ CamResult ThreeASyncController::ComputeMasterDecision(const domain::SyncedDualFr
     const double master_et = static_cast<double>(ema_exp_ns_) *
                              static_cast<double>(ema_gain_) *
                              static_cast<double>(std::max(1.0f, ema_isp_gain_));
-    const double target_et = master_et * static_cast<double>(sens_ratio_);
+    const double raw_target_et = master_et * static_cast<double>(sens_ratio_);
+
+    // 4a. Logarithmic exposure slew-rate damping: limits per-step brightness jump to +/-max_slew_ev_per_step_
+    double target_et = raw_target_et;
+    bool slew_clamped = false;
+    if (hw_locked_ && last_applied_.manual_ae && last_applied_.exposure_ns > 0) {
+        const double prev_et = static_cast<double>(last_applied_.exposure_ns) *
+                               static_cast<double>(std::max(0.1f, last_applied_.analog_gain)) *
+                               static_cast<double>(std::max(1.0f, last_applied_.isp_digital_gain));
+        if (prev_et > 1.0) {
+            const double max_ratio = std::exp2(static_cast<double>(max_slew_ev_per_step_));
+            const double min_ratio = 1.0 / max_ratio;
+            const double lo_et = prev_et * min_ratio;
+            const double hi_et = prev_et * max_ratio;
+            if (target_et > hi_et) {
+                target_et = hi_et;
+                slew_clamped = true;
+            } else if (target_et < lo_et) {
+                target_et = lo_et;
+                slew_clamped = true;
+            }
+        }
+    }
+    last_slew_clamped_ = slew_clamped;
+    stats_.slew_clamped = slew_clamped;
+    stats_.max_slew_ev_per_step = max_slew_ev_per_step_;
+    CAM_TRACE_COUNTER(TRACE_MASK_3A, "3A_SlewClamped", slew_clamped ? 1 : 0);
 
     // Prefer keeping Slave exposure aligned with Master exposure to match motion blur,
-    // absorbing sensitivity difference in analog gain / ISP gain first, then exposure if needed.
+    // absorbing sensitivity difference (or slew clamp) in analog/ISP gain first, then exposure if needed.
     uint64_t tgt_exp = ClampVal(ema_exp_ns_, cap.min_exp_ns, cap.max_exp_ns);
     double rem_gain = target_et / static_cast<double>(std::max<uint64_t>(1ULL, tgt_exp));
     if (rem_gain < static_cast<double>(cap.min_gain)) {
-        // Slave lens/sensor is brighter than Master (e.g. F1.4): shorten Slave exposure
+        // Slave lens/sensor is brighter than Master (e.g. F1.4) or slew-clamped downward: shorten Slave exposure
         tgt_exp = ClampVal(static_cast<uint64_t>(target_et / static_cast<double>(cap.min_gain)),
+                           cap.min_exp_ns, cap.max_exp_ns);
+        rem_gain = target_et / static_cast<double>(std::max<uint64_t>(1ULL, tgt_exp));
+    } else if (rem_gain > static_cast<double>(cap.max_gain) * static_cast<double>(cap.max_isp_gain)) {
+        tgt_exp = ClampVal(static_cast<uint64_t>(target_et / static_cast<double>(cap.max_gain)),
                            cap.min_exp_ns, cap.max_exp_ns);
         rem_gain = target_et / static_cast<double>(std::max<uint64_t>(1ULL, tgt_exp));
     }
     float tgt_gain = ClampVal(static_cast<float>(rem_gain), cap.min_gain, cap.max_gain);
     float tgt_isp = ClampVal(static_cast<float>(rem_gain / static_cast<double>(std::max(0.01f, tgt_gain))),
                              cap.min_isp_gain, cap.max_isp_gain);
+
+    UMD_LOG_VERBOSE(UMD_LOG_3A_SYNC,
+                    "masterEt=%.0f rawTgtEt=%.0f dampedEt=%.0f slewClamped=%d sensFrozen=%d tgt=(exp=%.2fms g=%.2fx isp=%.2fx) yDt=%.1f cbDt=%.1f crDt=%.1f",
+                    master_et, raw_target_et, target_et,
+                    slew_clamped ? 1 : 0, freeze_sens ? 1 : 0,
+                    static_cast<double>(tgt_exp) / 1e6,
+                    static_cast<double>(tgt_gain), static_cast<double>(tgt_isp),
+                    static_cast<double>(y_delta), static_cast<double>(cb_delta), static_cast<double>(cr_delta));
 
     float tgt_awb[4] = {
         ema_awb_[0] * wb_trim_r_,

@@ -11,13 +11,14 @@
 #   0x0008 (bit3) = I2C      | 0x0010 (bit4) = MODE     | 0x0020 (bit5) = STREAM
 #   0x0040 (bit6) = EXPOSURE | 0x0080 (bit7) = GAIN     | 0x0100 (bit8) = SYNC
 #
-# umdLogMask (Userspace UMD / CHI / KMD-Sync .so):
-#   0x0001 (bit0) = STATUS   | 0x0002 (bit1) = AE       | 0x0004 (bit2) = STREAM
-#   0x0008 (bit3) = CONFIG   | 0x0010 (bit4) = ZOOM     | 0x0020 (bit5) = EIS
-#   0x0040 (bit6) = AI       | 0x0080 (bit7) = PERF     | 0x0100 (bit8) = SYNC
-#   0x0200 (bit9) = BUFQ     | 0x0400 (bit10)= FENCE    | 0x0800 (bit11)= POWER
-#   0x1000 (bit12)= PIPELINE | 0x2000 (bit13)= DRQ      | 0x4000 (bit14)= HAL3
-#   0x8000 (bit15)= 3A_SYNC
+# umdLogMask (L1 Info / Key Events & HAL3 Summary) & umdVerboseMask (L2 Per-Frame Detail):
+#   0x00001 (bit0) = STATUS   | 0x00002 (bit1) = AE       | 0x00004 (bit2) = STREAM
+#   0x00008 (bit3) = CONFIG   | 0x00010 (bit4) = ZOOM     | 0x00020 (bit5) = EIS
+#   0x00040 (bit6) = AI       | 0x00080 (bit7) = PERF     | 0x00100 (bit8) = SYNC
+#   0x00200 (bit9) = BUFQ     | 0x00400 (bit10)= FENCE    | 0x00800 (bit11)= POWER
+#   0x01000 (bit12)= PIPELINE | 0x02000 (bit13)= DRQ      | 0x04000 (bit14)= HAL3
+#   0x08000 (bit15)= 3A_SYNC  | 0x10000 (bit16)= SCENE    | 0x20000 (bit17)= GLARE
+#   0x40000 (bit18)= CAPTURE
 #
 # traceMask (Perfetto Function / Pipeline Tracing):
 #   0x0001 (bit0) = KMD_ENTRY | 0x0002 (bit1) = UMD_ENTRY
@@ -25,8 +26,32 @@
 #   0x0010 (bit4) = SYNC      | 0x0020 (bit5) = FENCE
 #   0x0040 (bit6) = PIPELINE  | 0x0080 (bit7) = DRQ
 #   0x0100 (bit8) = HAL3      | 0x0200 (bit9) = 3A        | 0x0400 (bit10)= ZOOM
+#   0x0800 (bit11)= SCENE     | 0x1000 (bit12)= GLARE     | 0x2000 (bit13)= CAPTURE
+#
+# Runtime Feature & Tuning Overrides (hot-reload via /reload-config):
+#   hal3SummaryEveryN=60      (1 = 1 line/frame, 60 = 1 line/sec when UMD_LOG_HAL3 enabled)
+#   sceneEnable=1             (0/1: enable 15Hz SceneAnalyzer)
+#   sceneHighlightAeEnable=1  (0/1: enable Highlight-Weighted AE EV protection)
+#   sceneEvalHz=15            (5..30: SceneAnalyzer evaluation frequency)
+#   threeASlewEvPerStep=0.20  (0.05..2.0: max EV change per 50ms 3A Sync step)
+#   glareMode=auto            (off | auto | force)
+#   glareOverlay=0            (0/1: draw green glare ROI debug boxes)
+#   photoMode=auto            (auto | zsl | hdr)
+#   zoomSmoothMs=180          (0..1000: S-curve zoom transition duration in ms)
+#   zoomAntiGhost=1           (0/1: enable SAT parallax anti-ghosting fusion)
 # ==============================================================================
 
 traceMask=0x0000;
 kmdLogMask=0x0037;
-umdLogMask=0x991D;
+umdLogMask=0x5D91D;
+umdVerboseMask=0x00000;
+hal3SummaryEveryN=60;
+sceneEnable=1;
+sceneHighlightAeEnable=1;
+sceneEvalHz=15;
+threeASlewEvPerStep=0.20;
+glareMode=auto;
+glareOverlay=0;
+photoMode=auto;
+zoomSmoothMs=180;
+zoomAntiGhost=1;

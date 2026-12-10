@@ -40,6 +40,30 @@ bool ParseUint32(const std::string& raw, uint32_t& out_val) {
     return true;
 }
 
+bool ParseFloat(const std::string& raw, float& out_val) {
+    if (raw.empty()) return false;
+    char* end_ptr = nullptr;
+    float parsed = std::strtof(raw.c_str(), &end_ptr);
+    if (end_ptr == raw.c_str() || *end_ptr != '\0') {
+        return false;
+    }
+    out_val = parsed;
+    return true;
+}
+
+bool ParseBool(const std::string& raw, bool& out_val) {
+    const std::string low = ToLower(raw);
+    if (low == "1" || low == "true" || low == "on" || low == "yes") {
+        out_val = true;
+        return true;
+    }
+    if (low == "0" || low == "false" || low == "off" || low == "no") {
+        out_val = false;
+        return true;
+    }
+    return false;
+}
+
 }  // namespace
 
 TxtConfigProvider::TxtConfigProvider(std::string file_path)
@@ -76,17 +100,78 @@ CamResult TxtConfigProvider::ParseContent(const std::string& content,
 
             const std::string key = ToLower(Trim(token.substr(0, eq_pos)));
             const std::string val_str = Trim(token.substr(eq_pos + 1));
-            uint32_t val = 0;
-            if (!ParseUint32(val_str, val)) {
-                return CAM_RESULT_E_INVALID_PARAM;
-            }
+            const std::string val_low = ToLower(val_str);
 
-            if (key == "kmdlogmask") {
-                out_settings.kmd_log_mask = val;
-            } else if (key == "umdlogmask") {
-                out_settings.umd_log_mask = val;
-            } else if (key == "tracemask") {
-                out_settings.trace_mask = val;
+            if (key == "kmdlogmask" || key == "umdlogmask" ||
+                key == "umdverbosemask" || key == "tracemask" ||
+                key == "hal3summaryeveryn" || key == "sceneevalhz" ||
+                key == "zoomsmoothms") {
+                uint32_t val = 0;
+                if (!ParseUint32(val_str, val)) {
+                    return CAM_RESULT_E_INVALID_PARAM;
+                }
+                if (key == "kmdlogmask") {
+                    out_settings.kmd_log_mask = val;
+                } else if (key == "umdlogmask") {
+                    out_settings.umd_log_mask = val;
+                } else if (key == "umdverbosemask") {
+                    out_settings.umd_verbose_mask = val;
+                } else if (key == "tracemask") {
+                    out_settings.trace_mask = val;
+                } else if (key == "hal3summaryeveryn") {
+                    out_settings.hal3_summary_every_n = val;
+                } else if (key == "sceneevalhz") {
+                    out_settings.scene_eval_hz = std::max(1U, std::min(60U, val));
+                } else if (key == "zoomsmoothms") {
+                    out_settings.zoom_smooth_ms = std::min(2000U, val);
+                }
+            } else if (key == "sceneenable" || key == "scenehighlightaeenable" ||
+                       key == "glareoverlay" || key == "zoomantighost") {
+                bool b = false;
+                if (!ParseBool(val_str, b)) {
+                    return CAM_RESULT_E_INVALID_PARAM;
+                }
+                if (key == "sceneenable") {
+                    out_settings.scene_enable = b;
+                } else if (key == "scenehighlightaeenable") {
+                    out_settings.scene_highlight_ae_enable = b;
+                } else if (key == "glareoverlay") {
+                    out_settings.glare_overlay = b;
+                } else if (key == "zoomantighost") {
+                    out_settings.zoom_anti_ghost = b;
+                }
+            } else if (key == "threeaslewevperstep") {
+                float f = 0.20f;
+                if (!ParseFloat(val_str, f)) {
+                    return CAM_RESULT_E_INVALID_PARAM;
+                }
+                out_settings.three_a_slew_ev_per_step = std::max(0.05f, std::min(2.0f, f));
+            } else if (key == "glaremode") {
+                if (val_low == "off") {
+                    out_settings.glare_mode = domain::GlareMode::OFF;
+                } else if (val_low == "auto") {
+                    out_settings.glare_mode = domain::GlareMode::AUTO;
+                } else if (val_low == "force") {
+                    out_settings.glare_mode = domain::GlareMode::FORCE;
+                } else {
+                    return CAM_RESULT_E_INVALID_PARAM;
+                }
+            } else if (key == "photomode") {
+                if (val_low == "auto") {
+                    out_settings.photo_mode = domain::PhotoMode::AUTO;
+                } else if (val_low == "zsl") {
+                    out_settings.photo_mode = domain::PhotoMode::ZSL;
+                } else if (val_low == "hdr") {
+                    out_settings.photo_mode = domain::PhotoMode::HDR;
+                } else {
+                    return CAM_RESULT_E_INVALID_PARAM;
+                }
+            } else {
+                // Backward-compatible numeric validation for unknown keys
+                uint32_t unused = 0;
+                if (!ParseUint32(val_str, unused)) {
+                    return CAM_RESULT_E_INVALID_PARAM;
+                }
             }
         }
     }

@@ -1,0 +1,80 @@
+#pragma once
+
+#include <array>
+#include <cstdint>
+#include <mutex>
+
+#include "cam_core/domain/camera_types.hpp"
+#include "cam_result.h"
+
+namespace cam::application {
+
+struct SceneEvalAction {
+    bool should_apply_ev{false};
+    float target_ev{0.0f};
+    domain::SceneDecision decision{domain::SceneDecision::NORMAL};
+};
+
+/**
+ * @brief Zero-copy Adaptive Scene Analyzer & Highlight-Weighted AE Controller (libcam_chi.so).
+ *
+ * Samples a 160x90 grid directly from zero-copy NV12 Y/UV planes (<0.5ms) at throttled
+ * frequency (default 15Hz; skipped frames return CAM_RESULT_SCENE_NOT_MATCHED in <1us):
+ *   - Highlight overflow ratio (Y > 240)
+ *   - Shadow underexposure ratio (Y < 35)
+ *   - Dynamic range span (P98 - P05)
+ *   - Sparse specular glare candidates (Y > 225, |Cb-128|+|Cr-128| < 18, local contrast > 45)
+ *   - Hysteresis + consecutive N-frame confirmation + cooldown state machine
+ *   - Smooth Highlight-Weighted AE EV offset ramp (-0.3 .. -1.5 EV), automatically yielding
+ *     to user Tap-to-AE ROI or AEB burst priority.
+ */
+class SceneAnalyzer {
+public:
+    static constexpr int kGridW = 160;
+    static constexpr int kGridH = 90;
+
+    SceneAnalyzer();
+
+    void SetEnabled(bool enable);
+    void SetHighlightAeEnabled(bool enable);
+    void SetEvalHz(uint32_t hz);
+    void SetConfirmStreak(uint32_t streak);
+    void SetCooldownMs(uint32_t cooldown_ms);
+
+    // Priority gates: user Tap-to-AE ROI & instant AEB burst override automatic Highlight AE
+    void SetAeRegionState(const domain::AeRegionConfig& region);
+    void SetAebSuspended(bool suspended);
+
+    // Evaluate one zero-copy NV12 frame (throttled to eval_hz unless force == true).
+    // Returns CAM_RESULT_SCENE_NOT_MATCHED when disabled or skipped by throttle.
+    CamResult Evaluate(const domain::FrameBuffer& frame,
+                       SceneEvalAction* out_action = nullptr,
+                       bool force = false);
+
+    domain::SceneState GetState() const;
+
+private:
+    static uint64_t SteadyNowUs();
+    domain::SceneDecision ClassifyWithHysteresis(const domain::SceneMetrics& m,
+                                                 domain::SceneDecision current) const;
+
+    mutable std::mutex mtx_;
+    domain::SceneState state_{};
+
+    uint32_t eval_hz_{15};
+    uint32_t confirm_streak_req_{5};
+    uint64_t cooldown_us_{800000ULL};
+    bool aeb_suspended_{false};
+
+    uint64_t last_eval_ts_us_{0};
+    uint64_t last_transition_ts_us_{0};
+    uint64_t last_ev_ramp_ts_us_{0};
+    float last_applied_ev_{0.0f};
+
+    // Preallocated 160x90 scratch grids (zero per-frame heap allocation)
+    std::array<uint8_t, kGridW * kGridH> grid_y_{};
+    std::array<uint8_t, kGridW * kGridH> grid_chroma_{};
+    std::array<uint8_t, kGridW * kGridH> grid_spec_{};
+};
+
+}  // namespace cam::application
