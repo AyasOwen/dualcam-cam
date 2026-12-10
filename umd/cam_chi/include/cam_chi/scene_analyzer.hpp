@@ -61,10 +61,18 @@ public:
     domain::SceneState GetState() const;
 
 private:
+    struct TrackedGlareRoi {
+        domain::GlareRoi roi{};
+        int seen_streak{0};
+        int missed_evals{0};
+        bool confirmed{false};
+    };
+
     static uint64_t SteadyNowUs();
     domain::SceneDecision ClassifyWithHysteresis(const domain::SceneMetrics& m,
                                                  domain::SceneDecision current) const;
     CamResult ExtractGlareRoisLocked();
+    void UpdateGlareTracksLocked(const std::vector<domain::GlareRoi>& raw_rois);
 
     mutable std::mutex mtx_;
     domain::SceneState state_{};
@@ -85,6 +93,7 @@ private:
     std::array<uint8_t, kGridW * kGridH> grid_spec_{};
     std::array<uint8_t, kGridW * kGridH> bfs_visited_{};
     std::array<int, kGridW * kGridH> bfs_queue_{};
+    std::vector<TrackedGlareRoi> glare_tracks_;
 };
 
 }  // namespace cam::application

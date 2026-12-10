@@ -366,54 +366,9 @@ void DualCameraService::ProcessResult(const InFlightRequest& inflight,
         ctx->AddNodeProfile(p);
     };
 
-    // Node 2A (Parallel branch): StreamDispatch (waits on Master3A_Fence -> signals StreamDispatch_Fence)
-    core::DrqWorkItem dispatch_item{};
-    dispatch_item.request_id = req_id;
-    dispatch_item.node_name = "StreamDispatch";
-    dispatch_item.wait_fences = {f_master_3a};
-    dispatch_item.signal_fence = f_dispatch;
-    dispatch_item.work_fn = [this, ctx]() -> CamResult {
-        if (CAM_FAILED(ctx->sync_status) || !ctx->frame) return ctx->sync_status;
-        ctx->frame->request_id = ctx->inflight.req.request_id;
-        CAM_TRACE_FRAME_PULSE(TRACE_MASK_FRAME_PIPE, "UMD_FrameOut", ctx->inflight.req.request_id);
-        return pipeline_.Dispatch(ctx->frame);
-    };
-    dispatch_item.on_complete = [ctx](const core::DrqNodeProfile& p) {
-        ctx->AddNodeProfile(p);
-    };
-
-    // Node 2B (Parallel branch): 3ASyncSlave (waits on Master3A_Fence -> signals Slave3A_Fence)
-    core::DrqWorkItem slave_item{};
-    slave_item.request_id = req_id;
-    slave_item.node_name = "3ASyncSlave";
-    slave_item.wait_fences = {f_master_3a};
-    slave_item.signal_fence = f_slave_3a;
-    slave_item.work_fn = [this, ctx]() -> CamResult {
-        if (!three_a_sync_) return CAM_RESULT_SUCCESS;
-        CamResult r = three_a_sync_->ApplySlaveControl(ctx->three_a_decision);
-        // Non-Argus backends return E_NOT_SUPPORTED; treat as non-fatal degraded compatibility
-        return (r == CAM_RESULT_E_NOT_SUPPORTED) ? CAM_RESULT_SUCCESS : r;
-    };
-    slave_item.on_complete = [ctx](const core::DrqNodeProfile& p) {
-        ctx->AddNodeProfile(p);
-    };
-
-    // Node 2C (Parallel branch): ZoomSatAlign (waits on Master3A_Fence -> signals ZoomAlign_Fence)
-    core::DrqWorkItem zoom_item{};
-    zoom_item.request_id = req_id;
-    zoom_item.node_name = "ZoomSatAlign";
-    zoom_item.wait_fences = {f_master_3a};
-    zoom_item.signal_fence = f_zoom_align;
-    zoom_item.work_fn = [this, ctx]() -> CamResult {
-        if (!zoom_sat_ || !ctx->frame) return CAM_RESULT_SUCCESS;
-        CamResult r = zoom_sat_->OnSyncedFrame(*ctx->frame);
-        return CAM_IS_DEGRADED(r) ? CAM_RESULT_SUCCESS : r;
-    };
-    zoom_item.on_complete = [ctx](const core::DrqNodeProfile& p) {
-        ctx->AddNodeProfile(p);
-    };
-
-    // Node 2D (Parallel branch): SceneAnalysis (15Hz zero-copy NV12 grid + Highlight AE)
+    // Node 2A (Parallel branch): SceneAnalysis (15Hz zero-copy NV12 grid + Highlight AE + Glare ROIs)
+    // Runs BEFORE StreamDispatch via explicit SceneAnalysis_Fence so every published frame carries
+    // its exact, race-free, fence-synchronized SceneDecision & temporally-smoothed GlareRois!
     core::DrqWorkItem scene_item{};
     scene_item.request_id = req_id;
     scene_item.node_name = "SceneAnalysis";
@@ -431,17 +386,76 @@ void DualCameraService::ProcessResult(const InFlightRequest& inflight,
         if (CAM_SUCCEEDED(r) && action.should_apply_ev) {
             (void)ApplyMasterExposureComp(action.target_ev);
         }
+        // Snapshot immutable fence-synced glare ROIs directly onto ctx->frame before signaling f_scene!
+        bool draw_overlay = false;
+        std::vector<domain::GlareRoi> rois;
+        if (CAM_SUCCEEDED(scene_analyzer_->GetActiveGlareRois(rois, &draw_overlay))) {
+            ctx->frame->glare_rois = std::move(rois);
+            ctx->frame->glare_overlay = draw_overlay;
+        } else {
+            ctx->frame->glare_rois.clear();
+            ctx->frame->glare_overlay = draw_overlay;
+        }
+        ctx->frame->scene_decision = scene_analyzer_->GetState().decision;
         return CAM_IS_SCENE_NOT_MATCHED(r) ? CAM_RESULT_SUCCESS : r;
     };
     scene_item.on_complete = [ctx](const core::DrqNodeProfile& p) {
         ctx->AddNodeProfile(p);
     };
 
-    // Node 3 (Join): Hal3ResultJoin (waits on all 4 parallel branches -> signals complete_fence)
+    // Node 2B (Fence-ordered after SceneAnalysis_Fence): StreamDispatch (<1ms, never blocked by ZoomSatAlign!)
+    core::DrqWorkItem dispatch_item{};
+    dispatch_item.request_id = req_id;
+    dispatch_item.node_name = "StreamDispatch";
+    dispatch_item.wait_fences = {f_master_3a, f_scene};
+    dispatch_item.signal_fence = f_dispatch;
+    dispatch_item.run_on_dep_error = true;
+    dispatch_item.work_fn = [this, ctx]() -> CamResult {
+        if (CAM_FAILED(ctx->sync_status) || !ctx->frame) return ctx->sync_status;
+        ctx->frame->request_id = ctx->inflight.req.request_id;
+        CAM_TRACE_FRAME_PULSE(TRACE_MASK_FRAME_PIPE, "UMD_FrameOut", ctx->inflight.req.request_id);
+        return pipeline_.Dispatch(ctx->frame);
+    };
+    dispatch_item.on_complete = [ctx](const core::DrqNodeProfile& p) {
+        ctx->AddNodeProfile(p);
+    };
+
+    // Node 2C (Parallel branch): 3ASyncSlave (waits on Master3A_Fence -> signals Slave3A_Fence)
+    core::DrqWorkItem slave_item{};
+    slave_item.request_id = req_id;
+    slave_item.node_name = "3ASyncSlave";
+    slave_item.wait_fences = {f_master_3a};
+    slave_item.signal_fence = f_slave_3a;
+    slave_item.work_fn = [this, ctx]() -> CamResult {
+        if (!three_a_sync_) return CAM_RESULT_SUCCESS;
+        CamResult r = three_a_sync_->ApplySlaveControl(ctx->three_a_decision);
+        // Non-Argus backends return E_NOT_SUPPORTED; treat as non-fatal degraded compatibility
+        return (r == CAM_RESULT_E_NOT_SUPPORTED) ? CAM_RESULT_SUCCESS : r;
+    };
+    slave_item.on_complete = [ctx](const core::DrqNodeProfile& p) {
+        ctx->AddNodeProfile(p);
+    };
+
+    // Node 2D (Parallel branch): ZoomSatAlign (waits on Master3A_Fence -> signals ZoomAlign_Fence)
+    core::DrqWorkItem zoom_item{};
+    zoom_item.request_id = req_id;
+    zoom_item.node_name = "ZoomSatAlign";
+    zoom_item.wait_fences = {f_master_3a};
+    zoom_item.signal_fence = f_zoom_align;
+    zoom_item.work_fn = [this, ctx]() -> CamResult {
+        if (!zoom_sat_ || !ctx->frame) return CAM_RESULT_SUCCESS;
+        CamResult r = zoom_sat_->OnSyncedFrame(*ctx->frame);
+        return CAM_IS_DEGRADED(r) ? CAM_RESULT_SUCCESS : r;
+    };
+    zoom_item.on_complete = [ctx](const core::DrqNodeProfile& p) {
+        ctx->AddNodeProfile(p);
+    };
+
+    // Node 3 (Join): Hal3ResultJoin (waits on all parallel branches -> signals complete_fence)
     core::DrqWorkItem join_item{};
     join_item.request_id = req_id;
     join_item.node_name = "Hal3ResultJoin";
-    join_item.wait_fences = {f_slave_3a, f_dispatch, f_zoom_align, f_scene};
+    join_item.wait_fences = {f_slave_3a, f_dispatch, f_zoom_align};
     join_item.signal_fence = f_complete;
     join_item.run_on_dep_error = true;
     join_item.work_fn = [ctx]() -> CamResult {
@@ -911,14 +925,22 @@ CamResult DualCameraService::GetLatestJpeg(domain::PreviewMode mode,
     const uint64_t t_seq = frame->tele.seq;
     const float cur_zoom = zoom_sat_ ? zoom_sat_->GetZoomRatio() : 1.0f;
 
-    std::vector<domain::GlareRoi> glare_rois;
-    bool glare_overlay = false;
-    bool glare_active = false;
-    if (scene_analyzer_) {
-        CamResult gr = scene_analyzer_->GetActiveGlareRois(glare_rois, &glare_overlay);
-        glare_active = CAM_SUCCEEDED(gr) && !glare_rois.empty();
+    // Consume the frame-matched, fence-synchronized glare ROIs attached before SceneAnalysis_Fence signaled!
+    // Also honor live glare OFF/overlay toggles immediately so UI switches feel instant.
+    const auto sc_state = scene_analyzer_ ? scene_analyzer_->GetState() : domain::SceneState{};
+    const bool glare_enabled = (sc_state.glare_mode != domain::GlareMode::OFF);
+    const bool glare_overlay = sc_state.glare_overlay;
+    const std::vector<domain::GlareRoi>& glare_rois = frame->glare_rois;
+    const bool glare_active = glare_enabled && !glare_rois.empty();
+
+    uint64_t roi_hash = 0ULL;
+    for (const auto& r : glare_rois) {
+        roi_hash = (roi_hash * 131ULL) ^
+                   (static_cast<uint64_t>(r.norm_x * 200.0f) << 16) ^
+                   (static_cast<uint64_t>(r.norm_y * 200.0f) << 8) ^
+                   static_cast<uint64_t>(r.norm_w * 200.0f);
     }
-    const uint64_t glare_sig = (glare_active ? (glare_rois.size() << 3) : 0ULL) |
+    const uint64_t glare_sig = (roi_hash << 4) |
                                ((zoom_sat_ && zoom_sat_->IsAntiGhostEnabled()) ? 4ULL : 0ULL) |
                                (glare_overlay ? 2ULL : 0ULL) |
                                (glare_active ? 1ULL : 0ULL);

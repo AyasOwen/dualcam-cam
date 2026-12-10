@@ -406,6 +406,10 @@ struct SyncedDualFrame {
     SensorPowerMode power_mode{SensorPowerMode::DUAL_SYNC};
     bool degraded{false};
     SyncStats stats{};
+    // Fence-synchronized per-frame SceneAnalysis output (written before SceneAnalysis_Fence signals)
+    SceneDecision scene_decision{SceneDecision::NORMAL};
+    bool glare_overlay{false};
+    std::vector<GlareRoi> glare_rois;
 };
 
 struct CaptureRequest {

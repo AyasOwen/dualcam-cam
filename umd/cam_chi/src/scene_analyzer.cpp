@@ -67,6 +67,7 @@ void SceneAnalyzer::SetGlareMode(domain::GlareMode mode) {
         if (mode == domain::GlareMode::OFF) {
             state_.glare_rois.clear();
             state_.total_glare_area_ratio = 0.0f;
+            glare_tracks_.clear();
         }
     }
 }
@@ -93,28 +94,118 @@ CamResult SceneAnalyzer::GetActiveGlareRois(std::vector<domain::GlareRoi>& out_r
     return CAM_RESULT_SUCCESS;
 }
 
-CamResult SceneAnalyzer::ExtractGlareRoisLocked() {
-    state_.glare_rois.clear();
-    state_.total_glare_area_ratio = 0.0f;
+void SceneAnalyzer::UpdateGlareTracksLocked(const std::vector<domain::GlareRoi>& raw_rois) {
+    auto compute_iou = [](const domain::GlareRoi& a, const domain::GlareRoi& b) -> float {
+        const float x0 = std::max(a.norm_x, b.norm_x);
+        const float y0 = std::max(a.norm_y, b.norm_y);
+        const float x1 = std::min(a.norm_x + a.norm_w, b.norm_x + b.norm_w);
+        const float y1 = std::min(a.norm_y + a.norm_h, b.norm_y + b.norm_h);
+        if (x1 <= x0 || y1 <= y0) return 0.0f;
+        const float inter = (x1 - x0) * (y1 - y0);
+        const float uni = a.norm_w * a.norm_h + b.norm_w * b.norm_h - inter;
+        return (uni > 1e-6f) ? (inter / uni) : 0.0f;
+    };
 
+    const int confirm_req = (confirm_streak_req_ <= 1U) ? 1 : 2;
+    constexpr int kMaxMissedHold = 4;  // ~270ms grace hold @ 15Hz (eliminates pop-in/out flicker!)
+    constexpr float kEmaAlpha = 0.25f;
+
+    std::vector<bool> raw_used(raw_rois.size(), false);
+    for (auto& tr : glare_tracks_) {
+        int best_j = -1;
+        float best_score = 0.0f;
+        const float tcx = tr.roi.norm_x + tr.roi.norm_w * 0.5f;
+        const float tcy = tr.roi.norm_y + tr.roi.norm_h * 0.5f;
+        for (size_t j = 0; j < raw_rois.size(); ++j) {
+            if (raw_used[j]) continue;
+            const float iou = compute_iou(tr.roi, raw_rois[j]);
+            const float rcx = raw_rois[j].norm_x + raw_rois[j].norm_w * 0.5f;
+            const float rcy = raw_rois[j].norm_y + raw_rois[j].norm_h * 0.5f;
+            const float dist = std::hypot(rcx - tcx, rcy - tcy);
+            const float score = (iou >= 0.15f) ? (1.0f + iou) : ((dist < 0.08f) ? (0.5f - dist) : 0.0f);
+            if (score > best_score) {
+                best_score = score;
+                best_j = static_cast<int>(j);
+            }
+        }
+        if (best_j >= 0) {
+            raw_used[static_cast<size_t>(best_j)] = true;
+            const auto& nr = raw_rois[static_cast<size_t>(best_j)];
+            tr.roi.norm_x = (1.0f - kEmaAlpha) * tr.roi.norm_x + kEmaAlpha * nr.norm_x;
+            tr.roi.norm_y = (1.0f - kEmaAlpha) * tr.roi.norm_y + kEmaAlpha * nr.norm_y;
+            tr.roi.norm_w = (1.0f - kEmaAlpha) * tr.roi.norm_w + kEmaAlpha * nr.norm_w;
+            tr.roi.norm_h = (1.0f - kEmaAlpha) * tr.roi.norm_h + kEmaAlpha * nr.norm_h;
+            tr.roi.area_ratio = tr.roi.norm_w * tr.roi.norm_h;
+            tr.roi.confidence = (1.0f - kEmaAlpha) * tr.roi.confidence + kEmaAlpha * nr.confidence;
+            tr.missed_evals = 0;
+            ++tr.seen_streak;
+            if (tr.seen_streak >= confirm_req) tr.confirmed = true;
+        } else {
+            ++tr.missed_evals;
+        }
+    }
+
+    // Prune stale tracks that have been absent beyond the grace hold window
+    glare_tracks_.erase(
+        std::remove_if(glare_tracks_.begin(), glare_tracks_.end(),
+                       [](const TrackedGlareRoi& t) { return t.missed_evals > kMaxMissedHold; }),
+        glare_tracks_.end());
+
+    // Add unmatched fresh candidates
+    for (size_t j = 0; j < raw_rois.size(); ++j) {
+        if (raw_used[j]) continue;
+        TrackedGlareRoi nt{};
+        nt.roi = raw_rois[j];
+        nt.seen_streak = 1;
+        nt.missed_evals = 0;
+        nt.confirmed = (confirm_req <= 1);
+        glare_tracks_.push_back(nt);
+    }
+
+    // Emit stable, confirmed Top-4 tracks within the 20% total area guardrail
+    std::vector<domain::GlareRoi> stable;
+    for (const auto& t : glare_tracks_) {
+        if (t.confirmed) stable.push_back(t.roi);
+    }
+    std::sort(stable.begin(), stable.end(), [](const domain::GlareRoi& a, const domain::GlareRoi& b) {
+        return (a.area_ratio * a.confidence) > (b.area_ratio * b.confidence);
+    });
+
+    state_.glare_rois.clear();
+    float acc_area = 0.0f;
+    for (const auto& r : stable) {
+        if (state_.glare_rois.size() >= 4U) break;
+        if (acc_area + r.area_ratio > 0.20f) continue;
+        state_.glare_rois.push_back(r);
+        acc_area += r.area_ratio;
+    }
+    state_.total_glare_area_ratio = acc_area;
+}
+
+CamResult SceneAnalyzer::ExtractGlareRoisLocked() {
     if (state_.glare_mode == domain::GlareMode::OFF) {
+        state_.glare_rois.clear();
+        state_.total_glare_area_ratio = 0.0f;
+        glare_tracks_.clear();
         return CAM_RESULT_SCENE_NOT_MATCHED;
     }
     const bool force_mode = (state_.glare_mode == domain::GlareMode::FORCE);
     if (!force_mode &&
         state_.decision != domain::SceneDecision::SPECULAR_GLARE &&
         state_.metrics.specular_candidate_ratio < 0.0015f) {
-        return CAM_RESULT_SCENE_NOT_MATCHED;
+        UpdateGlareTracksLocked({});
+        return state_.glare_rois.empty() ? CAM_RESULT_SCENE_NOT_MATCHED : CAM_RESULT_SUCCESS;
     }
 
     CAM_TRACE_SCOPE(TRACE_MASK_GLARE, "Glare::ClusterRois");
     constexpr uint32_t kTotalCells = static_cast<uint32_t>(kGridW * kGridH);
     constexpr int kMinCells = 8;               // Filter noise spots (< 0.055% area)
-    constexpr float kMaxSingleRoiArea = 0.16f; // Reject huge blown-out sky/wall blocks
+    constexpr float kMaxSingleRoiArea = 0.06f; // Reject large matte walls/windows (> 6% of frame)
+    constexpr float kMinFillRatio = 0.30f;     // Reject thin hollow outlines hugging dark objects
     constexpr float kMaxTotalRoiArea = 0.20f;  // Hard real-time guardrail <= 20% of frame
     constexpr size_t kMaxRois = 4U;
 
-    // In FORCE mode, also accept slightly softer bright neutral highlights so live tuning is easy
+    // In FORCE mode, also accept slightly softer bright neutral peaks using median surround contrast
     if (force_mode) {
         constexpr int kR = 2;
         for (int gy = kR; gy < kGridH - kR; ++gy) {
@@ -123,15 +214,13 @@ CamResult SceneAnalyzer::ExtractGlareRoisLocked() {
                 const int idx = row_off + gx;
                 if (grid_spec_[idx]) continue;
                 const uint8_t yv = grid_y_[idx];
-                if (yv <= 212U || grid_chroma_[idx] >= 24U) continue;
-                uint8_t min_nb = 255U;
-                const int nbs[4] = {
-                    (gy - kR) * kGridW + gx, (gy + kR) * kGridW + gx,
-                    gy * kGridW + (gx - kR), gy * kGridW + (gx + kR)};
-                for (int nb : nbs) {
-                    if (grid_y_[nb] < min_nb) min_nb = grid_y_[nb];
-                }
-                if (static_cast<int>(yv) - static_cast<int>(min_nb) > 35) {
+                if (yv <= 218U || grid_chroma_[idx] >= 22U) continue;
+                uint8_t nbs[4] = {
+                    grid_y_[(gy - kR) * kGridW + gx], grid_y_[(gy + kR) * kGridW + gx],
+                    grid_y_[gy * kGridW + (gx - kR)], grid_y_[gy * kGridW + (gx + kR)]};
+                std::sort(nbs, nbs + 4);
+                const int med_nb = (static_cast<int>(nbs[1]) + static_cast<int>(nbs[2])) / 2;
+                if (static_cast<int>(yv) - med_nb > 32) {
                     grid_spec_[idx] = 1U;
                 }
             }
@@ -188,6 +277,11 @@ CamResult SceneAnalyzer::ExtractGlareRoisLocked() {
             }
 
             if (cells < kMinCells) continue;
+            const int raw_bw = max_x - min_x + 1;
+            const int raw_bh = max_y - min_y + 1;
+            const float fill_ratio = static_cast<float>(cells) / static_cast<float>(raw_bw * raw_bh);
+            if (fill_ratio < kMinFillRatio) continue;
+
             // Expand compact bbox by 1 grid cell for clean specular halo coverage
             const int ex0 = std::max(0, min_x - 1);
             const int ey0 = std::max(0, min_y - 1);
@@ -198,29 +292,24 @@ CamResult SceneAnalyzer::ExtractGlareRoisLocked() {
             if (bbox_area > kMaxSingleRoiArea) continue;
 
             const float mean_y = static_cast<float>(sum_y / static_cast<double>(cells));
-            const float conf = ClampVal((mean_y - 210.0f) / 45.0f, 0.20f, 1.0f);
+            const float conf = ClampVal((mean_y - 215.0f) / 40.0f, 0.25f, 1.0f);
             clusters.push_back(Cluster{ex0, ex1, ey0, ey1, cells,
                                        static_cast<float>(cells) * conf, conf});
         }
-    }
-
-    if (clusters.empty()) {
-        return CAM_RESULT_SCENE_NOT_MATCHED;
     }
 
     std::sort(clusters.begin(), clusters.end(), [](const Cluster& a, const Cluster& b) {
         return a.score > b.score;
     });
 
+    std::vector<domain::GlareRoi> raw_rois;
     float acc_area = 0.0f;
     for (const auto& c : clusters) {
-        if (state_.glare_rois.size() >= kMaxRois) break;
+        if (raw_rois.size() >= kMaxRois * 2U) break;
         const float nw = static_cast<float>(c.max_x - c.min_x + 1) / static_cast<float>(kGridW);
         const float nh = static_cast<float>(c.max_y - c.min_y + 1) / static_cast<float>(kGridH);
         const float area = nw * nh;
-        if (acc_area + area > kMaxTotalRoiArea) {
-            continue;
-        }
+        if (acc_area + area > kMaxTotalRoiArea) continue;
         domain::GlareRoi roi{};
         roi.norm_x = static_cast<float>(c.min_x) / static_cast<float>(kGridW);
         roi.norm_y = static_cast<float>(c.min_y) / static_cast<float>(kGridH);
@@ -228,24 +317,25 @@ CamResult SceneAnalyzer::ExtractGlareRoisLocked() {
         roi.norm_h = nh;
         roi.area_ratio = area;
         roi.confidence = c.confidence;
-        state_.glare_rois.push_back(roi);
+        raw_rois.push_back(roi);
         acc_area += area;
     }
-    state_.total_glare_area_ratio = acc_area;
+
+    UpdateGlareTracksLocked(raw_rois);
 
     CAM_TRACE_COUNTER(TRACE_MASK_GLARE, "Glare_RoiCount",
                       static_cast<int64_t>(state_.glare_rois.size()));
     CAM_TRACE_COUNTER(TRACE_MASK_GLARE, "Glare_Area_Pct10",
-                      static_cast<int64_t>(acc_area * 1000.0f));
+                      static_cast<int64_t>(state_.total_glare_area_ratio * 1000.0f));
 
     if (state_.glare_rois.empty()) {
         return CAM_RESULT_SCENE_NOT_MATCHED;
     }
 
     UMD_LOG_VERBOSE(UMD_LOG_GLARE,
-                    "clustered %zu glare ROIs (totalArea=%.2f%% mode=%s): roi0=(%.2f,%.2f,%.2fx%.2f conf=%.2f)",
-                    state_.glare_rois.size(),
-                    static_cast<double>(acc_area * 100.0f),
+                    "tracked %zu stable glare ROIs (raw=%zu totalArea=%.2f%% mode=%s): roi0=(%.2f,%.2f,%.2fx%.2f conf=%.2f)",
+                    state_.glare_rois.size(), raw_rois.size(),
+                    static_cast<double>(state_.total_glare_area_ratio * 100.0f),
                     domain::GlareModeToStr(state_.glare_mode),
                     static_cast<double>(state_.glare_rois[0].norm_x),
                     static_cast<double>(state_.glare_rois[0].norm_y),
@@ -406,32 +496,41 @@ CamResult SceneAnalyzer::Evaluate(const domain::FrameBuffer& frame,
     }
 
     // 3. Sparse specular glare candidate pass on 160x90 L1-resident grid:
-    //    Y > 225, low chroma |Cb-128|+|Cr-128| < 18, and high local contrast vs surrounding ring
+    //    Use MEDIAN surround contrast (NOT min!) + adaptive luma threshold above mean_y so a flat
+    //    bright matte wall next to a black monitor NEVER triggers a false-positive glare ROI!
+    const float frame_mean_y = static_cast<float>(sum_y) / static_cast<float>(kTotalSamples);
+    const uint8_t adaptive_y_min = static_cast<uint8_t>(
+        ClampVal(static_cast<int>(std::round(frame_mean_y + 62.0f)), 228, 244));
+
     uint32_t spec_cnt = 0;
-    constexpr int kR = 2;  // 5x5 neighborhood on 160x90 (~32px span on 1280x720)
-    for (int gy = kR; gy < kGridH - kR; ++gy) {
+    constexpr int kR = 6;  // ~48px surround ring on 1280x720: clears glare spot interior while staying inside walls!
+    for (int gy = 1; gy < kGridH - 1; ++gy) {
         const int row_off = gy * kGridW;
-        for (int gx = kR; gx < kGridW - kR; ++gx) {
+        const int y_lo = std::max(0, gy - kR);
+        const int y_hi = std::min(kGridH - 1, gy + kR);
+        for (int gx = 1; gx < kGridW - 1; ++gx) {
             const int idx = row_off + gx;
             const uint8_t yv = grid_y_[idx];
-            if (yv <= 225U || grid_chroma_[idx] >= 18U) continue;
+            if (yv <= adaptive_y_min || grid_chroma_[idx] >= 18U) continue;
 
-            // Check 8 ring samples at radius kR for strong local contrast against non-glare surround
-            uint8_t min_nb = 255U;
-            const int offsets[8] = {
-                (gy - kR) * kGridW + (gx - kR),
-                (gy - kR) * kGridW + gx,
-                (gy - kR) * kGridW + (gx + kR),
-                gy * kGridW + (gx - kR),
-                gy * kGridW + (gx + kR),
-                (gy + kR) * kGridW + (gx - kR),
-                (gy + kR) * kGridW + gx,
-                (gy + kR) * kGridW + (gx + kR),
+            const int x_lo = std::max(0, gx - kR);
+            const int x_hi = std::min(kGridW - 1, gx + kR);
+            // Median of 8 surround ring samples at radius kR:
+            //  - Inside a compact specular spot: all/most ring samples are darker diffuse surround -> fires cleanly
+            //  - On a bright matte wall next to a black monitor: majority of ring is still bright wall -> 0 false positives!
+            uint8_t nbs[8] = {
+                grid_y_[y_lo * kGridW + x_lo],
+                grid_y_[y_lo * kGridW + gx],
+                grid_y_[y_lo * kGridW + x_hi],
+                grid_y_[gy * kGridW + x_lo],
+                grid_y_[gy * kGridW + x_hi],
+                grid_y_[y_hi * kGridW + x_lo],
+                grid_y_[y_hi * kGridW + gx],
+                grid_y_[y_hi * kGridW + x_hi],
             };
-            for (int nb : offsets) {
-                if (grid_y_[nb] < min_nb) min_nb = grid_y_[nb];
-            }
-            if (static_cast<int>(yv) - static_cast<int>(min_nb) > 45) {
+            std::nth_element(nbs, nbs + 4, nbs + 8);
+            const int med_nb = static_cast<int>(nbs[4]);
+            if (static_cast<int>(yv) - med_nb > 36) {
                 grid_spec_[idx] = 1U;
                 ++spec_cnt;
             }

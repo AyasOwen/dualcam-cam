@@ -791,6 +791,34 @@ int main() {
         REQUIRE(cam::application::SpecularGlareRemover::ProcessPreviewBgr(
                     test_bgr.data, test_bgr.cols, test_bgr.rows,
                     static_cast<int>(test_bgr.step), empty_rois, false) == CAM_RESULT_SCENE_NOT_MATCHED);
+
+        // Regression test: bright matte white wall (Y=232) next to dark monitor (Y=30) after Tap-to-AE
+        // must NOT trigger false-positive glare ROIs!
+        auto wall_fb = make_nv12(640, 360, 232);
+        for (int y = 90; y < 290; ++y) {
+            std::memset(wall_fb.data.data() + y * 640 + 180, 30, 140);  // Black monitor occluder
+        }
+        cam::application::SceneAnalyzer sa_wall;
+        sa_wall.SetConfirmStreak(2);
+        sa_wall.SetCooldownMs(0);
+        sa_wall.SetGlareMode(cam::domain::GlareMode::AUTO);
+        for (int i = 0; i < 3; ++i) {
+            REQUIRE(CAM_SUCCEEDED(sa_wall.Evaluate(wall_fb, nullptr, true)));
+        }
+        std::vector<cam::domain::GlareRoi> wall_rois;
+        REQUIRE(sa_wall.GetActiveGlareRois(wall_rois) == CAM_RESULT_SCENE_NOT_MATCHED);
+        REQUIRE(wall_rois.empty());
+
+        // Regression test: temporal ROI tracker holds confirmed glare ROI across 1 transient miss (zero flicker!)
+        for (int i = 0; i < 3; ++i) {
+            REQUIRE(CAM_SUCCEEDED(sa_wall.Evaluate(glare_frame, nullptr, true)));
+        }
+        REQUIRE(CAM_SUCCEEDED(sa_wall.GetActiveGlareRois(wall_rois)));
+        REQUIRE(wall_rois.size() == 2U);
+        // 1 missed frame must NOT drop the tracked ROIs
+        REQUIRE(CAM_SUCCEEDED(sa_wall.Evaluate(plain, nullptr, true)));
+        REQUIRE(CAM_SUCCEEDED(sa_wall.GetActiveGlareRois(wall_rois)));
+        REQUIRE(wall_rois.size() == 2U);
     }
 
     // 12. Sub-Plan C: ZSL Best-Frame Selector (Laplacian sharpness + sync delta) & AEB 3-Frame Mertens HDR
