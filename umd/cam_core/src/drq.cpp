@@ -371,11 +371,13 @@ void DeferredRequestQueue::RecordHal3Profile(const Hal3RequestProfile& profile, 
     CAM_TRACE_COUNTER(TRACE_MASK_HAL3, "HAL3_ReqLatency_us", profile.total_latency_us);
     CAM_TRACE_COUNTER(TRACE_MASK_HAL3, "HAL3_Bottleneck_us", profile.bottleneck_us);
 
-    const bool slow_frame = (profile.total_latency_us > 12000ULL);
-    if (slow_frame ||
-        (LogManager::Instance().IsUmdEnabled(UMD_LOG_HAL3) &&
-         (log_every_n <= 1 || (profile.request_id % log_every_n) == 0))) {
-        UMD_LOG(UMD_LOG_HAL3, "%s", line.c_str());
+    // Genuine stall warning (>25ms) always logs at INFO; detailed per-node breakdown logs under umdVerboseMask=HAL3
+    const bool genuine_stall = (profile.total_latency_us > 25000ULL);
+    if (genuine_stall) {
+        UMD_LOG(UMD_LOG_HAL3, "SLOW_PIPE %s", line.c_str());
+    } else if (LogManager::Instance().IsUmdVerboseEnabled(UMD_LOG_HAL3) &&
+               (log_every_n <= 1 || (profile.request_id % log_every_n) == 0)) {
+        UMD_LOG_VERBOSE(UMD_LOG_HAL3, "%s", line.c_str());
     }
 }
 
