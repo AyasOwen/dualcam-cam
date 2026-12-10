@@ -93,6 +93,10 @@ CamResult DualCameraService::ReloadConfig(domain::OverrideSettings* out_applied)
     if (photo_capture_) {
         photo_capture_->SetDefaultMode(loaded.photo_mode);
     }
+    if (zoom_sat_) {
+        (void)zoom_sat_->SetSmoothDurationMs(loaded.zoom_smooth_ms);
+        (void)zoom_sat_->SetAntiGhostEnabled(loaded.zoom_anti_ghost);
+    }
 
     UMD_LOG(UMD_LOG_CONFIG,
             "applied overrides: kmd=0x%04x umd=0x%05x verb=0x%05x trace=0x%04x hal3EveryN=%u scene=%d hiAE=%d evalHz=%u slewEV=%.2f",
@@ -703,6 +707,16 @@ CamResult DualCameraService::SetZoomRatio(float ratio) {
     return r;
 }
 
+CamResult DualCameraService::SetZoomSmoothMs(uint32_t smooth_ms) {
+    if (!zoom_sat_) return CAM_RESULT_E_NOT_READY;
+    return zoom_sat_->SetSmoothDurationMs(smooth_ms);
+}
+
+CamResult DualCameraService::SetZoomAntiGhost(bool enable) {
+    if (!zoom_sat_) return CAM_RESULT_E_NOT_READY;
+    return zoom_sat_->SetAntiGhostEnabled(enable);
+}
+
 CamResult DualCameraService::SetSatPowerSave(bool enable) {
     if (!zoom_sat_) return CAM_RESULT_E_NOT_READY;
     CamResult r = zoom_sat_->SetPowerSaveEnabled(enable);
@@ -904,7 +918,8 @@ CamResult DualCameraService::GetLatestJpeg(domain::PreviewMode mode,
         CamResult gr = scene_analyzer_->GetActiveGlareRois(glare_rois, &glare_overlay);
         glare_active = CAM_SUCCEEDED(gr) && !glare_rois.empty();
     }
-    const uint64_t glare_sig = (glare_active ? (glare_rois.size() << 2) : 0ULL) |
+    const uint64_t glare_sig = (glare_active ? (glare_rois.size() << 3) : 0ULL) |
+                               ((zoom_sat_ && zoom_sat_->IsAntiGhostEnabled()) ? 4ULL : 0ULL) |
                                (glare_overlay ? 2ULL : 0ULL) |
                                (glare_active ? 1ULL : 0ULL);
 

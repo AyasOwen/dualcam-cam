@@ -320,6 +320,7 @@ def analyze_counters(counters, slices_raw, target_fps: float = 60.0):
         "Composer::JpegEncode",
         "SAT::OnlineSpatialAlign",
         "SAT::RenderZoomJpeg",
+        "SAT::AntiGhostBlend",
         "SceneAnalyzer::Evaluate",
         "Glare::RemoveRoi",
     ]

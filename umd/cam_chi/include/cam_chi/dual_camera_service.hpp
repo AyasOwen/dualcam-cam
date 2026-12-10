@@ -98,8 +98,10 @@ public:
     core::ByteBufferPool::Stats GetBufferPoolStats() const;
     uint64_t GetJpegCacheHits() const noexcept { return jpeg_cache_hits_.load(std::memory_order_relaxed); }
 
-    // Phase 5: Continuous SAT Zoom + Online Spatial Alignment
+    // Phase 5 + Sub-Plan D: Continuous SAT Zoom + Online Spatial Alignment + Anti-Ghost & S-Curve
     CamResult SetZoomRatio(float ratio);
+    CamResult SetZoomSmoothMs(uint32_t smooth_ms);
+    CamResult SetZoomAntiGhost(bool enable);
     CamResult SetSatPowerSave(bool enable);
     void ResetZoomAlignment();
     domain::ZoomSatStats GetZoomStats() const;
