@@ -823,7 +823,8 @@ CamResult DualCameraService::SetGlareOverlay(bool enable) {
     return CAM_RESULT_SUCCESS;
 }
 
-CamResult DualCameraService::SetAeRegion(float norm_x, float norm_y, float box_size, float weight) {
+CamResult DualCameraService::SetAeRegion(float norm_x, float norm_y, float box_size, float weight,
+                                         int target_cam) {
     auto clamp01 = [](float v) { return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v); };
     domain::AeRegionConfig cfg{};
     cfg.active = true;
@@ -832,25 +833,78 @@ CamResult DualCameraService::SetAeRegion(float norm_x, float norm_y, float box_s
     cfg.box_size = (box_size < 0.05f) ? 0.05f : ((box_size > 0.80f) ? 0.80f : box_size);
     cfg.weight = (weight < 0.1f) ? 0.1f : ((weight > 10.0f) ? 10.0f : weight);
 
+    const auto pmode = GetPowerMode();
+    const bool sync_off = (three_a_sync_ && three_a_sync_->GetMode() == domain::ThreeASyncMode::OFF);
+
+    // Helper: map Tele normalized (tx, ty) -> Wide normalized (wx, wy) via inverse A_w2t
+    auto map_tele_to_wide = [&](float tx, float ty, float& out_wx, float& out_wy) {
+        const auto zs = GetZoomStats();
+        const auto& al = zs.alignment;
+        if (al.valid && wide_profile_.width > 0 && wide_profile_.height > 0 &&
+            tele_profile_.width > 0 && tele_profile_.height > 0) {
+            const double a = static_cast<double>(al.affine_w2t[0]);
+            const double b = static_cast<double>(al.affine_w2t[1]);
+            const double c = static_cast<double>(al.affine_w2t[2]);
+            const double d = static_cast<double>(al.affine_w2t[3]);
+            const double e = static_cast<double>(al.affine_w2t[4]);
+            const double f = static_cast<double>(al.affine_w2t[5]);
+            const double det = a * e - b * d;
+            if (std::fabs(det) > 1e-6) {
+                const double px_t = static_cast<double>(tx) * static_cast<double>(tele_profile_.width) - c;
+                const double py_t = static_cast<double>(ty) * static_cast<double>(tele_profile_.height) - f;
+                const double px_w = (e * px_t - b * py_t) / det;
+                const double py_w = (-d * px_t + a * py_t) / det;
+                out_wx = clamp01(static_cast<float>(px_w / static_cast<double>(wide_profile_.width)));
+                out_wy = clamp01(static_cast<float>(py_w / static_cast<double>(wide_profile_.height)));
+                return;
+            }
+        }
+        // Fallback centered optical scale mapping (~1.65x)
+        const float s = (al.scale >= 1.15f && al.scale <= 4.5f) ? al.scale : 1.65f;
+        out_wx = clamp01(0.5f + (tx - 0.5f) / s);
+        out_wy = clamp01(0.5f + (ty - 0.5f) / s);
+    };
+
     if (scene_analyzer_) {
         scene_analyzer_->SetAeRegionState(cfg);
     }
     // User Tap-to-AE overrides Highlight-Weighted AE: reset EV offset cleanly to 0
     (void)ApplyMasterExposureComp(0.0f);
 
-    const auto pmode = GetPowerMode();
-    const bool sync_off = (three_a_sync_ && three_a_sync_->GetMode() == domain::ThreeASyncMode::OFF);
     CamResult res = CAM_RESULT_E_NOT_SUPPORTED;
     if (pmode == domain::SensorPowerMode::SINGLE_TELE) {
         if (tele_source_ && tele_source_->IsOpen()) {
             res = tele_source_->SetAeRegion(cfg.norm_x, cfg.norm_y, cfg.box_size, cfg.weight);
         }
-    } else {
-        if (wide_source_ && wide_source_->IsOpen()) {
-            res = wide_source_->SetAeRegion(cfg.norm_x, cfg.norm_y, cfg.box_size, cfg.weight);
+    } else if (sync_off) {
+        // 3A Sync OFF (independent cameras): ONLY meter the camera the user actually clicked!
+        // Never send unmapped Wide coords to Tele (different FOVs cause one camera to blow out!)
+        if (target_cam == 1) {
+            if (tele_source_ && tele_source_->IsOpen()) {
+                res = tele_source_->SetAeRegion(cfg.norm_x, cfg.norm_y, cfg.box_size, cfg.weight);
+            }
+        } else {
+            if (wide_source_ && wide_source_->IsOpen()) {
+                res = wide_source_->SetAeRegion(cfg.norm_x, cfg.norm_y, cfg.box_size, cfg.weight);
+            }
         }
-        if (sync_off && tele_source_ && tele_source_->IsOpen()) {
-            (void)tele_source_->SetAeRegion(cfg.norm_x, cfg.norm_y, cfg.box_size, cfg.weight);
+    } else {
+        // 3A Sync ON (Master-Slave): meter Wide Master so Tele follows smoothly in lockstep!
+        // If user clicked on Tele (right half), inverse-project Tele coords -> Wide so BOTH
+        // cameras meter on that exact same physical object!
+        float wx = cfg.norm_x;
+        float wy = cfg.norm_y;
+        float wbox = cfg.box_size;
+        if (target_cam == 1) {
+            map_tele_to_wide(cfg.norm_x, cfg.norm_y, wx, wy);
+            wbox = std::max(0.10f, cfg.box_size / 1.5f);
+            UMD_LOG(UMD_LOG_AE,
+                    "Tap-to-AE on TELE (%.2f,%.2f) -> inverse-mapped to WIDE Master (%.2f,%.2f)",
+                    static_cast<double>(cfg.norm_x), static_cast<double>(cfg.norm_y),
+                    static_cast<double>(wx), static_cast<double>(wy));
+        }
+        if (wide_source_ && wide_source_->IsOpen()) {
+            res = wide_source_->SetAeRegion(wx, wy, wbox, cfg.weight);
         }
     }
     return res;

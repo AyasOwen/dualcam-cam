@@ -694,7 +694,7 @@ int main() {
                                static_cast<double>(slew_slave->last_3a.isp_digital_gain);
         REQUIRE(next_et < init_et * 1.25);
 
-        // Verify Tap-to-AE port routing through DualCameraService
+        // Verify Tap-to-AE port routing through DualCameraService (3A Sync ON + OFF + cam=wide/tele)
         auto tap_wide = std::make_shared<MockAeSource>();
         auto tap_tele = std::make_shared<MockAeSource>();
         auto tap_cfg = std::make_shared<cam::adapters::outbound::TxtConfigProvider>(
@@ -702,13 +702,30 @@ int main() {
         cam::application::DualCameraService tap_svc(
             tap_wide, tap_tele, tap_cfg, std::make_shared<MockKmdControl>(),
             std::make_shared<MockComposer>());
-        REQUIRE(CAM_SUCCEEDED(tap_svc.SetAeRegion(0.25f, 0.75f, 0.18f, 2.0f)));
+        // 3A Sync ON + click on WIDE -> meters Wide Master only (Tele follows via 3A Sync)
+        REQUIRE(CAM_SUCCEEDED(tap_svc.SetAeRegion(0.25f, 0.75f, 0.18f, 2.0f, 0)));
         REQUIRE(tap_wide->roi_set);
+        REQUIRE(!tap_tele->roi_set);
         REQUIRE(std::fabs(tap_wide->roi_x - 0.25f) < 0.001f);
         REQUIRE(tap_svc.GetSceneState().ae_region.active);
+        // 3A Sync ON + click on TELE (0.80, 0.50) -> inverse-maps onto Wide Master (~0.68, 0.50)!
+        REQUIRE(CAM_SUCCEEDED(tap_svc.SetAeRegion(0.80f, 0.50f, 0.20f, 1.0f, 1)));
+        REQUIRE(tap_wide->roi_set);
+        REQUIRE(tap_wide->roi_x > 0.55f && tap_wide->roi_x < 0.75f);
         REQUIRE(CAM_SUCCEEDED(tap_svc.ResetAeRegion()));
         REQUIRE(!tap_wide->roi_set);
         REQUIRE(!tap_svc.GetSceneState().ae_region.active);
+        // 3A Sync OFF + click on WIDE -> NEVER touches Tele! Click on TELE -> NEVER touches Wide!
+        REQUIRE(CAM_SUCCEEDED(tap_svc.SetThreeASyncMode(cam::domain::ThreeASyncMode::OFF)));
+        REQUIRE(CAM_SUCCEEDED(tap_svc.SetAeRegion(0.20f, 0.30f, 0.20f, 1.0f, 0)));
+        REQUIRE(tap_wide->roi_set);
+        REQUIRE(!tap_tele->roi_set);
+        REQUIRE(CAM_SUCCEEDED(tap_svc.ResetAeRegion()));
+        REQUIRE(CAM_SUCCEEDED(tap_svc.SetAeRegion(0.70f, 0.60f, 0.20f, 1.0f, 1)));
+        REQUIRE(!tap_wide->roi_set);
+        REQUIRE(tap_tele->roi_set);
+        REQUIRE(std::fabs(tap_tele->roi_x - 0.70f) < 0.001f);
+        REQUIRE(CAM_SUCCEEDED(tap_svc.ResetAeRegion()));
     }
 
     // 11. Sub-Plan B: Sparse Glare ROI Clustering (Top-K <= 4, area <= 20%) & ROI-Only Dichromatic Removal
