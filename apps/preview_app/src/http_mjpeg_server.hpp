@@ -36,6 +36,7 @@ private:
     void ServeZoom(int client_fd, const std::string& path);
     void ServeScene(int client_fd, const std::string& path);
     void ServeAeRoi(int client_fd, const std::string& path);
+    void ServeCapturePhoto(int client_fd, const std::string& path);
     void ServeSnapshotMode(int client_fd, domain::PreviewMode mode);
     static bool SendAll(int fd, const void* data, size_t len);
 

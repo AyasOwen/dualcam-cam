@@ -10,6 +10,7 @@
 #include <opencv2/imgproc.hpp>
 
 #include "cam_chi/dual_camera_service.hpp"
+#include "cam_chi/photo_capture_service.hpp"
 #include "cam_chi/scene_analyzer.hpp"
 #include "cam_chi/specular_glare_remover.hpp"
 #include "cam_chi/three_a_sync_node.hpp"
@@ -790,6 +791,124 @@ int main() {
         REQUIRE(cam::application::SpecularGlareRemover::ProcessPreviewBgr(
                     test_bgr.data, test_bgr.cols, test_bgr.rows,
                     static_cast<int>(test_bgr.step), empty_rois, false) == CAM_RESULT_SCENE_NOT_MATCHED);
+    }
+
+    // 12. Sub-Plan C: ZSL Best-Frame Selector (Laplacian sharpness + sync delta) & AEB 3-Frame Mertens HDR
+    {
+        auto make_textured_nv12 = [](int w, int h, bool sharp, uint8_t base_y) {
+            cam::domain::FrameBuffer fb{};
+            fb.valid = true;
+            fb.format = cam::domain::PixelFormat::NV12;
+            fb.width = w;
+            fb.height = h;
+            fb.stride = w;
+            fb.uv_stride = w;
+            fb.data.resize(static_cast<size_t>(w) * static_cast<size_t>(h) * 3U / 2U);
+            uint8_t* yp = fb.data.data();
+            for (int y = 0; y < h; ++y) {
+                for (int x = 0; x < w; ++x) {
+                    if (sharp) {
+                        const bool checker = (((x / 8) + (y / 8)) % 2) == 0;
+                        yp[y * w + x] = static_cast<uint8_t>(std::min(255, std::max(0, static_cast<int>(base_y) + (checker ? 45 : -45))));
+                    } else {
+                        yp[y * w + x] = base_y;  // Blurry/flat
+                    }
+                }
+            }
+            std::memset(yp + static_cast<size_t>(w) * static_cast<size_t>(h), 128,
+                        static_cast<size_t>(w) * static_cast<size_t>(h) / 2U);
+            return fb;
+        };
+
+        auto f_blur = std::make_shared<cam::domain::SyncedDualFrame>();
+        f_blur->wide = make_textured_nv12(320, 180, false, 120);
+        f_blur->wide.seq = 10;
+        f_blur->phase_delta_us = 200;
+
+        auto f_sharp_bad_sync = std::make_shared<cam::domain::SyncedDualFrame>();
+        f_sharp_bad_sync->wide = make_textured_nv12(320, 180, true, 120);
+        f_sharp_bad_sync->wide.seq = 11;
+        f_sharp_bad_sync->phase_delta_us = 20000;
+
+        auto f_sharp_good_sync = std::make_shared<cam::domain::SyncedDualFrame>();
+        f_sharp_good_sync->wide = make_textured_nv12(320, 180, true, 120);
+        f_sharp_good_sync->wide.seq = 12;
+        f_sharp_good_sync->phase_delta_us = 150;
+
+        std::shared_ptr<cam::domain::SyncedDualFrame> best;
+        double sharp_score = 0.0;
+        REQUIRE(CAM_SUCCEEDED(cam::application::PhotoCaptureService::SelectBestZslFrame(
+            {f_blur, f_sharp_bad_sync, f_sharp_good_sync}, best, &sharp_score)));
+        REQUIRE(best != nullptr);
+        REQUIRE(best->wide.seq == 12U);
+        REQUIRE(sharp_score > 100.0);
+
+        // Mock StillStream AEB source for testing AUTO->HDR & degraded ZSL fallback
+        class MockAebSource final : public cam::ports::ICameraSource {
+        public:
+            explicit MockAebSource(int frames_to_return) : frames_to_return_(frames_to_return) {}
+            CamResult Open(const cam::domain::CameraProfile&) override { return CAM_RESULT_SUCCESS; }
+            CamResult ReadFrame(cam::domain::FrameBuffer&) override { return CAM_RESULT_E_TIMEOUT; }
+            CamResult Close() override { return CAM_RESULT_SUCCESS; }
+            bool IsOpen() const override { return true; }
+            bool SupportsStillStream() const override { return true; }
+            CamResult CaptureAebBurst(const std::vector<float>& evs,
+                                      std::vector<cam::domain::FrameBuffer>& out,
+                                      uint32_t) override {
+                out.clear();
+                const int n = std::min(static_cast<int>(evs.size()), frames_to_return_);
+                for (int i = 0; i < n; ++i) {
+                    const uint8_t yv = static_cast<uint8_t>(std::min(240, std::max(25, static_cast<int>(120.0 * std::exp2(evs[i] * 0.4)))));
+                    cam::domain::FrameBuffer fb{};
+                    fb.valid = true;
+                    fb.format = cam::domain::PixelFormat::NV12;
+                    fb.width = 320;
+                    fb.height = 180;
+                    fb.stride = 320;
+                    fb.uv_stride = 320;
+                    fb.data.resize(320U * 180U * 3U / 2U);
+                    std::memset(fb.data.data(), yv, 320U * 180U);
+                    std::memset(fb.data.data() + 320U * 180U, 128, 320U * 90U);
+                    out.push_back(std::move(fb));
+                }
+                return (n == static_cast<int>(evs.size())) ? CAM_RESULT_SUCCESS : CAM_RESULT_E_DEGRADED;
+            }
+            int frames_to_return_;
+        };
+
+        cam::application::PhotoCaptureService photo_svc("/tmp/cam_test_photo");
+        REQUIRE(CAM_SUCCEEDED(photo_svc.Start()));
+        photo_svc.PushZslFrame(f_sharp_good_sync);
+
+        // 12a. AUTO + NORMAL -> ZSL capture
+        auto aeb_ok = std::make_shared<MockAebSource>(3);
+        cam::domain::PhotoCaptureStatus pst{};
+        REQUIRE(CAM_SUCCEEDED(photo_svc.TriggerCapture(
+            cam::domain::PhotoMode::AUTO, false, cam::domain::SceneDecision::NORMAL,
+            {}, aeb_ok, nullptr, true, pst)));
+        REQUIRE(pst.executed_mode == "ZSL");
+        REQUIRE(pst.selected_seq == 12U);
+        REQUIRE(!pst.jpeg_path.empty());
+
+        // 12b. AUTO + HIGHLIGHT_HDR -> 3-frame AEB Mertens HDR
+        bool gate_called = false;
+        REQUIRE(CAM_SUCCEEDED(photo_svc.TriggerCapture(
+            cam::domain::PhotoMode::AUTO, true, cam::domain::SceneDecision::HIGHLIGHT_HDR,
+            {}, aeb_ok, [&](bool active) { if (active) gate_called = true; }, true, pst)));
+        REQUIRE(gate_called);
+        REQUIRE(pst.executed_mode == "HDR_AEB");
+        REQUIRE(pst.aeb_frames_used == 3);
+        REQUIRE(!pst.nv12_path.empty());
+
+        // 12c. Partial AEB (2/3 frames) -> seamlessly supplemented by ZSL preview ring (DEGRADED)
+        auto aeb_partial = std::make_shared<MockAebSource>(2);
+        CamResult pr = photo_svc.TriggerCapture(
+            cam::domain::PhotoMode::HDR, false, cam::domain::SceneDecision::HIGHLIGHT_HDR,
+            {}, aeb_partial, nullptr, true, pst);
+        REQUIRE(CAM_IS_DEGRADED(pr));
+        REQUIRE(pst.executed_mode == "HDR_AEB_DEGRADED");
+        REQUIRE(pst.aeb_frames_used == 3);
+        REQUIRE(CAM_SUCCEEDED(photo_svc.Stop()));
     }
 
     std::cout << "[test_camera_core] ALL TESTS PASSED!\n";

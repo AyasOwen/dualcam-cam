@@ -52,6 +52,8 @@ struct CameraProfile {
     int height{720};
     int fps{30};
     std::string label;
+    int still_width{0};   // Optional dedicated StillStream width (0 = sensor mode native)
+    int still_height{0};  // Optional dedicated StillStream height (0 = sensor mode native)
 };
 
 enum class SceneDecision : int {
@@ -414,6 +416,26 @@ struct CaptureResult {
     CamResult status{CAM_RESULT_SUCCESS};
     SyncedDualFrame frame{};
     uint64_t process_latency_us{0};
+};
+
+struct PhotoCaptureStatus {
+    bool busy{false};
+    bool has_result{false};
+    CamResult status{CAM_RESULT_SUCCESS};
+    uint64_t capture_id{0};
+    PhotoMode requested_mode{PhotoMode::AUTO};
+    std::string executed_mode{"NONE"};  // "ZSL", "HDR_AEB", "HDR_AEB_DEGRADED"
+    std::string jpeg_path;
+    std::string nv12_path;
+    int width{0};
+    int height{0};
+    uint64_t selected_seq{0};
+    int64_t sync_delta_us{0};
+    double sharpness_score{0.0};
+    int aeb_frames_used{0};
+    int glare_rois_applied{0};
+    double total_ms{0.0};
+    std::string detail;
 };
 
 struct EncodedImage {

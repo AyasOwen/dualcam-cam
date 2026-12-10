@@ -143,6 +143,8 @@ void HttpMjpegServer::HandleClient(int client_fd) {
         ServeStreams(client_fd);
     } else if (path == "/capture-yuv") {
         ServeCaptureYuv(client_fd);
+    } else if (path.rfind("/capture/photo", 0) == 0) {
+        ServeCapturePhoto(client_fd, path);
     } else if (path.rfind("/video", 0) == 0) {
         ServeVideoStream(client_fd, path);
     } else if (path.rfind("/mode", 0) == 0) {
@@ -187,6 +189,9 @@ void HttpMjpegServer::ServeHtmlIndex(int client_fd) {
         "<button onclick=\"document.getElementById('liveimg').src='/stream/zoom'\">View SAT Zoom</button>"
         "<button onclick=\"document.getElementById('liveimg').src='/stream'\">View Dual</button>"
         "<button onclick=\"fetch('/capture-yuv').then(r=>r.text()).then(t=>document.getElementById('action').innerText=t)\">Capture NV12+JPG</button>"
+        "<button style='background:#d29922;color:#0d1117;font-weight:bold;' onclick=\"fetch('/capture/photo?mode=auto').then(r=>r.text()).then(t=>document.getElementById('action').innerText=t)\">Photo (AUTO ZSL/HDR)</button>"
+        "<button onclick=\"fetch('/capture/photo?mode=zsl').then(r=>r.text()).then(t=>document.getElementById('action').innerText=t)\">Photo ZSL</button>"
+        "<button onclick=\"fetch('/capture/photo?mode=hdr').then(r=>r.text()).then(t=>document.getElementById('action').innerText=t)\">Photo HDR</button>"
         "<button onclick=\"fetch('/mode?m=dual').then(r=>r.text()).then(t=>document.getElementById('action').innerText=t)\">Dual Sync</button>"
         "<button onclick=\"fetch('/mode?m=wide').then(r=>r.text()).then(t=>document.getElementById('action').innerText=t)\">Single Wide</button>"
         "<button onclick=\"fetch('/mode?m=tele').then(r=>r.text()).then(t=>document.getElementById('action').innerText=t)\">Single Tele</button>"
@@ -725,6 +730,62 @@ void HttpMjpegServer::ServeAeRoi(int client_fd, const std::string& path) {
         static_cast<double>(s.ae_region.box_size),
         static_cast<double>(s.ae_region.weight),
         static_cast<double>(s.active_ev_offset));
+
+    char hdr[160];
+    const int hlen = std::snprintf(
+        hdr, sizeof(hdr),
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n",
+        blen);
+    (void)SendAll(client_fd, hdr, static_cast<size_t>(hlen));
+    (void)SendAll(client_fd, body, static_cast<size_t>(blen));
+}
+
+void HttpMjpegServer::ServeCapturePhoto(int client_fd, const std::string& path) {
+    domain::PhotoCaptureStatus st{};
+    CamResult res = CAM_RESULT_SUCCESS;
+
+    if (path.find("status=1") != std::string::npos) {
+        st = service_->GetLastPhotoStatus();
+    } else {
+        bool use_default = true;
+        domain::PhotoMode mode = domain::PhotoMode::AUTO;
+        if (path.find("mode=zsl") != std::string::npos) {
+            mode = domain::PhotoMode::ZSL;
+            use_default = false;
+        } else if (path.find("mode=hdr") != std::string::npos) {
+            mode = domain::PhotoMode::HDR;
+            use_default = false;
+        } else if (path.find("mode=auto") != std::string::npos) {
+            mode = domain::PhotoMode::AUTO;
+            use_default = false;
+        }
+        const bool save_nv12 = (path.find("save_nv12=1") != std::string::npos);
+        const bool wait_done = (path.find("async=1") == std::string::npos);
+        res = service_->TriggerPhotoCapture(mode, use_default, save_nv12, wait_done, st);
+    }
+
+    char body[1024];
+    const int blen = std::snprintf(
+        body, sizeof(body),
+        "{\"result\":\"%s\",\"busy\":%s,\"captureId\":%llu,\"requestedMode\":\"%s\","
+        "\"executedMode\":\"%s\",\"width\":%d,\"height\":%d,\"selectedSeq\":%llu,"
+        "\"syncDeltaMs\":%.2f,\"sharpness\":%.1f,\"aebFrames\":%d,\"glareRois\":%d,"
+        "\"totalMs\":%.1f,\"jpegPath\":\"%s\",\"nv12Path\":\"%s\",\"detail\":\"%s\"}\n",
+        CamResultToStr(res),
+        st.busy ? "true" : "false",
+        static_cast<unsigned long long>(st.capture_id),
+        domain::PhotoModeToStr(st.requested_mode),
+        st.executed_mode.c_str(),
+        st.width, st.height,
+        static_cast<unsigned long long>(st.selected_seq),
+        static_cast<double>(st.sync_delta_us) / 1000.0,
+        st.sharpness_score,
+        st.aeb_frames_used,
+        st.glare_rois_applied,
+        st.total_ms,
+        st.jpeg_path.c_str(),
+        st.nv12_path.c_str(),
+        st.detail.c_str());
 
     char hdr[160];
     const int hlen = std::snprintf(

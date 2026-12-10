@@ -290,18 +290,18 @@ CamResult SpecularGlareRemover::ProcessPhotoBgr(cv::Mat& bgr,
         if (clipped_px >= 12 && clipped_px < (ext.width * ext.height) * 65 / 100) {
             cv::Mat dilated_mask;
             cv::dilate(core_mask, dilated_mask,
-                       cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(5, 5)));
+                       cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(3, 3)));
             cv::Mat inpainted;
-            cv::inpaint(patch, dilated_mask, inpainted, 5.0, cv::INPAINT_TELEA);
+            cv::inpaint(patch, dilated_mask, inpainted, 3.0, cv::INPAINT_TELEA);
 
             cv::Mat alpha_u8;
-            cv::GaussianBlur(dilated_mask, alpha_u8, cv::Size(11, 11), 3.0);
+            cv::GaussianBlur(dilated_mask, alpha_u8, cv::Size(7, 7), 1.8);
             for (int py = 0; py < ext.height; ++py) {
                 cv::Vec3b* dst_row = patch.ptr<cv::Vec3b>(py);
                 const cv::Vec3b* inp_row = inpainted.ptr<cv::Vec3b>(py);
                 const uint8_t* a_row = alpha_u8.ptr<uint8_t>(py);
                 for (int px = 0; px < ext.width; ++px) {
-                    const float a = (static_cast<float>(a_row[px]) / 255.0f) * 0.85f;
+                    const float a = (static_cast<float>(a_row[px]) / 255.0f) * 0.55f;
                     if (a <= 0.01f) continue;
                     for (int ch = 0; ch < 3; ++ch) {
                         dst_row[px][ch] = static_cast<uint8_t>(

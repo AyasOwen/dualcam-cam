@@ -4,6 +4,7 @@ add_library(cam_chi SHARED
     src/three_a_sync_node.cpp
     src/scene_analyzer.cpp
     src/specular_glare_remover.cpp
+    src/photo_capture_service.cpp
     src/online_spatial_aligner.cpp
     src/zoom_sat_controller.cpp
 )

@@ -10,6 +10,7 @@
 #include <thread>
 #include <vector>
 
+#include "cam_chi/photo_capture_service.hpp"
 #include "cam_chi/scene_analyzer.hpp"
 #include "cam_chi/specular_glare_remover.hpp"
 #include "cam_chi/three_a_sync_node.hpp"
@@ -112,6 +113,16 @@ public:
     CamResult ResetAeRegion();
     domain::SceneState GetSceneState() const;
 
+    // Sub-Plan C: Zero-Copy ZSL + Adaptive AEB 3-Frame Mertens HDR Capture
+    CamResult SetPhotoMode(domain::PhotoMode mode);
+    domain::PhotoMode GetPhotoMode() const;
+    CamResult TriggerPhotoCapture(domain::PhotoMode mode_override,
+                                  bool use_default_mode,
+                                  bool save_nv12,
+                                  bool wait_complete,
+                                  domain::PhotoCaptureStatus& out_status);
+    domain::PhotoCaptureStatus GetLastPhotoStatus() const;
+
     CamResult ReloadConfig(domain::OverrideSettings* out_applied = nullptr);
     CamResult GetLatestJpeg(domain::PreviewMode mode,
                             std::vector<uint8_t>& out_jpeg) const;
@@ -136,6 +147,7 @@ private:
     std::shared_ptr<ports::ICameraSource> tele_source_;
     std::unique_ptr<ThreeASyncController> three_a_sync_;
     std::unique_ptr<SceneAnalyzer> scene_analyzer_;
+    std::unique_ptr<PhotoCaptureService> photo_capture_;
     std::unique_ptr<ZoomSatController> zoom_sat_;
     std::shared_ptr<ports::IConfigProvider> config_provider_;
     std::shared_ptr<ports::IKmdControl> kmd_control_;
