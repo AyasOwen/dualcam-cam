@@ -205,6 +205,11 @@ void HttpMjpegServer::ServeHtmlIndex(int client_fd) {
         "<button onclick=\"fetch('/ae-roi?reset=1').then(r=>r.json()).then(d=>{document.getElementById('aebox').style.display='none';document.getElementById('action').innerText=JSON.stringify(d);})\">Reset AE ROI</button>"
         "<button onclick=\"fetch('/scene?highlight_ae=1').then(r=>r.text()).then(t=>document.getElementById('action').innerText=t)\">Highlight AE ON</button>"
         "<button onclick=\"fetch('/scene?highlight_ae=0').then(r=>r.text()).then(t=>document.getElementById('action').innerText=t)\">Highlight AE OFF</button>"
+        "<button onclick=\"fetch('/scene?glare=auto').then(r=>r.text()).then(t=>document.getElementById('action').innerText=t)\">Glare AUTO</button>"
+        "<button onclick=\"fetch('/scene?glare=force').then(r=>r.text()).then(t=>document.getElementById('action').innerText=t)\">Glare FORCE</button>"
+        "<button onclick=\"fetch('/scene?glare=off').then(r=>r.text()).then(t=>document.getElementById('action').innerText=t)\">Glare OFF</button>"
+        "<button onclick=\"fetch('/scene?overlay=1').then(r=>r.text()).then(t=>document.getElementById('action').innerText=t)\">ROI Box ON</button>"
+        "<button onclick=\"fetch('/scene?overlay=0').then(r=>r.text()).then(t=>document.getElementById('action').innerText=t)\">ROI Box OFF</button>"
         "</div>"
         "<div id='viewwrap' style='position:relative;display:inline-block;'>"
         "<img id='liveimg' src='/stream' alt='Dual IMX219 Live Stream' style='display:block;cursor:crosshair;' onclick='tapAe(event)'/>"
@@ -232,7 +237,7 @@ void HttpMjpegServer::ServeHtmlIndex(int client_fd) {
         "fetch('/scene').then(r=>r.json()).then(s=>{"
         "document.getElementById('scene_bar').innerText="
         "'Scene: '+s.decision+' | HL: '+(s.highlightOverflowPct).toFixed(1)+'% | SH: '+(s.shadowUnderexpPct).toFixed(1)+"
-        "'% | DR: '+s.drSpan.toFixed(0)+' | EV: '+s.activeEvOffset.toFixed(2)+' | AE-ROI: '+(s.aeRoiActive?'CUSTOM':'AUTO')+' | eval: '+s.evalUs+'us';"
+        "'% | DR: '+s.drSpan.toFixed(0)+' | EV: '+s.activeEvOffset.toFixed(2)+' | Glare: '+s.glareMode+'('+s.glareRoiCount+' ROIs,'+s.glareAreaPct.toFixed(1)+'%) | AE-ROI: '+(s.aeRoiActive?'CUSTOM':'AUTO')+' | eval: '+s.evalUs+'us';"
         "}).catch(()=>{});"
         "},1000);"
         "</script>"
@@ -612,17 +617,31 @@ void HttpMjpegServer::ServeScene(int client_fd, const std::string& path) {
     } else if (path.find("highlight_ae=0") != std::string::npos) {
         (void)service_->SetHighlightAeEnabled(false);
     }
+    if (path.find("glare=auto") != std::string::npos) {
+        (void)service_->SetGlareMode(domain::GlareMode::AUTO);
+    } else if (path.find("glare=force") != std::string::npos) {
+        (void)service_->SetGlareMode(domain::GlareMode::FORCE);
+    } else if (path.find("glare=off") != std::string::npos) {
+        (void)service_->SetGlareMode(domain::GlareMode::OFF);
+    }
+    if (path.find("overlay=1") != std::string::npos) {
+        (void)service_->SetGlareOverlay(true);
+    } else if (path.find("overlay=0") != std::string::npos) {
+        (void)service_->SetGlareOverlay(false);
+    }
 
     const auto s = service_->GetSceneState();
-    char body[768];
-    const int blen = std::snprintf(
-        body, sizeof(body),
+    std::ostringstream oss;
+    char head[768];
+    std::snprintf(
+        head, sizeof(head),
         "{\"enabled\":%s,\"highlightAeEnabled\":%s,\"decision\":\"%s\",\"candidate\":\"%s\","
         "\"streak\":%u,\"highlightOverflowPct\":%.2f,\"shadowUnderexpPct\":%.2f,"
         "\"p05\":%.1f,\"p98\":%.1f,\"drSpan\":%.1f,\"meanY\":%.1f,"
         "\"specularPct\":%.2f,\"targetEvOffset\":%.2f,\"activeEvOffset\":%.2f,"
         "\"aeRoiActive\":%s,\"aeRoiX\":%.3f,\"aeRoiY\":%.3f,\"aeRoiSize\":%.2f,"
-        "\"evalUs\":%llu,\"evalCount\":%llu,\"transitions\":%llu}\n",
+        "\"glareMode\":\"%s\",\"glareOverlay\":%s,\"glareRoiCount\":%zu,\"glareAreaPct\":%.2f,"
+        "\"evalUs\":%llu,\"evalCount\":%llu,\"transitions\":%llu,\"glareRois\":[",
         s.enabled ? "true" : "false",
         s.highlight_ae_enabled ? "true" : "false",
         domain::SceneDecisionToStr(s.decision),
@@ -641,17 +660,37 @@ void HttpMjpegServer::ServeScene(int client_fd, const std::string& path) {
         static_cast<double>(s.ae_region.norm_x),
         static_cast<double>(s.ae_region.norm_y),
         static_cast<double>(s.ae_region.box_size),
+        domain::GlareModeToStr(s.glare_mode),
+        s.glare_overlay ? "true" : "false",
+        s.glare_rois.size(),
+        static_cast<double>(s.total_glare_area_ratio * 100.0f),
         static_cast<unsigned long long>(s.metrics.eval_us),
         static_cast<unsigned long long>(s.eval_count),
         static_cast<unsigned long long>(s.transition_count));
+    oss << head;
+    for (size_t i = 0; i < s.glare_rois.size(); ++i) {
+        if (i > 0) oss << ",";
+        char rb[128];
+        std::snprintf(rb, sizeof(rb),
+                      "{\"x\":%.3f,\"y\":%.3f,\"w\":%.3f,\"h\":%.3f,\"areaPct\":%.2f,\"conf\":%.2f}",
+                      static_cast<double>(s.glare_rois[i].norm_x),
+                      static_cast<double>(s.glare_rois[i].norm_y),
+                      static_cast<double>(s.glare_rois[i].norm_w),
+                      static_cast<double>(s.glare_rois[i].norm_h),
+                      static_cast<double>(s.glare_rois[i].area_ratio * 100.0f),
+                      static_cast<double>(s.glare_rois[i].confidence));
+        oss << rb;
+    }
+    oss << "]}\n";
+    const std::string body = oss.str();
 
     char hdr[160];
     const int hlen = std::snprintf(
         hdr, sizeof(hdr),
-        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n",
-        blen);
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
+        body.size());
     (void)SendAll(client_fd, hdr, static_cast<size_t>(hlen));
-    (void)SendAll(client_fd, body, static_cast<size_t>(blen));
+    (void)SendAll(client_fd, body.data(), body.size());
 }
 
 void HttpMjpegServer::ServeAeRoi(int client_fd, const std::string& path) {

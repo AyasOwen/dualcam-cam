@@ -3,6 +3,7 @@ add_library(cam_chi SHARED
     src/dual_camera_service.cpp
     src/three_a_sync_node.cpp
     src/scene_analyzer.cpp
+    src/specular_glare_remover.cpp
     src/online_spatial_aligner.cpp
     src/zoom_sat_controller.cpp
 )
@@ -24,6 +25,7 @@ target_link_libraries(cam_chi
         cam_core
         Threads::Threads
     PRIVATE
+        opencv_photo
         opencv_features2d
         opencv_calib3d
         opencv_imgcodecs

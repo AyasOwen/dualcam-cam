@@ -11,6 +11,7 @@
 
 #include "cam_chi/dual_camera_service.hpp"
 #include "cam_chi/scene_analyzer.hpp"
+#include "cam_chi/specular_glare_remover.hpp"
 #include "cam_chi/three_a_sync_node.hpp"
 #include "cam_chi/zoom_sat_controller.hpp"
 #include "cam_core/adapters/txt_config_provider.hpp"
@@ -707,6 +708,88 @@ int main() {
         REQUIRE(CAM_SUCCEEDED(tap_svc.ResetAeRegion()));
         REQUIRE(!tap_wide->roi_set);
         REQUIRE(!tap_svc.GetSceneState().ae_region.active);
+    }
+
+    // 11. Sub-Plan B: Sparse Glare ROI Clustering (Top-K <= 4, area <= 20%) & ROI-Only Dichromatic Removal
+    {
+        cam::application::SceneAnalyzer sa;
+        sa.SetConfirmStreak(1);
+        sa.SetCooldownMs(0);
+        sa.SetGlareMode(cam::domain::GlareMode::AUTO);
+
+        auto make_nv12 = [](int w, int h, uint8_t yv) {
+            cam::domain::FrameBuffer fb{};
+            fb.valid = true;
+            fb.format = cam::domain::PixelFormat::NV12;
+            fb.width = w;
+            fb.height = h;
+            fb.stride = w;
+            fb.uv_stride = w;
+            fb.data.resize(static_cast<size_t>(w) * static_cast<size_t>(h) * 3U / 2U);
+            std::memset(fb.data.data(), yv, static_cast<size_t>(w) * static_cast<size_t>(h));
+            std::memset(fb.data.data() + static_cast<size_t>(w) * static_cast<size_t>(h), 128,
+                        static_cast<size_t>(w) * static_cast<size_t>(h) / 2U);
+            return fb;
+        };
+
+        // Plain frame -> zero-overhead CAM_RESULT_SCENE_NOT_MATCHED skip
+        auto plain = make_nv12(640, 360, 110);
+        REQUIRE(CAM_SUCCEEDED(sa.Evaluate(plain, nullptr, true)));
+        std::vector<cam::domain::GlareRoi> rois;
+        REQUIRE(sa.GetActiveGlareRois(rois) == CAM_RESULT_SCENE_NOT_MATCHED);
+        REQUIRE(rois.empty());
+
+        // Frame with 2 distinct specular glare spots + 1 tiny noise dot
+        auto glare_frame = make_nv12(640, 360, 80);
+        auto draw_spot = [&](int x0, int y0, int rw, int rh, uint8_t yval) {
+            for (int y = y0; y < y0 + rh; ++y) {
+                std::memset(glare_frame.data.data() + y * 640 + x0, yval, static_cast<size_t>(rw));
+            }
+        };
+        draw_spot(120, 80, 40, 32, 248);   // Spot 1
+        draw_spot(420, 180, 48, 36, 250);  // Spot 2
+        draw_spot(300, 300, 4, 4, 250);    // Tiny noise (must be filtered out)
+
+        REQUIRE(CAM_SUCCEEDED(sa.Evaluate(glare_frame, nullptr, true)));
+        REQUIRE(CAM_SUCCEEDED(sa.GetActiveGlareRois(rois)));
+        REQUIRE(rois.size() == 2U);
+        REQUIRE(sa.GetState().total_glare_area_ratio <= 0.20f);
+
+        // Verify ROI-only Dichromatic removal lowers specular core brightness while preserving outside pixels
+        cv::Mat test_bgr(360, 640, CV_8UC3, cv::Scalar(150, 90, 50));  // Distinct blue-teal diffuse surface
+        cv::rectangle(test_bgr, cv::Rect(120, 80, 40, 32), cv::Scalar(252, 252, 252), cv::FILLED);
+        cv::rectangle(test_bgr, cv::Rect(420, 180, 48, 36), cv::Scalar(254, 254, 254), cv::FILLED);
+        const cv::Vec3b outside_before = test_bgr.at<cv::Vec3b>(340, 20);
+        const cv::Vec3b core_before = test_bgr.at<cv::Vec3b>(96, 140);
+
+        const auto t0 = std::chrono::steady_clock::now();
+        REQUIRE(CAM_SUCCEEDED(cam::application::SpecularGlareRemover::ProcessPreviewBgr(
+            test_bgr.data, test_bgr.cols, test_bgr.rows, static_cast<int>(test_bgr.step), rois, false)));
+        const auto dt_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                               std::chrono::steady_clock::now() - t0).count();
+        REQUIRE(dt_us < 10000);  // Plenty of margin in CI/unit test; live target < 2ms
+
+        const cv::Vec3b outside_after = test_bgr.at<cv::Vec3b>(340, 20);
+        const cv::Vec3b core_after = test_bgr.at<cv::Vec3b>(96, 140);
+        // Outside ROI pixel is strictly untouched (zero full-frame mutation)
+        REQUIRE(outside_after == outside_before);
+        // Specular core is meaningfully attenuated AND recovers blue-dominant diffuse chroma!
+        REQUIRE(core_after[1] < core_before[1] - 40);
+        REQUIRE(core_after[0] > core_after[2] + 15);
+
+        // High-quality Photo path (Dichromatic + Telea inpaint) on clipped specular core
+        cv::Mat photo_bgr(720, 1280, CV_8UC3, cv::Scalar(150, 90, 50));
+        cv::rectangle(photo_bgr, cv::Rect(240, 160, 80, 64), cv::Scalar(255, 255, 255), cv::FILLED);
+        REQUIRE(CAM_SUCCEEDED(cam::application::SpecularGlareRemover::ProcessPhotoBgr(photo_bgr, rois)));
+        const cv::Vec3b photo_core = photo_bgr.at<cv::Vec3b>(192, 280);
+        REQUIRE(photo_core[1] < 190);
+        REQUIRE(photo_core[0] > photo_core[2] + 20);
+
+        // Empty ROI list returns CAM_RESULT_SCENE_NOT_MATCHED
+        std::vector<cam::domain::GlareRoi> empty_rois;
+        REQUIRE(cam::application::SpecularGlareRemover::ProcessPreviewBgr(
+                    test_bgr.data, test_bgr.cols, test_bgr.rows,
+                    static_cast<int>(test_bgr.step), empty_rois, false) == CAM_RESULT_SCENE_NOT_MATCHED);
     }
 
     std::cout << "[test_camera_core] ALL TESTS PASSED!\n";

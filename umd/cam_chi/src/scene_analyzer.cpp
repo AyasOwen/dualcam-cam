@@ -58,6 +58,203 @@ void SceneAnalyzer::SetCooldownMs(uint32_t cooldown_ms) {
     cooldown_us_ = static_cast<uint64_t>(cooldown_ms) * 1000ULL;
 }
 
+void SceneAnalyzer::SetGlareMode(domain::GlareMode mode) {
+    std::lock_guard<std::mutex> lock(mtx_);
+    if (state_.glare_mode != mode) {
+        UMD_LOG(UMD_LOG_GLARE, "Glare removal mode changed: %s -> %s",
+                domain::GlareModeToStr(state_.glare_mode), domain::GlareModeToStr(mode));
+        state_.glare_mode = mode;
+        if (mode == domain::GlareMode::OFF) {
+            state_.glare_rois.clear();
+            state_.total_glare_area_ratio = 0.0f;
+        }
+    }
+}
+
+void SceneAnalyzer::SetGlareOverlay(bool enable) {
+    std::lock_guard<std::mutex> lock(mtx_);
+    if (state_.glare_overlay != enable) {
+        state_.glare_overlay = enable;
+        UMD_LOG(UMD_LOG_GLARE, "Glare ROI green overlay box: %s", enable ? "ON" : "OFF");
+    }
+}
+
+CamResult SceneAnalyzer::GetActiveGlareRois(std::vector<domain::GlareRoi>& out_rois,
+                                            bool* out_draw_overlay) const {
+    out_rois.clear();
+    std::lock_guard<std::mutex> lock(mtx_);
+    if (out_draw_overlay) {
+        *out_draw_overlay = state_.glare_overlay;
+    }
+    if (state_.glare_mode == domain::GlareMode::OFF || state_.glare_rois.empty()) {
+        return CAM_RESULT_SCENE_NOT_MATCHED;
+    }
+    out_rois = state_.glare_rois;
+    return CAM_RESULT_SUCCESS;
+}
+
+CamResult SceneAnalyzer::ExtractGlareRoisLocked() {
+    state_.glare_rois.clear();
+    state_.total_glare_area_ratio = 0.0f;
+
+    if (state_.glare_mode == domain::GlareMode::OFF) {
+        return CAM_RESULT_SCENE_NOT_MATCHED;
+    }
+    const bool force_mode = (state_.glare_mode == domain::GlareMode::FORCE);
+    if (!force_mode &&
+        state_.decision != domain::SceneDecision::SPECULAR_GLARE &&
+        state_.metrics.specular_candidate_ratio < 0.0015f) {
+        return CAM_RESULT_SCENE_NOT_MATCHED;
+    }
+
+    CAM_TRACE_SCOPE(TRACE_MASK_GLARE, "Glare::ClusterRois");
+    constexpr uint32_t kTotalCells = static_cast<uint32_t>(kGridW * kGridH);
+    constexpr int kMinCells = 8;               // Filter noise spots (< 0.055% area)
+    constexpr float kMaxSingleRoiArea = 0.16f; // Reject huge blown-out sky/wall blocks
+    constexpr float kMaxTotalRoiArea = 0.20f;  // Hard real-time guardrail <= 20% of frame
+    constexpr size_t kMaxRois = 4U;
+
+    // In FORCE mode, also accept slightly softer bright neutral highlights so live tuning is easy
+    if (force_mode) {
+        constexpr int kR = 2;
+        for (int gy = kR; gy < kGridH - kR; ++gy) {
+            const int row_off = gy * kGridW;
+            for (int gx = kR; gx < kGridW - kR; ++gx) {
+                const int idx = row_off + gx;
+                if (grid_spec_[idx]) continue;
+                const uint8_t yv = grid_y_[idx];
+                if (yv <= 212U || grid_chroma_[idx] >= 24U) continue;
+                uint8_t min_nb = 255U;
+                const int nbs[4] = {
+                    (gy - kR) * kGridW + gx, (gy + kR) * kGridW + gx,
+                    gy * kGridW + (gx - kR), gy * kGridW + (gx + kR)};
+                for (int nb : nbs) {
+                    if (grid_y_[nb] < min_nb) min_nb = grid_y_[nb];
+                }
+                if (static_cast<int>(yv) - static_cast<int>(min_nb) > 35) {
+                    grid_spec_[idx] = 1U;
+                }
+            }
+        }
+    }
+
+    bfs_visited_.fill(0U);
+    struct Cluster {
+        int min_x, max_x, min_y, max_y;
+        int cells;
+        float score;
+        float confidence;
+    };
+    std::vector<Cluster> clusters;
+    clusters.reserve(16);
+
+    for (int gy = 0; gy < kGridH; ++gy) {
+        for (int gx = 0; gx < kGridW; ++gx) {
+            const int start = gy * kGridW + gx;
+            if (!grid_spec_[start] || bfs_visited_[start]) continue;
+
+            int head = 0;
+            int tail = 0;
+            bfs_queue_[tail++] = start;
+            bfs_visited_[start] = 1U;
+
+            int min_x = gx, max_x = gx, min_y = gy, max_y = gy;
+            int cells = 0;
+            double sum_y = 0.0;
+
+            while (head < tail) {
+                const int cur = bfs_queue_[head++];
+                const int cy = cur / kGridW;
+                const int cx = cur % kGridW;
+                ++cells;
+                sum_y += static_cast<double>(grid_y_[cur]);
+                if (cx < min_x) min_x = cx;
+                if (cx > max_x) max_x = cx;
+                if (cy < min_y) min_y = cy;
+                if (cy > max_y) max_y = cy;
+
+                const int dx[4] = {-1, 1, 0, 0};
+                const int dy[4] = {0, 0, -1, 1};
+                for (int d = 0; d < 4; ++d) {
+                    const int nx = cx + dx[d];
+                    const int ny = cy + dy[d];
+                    if (nx < 0 || nx >= kGridW || ny < 0 || ny >= kGridH) continue;
+                    const int nidx = ny * kGridW + nx;
+                    if (grid_spec_[nidx] && !bfs_visited_[nidx]) {
+                        bfs_visited_[nidx] = 1U;
+                        bfs_queue_[tail++] = nidx;
+                    }
+                }
+            }
+
+            if (cells < kMinCells) continue;
+            // Expand compact bbox by 1 grid cell for clean specular halo coverage
+            const int ex0 = std::max(0, min_x - 1);
+            const int ey0 = std::max(0, min_y - 1);
+            const int ex1 = std::min(kGridW - 1, max_x + 1);
+            const int ey1 = std::min(kGridH - 1, max_y + 1);
+            const float bbox_area = static_cast<float>((ex1 - ex0 + 1) * (ey1 - ey0 + 1)) /
+                                    static_cast<float>(kTotalCells);
+            if (bbox_area > kMaxSingleRoiArea) continue;
+
+            const float mean_y = static_cast<float>(sum_y / static_cast<double>(cells));
+            const float conf = ClampVal((mean_y - 210.0f) / 45.0f, 0.20f, 1.0f);
+            clusters.push_back(Cluster{ex0, ex1, ey0, ey1, cells,
+                                       static_cast<float>(cells) * conf, conf});
+        }
+    }
+
+    if (clusters.empty()) {
+        return CAM_RESULT_SCENE_NOT_MATCHED;
+    }
+
+    std::sort(clusters.begin(), clusters.end(), [](const Cluster& a, const Cluster& b) {
+        return a.score > b.score;
+    });
+
+    float acc_area = 0.0f;
+    for (const auto& c : clusters) {
+        if (state_.glare_rois.size() >= kMaxRois) break;
+        const float nw = static_cast<float>(c.max_x - c.min_x + 1) / static_cast<float>(kGridW);
+        const float nh = static_cast<float>(c.max_y - c.min_y + 1) / static_cast<float>(kGridH);
+        const float area = nw * nh;
+        if (acc_area + area > kMaxTotalRoiArea) {
+            continue;
+        }
+        domain::GlareRoi roi{};
+        roi.norm_x = static_cast<float>(c.min_x) / static_cast<float>(kGridW);
+        roi.norm_y = static_cast<float>(c.min_y) / static_cast<float>(kGridH);
+        roi.norm_w = nw;
+        roi.norm_h = nh;
+        roi.area_ratio = area;
+        roi.confidence = c.confidence;
+        state_.glare_rois.push_back(roi);
+        acc_area += area;
+    }
+    state_.total_glare_area_ratio = acc_area;
+
+    CAM_TRACE_COUNTER(TRACE_MASK_GLARE, "Glare_RoiCount",
+                      static_cast<int64_t>(state_.glare_rois.size()));
+    CAM_TRACE_COUNTER(TRACE_MASK_GLARE, "Glare_Area_Pct10",
+                      static_cast<int64_t>(acc_area * 1000.0f));
+
+    if (state_.glare_rois.empty()) {
+        return CAM_RESULT_SCENE_NOT_MATCHED;
+    }
+
+    UMD_LOG_VERBOSE(UMD_LOG_GLARE,
+                    "clustered %zu glare ROIs (totalArea=%.2f%% mode=%s): roi0=(%.2f,%.2f,%.2fx%.2f conf=%.2f)",
+                    state_.glare_rois.size(),
+                    static_cast<double>(acc_area * 100.0f),
+                    domain::GlareModeToStr(state_.glare_mode),
+                    static_cast<double>(state_.glare_rois[0].norm_x),
+                    static_cast<double>(state_.glare_rois[0].norm_y),
+                    static_cast<double>(state_.glare_rois[0].norm_w),
+                    static_cast<double>(state_.glare_rois[0].norm_h),
+                    static_cast<double>(state_.glare_rois[0].confidence));
+    return CAM_RESULT_SUCCESS;
+}
+
 void SceneAnalyzer::SetAeRegionState(const domain::AeRegionConfig& region) {
     std::lock_guard<std::mutex> lock(mtx_);
     state_.ae_region = region;
@@ -327,6 +524,9 @@ CamResult SceneAnalyzer::Evaluate(const domain::FrameBuffer& frame,
     m.eval_us = SteadyNowUs() - t0;
     state_.metrics = m;
     ++state_.eval_count;
+
+    // 6. Sparse Glare ROI clustering (zero-overhead CAM_RESULT_SCENE_NOT_MATCHED skip when inactive)
+    (void)ExtractGlareRoisLocked();
 
     CAM_TRACE_COUNTER(TRACE_MASK_SCENE, "Scene_Decision", static_cast<int64_t>(state_.decision));
     CAM_TRACE_COUNTER(TRACE_MASK_SCENE, "Scene_Highlight_Pct10",
