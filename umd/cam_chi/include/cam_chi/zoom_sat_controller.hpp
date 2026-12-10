@@ -67,6 +67,7 @@ public:
                              const ports::IFrameComposer::BgrTileHook& post_hook = nullptr) const;
 
     domain::ZoomSatStats GetStats(domain::SensorPowerMode current_power_mode) const;
+    domain::SpatialAlignment GetAlignment() const { return aligner_.GetAlignment(); }
 
 private:
     static uint64_t SteadyNowUs();

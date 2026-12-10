@@ -374,7 +374,12 @@ void DualCameraService::ProcessResult(const InFlightRequest& inflight,
     master_item.signal_fence = f_master_3a;
     master_item.work_fn = [this, ctx]() -> CamResult {
         if (!ctx->frame || !three_a_sync_) return CAM_RESULT_SUCCESS;
-        return three_a_sync_->ComputeMasterDecision(*ctx->frame, ctx->three_a_decision);
+        domain::SpatialAlignment al{};
+        if (zoom_sat_) {
+            al = zoom_sat_->GetAlignment();
+        }
+        return three_a_sync_->ComputeMasterDecision(*ctx->frame, ctx->three_a_decision,
+                                                    al.valid ? &al : nullptr);
     };
     master_item.on_complete = [ctx](const core::DrqNodeProfile& p) {
         ctx->AddNodeProfile(p);
