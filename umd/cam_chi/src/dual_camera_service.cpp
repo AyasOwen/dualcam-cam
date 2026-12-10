@@ -27,6 +27,7 @@ DualCameraService::DualCameraService(
       scene_analyzer_(std::make_unique<SceneAnalyzer>()),
       photo_capture_(std::make_unique<PhotoCaptureService>(capture_root_dir)),
       zoom_sat_(std::make_unique<ZoomSatController>()),
+      tele_lsc_(std::make_unique<ColorShadingCorrector>()),
       config_provider_(std::move(config_provider)),
       kmd_control_(std::move(kmd_control)),
       frame_composer_(std::move(frame_composer)),
@@ -97,6 +98,9 @@ CamResult DualCameraService::ReloadConfig(domain::OverrideSettings* out_applied)
         (void)zoom_sat_->SetSmoothDurationMs(loaded.zoom_smooth_ms);
         (void)zoom_sat_->SetAntiGhostEnabled(loaded.zoom_anti_ghost);
     }
+    if (tele_lsc_) {
+        tele_lsc_->SetEnabled(loaded.tele_lsc_enable);
+    }
 
     UMD_LOG(UMD_LOG_CONFIG,
             "applied overrides: kmd=0x%04x umd=0x%05x verb=0x%05x trace=0x%04x hal3EveryN=%u scene=%d hiAE=%d evalHz=%u slewEV=%.2f",
@@ -130,6 +134,9 @@ CamResult DualCameraService::Initialize(const domain::CameraProfile& wide_profil
     if (CAM_FAILED(cfg_res)) {
         UMD_LOG(UMD_LOG_STATUS, "using default LogMask settings due to config load error (%s)",
                 CamResultToStr(cfg_res));
+    }
+    if (tele_lsc_) {
+        (void)tele_lsc_->LoadFromFile();
     }
 
     if (!sync_engine_ || !frame_composer_) {
@@ -379,7 +386,8 @@ void DualCameraService::ProcessResult(const InFlightRequest& inflight,
             al = zoom_sat_->GetAlignment();
         }
         return three_a_sync_->ComputeMasterDecision(*ctx->frame, ctx->three_a_decision,
-                                                    al.valid ? &al : nullptr);
+                                                    al.valid ? &al : nullptr,
+                                                    tele_lsc_.get());
     };
     master_item.on_complete = [ctx](const core::DrqNodeProfile& p) {
         ctx->AddNodeProfile(p);
@@ -616,17 +624,30 @@ CamResult DualCameraService::TriggerSnapshot(SnapshotReport& out_report) {
     if (snap->tele.valid) {
         out_report.tele_nv12_path = dir + "/snap_" + ts + "_cam1_tele.nv12";
         out_report.tele_seq = snap->tele.seq;
+        domain::FrameBuffer tele_corrected;
+        const domain::FrameBuffer* tele_to_save = &snap->tele;
+        if (tele_lsc_ && tele_lsc_->IsActive() &&
+            CAM_SUCCEEDED(tele_lsc_->ApplyNv12ToCopy(snap->tele, tele_corrected))) {
+            tele_to_save = &tele_corrected;
+        }
         CamResult r = adapters::outbound::YuvFileStorage::SaveFrameNv12(
-            snap->tele, out_report.tele_nv12_path);
+            *tele_to_save, out_report.tele_nv12_path);
         if (CAM_FAILED(r)) {
             UMD_LOG_ERR(UMD_LOG_PIPELINE, r, "failed to save Tele NV12 snapshot");
         }
     }
 
+    ports::IFrameComposer::BgrTileHook tele_lsc_hook = nullptr;
+    if (tele_lsc_ && tele_lsc_->IsActive()) {
+        tele_lsc_hook = [lsc = tele_lsc_.get()](uint8_t* bgr, int w, int h, int stride) {
+            (void)lsc->ApplyBgr(bgr, w, h, stride);
+        };
+    }
+
     std::vector<uint8_t> jpg;
     if (frame_composer_ &&
         CAM_SUCCEEDED(frame_composer_->ComposeNativeDualJpeg(
-            snap->wide, snap->tele, 95, jpg))) {
+            snap->wide, snap->tele, 95, jpg, tele_lsc_hook))) {
         out_report.dual_jpg_path = dir + "/snap_" + ts + "_dual.jpg";
         (void)adapters::outbound::YuvFileStorage::SaveBytes(jpg, out_report.dual_jpg_path);
     }
@@ -982,6 +1003,67 @@ domain::PhotoCaptureStatus DualCameraService::GetLastPhotoStatus() const {
     return photo_capture_ ? photo_capture_->GetLastStatus() : domain::PhotoCaptureStatus{};
 }
 
+CamResult DualCameraService::CalibrateTeleLsc(domain::LscStatus& out_status,
+                                              std::string* out_detail) {
+    if (!tele_lsc_) return CAM_RESULT_E_NOT_READY;
+
+    // Collect up to 5 distinct raw uncorrected zero-copy Tele NV12 frames (~85ms at 60fps)
+    std::vector<std::shared_ptr<domain::SyncedDualFrame>> held_refs;
+    std::vector<domain::FrameBuffer> raw_frames;
+    held_refs.reserve(5);
+    raw_frames.reserve(5);
+    uint64_t last_seq = 0;
+
+    for (int attempt = 0; attempt < 25 && raw_frames.size() < 5U; ++attempt) {
+        std::shared_ptr<domain::SyncedDualFrame> f;
+        {
+            std::lock_guard<std::mutex> lock(frame_mutex_);
+            f = latest_frame_;
+        }
+        if (f && f->tele.HasValidPixels() && f->tele.format == domain::PixelFormat::NV12 &&
+            (raw_frames.empty() || f->tele.seq != last_seq)) {
+            last_seq = f->tele.seq;
+            held_refs.push_back(f);
+            raw_frames.push_back(f->tele);
+        }
+        if (raw_frames.size() < 5U) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(18));
+        }
+    }
+
+    CamResult res = tele_lsc_->CalibrateFromNv12Frames(raw_frames, out_detail);
+    out_status = tele_lsc_->GetStatus();
+    if (CAM_SUCCEEDED(res)) {
+        std::lock_guard<std::mutex> lock(jpeg_cache_mtx_);
+        cached_jpeg_.clear();
+    }
+    return res;
+}
+
+CamResult DualCameraService::SetTeleLscEnabled(bool enable) {
+    if (!tele_lsc_) return CAM_RESULT_E_NOT_READY;
+    tele_lsc_->SetEnabled(enable);
+    {
+        std::lock_guard<std::mutex> lock(jpeg_cache_mtx_);
+        cached_jpeg_.clear();
+    }
+    return CAM_RESULT_SUCCESS;
+}
+
+CamResult DualCameraService::ResetTeleLsc() {
+    if (!tele_lsc_) return CAM_RESULT_E_NOT_READY;
+    CamResult res = tele_lsc_->Reset();
+    {
+        std::lock_guard<std::mutex> lock(jpeg_cache_mtx_);
+        cached_jpeg_.clear();
+    }
+    return res;
+}
+
+domain::LscStatus DualCameraService::GetTeleLscStatus() const {
+    return tele_lsc_ ? tele_lsc_->GetStatus() : domain::LscStatus{};
+}
+
 domain::SensorPowerMode DualCameraService::GetPowerMode() const {
     return sync_engine_ ? sync_engine_->GetPowerMode() : domain::SensorPowerMode::DUAL_SYNC;
 }
@@ -1034,7 +1116,9 @@ CamResult DualCameraService::GetLatestJpeg(domain::PreviewMode mode,
                        (static_cast<uint64_t>(lr.norm_y * 200.0f) << 8) ^ 0x5AU;
         }
     }
-    const uint64_t glare_sig = (roi_hash << 4) |
+    const bool tele_lsc_active = (tele_lsc_ && tele_lsc_->IsActive());
+    const uint64_t glare_sig = (roi_hash << 5) |
+                               (tele_lsc_active ? 16ULL : 0ULL) |
                                (streaming ? 8ULL : 0ULL) |
                                ((zoom_sat_ && zoom_sat_->IsAntiGhostEnabled()) ? 4ULL : 0ULL) |
                                (glare_overlay ? 2ULL : 0ULL) |
@@ -1101,27 +1185,46 @@ CamResult DualCameraService::GetLatestJpeg(domain::PreviewMode mode,
         }
     }
 
+    ports::IFrameComposer::BgrTileHook tele_lsc_hook = nullptr;
+    if (tele_lsc_active) {
+        tele_lsc_hook = [lsc = tele_lsc_.get()](uint8_t* bgr, int w, int h, int stride) {
+            (void)lsc->ApplyBgr(bgr, w, h, stride);
+        };
+    }
+
     CamResult enc_res = CAM_RESULT_SUCCESS;
     if (mode == domain::PreviewMode::ZOOM_SAT && zoom_sat_) {
         // Lightweight 640x360 Q72 for live MJPEG debug stream; crisp 960x540 Q80 for on-demand /snapshot/zoom
         const int zw = streaming ? 640 : 960;
         const int zh = streaming ? 360 : 540;
         const int zq = streaming ? 72 : 80;
-        enc_res = zoom_sat_->RenderZoomJpeg(*frame, zw, zh, zq, out_jpeg, glare_hook);
+        enc_res = zoom_sat_->RenderZoomJpeg(*frame, zw, zh, zq, out_jpeg, glare_hook, tele_lsc_.get());
     } else if (mode == domain::PreviewMode::WIDE_ONLY) {
         enc_res = frame_composer_->EncodeSingleJpegWithHook(
             frame->wide, wide_profile_.label, st.wide_fps, tile_w, tile_h, glare_hook, out_jpeg);
     } else if (mode == domain::PreviewMode::TELE_ONLY) {
-        if (!frame->wide.HasValidPixels() && glare_hook) {
+        ports::IFrameComposer::BgrTileHook combined_tele_hook = nullptr;
+        if (!frame->wide.HasValidPixels() && glare_hook && tele_lsc_hook) {
+            combined_tele_hook = [tele_lsc_hook, glare_hook](uint8_t* bgr, int w, int h, int stride) {
+                tele_lsc_hook(bgr, w, h, stride);
+                glare_hook(bgr, w, h, stride);
+            };
+        } else if (!frame->wide.HasValidPixels() && glare_hook) {
+            combined_tele_hook = glare_hook;
+        } else if (tele_lsc_hook) {
+            combined_tele_hook = tele_lsc_hook;
+        }
+        if (combined_tele_hook) {
             enc_res = frame_composer_->EncodeSingleJpegWithHook(
-                frame->tele, tele_profile_.label, st.tele_fps, tile_w, tile_h, glare_hook, out_jpeg);
+                frame->tele, tele_profile_.label, st.tele_fps, tile_w, tile_h, combined_tele_hook, out_jpeg);
         } else {
             enc_res = frame_composer_->EncodeSingleJpeg(
                 frame->tele, tele_profile_.label, st.tele_fps, tile_w, tile_h, out_jpeg);
         }
     } else {
         enc_res = frame_composer_->ComposeDualJpegWithHook(
-            frame->wide, frame->tele, st.wide_fps, st.tele_fps, tile_w, tile_h, glare_hook, out_jpeg);
+            frame->wide, frame->tele, st.wide_fps, st.tele_fps, tile_w, tile_h,
+            glare_hook, out_jpeg, tele_lsc_hook);
     }
 
     if (CAM_SUCCEEDED(enc_res) && !out_jpeg.empty()) {

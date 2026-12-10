@@ -148,7 +148,8 @@ CamResult OpenCvFrameComposer::ComposeDualJpegWithHook(const domain::FrameBuffer
                                                        int target_width,
                                                        int target_height,
                                                        const BgrTileHook& wide_hook,
-                                                       std::vector<uint8_t>& out_jpeg) {
+                                                       std::vector<uint8_t>& out_jpeg,
+                                                       const BgrTileHook& tele_hook) {
     // Write left/right tiles directly into a single combined canvas (eliminates hconcat copy)
     thread_local cv::Mat combined;
     if (combined.rows != target_height || combined.cols != target_width * 2 ||
@@ -159,7 +160,7 @@ CamResult OpenCvFrameComposer::ComposeDualJpegWithHook(const domain::FrameBuffer
     cv::Mat right_roi = combined(cv::Rect(target_width, 0, target_width, target_height));
 
     BuildTileInto(wide, "CAM0: WIDE (120deg)", wide_fps, left_roi, wide_hook);
-    BuildTileInto(tele, "CAM1: TELE (77deg+12mm)", tele_fps, right_roi, nullptr);
+    BuildTileInto(tele, "CAM1: TELE (77deg+12mm)", tele_fps, right_roi, tele_hook);
 
     const std::vector<int> params = {cv::IMWRITE_JPEG_QUALITY, jpeg_quality_};
     {
@@ -206,7 +207,8 @@ CamResult OpenCvFrameComposer::EncodeSingleJpegWithHook(const domain::FrameBuffe
 CamResult OpenCvFrameComposer::ComposeNativeDualJpeg(const domain::FrameBuffer& wide,
                                                      const domain::FrameBuffer& tele,
                                                      int jpeg_quality,
-                                                     std::vector<uint8_t>& out_jpeg) {
+                                                     std::vector<uint8_t>& out_jpeg,
+                                                     const BgrTileHook& tele_hook) {
     const int nat_w = wide.HasValidPixels() ? wide.width : (tele.HasValidPixels() ? tele.width : 0);
     const int nat_h = wide.HasValidPixels() ? wide.height : (tele.HasValidPixels() ? tele.height : 0);
     if (nat_w <= 0 || nat_h <= 0) {
@@ -255,6 +257,9 @@ CamResult OpenCvFrameComposer::ComposeNativeDualJpeg(const domain::FrameBuffer& 
     cv::Mat right_roi = combined(cv::Rect(nat_w, 0, nat_w, nat_h));
     fill_native(wide, left_roi);
     fill_native(tele, right_roi);
+    if (tele_hook && tele.HasValidPixels()) {
+        tele_hook(right_roi.data, right_roi.cols, right_roi.rows, static_cast<int>(right_roi.step));
+    }
 
     const int q = (jpeg_quality > 0) ? std::max(50, std::min(100, jpeg_quality)) : 95;
     const std::vector<int> params = {cv::IMWRITE_JPEG_QUALITY, q};

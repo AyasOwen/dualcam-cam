@@ -171,6 +171,8 @@ void HttpMjpegServer::HandleClient(int client_fd) {
         ServeScene(client_fd, path);
     } else if (path.rfind("/ae-roi", 0) == 0) {
         ServeAeRoi(client_fd, path);
+    } else if (path.rfind("/lsc", 0) == 0) {
+        ServeLsc(client_fd, path);
     } else {
         const char* resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\n\r\nNot Found";
         (void)SendAll(client_fd, resp, std::strlen(resp));
@@ -240,6 +242,9 @@ void HttpMjpegServer::ServeHtmlIndex(int client_fd) {
         "<button class='sec' onclick=\"fetch('/scene?glare=off').then(r=>r.text()).then(t=>document.getElementById('action').innerText=t)\">Glare OFF</button>"
         "<button class='sec' onclick=\"fetch('/scene?overlay=1').then(r=>r.text()).then(t=>document.getElementById('action').innerText=t)\">ROI Box ON</button>"
         "<button class='sec' onclick=\"fetch('/scene?overlay=0').then(r=>r.text()).then(t=>document.getElementById('action').innerText=t)\">ROI Box OFF</button>"
+        "<button style='background:#8957e5;color:#fff;font-weight:bold;' onclick=\"fetch('/lsc?cal=1').then(r=>r.text()).then(t=>document.getElementById('action').innerText=t)\">Calibrate CAM1 LSC (White Wall)</button>"
+        "<button class='sec' onclick=\"fetch('/lsc?enable=1').then(r=>r.text()).then(t=>document.getElementById('action').innerText=t)\">CAM1 LSC ON</button>"
+        "<button class='sec' onclick=\"fetch('/lsc?enable=0').then(r=>r.text()).then(t=>document.getElementById('action').innerText=t)\">CAM1 LSC OFF</button>"
         "</div>"
         "<div class='badges'>"
         "<span id='b_scene' class='badge'>Scene: NORMAL</span>"
@@ -247,6 +252,7 @@ void HttpMjpegServer::ServeHtmlIndex(int client_fd) {
         "<span id='b_ev' class='badge'>EV: +0.00</span>"
         "<span id='b_glare' class='badge'>Glare: AUTO (0 ROIs)</span>"
         "<span id='b_3a' class='badge'>3A Sync: ON</span>"
+        "<span id='b_lsc' class='badge'>CAM1 LSC: UNCAL</span>"
         "<span id='b_photo' class='badge'>Photo AUTO: ZSL</span>"
         "</div>"
         "<div id='viewwrap' style='position:relative;display:inline-block;'>"
@@ -299,6 +305,12 @@ void HttpMjpegServer::ServeHtmlIndex(int client_fd) {
         "document.getElementById('scene_bar').innerText="
         "'Scene: '+s.decision+' ['+s.environment+' EV'+s.ev100.toFixed(1)+'] | HL: '+(s.highlightOverflowPct).toFixed(1)+'% | SH: '+(s.shadowUnderexpPct).toFixed(1)+"
         "'% | DR: '+s.drSpan.toFixed(0)+' | EV: '+s.activeEvOffset.toFixed(2)+' | Glare: '+s.glareMode+'('+s.glareRoiCount+' ROIs,'+s.rejectedLights+' Lights) | AE-ROI: '+(s.aeRoiActive?'CUSTOM':'AUTO')+' | eval: '+s.evalUs+'us';"
+        "}).catch(()=>{});"
+        "fetch('/lsc').then(r=>r.json()).then(l=>{"
+        "const bl=document.getElementById('b_lsc');"
+        "if(!l.calibrated){bl.innerText='CAM1 LSC: UNCAL';bl.className='badge';}"
+        "else if(l.enabled){bl.innerText='CAM1 LSC: ON (R:'+l.minGainR.toFixed(2)+'-'+l.maxGainR.toFixed(2)+')';bl.className='badge glare';}"
+        "else{bl.innerText='CAM1 LSC: OFF';bl.className='badge hdr';}"
         "}).catch(()=>{});"
         "},1000);"
         "</script>"
@@ -872,6 +884,53 @@ void HttpMjpegServer::ServeCapturePhoto(int client_fd, const std::string& path) 
         st.jpeg_path.c_str(),
         st.nv12_path.c_str(),
         st.detail.c_str());
+
+    char hdr[160];
+    const int hlen = std::snprintf(
+        hdr, sizeof(hdr),
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n",
+        blen);
+    (void)SendAll(client_fd, hdr, static_cast<size_t>(hlen));
+    (void)SendAll(client_fd, body, static_cast<size_t>(blen));
+}
+
+void HttpMjpegServer::ServeLsc(int client_fd, const std::string& path) {
+    CamResult res = CAM_RESULT_SUCCESS;
+    domain::LscStatus st{};
+    std::string detail;
+
+    if (path.find("cal=1") != std::string::npos) {
+        res = service_->CalibrateTeleLsc(st, &detail);
+    } else if (path.find("reset=1") != std::string::npos) {
+        res = service_->ResetTeleLsc();
+        st = service_->GetTeleLscStatus();
+        detail = "CAM1 inverse LSC LUT cleared";
+    } else {
+        if (path.find("enable=1") != std::string::npos) {
+            res = service_->SetTeleLscEnabled(true);
+        } else if (path.find("enable=0") != std::string::npos) {
+            res = service_->SetTeleLscEnabled(false);
+        }
+        st = service_->GetTeleLscStatus();
+    }
+
+    char body[768];
+    const int blen = std::snprintf(
+        body, sizeof(body),
+        "{\"result\":\"%s\",\"enabled\":%s,\"calibrated\":%s,\"gridW\":%d,\"gridH\":%d,"
+        "\"centerRg\":%.3f,\"centerBg\":%.3f,\"edgeRgBefore\":%.3f,"
+        "\"minGainR\":%.3f,\"maxGainR\":%.3f,\"minGainB\":%.3f,\"maxGainB\":%.3f,"
+        "\"execUs\":%llu,\"lutPath\":\"%s\",\"detail\":\"%s\"}\n",
+        CamResultToStr(res),
+        st.enabled ? "true" : "false",
+        st.calibrated ? "true" : "false",
+        st.grid_w, st.grid_h,
+        static_cast<double>(st.center_rg), static_cast<double>(st.center_bg),
+        static_cast<double>(st.edge_rg_before),
+        static_cast<double>(st.min_gain_r), static_cast<double>(st.max_gain_r),
+        static_cast<double>(st.min_gain_b), static_cast<double>(st.max_gain_b),
+        static_cast<unsigned long long>(st.last_exec_us),
+        st.lut_path.c_str(), detail.c_str());
 
     char hdr[160];
     const int hlen = std::snprintf(

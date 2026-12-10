@@ -10,6 +10,7 @@
 #include <thread>
 #include <vector>
 
+#include "cam_chi/color_shading_corrector.hpp"
 #include "cam_chi/photo_capture_service.hpp"
 #include "cam_chi/scene_analyzer.hpp"
 #include "cam_chi/specular_glare_remover.hpp"
@@ -126,6 +127,12 @@ public:
                                   domain::PhotoCaptureStatus& out_status);
     domain::PhotoCaptureStatus GetLastPhotoStatus() const;
 
+    // CAM1 Tele Flat-Field Inverse LSC Calibration & Control
+    CamResult CalibrateTeleLsc(domain::LscStatus& out_status, std::string* out_detail = nullptr);
+    CamResult SetTeleLscEnabled(bool enable);
+    CamResult ResetTeleLsc();
+    domain::LscStatus GetTeleLscStatus() const;
+
     CamResult ReloadConfig(domain::OverrideSettings* out_applied = nullptr);
     CamResult GetLatestJpeg(domain::PreviewMode mode,
                             std::vector<uint8_t>& out_jpeg,
@@ -153,6 +160,7 @@ private:
     std::unique_ptr<SceneAnalyzer> scene_analyzer_;
     std::unique_ptr<PhotoCaptureService> photo_capture_;
     std::unique_ptr<ZoomSatController> zoom_sat_;
+    std::unique_ptr<ColorShadingCorrector> tele_lsc_;
     std::shared_ptr<ports::IConfigProvider> config_provider_;
     std::shared_ptr<ports::IKmdControl> kmd_control_;
     std::shared_ptr<ports::IFrameComposer> frame_composer_;

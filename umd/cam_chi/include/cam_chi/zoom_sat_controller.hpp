@@ -8,6 +8,7 @@
 
 #include <opencv2/core.hpp>
 
+#include "cam_chi/color_shading_corrector.hpp"
 #include "cam_chi/online_spatial_aligner.hpp"
 #include "cam_core/domain/camera_types.hpp"
 #include "cam_core/ports/camera_ports.hpp"
@@ -64,7 +65,8 @@ public:
                              int out_height,
                              int jpeg_quality,
                              std::vector<uint8_t>& out_jpeg,
-                             const ports::IFrameComposer::BgrTileHook& post_hook = nullptr) const;
+                             const ports::IFrameComposer::BgrTileHook& post_hook = nullptr,
+                             const ColorShadingCorrector* tele_lsc = nullptr) const;
 
     domain::ZoomSatStats GetStats(domain::SensorPowerMode current_power_mode) const;
     domain::SpatialAlignment GetAlignment() const { return aligner_.GetAlignment(); }

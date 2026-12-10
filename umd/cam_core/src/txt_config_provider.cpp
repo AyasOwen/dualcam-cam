@@ -126,7 +126,8 @@ CamResult TxtConfigProvider::ParseContent(const std::string& content,
                     out_settings.zoom_smooth_ms = std::min(2000U, val);
                 }
             } else if (key == "sceneenable" || key == "scenehighlightaeenable" ||
-                       key == "glareoverlay" || key == "zoomantighost") {
+                       key == "glareoverlay" || key == "zoomantighost" ||
+                       key == "telelscenable") {
                 bool b = false;
                 if (!ParseBool(val_str, b)) {
                     return CAM_RESULT_E_INVALID_PARAM;
@@ -139,6 +140,8 @@ CamResult TxtConfigProvider::ParseContent(const std::string& content,
                     out_settings.glare_overlay = b;
                 } else if (key == "zoomantighost") {
                     out_settings.zoom_anti_ghost = b;
+                } else if (key == "telelscenable") {
+                    out_settings.tele_lsc_enable = b;
                 }
             } else if (key == "threeaslewevperstep") {
                 float f = 0.20f;

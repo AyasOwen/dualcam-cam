@@ -29,7 +29,8 @@ struct CenterYuvStats {
 
 // Zero-copy ultra-fast (<5us) center-weighted sparse Y/Cb/Cr sampler directly from DMA-BUF!
 // Samples a 24x14 grid in the central 70% ROI (avoiding 120-deg wide lens corner vignetting).
-CenterYuvStats SampleCenterYuv(const domain::FrameBuffer& fb) {
+CenterYuvStats SampleCenterYuv(const domain::FrameBuffer& fb,
+                               const ColorShadingCorrector* lsc = nullptr) {
     CenterYuvStats out{};
     if (!fb.HasValidPixels() || fb.format != domain::PixelFormat::NV12) {
         return out;
@@ -43,6 +44,9 @@ CenterYuvStats SampleCenterYuv(const domain::FrameBuffer& fb) {
     const int ys = fb.YStride();
     const int uvs = fb.UvStride();
     if (w < 32 || h < 32) return out;
+    const bool use_lsc = (lsc != nullptr && lsc->IsActive());
+    const float inv_w = 1.0f / static_cast<float>(std::max(1, w - 1));
+    const float inv_h = 1.0f / static_cast<float>(std::max(1, h - 1));
 
     const int x0 = (w * 15) / 100;
     const int x1 = (w * 85) / 100;
@@ -62,11 +66,15 @@ CenterYuvStats SampleCenterYuv(const domain::FrameBuffer& fb) {
     for (int y = y0; y < y1; y += step_y) {
         const uint8_t* y_row = y_plane + static_cast<size_t>(y) * static_cast<size_t>(ys);
         const uint8_t* uv_row = uv_plane + static_cast<size_t>(y / 2) * static_cast<size_t>(uvs);
+        const float ny = static_cast<float>(y) * inv_h;
         for (int x = x0; x < x1; x += step_x) {
             const int uv_x = x & ~1;
-            const int yv = y_row[x];
-            const int cbv = uv_row[uv_x];
-            const int crv = uv_row[uv_x + 1];
+            int yv = y_row[x];
+            int cbv = uv_row[uv_x];
+            int crv = uv_row[uv_x + 1];
+            if (use_lsc) {
+                lsc->CorrectYuvSample(static_cast<float>(x) * inv_w, ny, yv, cbv, crv);
+            }
             sum_y += static_cast<double>(yv);
             sum_cb += static_cast<double>(cbv);
             sum_cr += static_cast<double>(crv);
@@ -102,7 +110,8 @@ bool SampleAlignedOverlapYuv(const domain::FrameBuffer& wide,
                              const domain::FrameBuffer& tele,
                              const domain::SpatialAlignment& al,
                              CenterYuvStats& out_w,
-                             CenterYuvStats& out_t) {
+                             CenterYuvStats& out_t,
+                             const ColorShadingCorrector* tele_lsc = nullptr) {
     out_w = CenterYuvStats{};
     out_t = CenterYuvStats{};
     if (!al.valid || !wide.HasValidPixels() || !tele.HasValidPixels() ||
@@ -167,11 +176,18 @@ bool SampleAlignedOverlapYuv(const domain::FrameBuffer& wide,
             const uint8_t* wuv_row = wuv_p + static_cast<size_t>(yw / 2) * static_cast<size_t>(wuvs);
             const int wcb = wuv_row[wuv_x];
             const int wcr = wuv_row[wuv_x + 1];
-            const int tcb = tuv_row[tuv_x];
-            const int tcr = tuv_row[tuv_x + 1];
+            int tyv_c = tyv;
+            int tcb = tuv_row[tuv_x];
+            int tcr = tuv_row[tuv_x + 1];
+            if (tele_lsc && tele_lsc->IsActive()) {
+                tele_lsc->CorrectYuvSample(
+                    static_cast<float>(xt) / static_cast<float>(std::max(1, tw - 1)),
+                    static_cast<float>(yt) / static_cast<float>(std::max(1, th - 1)),
+                    tyv_c, tcb, tcr);
+            }
 
             sum_wy += static_cast<double>(wyv);
-            sum_ty += static_cast<double>(tyv);
+            sum_ty += static_cast<double>(tyv_c);
             sum_wcb += static_cast<double>(wcb);
             sum_wcr += static_cast<double>(wcr);
             sum_tcb += static_cast<double>(tcb);
@@ -329,7 +345,8 @@ void ThreeASyncController::OnPowerModeChanged(domain::SensorPowerMode new_mode) 
 
 CamResult ThreeASyncController::ComputeMasterDecision(const domain::SyncedDualFrame& frame,
                                                       ThreeASyncDecision& out_decision,
-                                                      const domain::SpatialAlignment* alignment) {
+                                                      const domain::SpatialAlignment* alignment,
+                                                      const ColorShadingCorrector* tele_lsc) {
     CAM_TRACE_SCOPE(TRACE_MASK_3A, "3ASyncMaster::Compute");
     out_decision = ThreeASyncDecision{};
 
@@ -346,10 +363,10 @@ CamResult ThreeASyncController::ComputeMasterDecision(const domain::SyncedDualFr
     CenterYuvStats wy{};
     CenterYuvStats ty{};
     const bool aligned_overlap =
-        (alignment != nullptr) && SampleAlignedOverlapYuv(frame.wide, frame.tele, *alignment, wy, ty);
+        (alignment != nullptr) && SampleAlignedOverlapYuv(frame.wide, frame.tele, *alignment, wy, ty, tele_lsc);
     if (!aligned_overlap) {
-        wy = SampleCenterYuv(frame.wide);
-        ty = SampleCenterYuv(frame.tele);
+        wy = SampleCenterYuv(frame.wide, nullptr);
+        ty = SampleCenterYuv(frame.tele, tele_lsc);
     }
     const bool yuv_valid = wy.valid && ty.valid;
     const float luma_deadband = aligned_overlap ? 2.0f : kLumaDeadband;

@@ -52,11 +52,12 @@ extern "C" {
 #define UMD_LOG_SCENE     (1U << 16) /* 0x10000: SceneAnalyzer & Highlight-Weighted AE */
 #define UMD_LOG_GLARE     (1U << 17) /* 0x20000: Specular glare ROI detection & removal */
 #define UMD_LOG_CAPTURE   (1U << 18) /* 0x40000: ZSL still capture & AEB Mertens HDR */
-#define UMD_LOG_ALL       (0x7FFFFU)
+#define UMD_LOG_LSC       (1U << 19) /* 0x80000: Flat-field color shading / inverse LSC */
+#define UMD_LOG_ALL       (0xFFFFFU)
 #define UMD_LOG_DEFAULT   (UMD_LOG_STATUS | UMD_LOG_STREAM | UMD_LOG_CONFIG | \
                            UMD_LOG_ZOOM | UMD_LOG_SYNC | UMD_LOG_POWER | \
                            UMD_LOG_PIPELINE | UMD_LOG_HAL3 | UMD_LOG_3A_SYNC | \
-                           UMD_LOG_SCENE | UMD_LOG_CAPTURE) /* 0x5D91D */
+                           UMD_LOG_SCENE | UMD_LOG_CAPTURE | UMD_LOG_LSC) /* 0xDD91D */
 #define UMD_VERBOSE_DEFAULT (UMD_LOG_NONE)
 
 /* ============================================================================
@@ -77,7 +78,8 @@ extern "C" {
 #define TRACE_MASK_SCENE      (1U << 11) /* 0x0800: SceneAnalyzer & Highlight AE */
 #define TRACE_MASK_GLARE      (1U << 12) /* 0x1000: ROI Glare detection & removal */
 #define TRACE_MASK_CAPTURE    (1U << 13) /* 0x2000: ZSL / AEB Mertens HDR capture */
-#define TRACE_MASK_ALL        (0x3FFFU)
+#define TRACE_MASK_LSC        (1U << 14) /* 0x4000: Flat-field color shading / inverse LSC */
+#define TRACE_MASK_ALL        (0x7FFFU)
 #define TRACE_MASK_DEFAULT    (TRACE_MASK_NONE)
 
 /* Shared mask check helpers */
@@ -105,6 +107,7 @@ static inline const char *UmdLogGroupName(uint32_t bit)
     case UMD_LOG_SCENE:    return "SCENE";
     case UMD_LOG_GLARE:    return "GLARE";
     case UMD_LOG_CAPTURE:  return "CAPTURE";
+    case UMD_LOG_LSC:      return "LSC";
     default:               return "OTHER";
     }
 }
@@ -126,6 +129,7 @@ static inline const char *TraceGroupName(uint32_t bit)
     case TRACE_MASK_SCENE:      return "SCENE";
     case TRACE_MASK_GLARE:      return "GLARE";
     case TRACE_MASK_CAPTURE:    return "CAPTURE";
+    case TRACE_MASK_LSC:        return "LSC";
     default:                    return "TRACE";
     }
 }

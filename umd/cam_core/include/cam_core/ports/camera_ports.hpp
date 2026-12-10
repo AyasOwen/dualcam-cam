@@ -88,7 +88,8 @@ public:
                                               int target_width,
                                               int target_height,
                                               const BgrTileHook& /*wide_hook*/,
-                                              std::vector<uint8_t>& out_jpeg) {
+                                              std::vector<uint8_t>& out_jpeg,
+                                              const BgrTileHook& /*tele_hook*/ = nullptr) {
         return ComposeDualJpeg(wide, tele, wide_fps, tele_fps,
                                target_width, target_height, out_jpeg);
     }
@@ -107,7 +108,8 @@ public:
     virtual CamResult ComposeNativeDualJpeg(const domain::FrameBuffer& wide,
                                             const domain::FrameBuffer& tele,
                                             int jpeg_quality,
-                                            std::vector<uint8_t>& out_jpeg) {
+                                            std::vector<uint8_t>& out_jpeg,
+                                            const BgrTileHook& /*tele_hook*/ = nullptr) {
         const int w = wide.HasValidPixels() ? wide.width : (tele.HasValidPixels() ? tele.width : 1280);
         const int h = wide.HasValidPixels() ? wide.height : (tele.HasValidPixels() ? tele.height : 720);
         (void)jpeg_quality;
