@@ -42,6 +42,11 @@ public:
                                        const BgrTileHook& tile_hook,
                                        std::vector<uint8_t>& out_jpeg) override;
 
+    CamResult ComposeNativeDualJpeg(const domain::FrameBuffer& wide,
+                                    const domain::FrameBuffer& tele,
+                                    int jpeg_quality,
+                                    std::vector<uint8_t>& out_jpeg) override;
+
 private:
     static cv::Mat BuildTile(const domain::FrameBuffer& frame,
                              const std::string& label,

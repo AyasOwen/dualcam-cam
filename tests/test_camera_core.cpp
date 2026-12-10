@@ -7,6 +7,7 @@
 #include <string>
 #include <thread>
 
+#include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
 
 #include "cam_chi/dual_camera_service.hpp"
@@ -15,6 +16,7 @@
 #include "cam_chi/specular_glare_remover.hpp"
 #include "cam_chi/three_a_sync_node.hpp"
 #include "cam_chi/zoom_sat_controller.hpp"
+#include "cam_core/adapters/opencv_frame_composer.hpp"
 #include "cam_core/adapters/txt_config_provider.hpp"
 #include "cam_core/drq.hpp"
 #include "cam_core/sync_primitives.hpp"
@@ -1315,6 +1317,37 @@ int main() {
         REQUIRE(CAM_SUCCEEDED(sa_dark.Evaluate(tap_light_fb, nullptr, true)));
         REQUIRE(sa_dark.GetState().metrics.rejected_light_sources >= 1U);
         REQUIRE(sa_dark.GetState().glare_rois.empty());
+    }
+
+    // 17. Native Full-Resolution Dual Snapshot Composer (no preview downscale, no HUD bar)
+    {
+        cam::adapters::outbound::OpenCvFrameComposer composer(72);
+        auto make_nat_nv12 = [](int w, int h, uint8_t yv) {
+            cam::domain::FrameBuffer fb{};
+            fb.valid = true;
+            fb.format = cam::domain::PixelFormat::NV12;
+            fb.width = w;
+            fb.height = h;
+            fb.stride = w;
+            fb.uv_stride = w;
+            fb.data.resize(static_cast<size_t>(w) * static_cast<size_t>(h) * 3U / 2U);
+            std::memset(fb.data.data(), yv, static_cast<size_t>(w) * static_cast<size_t>(h));
+            std::memset(fb.data.data() + static_cast<size_t>(w) * static_cast<size_t>(h), 128,
+                        static_cast<size_t>(w) * static_cast<size_t>(h) / 2U);
+            return fb;
+        };
+        auto w_nat = make_nat_nv12(1280, 720, 180);
+        auto t_nat = make_nat_nv12(1280, 720, 140);
+        std::vector<uint8_t> nat_jpg;
+        REQUIRE(CAM_SUCCEEDED(composer.ComposeNativeDualJpeg(w_nat, t_nat, 95, nat_jpg)));
+        cv::Mat dec = cv::imdecode(nat_jpg, cv::IMREAD_COLOR);
+        REQUIRE(!dec.empty());
+        REQUIRE(dec.cols == 2560 && dec.rows == 720);
+        // Verify NO dark HUD bar overwrote top rows (row 5 must preserve true native pixel Y~180 / Y~140)
+        const cv::Vec3b top_w = dec.at<cv::Vec3b>(5, 100);
+        const cv::Vec3b top_t = dec.at<cv::Vec3b>(5, 1280 + 100);
+        REQUIRE(top_w[1] > 165 && top_w[1] < 195);
+        REQUIRE(top_t[1] > 125 && top_t[1] < 155);
     }
 
     std::cout << "[test_camera_core] ALL TESTS PASSED!\n";

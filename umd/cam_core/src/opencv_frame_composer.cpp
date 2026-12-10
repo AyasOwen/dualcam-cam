@@ -203,4 +203,65 @@ CamResult OpenCvFrameComposer::EncodeSingleJpegWithHook(const domain::FrameBuffe
     return CAM_RESULT_SUCCESS;
 }
 
+CamResult OpenCvFrameComposer::ComposeNativeDualJpeg(const domain::FrameBuffer& wide,
+                                                     const domain::FrameBuffer& tele,
+                                                     int jpeg_quality,
+                                                     std::vector<uint8_t>& out_jpeg) {
+    const int nat_w = wide.HasValidPixels() ? wide.width : (tele.HasValidPixels() ? tele.width : 0);
+    const int nat_h = wide.HasValidPixels() ? wide.height : (tele.HasValidPixels() ? tele.height : 0);
+    if (nat_w <= 0 || nat_h <= 0) {
+        return CAM_RESULT_E_NOT_READY;
+    }
+
+    auto fill_native = [](const domain::FrameBuffer& frame, cv::Mat& dst) {
+        if (!frame.HasValidPixels()) {
+            dst.setTo(cv::Scalar(0, 0, 0));
+            return;
+        }
+        cv::Mat bgr;
+        if (frame.format == domain::PixelFormat::NV12) {
+            const uint8_t* y_ptr = frame.YPlane();
+            const uint8_t* uv_ptr = frame.UvPlane();
+            const int ys = frame.YStride();
+            const int uvs = frame.UvStride();
+            if (!frame.IsZeroCopy() && ys == frame.width && uvs == frame.width) {
+                cv::Mat nv12(frame.height * 3 / 2, frame.width, CV_8UC1,
+                             const_cast<uint8_t*>(y_ptr));
+                cv::cvtColor(nv12, bgr, cv::COLOR_YUV2BGR_NV12);
+            } else {
+                cv::Mat y_mat(frame.height, frame.width, CV_8UC1,
+                              const_cast<uint8_t*>(y_ptr), static_cast<size_t>(ys));
+                cv::Mat uv_mat(frame.height / 2, frame.width / 2, CV_8UC2,
+                               const_cast<uint8_t*>(uv_ptr), static_cast<size_t>(uvs));
+                cv::cvtColorTwoPlane(y_mat, uv_mat, bgr, cv::COLOR_YUV2BGR_NV12);
+            }
+        } else if (frame.format == domain::PixelFormat::BGRX) {
+            cv::Mat bgrx(frame.height, frame.width, CV_8UC4, const_cast<uint8_t*>(frame.YPlane()));
+            cv::cvtColor(bgrx, bgr, cv::COLOR_BGRA2BGR);
+        } else {
+            bgr = cv::Mat(frame.height, frame.width, CV_8UC3, const_cast<uint8_t*>(frame.YPlane()));
+        }
+
+        if (bgr.cols == dst.cols && bgr.rows == dst.rows) {
+            bgr.copyTo(dst);
+        } else {
+            cv::resize(bgr, dst, dst.size(), 0, 0, cv::INTER_LINEAR);
+        }
+    };
+
+    // Local Mat (NOT thread_local) so 2560x720 temporary buffer unmaps immediately after save
+    cv::Mat combined(nat_h, nat_w * 2, CV_8UC3);
+    cv::Mat left_roi = combined(cv::Rect(0, 0, nat_w, nat_h));
+    cv::Mat right_roi = combined(cv::Rect(nat_w, 0, nat_w, nat_h));
+    fill_native(wide, left_roi);
+    fill_native(tele, right_roi);
+
+    const int q = (jpeg_quality > 0) ? std::max(50, std::min(100, jpeg_quality)) : 95;
+    const std::vector<int> params = {cv::IMWRITE_JPEG_QUALITY, q};
+    if (!cv::imencode(".jpg", combined, out_jpeg, params)) {
+        return CAM_RESULT_E_FAILED;
+    }
+    return CAM_RESULT_SUCCESS;
+}
+
 }  // namespace cam::adapters::outbound

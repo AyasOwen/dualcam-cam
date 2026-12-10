@@ -625,9 +625,8 @@ CamResult DualCameraService::TriggerSnapshot(SnapshotReport& out_report) {
 
     std::vector<uint8_t> jpg;
     if (frame_composer_ &&
-        CAM_SUCCEEDED(frame_composer_->ComposeDualJpeg(
-            snap->wide, snap->tele, snap->stats.wide_fps, snap->stats.tele_fps,
-            640, 360, jpg))) {
+        CAM_SUCCEEDED(frame_composer_->ComposeNativeDualJpeg(
+            snap->wide, snap->tele, 95, jpg))) {
         out_report.dual_jpg_path = dir + "/snap_" + ts + "_dual.jpg";
         (void)adapters::outbound::YuvFileStorage::SaveBytes(jpg, out_report.dual_jpg_path);
     }
