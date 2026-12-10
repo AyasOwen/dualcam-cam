@@ -37,6 +37,14 @@ public:
     virtual CamResult ResetAeRegion() {
         return CAM_RESULT_E_NOT_SUPPORTED;
     }
+
+    // Optional dedicated Qualcomm-style StillStream AEB burst capture (never stops preview repeat())
+    virtual bool SupportsStillStream() const { return false; }
+    virtual CamResult CaptureAebBurst(const std::vector<float>& /*ev_offsets*/,
+                                      std::vector<domain::FrameBuffer>& /*out_frames*/,
+                                      uint32_t /*timeout_ms*/ = 1500) {
+        return CAM_RESULT_E_NOT_SUPPORTED;
+    }
 };
 
 class IConfigProvider {

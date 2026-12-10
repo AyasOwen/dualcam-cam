@@ -29,6 +29,8 @@ void PrintUsage(const char* prog) {
               << "  --port <N>          HTTP MJPEG port (default: 8080)\n"
               << "  --width <N>         Capture width per sensor (default: 1280)\n"
               << "  --height <N>        Capture height per sensor (default: 720)\n"
+              << "  --still-width <N>   Optional dedicated StillStream width (0 = mode native)\n"
+              << "  --still-height <N>  Optional dedicated StillStream height (0 = mode native)\n"
               << "  --fps <N>           Capture FPS (default: 30)\n"
               << "  --backend argus|gst Camera backend (default: argus = native libargus HW SOF)\n"
               << "  --config <path>     Override settings txt\n"
@@ -43,6 +45,8 @@ int main(int argc, char** argv) {
     uint16_t port = 8080;
     int width = 1280;
     int height = 720;
+    int still_width = 0;
+    int still_height = 0;
     int fps = 30;
     std::string backend = "argus";
     std::string config_path = "/home/aa/Camera/config/cam_override_settings.txt";
@@ -57,6 +61,10 @@ int main(int argc, char** argv) {
             width = std::atoi(argv[++i]);
         } else if (arg == "--height" && i + 1 < argc) {
             height = std::atoi(argv[++i]);
+        } else if (arg == "--still-width" && i + 1 < argc) {
+            still_width = std::atoi(argv[++i]);
+        } else if (arg == "--still-height" && i + 1 < argc) {
+            still_height = std::atoi(argv[++i]);
         } else if (arg == "--fps" && i + 1 < argc) {
             fps = std::atoi(argv[++i]);
         } else if (arg == "--backend" && i + 1 < argc) {
@@ -96,9 +104,11 @@ int main(int argc, char** argv) {
         wide_src, tele_src, cfg_provider, kmd_ctrl, composer);
 
     cam::domain::CameraProfile wide_prof{
-        cam::domain::CameraId::WIDE, 0, width, height, fps, "CAM0: WIDE (120deg)"};
+        cam::domain::CameraId::WIDE, 0, width, height, fps, "CAM0: WIDE (120deg)",
+        still_width, still_height};
     cam::domain::CameraProfile tele_prof{
-        cam::domain::CameraId::TELE, 1, width, height, fps, "CAM1: TELE (77deg+12mm)"};
+        cam::domain::CameraId::TELE, 1, width, height, fps, "CAM1: TELE (77deg+12mm)",
+        still_width, still_height};
 
     CamResult init_res = service->Initialize(wide_prof, tele_prof);
     if (CAM_FAILED(init_res)) {

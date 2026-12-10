@@ -33,6 +33,10 @@ public:
     CamResult SetExposureCompensation(float ev) override;
     CamResult SetAeRegion(float norm_x, float norm_y, float box_size, float weight) override;
     CamResult ResetAeRegion() override;
+    bool SupportsStillStream() const override { return true; }
+    CamResult CaptureAebBurst(const std::vector<float>& ev_offsets,
+                              std::vector<domain::FrameBuffer>& out_frames,
+                              uint32_t timeout_ms = 1500) override;
 
 private:
     struct Impl;

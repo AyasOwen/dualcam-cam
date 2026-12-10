@@ -25,6 +25,7 @@ DualCameraService::DualCameraService(
       tele_source_(tele_source),
       three_a_sync_(std::make_unique<ThreeASyncController>(std::move(tele_source))),
       scene_analyzer_(std::make_unique<SceneAnalyzer>()),
+      photo_capture_(std::make_unique<PhotoCaptureService>(capture_root_dir)),
       zoom_sat_(std::make_unique<ZoomSatController>()),
       config_provider_(std::move(config_provider)),
       kmd_control_(std::move(kmd_control)),
@@ -89,6 +90,9 @@ CamResult DualCameraService::ReloadConfig(domain::OverrideSettings* out_applied)
     if (three_a_sync_) {
         three_a_sync_->SetMaxSlewEvPerStep(loaded.three_a_slew_ev_per_step);
     }
+    if (photo_capture_) {
+        photo_capture_->SetDefaultMode(loaded.photo_mode);
+    }
 
     UMD_LOG(UMD_LOG_CONFIG,
             "applied overrides: kmd=0x%04x umd=0x%05x verb=0x%05x trace=0x%04x hal3EveryN=%u scene=%d hiAE=%d evalHz=%u slewEV=%.2f",
@@ -136,8 +140,13 @@ CamResult DualCameraService::Initialize(const domain::CameraProfile& wide_profil
                              "PreviewStream"},
         true);
     preview_stream->SetConsumer([this](const std::shared_ptr<domain::SyncedDualFrame>& f) -> CamResult {
-        std::lock_guard<std::mutex> lock(frame_mutex_);
-        latest_frame_ = f;
+        {
+            std::lock_guard<std::mutex> lock(frame_mutex_);
+            latest_frame_ = f;
+        }
+        if (photo_capture_) {
+            photo_capture_->PushZslFrame(f);
+        }
         return CAM_RESULT_SUCCESS;
     });
 
@@ -230,6 +239,9 @@ CamResult DualCameraService::Start() {
         return CAM_RESULT_SUCCESS;
     }
     (void)drq_.Start();
+    if (photo_capture_) {
+        (void)photo_capture_->Start();
+    }
     result_thread_ = std::thread(&DualCameraService::ResultDispatchLoop, this);
     submit_thread_ = std::thread(&DualCameraService::SubmitFeederLoop, this);
     UMD_LOG(UMD_LOG_STATUS,
@@ -254,6 +266,9 @@ CamResult DualCameraService::Stop() {
         result_thread_.join();
     }
     (void)drq_.Stop();
+    if (photo_capture_) {
+        (void)photo_capture_->Stop();
+    }
     {
         std::lock_guard<std::mutex> lock(inflight_mtx_);
         while (!inflight_q_.empty()) {
@@ -811,6 +826,47 @@ CamResult DualCameraService::ResetAeRegion() {
 
 domain::SceneState DualCameraService::GetSceneState() const {
     return scene_analyzer_ ? scene_analyzer_->GetState() : domain::SceneState{};
+}
+
+CamResult DualCameraService::SetPhotoMode(domain::PhotoMode mode) {
+    if (!photo_capture_) return CAM_RESULT_E_NOT_READY;
+    photo_capture_->SetDefaultMode(mode);
+    return CAM_RESULT_SUCCESS;
+}
+
+domain::PhotoMode DualCameraService::GetPhotoMode() const {
+    return photo_capture_ ? photo_capture_->GetDefaultMode() : domain::PhotoMode::AUTO;
+}
+
+CamResult DualCameraService::TriggerPhotoCapture(domain::PhotoMode mode_override,
+                                                 bool use_default_mode,
+                                                 bool save_nv12,
+                                                 bool wait_complete,
+                                                 domain::PhotoCaptureStatus& out_status) {
+    if (!photo_capture_) return CAM_RESULT_E_NOT_READY;
+    const domain::PhotoMode mode = use_default_mode ? photo_capture_->GetDefaultMode() : mode_override;
+    const domain::SceneState sc = GetSceneState();
+
+    std::vector<domain::GlareRoi> glare_rois;
+    if (scene_analyzer_) {
+        (void)scene_analyzer_->GetActiveGlareRois(glare_rois, nullptr);
+    }
+
+    const auto pmode = GetPowerMode();
+    std::shared_ptr<ports::ICameraSource> primary =
+        (pmode == domain::SensorPowerMode::SINGLE_TELE) ? tele_source_ : wide_source_;
+
+    auto aeb_gate = [this](bool active) {
+        if (scene_analyzer_) scene_analyzer_->SetAebSuspended(active);
+    };
+
+    return photo_capture_->TriggerCapture(
+        mode, save_nv12, sc.decision, std::move(glare_rois),
+        std::move(primary), std::move(aeb_gate), wait_complete, out_status);
+}
+
+domain::PhotoCaptureStatus DualCameraService::GetLastPhotoStatus() const {
+    return photo_capture_ ? photo_capture_->GetLastStatus() : domain::PhotoCaptureStatus{};
 }
 
 domain::SensorPowerMode DualCameraService::GetPowerMode() const {
