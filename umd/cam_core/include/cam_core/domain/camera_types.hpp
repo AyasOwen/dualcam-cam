@@ -200,6 +200,23 @@ struct OverrideSettings {
     PhotoMode photo_mode{PhotoMode::AUTO};
     uint32_t zoom_smooth_ms{180};
     bool zoom_anti_ghost{true};
+    bool tele_lsc_enable{true};
+};
+
+struct LscStatus {
+    bool enabled{true};
+    bool calibrated{false};
+    int grid_w{32};
+    int grid_h{18};
+    float center_rg{1.0f};
+    float center_bg{1.0f};
+    float edge_rg_before{1.0f};
+    float min_gain_r{1.0f};
+    float max_gain_r{1.0f};
+    float min_gain_b{1.0f};
+    float max_gain_b{1.0f};
+    uint64_t last_exec_us{0};
+    std::string lut_path;
 };
 
 enum class PixelFormat : int {

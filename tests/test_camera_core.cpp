@@ -10,6 +10,7 @@
 #include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
 
+#include "cam_chi/color_shading_corrector.hpp"
 #include "cam_chi/dual_camera_service.hpp"
 #include "cam_chi/photo_capture_service.hpp"
 #include "cam_chi/scene_analyzer.hpp"
@@ -109,9 +110,9 @@ int main() {
     const std::string sample =
         "# comment line\n"
         "traceMask=0x0013; kmdLogMask=0x0137;\n"
-        "umdLogMask=0x5D91D; umdVerboseMask=0x10000; hal3SummaryEveryN=1;\n"
+        "umdLogMask=0xDD91D; umdVerboseMask=0x10000; hal3SummaryEveryN=1;\n"
         "sceneEnable=1; sceneHighlightAeEnable=1; sceneEvalHz=15; threeASlewEvPerStep=0.25;\n"
-        "glareMode=force; glareOverlay=1; photoMode=hdr; zoomSmoothMs=200; zoomAntiGhost=1;\n";
+        "glareMode=force; glareOverlay=1; photoMode=hdr; zoomSmoothMs=200; zoomAntiGhost=1; teleLscEnable=0;\n";
     CamResult r = cam::adapters::outbound::TxtConfigProvider::ParseContent(sample, parsed);
     REQUIRE(CAM_SUCCEEDED(r));
     REQUIRE(parsed.trace_mask == 0x0013U);
@@ -128,6 +129,8 @@ int main() {
     REQUIRE(parsed.photo_mode == cam::domain::PhotoMode::HDR);
     REQUIRE(parsed.zoom_smooth_ms == 200U);
     REQUIRE(parsed.zoom_anti_ghost);
+    REQUIRE(!parsed.tele_lsc_enable);
+    REQUIRE(CAM_MASK_ENABLED(parsed.umd_log_mask, UMD_LOG_LSC));
     REQUIRE(CAM_MASK_ENABLED(parsed.umd_log_mask, UMD_LOG_SYNC));
     REQUIRE(CAM_MASK_ENABLED(parsed.umd_log_mask, UMD_LOG_PIPELINE));
     REQUIRE(CAM_MASK_ENABLED(parsed.umd_log_mask, UMD_LOG_SCENE));
@@ -1348,6 +1351,97 @@ int main() {
         const cv::Vec3b top_t = dec.at<cv::Vec3b>(5, 1280 + 100);
         REQUIRE(top_w[1] > 165 && top_w[1] < 195);
         REQUIRE(top_t[1] > 125 && top_t[1] < 155);
+    }
+
+    // 18. CAM1 Flat-Field Inverse LSC Calibration & Color Shading Removal (12mm CRA mismatch)
+    {
+        const std::string lut_file = "/tmp/cam_test_tele_lsc_lut.txt";
+        cam::application::ColorShadingCorrector lsc(lut_file);
+        REQUIRE(!lsc.IsCalibrated());
+        REQUIRE(!lsc.IsActive());
+
+        // Uncalibrated corrector MUST zero-cost skip with CAM_RESULT_SCENE_NOT_MATCHED
+        cv::Mat dummy_bgr(180, 320, CV_8UC3, cv::Scalar(120, 120, 120));
+        REQUIRE(lsc.ApplyBgr(dummy_bgr.data, dummy_bgr.cols, dummy_bgr.rows,
+                             static_cast<int>(dummy_bgr.step)) == CAM_RESULT_SCENE_NOT_MATCHED);
+
+        // Build synthetic 1280x720 white-wall NV12 with:
+        //   - Uneven room lighting gradient (left Y~165 -> right Y~115)
+        //   - Severe radial pink corner LSC mismatch (+50% R/G and +18% B/G in corners)
+        const int W = 1280, H = 720;
+        cv::Mat synth_bgr(H, W, CV_8UC3);
+        for (int y = 0; y < H; ++y) {
+            const float ny = (static_cast<float>(y) / static_cast<float>(H - 1)) * 2.0f - 1.0f;
+            for (int x = 0; x < W; ++x) {
+                const float nx = (static_cast<float>(x) / static_cast<float>(W - 1)) * 2.0f - 1.0f;
+                const float r2 = std::min(1.0f, (nx * nx + ny * ny) * 0.5f);
+                const float base_g = 155.0f - 35.0f * (static_cast<float>(x) / static_cast<float>(W));
+                const float r_val = std::min(240.0f, base_g * (1.0f + 0.50f * r2));
+                const float b_val = std::min(240.0f, base_g * (1.0f + 0.18f * r2));
+                synth_bgr.at<cv::Vec3b>(y, x) = cv::Vec3b(
+                    static_cast<uint8_t>(b_val),
+                    static_cast<uint8_t>(base_g),
+                    static_cast<uint8_t>(r_val));
+            }
+        }
+        cv::Mat yuv_i420;
+        cv::cvtColor(synth_bgr, yuv_i420, cv::COLOR_BGR2YUV_I420);
+        cam::domain::FrameBuffer raw_fb{};
+        raw_fb.valid = true;
+        raw_fb.format = cam::domain::PixelFormat::NV12;
+        raw_fb.width = W;
+        raw_fb.height = H;
+        raw_fb.stride = W;
+        raw_fb.uv_stride = W;
+        raw_fb.data.resize(static_cast<size_t>(W) * static_cast<size_t>(H) * 3U / 2U);
+        std::memcpy(raw_fb.data.data(), yuv_i420.data, static_cast<size_t>(W * H));
+        const uint8_t* u_src = yuv_i420.data + W * H;
+        const uint8_t* v_src = u_src + (W * H) / 4;
+        uint8_t* uv_dst = raw_fb.data.data() + W * H;
+        for (int i = 0; i < (W * H) / 4; ++i) {
+            uv_dst[i * 2] = u_src[i];
+            uv_dst[i * 2 + 1] = v_src[i];
+        }
+
+        std::string detail;
+        REQUIRE(CAM_SUCCEEDED(lsc.CalibrateFromNv12Frames({raw_fb}, &detail)));
+        REQUIRE(lsc.IsCalibrated());
+        REQUIRE(lsc.IsActive());
+        const auto st = lsc.GetStatus();
+        REQUIRE(st.edge_rg_before > 1.35f);
+        REQUIRE(st.min_gain_r < 0.75f);
+
+        // Reload LUT from disk in a fresh instance to verify persistence
+        cam::application::ColorShadingCorrector lsc_reloaded(lut_file);
+        REQUIRE(CAM_SUCCEEDED(lsc_reloaded.LoadFromFile()));
+        REQUIRE(lsc_reloaded.IsActive());
+
+        // Apply to BGR copy and verify all 4 pink corners drop from R/G~1.50 down to neutral ~1.00!
+        cv::Mat corr_bgr = synth_bgr.clone();
+        REQUIRE(CAM_SUCCEEDED(lsc_reloaded.ApplyBgr(
+            corr_bgr.data, corr_bgr.cols, corr_bgr.rows, static_cast<int>(corr_bgr.step))));
+        auto check_rg = [](const cv::Mat& im, int cx, int cy) {
+            const cv::Vec3b px = im.at<cv::Vec3b>(cy, cx);
+            return static_cast<float>(px[2]) / std::max(1.0f, static_cast<float>(px[1]));
+        };
+        REQUIRE(std::fabs(check_rg(corr_bgr, 640, 360) - 1.0f) < 0.04f);
+        REQUIRE(std::fabs(check_rg(corr_bgr, 40, 40) - 1.0f) < 0.05f);
+        REQUIRE(std::fabs(check_rg(corr_bgr, 1240, 40) - 1.0f) < 0.05f);
+        REQUIRE(std::fabs(check_rg(corr_bgr, 40, 680) - 1.0f) < 0.05f);
+        REQUIRE(std::fabs(check_rg(corr_bgr, 1240, 680) - 1.0f) < 0.05f);
+
+        // Verify ApplyNv12ToCopy also neutralizes corners without mutating raw_fb
+        cam::domain::FrameBuffer corr_nv12{};
+        REQUIRE(CAM_SUCCEEDED(lsc_reloaded.ApplyNv12ToCopy(raw_fb, corr_nv12)));
+        cv::Mat nv12_mat(H * 3 / 2, W, CV_8UC1, corr_nv12.data.data());
+        cv::Mat nv12_bgr;
+        cv::cvtColor(nv12_mat, nv12_bgr, cv::COLOR_YUV2BGR_NV12);
+        REQUIRE(std::fabs(check_rg(nv12_bgr, 1240, 40) - 1.0f) < 0.06f);
+        REQUIRE(std::fabs(check_rg(nv12_bgr, 40, 680) - 1.0f) < 0.06f);
+
+        // Verify Reset cleans LUT file & returns to inactive
+        REQUIRE(CAM_SUCCEEDED(lsc_reloaded.Reset()));
+        REQUIRE(!lsc_reloaded.IsActive());
     }
 
     std::cout << "[test_camera_core] ALL TESTS PASSED!\n";

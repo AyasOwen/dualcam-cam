@@ -367,7 +367,8 @@ CamResult ZoomSatController::RenderZoomJpeg(const domain::SyncedDualFrame& frame
                                             int out_height,
                                             int jpeg_quality,
                                             std::vector<uint8_t>& out_jpeg,
-                                            const ports::IFrameComposer::BgrTileHook& post_hook) const {
+                                            const ports::IFrameComposer::BgrTileHook& post_hook,
+                                            const ColorShadingCorrector* tele_lsc) const {
     CAM_TRACE_SCOPE(TRACE_MASK_ZOOM, "SAT::RenderZoomJpeg");
 
     const float z = GetZoomRatio();
@@ -404,6 +405,12 @@ CamResult ZoomSatController::RenderZoomJpeg(const domain::SyncedDualFrame& frame
         // Pure Tele digital zoom (aligned smoothly with optical ratio s, NV12 crop BEFORE cvtColor!)
         const float tele_z = std::max(1.0f, z / s);
         CropZoomNv12ToBgr(frame.tele, tele_z, out_width, out_height, canvas);
+        if (tele_lsc && tele_lsc->IsActive()) {
+            const float inv_z = 1.0f / tele_z;
+            const float u0 = 0.5f - 0.5f * inv_z;
+            (void)tele_lsc->ApplyBgr(canvas.data, canvas.cols, canvas.rows,
+                                     static_cast<int>(canvas.step), u0, u0, inv_z, inv_z);
+        }
     } else {
         // Transition Cross-Fade Zone: crop Wide directly in NV12, warp Tele into Wide viewport via A_w2t!
         cv::Mat wide_view;
@@ -429,6 +436,10 @@ CamResult ZoomSatController::RenderZoomJpeg(const domain::SyncedDualFrame& frame
             tele_scale_inv = 0.5;
         } else {
             Nv12ToBgrZeroCopy(frame.tele, tele_bgr);
+        }
+        if (tele_lsc && tele_lsc->IsActive() && !tele_bgr.empty()) {
+            (void)tele_lsc->ApplyBgr(tele_bgr.data, tele_bgr.cols, tele_bgr.rows,
+                                     static_cast<int>(tele_bgr.step));
         }
 
         cv::Mat tele_view;

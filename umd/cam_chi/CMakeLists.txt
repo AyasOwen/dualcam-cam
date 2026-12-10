@@ -1,5 +1,6 @@
 # libcam_chi.so (CHI-style UMD Orchestration & Algorithms: Dual-Cam, FrameSync, future Zoom/EIS/AI)
 add_library(cam_chi SHARED
+    src/color_shading_corrector.cpp
     src/dual_camera_service.cpp
     src/three_a_sync_node.cpp
     src/scene_analyzer.cpp

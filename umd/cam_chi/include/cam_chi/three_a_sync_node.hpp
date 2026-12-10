@@ -5,6 +5,7 @@
 #include <memory>
 #include <mutex>
 
+#include "cam_chi/color_shading_corrector.hpp"
 #include "cam_core/domain/camera_types.hpp"
 #include "cam_core/ports/camera_ports.hpp"
 #include "cam_result.h"
@@ -54,10 +55,12 @@ public:
     void SetAebSuspended(bool suspended);
 
     // Stage 1 (DRQ Node: 3ASyncMaster). Optional SpatialAlignment enables exact
-    // matched-object overlap sampling (eliminates Wide 120deg vs Tele 77deg/12mm FOV bias!)
+    // matched-object overlap sampling; optional ColorShadingCorrector applies inverse LSC
+    // to sparse Tele YUV samples (~1us) so 3A Sync AWB sees color-corrected Tele!
     CamResult ComputeMasterDecision(const domain::SyncedDualFrame& frame,
                                     ThreeASyncDecision& out_decision,
-                                    const domain::SpatialAlignment* alignment = nullptr);
+                                    const domain::SpatialAlignment* alignment = nullptr,
+                                    const ColorShadingCorrector* tele_lsc = nullptr);
 
     // Stage 2 (DRQ Node: 3ASyncSlave)
     CamResult ApplySlaveControl(const ThreeASyncDecision& decision);

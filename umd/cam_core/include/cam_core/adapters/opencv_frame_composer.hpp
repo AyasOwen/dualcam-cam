@@ -32,7 +32,8 @@ public:
                                       int target_width,
                                       int target_height,
                                       const BgrTileHook& wide_hook,
-                                      std::vector<uint8_t>& out_jpeg) override;
+                                      std::vector<uint8_t>& out_jpeg,
+                                      const BgrTileHook& tele_hook = nullptr) override;
 
     CamResult EncodeSingleJpegWithHook(const domain::FrameBuffer& frame,
                                        const std::string& label,
@@ -45,7 +46,8 @@ public:
     CamResult ComposeNativeDualJpeg(const domain::FrameBuffer& wide,
                                     const domain::FrameBuffer& tele,
                                     int jpeg_quality,
-                                    std::vector<uint8_t>& out_jpeg) override;
+                                    std::vector<uint8_t>& out_jpeg,
+                                    const BgrTileHook& tele_hook = nullptr) override;
 
 private:
     static cv::Mat BuildTile(const domain::FrameBuffer& frame,
