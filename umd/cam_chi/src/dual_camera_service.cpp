@@ -83,6 +83,8 @@ CamResult DualCameraService::ReloadConfig(domain::OverrideSettings* out_applied)
         scene_analyzer_->SetEnabled(loaded.scene_enable);
         scene_analyzer_->SetHighlightAeEnabled(loaded.scene_highlight_ae_enable);
         scene_analyzer_->SetEvalHz(loaded.scene_eval_hz);
+        scene_analyzer_->SetGlareMode(loaded.glare_mode);
+        scene_analyzer_->SetGlareOverlay(loaded.glare_overlay);
     }
     if (three_a_sync_) {
         three_a_sync_->SetMaxSlewEvPerStep(loaded.three_a_slew_ev_per_step);
@@ -444,7 +446,7 @@ void DualCameraService::ProcessResult(const InFlightRequest& inflight,
             const double t_gain = ctx->frame ? static_cast<double>(ctx->frame->tele.meta.analog_gain) : 0.0;
             const double dt_ms = ctx->frame ? static_cast<double>(ctx->frame->phase_delta_us) / 1000.0 : 0.0;
             UMD_LOG(UMD_LOG_HAL3,
-                    "req#%llu mode=%s dt=%+.2fms | W:exp=%.2fms g=%.2f ev=%+.2f | T:exp=%.2fms g=%.2f yDt=%+.1f | scene=%s hl=%.1f%% sh=%.1f%% dr=%.0f | zoom=%.2fx(a=%.2f) | pipe=%.2fms btl=%s(%s)",
+                    "req#%llu mode=%s dt=%+.2fms | W:exp=%.2fms g=%.2f ev=%+.2f | T:exp=%.2fms g=%.2f yDt=%+.1f | scene=%s hl=%.1f%% sh=%.1f%% dr=%.0f | glare=%s rois=%zu(%.1f%%) | zoom=%.2fx(a=%.2f) | pipe=%.2fms btl=%s(%s)",
                     static_cast<unsigned long long>(req_id),
                     domain::SensorPowerModeToStr(GetPowerMode()),
                     dt_ms,
@@ -454,6 +456,9 @@ void DualCameraService::ProcessResult(const InFlightRequest& inflight,
                     static_cast<double>(sc.metrics.highlight_overflow_ratio * 100.0f),
                     static_cast<double>(sc.metrics.shadow_underexp_ratio * 100.0f),
                     static_cast<double>(sc.metrics.dynamic_range_span),
+                    domain::GlareModeToStr(sc.glare_mode),
+                    sc.glare_rois.size(),
+                    static_cast<double>(sc.total_glare_area_ratio * 100.0f),
                     static_cast<double>(zs.zoom_ratio), static_cast<double>(zs.blend_alpha),
                     static_cast<double>(ctx->hal3_profile.total_latency_us) / 1000.0,
                     ctx->hal3_profile.bottleneck_node.c_str(),
@@ -741,6 +746,18 @@ CamResult DualCameraService::SetHighlightAeEnabled(bool enable) {
     return CAM_RESULT_SUCCESS;
 }
 
+CamResult DualCameraService::SetGlareMode(domain::GlareMode mode) {
+    if (!scene_analyzer_) return CAM_RESULT_E_NOT_READY;
+    scene_analyzer_->SetGlareMode(mode);
+    return CAM_RESULT_SUCCESS;
+}
+
+CamResult DualCameraService::SetGlareOverlay(bool enable) {
+    if (!scene_analyzer_) return CAM_RESULT_E_NOT_READY;
+    scene_analyzer_->SetGlareOverlay(enable);
+    return CAM_RESULT_SUCCESS;
+}
+
 CamResult DualCameraService::SetAeRegion(float norm_x, float norm_y, float box_size, float weight) {
     auto clamp01 = [](float v) { return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v); };
     domain::AeRegionConfig cfg{};
@@ -823,10 +840,23 @@ CamResult DualCameraService::GetLatestJpeg(domain::PreviewMode mode,
     const uint64_t w_seq = frame->wide.seq;
     const uint64_t t_seq = frame->tele.seq;
     const float cur_zoom = zoom_sat_ ? zoom_sat_->GetZoomRatio() : 1.0f;
+
+    std::vector<domain::GlareRoi> glare_rois;
+    bool glare_overlay = false;
+    bool glare_active = false;
+    if (scene_analyzer_) {
+        CamResult gr = scene_analyzer_->GetActiveGlareRois(glare_rois, &glare_overlay);
+        glare_active = CAM_SUCCEEDED(gr) && !glare_rois.empty();
+    }
+    const uint64_t glare_sig = (glare_active ? (glare_rois.size() << 2) : 0ULL) |
+                               (glare_overlay ? 2ULL : 0ULL) |
+                               (glare_active ? 1ULL : 0ULL);
+
     {
         std::lock_guard<std::mutex> lock(jpeg_cache_mtx_);
         if (!cached_jpeg_.empty() && cached_mode_ == mode &&
             cached_wide_seq_ == w_seq && cached_tele_seq_ == t_seq &&
+            cached_glare_sig_ == glare_sig &&
             (mode != domain::PreviewMode::ZOOM_SAT || std::fabs(cached_zoom_ - cur_zoom) < 0.005f)) {
             out_jpeg = cached_jpeg_;
             jpeg_cache_hits_.fetch_add(1, std::memory_order_relaxed);
@@ -839,18 +869,25 @@ CamResult DualCameraService::GetLatestJpeg(domain::PreviewMode mode,
     const int tile_h = 360;
     const auto& st = frame->stats;
 
+    ports::IFrameComposer::BgrTileHook glare_hook = nullptr;
+    if (glare_active) {
+        glare_hook = [glare_rois, glare_overlay](uint8_t* bgr, int w, int h, int stride) {
+            (void)SpecularGlareRemover::ProcessPreviewBgr(bgr, w, h, stride, glare_rois, glare_overlay);
+        };
+    }
+
     CamResult enc_res = CAM_RESULT_SUCCESS;
     if (mode == domain::PreviewMode::ZOOM_SAT && zoom_sat_) {
-        enc_res = zoom_sat_->RenderZoomJpeg(*frame, 960, 540, 80, out_jpeg);
+        enc_res = zoom_sat_->RenderZoomJpeg(*frame, 960, 540, 80, out_jpeg, glare_hook);
     } else if (mode == domain::PreviewMode::WIDE_ONLY) {
-        enc_res = frame_composer_->EncodeSingleJpeg(
-            frame->wide, wide_profile_.label, st.wide_fps, tile_w, tile_h, out_jpeg);
+        enc_res = frame_composer_->EncodeSingleJpegWithHook(
+            frame->wide, wide_profile_.label, st.wide_fps, tile_w, tile_h, glare_hook, out_jpeg);
     } else if (mode == domain::PreviewMode::TELE_ONLY) {
         enc_res = frame_composer_->EncodeSingleJpeg(
             frame->tele, tele_profile_.label, st.tele_fps, tile_w, tile_h, out_jpeg);
     } else {
-        enc_res = frame_composer_->ComposeDualJpeg(
-            frame->wide, frame->tele, st.wide_fps, st.tele_fps, tile_w, tile_h, out_jpeg);
+        enc_res = frame_composer_->ComposeDualJpegWithHook(
+            frame->wide, frame->tele, st.wide_fps, st.tele_fps, tile_w, tile_h, glare_hook, out_jpeg);
     }
 
     if (CAM_SUCCEEDED(enc_res) && !out_jpeg.empty()) {
@@ -859,6 +896,7 @@ CamResult DualCameraService::GetLatestJpeg(domain::PreviewMode mode,
         cached_wide_seq_ = w_seq;
         cached_tele_seq_ = t_seq;
         cached_zoom_ = cur_zoom;
+        cached_glare_sig_ = glare_sig;
         cached_jpeg_ = out_jpeg;
     }
     return enc_res;

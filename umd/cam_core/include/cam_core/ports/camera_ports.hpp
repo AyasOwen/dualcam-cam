@@ -1,5 +1,7 @@
 #pragma once
 
+#include <functional>
+
 #include "cam_core/domain/camera_types.hpp"
 
 namespace cam::ports {
@@ -52,6 +54,9 @@ public:
 
 class IFrameComposer {
 public:
+    // Pure raw-pixel post-processing hook (keeps cam_core/ports zero-dependency on CHI/OpenCV)
+    using BgrTileHook = std::function<void(uint8_t* bgr_data, int width, int height, int stride)>;
+
     virtual ~IFrameComposer() = default;
     virtual CamResult ComposeDualJpeg(const domain::FrameBuffer& wide,
                                       const domain::FrameBuffer& tele,
@@ -67,6 +72,28 @@ public:
                                        int target_width,
                                        int target_height,
                                        std::vector<uint8_t>& out_jpeg) = 0;
+
+    virtual CamResult ComposeDualJpegWithHook(const domain::FrameBuffer& wide,
+                                              const domain::FrameBuffer& tele,
+                                              double wide_fps,
+                                              double tele_fps,
+                                              int target_width,
+                                              int target_height,
+                                              const BgrTileHook& /*wide_hook*/,
+                                              std::vector<uint8_t>& out_jpeg) {
+        return ComposeDualJpeg(wide, tele, wide_fps, tele_fps,
+                               target_width, target_height, out_jpeg);
+    }
+
+    virtual CamResult EncodeSingleJpegWithHook(const domain::FrameBuffer& frame,
+                                               const std::string& label,
+                                               double fps,
+                                               int target_width,
+                                               int target_height,
+                                               const BgrTileHook& /*tile_hook*/,
+                                               std::vector<uint8_t>& out_jpeg) {
+        return EncodeSingleJpeg(frame, label, fps, target_width, target_height, out_jpeg);
+    }
 };
 
 }  // namespace cam::ports

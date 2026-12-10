@@ -40,6 +40,8 @@ public:
     void SetEvalHz(uint32_t hz);
     void SetConfirmStreak(uint32_t streak);
     void SetCooldownMs(uint32_t cooldown_ms);
+    void SetGlareMode(domain::GlareMode mode);
+    void SetGlareOverlay(bool enable);
 
     // Priority gates: user Tap-to-AE ROI & instant AEB burst override automatic Highlight AE
     void SetAeRegionState(const domain::AeRegionConfig& region);
@@ -51,12 +53,18 @@ public:
                        SceneEvalAction* out_action = nullptr,
                        bool force = false);
 
+    // Fetch active sparse glare ROIs. Returns CAM_RESULT_SCENE_NOT_MATCHED when glare mode
+    // is OFF or no specular glare ROIs are active (zero-overhead skip for downstream remover).
+    CamResult GetActiveGlareRois(std::vector<domain::GlareRoi>& out_rois,
+                                 bool* out_draw_overlay = nullptr) const;
+
     domain::SceneState GetState() const;
 
 private:
     static uint64_t SteadyNowUs();
     domain::SceneDecision ClassifyWithHysteresis(const domain::SceneMetrics& m,
                                                  domain::SceneDecision current) const;
+    CamResult ExtractGlareRoisLocked();
 
     mutable std::mutex mtx_;
     domain::SceneState state_{};
@@ -75,6 +83,8 @@ private:
     std::array<uint8_t, kGridW * kGridH> grid_y_{};
     std::array<uint8_t, kGridW * kGridH> grid_chroma_{};
     std::array<uint8_t, kGridW * kGridH> grid_spec_{};
+    std::array<uint8_t, kGridW * kGridH> bfs_visited_{};
+    std::array<int, kGridW * kGridH> bfs_queue_{};
 };
 
 }  // namespace cam::application

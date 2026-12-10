@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "cam_chi/scene_analyzer.hpp"
+#include "cam_chi/specular_glare_remover.hpp"
 #include "cam_chi/three_a_sync_node.hpp"
 #include "cam_chi/zoom_sat_controller.hpp"
 #include "cam_core/adapters/yuv_file_storage.hpp"
@@ -102,9 +103,11 @@ public:
     void ResetZoomAlignment();
     domain::ZoomSatStats GetZoomStats() const;
 
-    // Sub-Plan A: Adaptive SceneAnalyzer, Highlight-Weighted AE & Tap-to-AE
+    // Sub-Plan A & B: Adaptive SceneAnalyzer, Highlight-Weighted AE, Tap-to-AE & ROI Glare Removal
     CamResult SetSceneEnabled(bool enable);
     CamResult SetHighlightAeEnabled(bool enable);
+    CamResult SetGlareMode(domain::GlareMode mode);
+    CamResult SetGlareOverlay(bool enable);
     CamResult SetAeRegion(float norm_x, float norm_y, float box_size = 0.20f, float weight = 1.0f);
     CamResult ResetAeRegion();
     domain::SceneState GetSceneState() const;
@@ -172,6 +175,7 @@ private:
     mutable uint64_t cached_tele_seq_{0};
     mutable domain::PreviewMode cached_mode_{domain::PreviewMode::DUAL_SIDE_BY_SIDE};
     mutable float cached_zoom_{1.0f};
+    mutable uint64_t cached_glare_sig_{0};
     mutable std::vector<uint8_t> cached_jpeg_;
     mutable std::atomic<uint64_t> jpeg_cache_hits_{0};
 

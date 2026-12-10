@@ -22,7 +22,8 @@ namespace {
 void BuildTileInto(const domain::FrameBuffer& frame,
                    const std::string& label,
                    double fps,
-                   cv::Mat& dst_tile) {
+                   cv::Mat& dst_tile,
+                   const ports::IFrameComposer::BgrTileHook& hook = nullptr) {
     const int target_width = dst_tile.cols;
     const int target_height = dst_tile.rows;
 
@@ -105,6 +106,10 @@ void BuildTileInto(const domain::FrameBuffer& frame,
                     cv::FONT_HERSHEY_SIMPLEX, 0.75, cv::Scalar(70, 90, 240), 2);
     }
 
+    if (hook && frame.HasValidPixels()) {
+        hook(dst_tile.data, dst_tile.cols, dst_tile.rows, static_cast<int>(dst_tile.step));
+    }
+
     cv::rectangle(dst_tile, cv::Point(0, 0), cv::Point(target_width, 32),
                   cv::Scalar(16, 18, 22), cv::FILLED);
     char hud[128];
@@ -132,6 +137,18 @@ CamResult OpenCvFrameComposer::ComposeDualJpeg(const domain::FrameBuffer& wide,
                                                int target_width,
                                                int target_height,
                                                std::vector<uint8_t>& out_jpeg) {
+    return ComposeDualJpegWithHook(wide, tele, wide_fps, tele_fps,
+                                   target_width, target_height, nullptr, out_jpeg);
+}
+
+CamResult OpenCvFrameComposer::ComposeDualJpegWithHook(const domain::FrameBuffer& wide,
+                                                       const domain::FrameBuffer& tele,
+                                                       double wide_fps,
+                                                       double tele_fps,
+                                                       int target_width,
+                                                       int target_height,
+                                                       const BgrTileHook& wide_hook,
+                                                       std::vector<uint8_t>& out_jpeg) {
     // Write left/right tiles directly into a single combined canvas (eliminates hconcat copy)
     thread_local cv::Mat combined;
     if (combined.rows != target_height || combined.cols != target_width * 2 ||
@@ -141,8 +158,8 @@ CamResult OpenCvFrameComposer::ComposeDualJpeg(const domain::FrameBuffer& wide,
     cv::Mat left_roi = combined(cv::Rect(0, 0, target_width, target_height));
     cv::Mat right_roi = combined(cv::Rect(target_width, 0, target_width, target_height));
 
-    BuildTileInto(wide, "CAM0: WIDE (120deg)", wide_fps, left_roi);
-    BuildTileInto(tele, "CAM1: TELE (77deg+12mm)", tele_fps, right_roi);
+    BuildTileInto(wide, "CAM0: WIDE (120deg)", wide_fps, left_roi, wide_hook);
+    BuildTileInto(tele, "CAM1: TELE (77deg+12mm)", tele_fps, right_roi, nullptr);
 
     const std::vector<int> params = {cv::IMWRITE_JPEG_QUALITY, jpeg_quality_};
     {
@@ -160,11 +177,22 @@ CamResult OpenCvFrameComposer::EncodeSingleJpeg(const domain::FrameBuffer& frame
                                                 int target_width,
                                                 int target_height,
                                                 std::vector<uint8_t>& out_jpeg) {
+    return EncodeSingleJpegWithHook(frame, label, fps, target_width, target_height,
+                                    nullptr, out_jpeg);
+}
+
+CamResult OpenCvFrameComposer::EncodeSingleJpegWithHook(const domain::FrameBuffer& frame,
+                                                        const std::string& label,
+                                                        double fps,
+                                                        int target_width,
+                                                        int target_height,
+                                                        const BgrTileHook& tile_hook,
+                                                        std::vector<uint8_t>& out_jpeg) {
     thread_local cv::Mat tile;
     if (tile.rows != target_height || tile.cols != target_width || tile.type() != CV_8UC3) {
         tile.create(target_height, target_width, CV_8UC3);
     }
-    BuildTileInto(frame, label, fps, tile);
+    BuildTileInto(frame, label, fps, tile, tile_hook);
     const std::vector<int> params = {cv::IMWRITE_JPEG_QUALITY, jpeg_quality_};
     {
         CAM_TRACE_SCOPE(TRACE_MASK_HTTP_IO, "Composer::JpegEncode");

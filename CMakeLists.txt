@@ -15,7 +15,7 @@ set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib")
 set(CMAKE_BUILD_RPATH "$ORIGIN/../lib")
 set(CMAKE_INSTALL_RPATH "$ORIGIN/../lib")
 
-find_package(OpenCV REQUIRED COMPONENTS core imgproc imgcodecs videoio features2d calib3d)
+find_package(OpenCV REQUIRED COMPONENTS core imgproc imgcodecs videoio features2d calib3d photo)
 find_package(Threads REQUIRED)
 
 # 1. UMD Core + KMD-domain Sync (.so) + CHI Orchestration (.so)

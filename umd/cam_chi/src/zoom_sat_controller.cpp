@@ -144,7 +144,8 @@ CamResult ZoomSatController::RenderZoomJpeg(const domain::SyncedDualFrame& frame
                                             int out_width,
                                             int out_height,
                                             int jpeg_quality,
-                                            std::vector<uint8_t>& out_jpeg) const {
+                                            std::vector<uint8_t>& out_jpeg,
+                                            const ports::IFrameComposer::BgrTileHook& post_hook) const {
     CAM_TRACE_SCOPE(TRACE_MASK_ZOOM, "SAT::RenderZoomJpeg");
 
     const float z = zoom_ratio_.load(std::memory_order_relaxed);
@@ -224,6 +225,10 @@ CamResult ZoomSatController::RenderZoomJpeg(const domain::SyncedDualFrame& frame
 
         cv::addWeighted(wide_view, 1.0 - static_cast<double>(alpha),
                         tele_view, static_cast<double>(alpha), 0.0, canvas);
+    }
+
+    if (post_hook && alpha < 0.5f) {
+        post_hook(canvas.data, canvas.cols, canvas.rows, static_cast<int>(canvas.step));
     }
 
     // Compact SAT Zoom HUD bar
