@@ -127,7 +127,8 @@ public:
 
     CamResult ReloadConfig(domain::OverrideSettings* out_applied = nullptr);
     CamResult GetLatestJpeg(domain::PreviewMode mode,
-                            std::vector<uint8_t>& out_jpeg) const;
+                            std::vector<uint8_t>& out_jpeg,
+                            bool streaming = false) const;
 
     domain::OverrideSettings GetCurrentSettings() const;
     domain::SyncStats GetSyncStats() const;

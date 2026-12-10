@@ -22,10 +22,12 @@ public:
     OnlineSpatialAligner();
     ~OnlineSpatialAligner();
 
-    // Run one alignment step on a synced Wide+Tele NV12 pair (rate-limited internally)
+    // Run one alignment step on a synced Wide+Tele NV12 pair (adaptive rate-limit:
+    // 0.5Hz when locked & zoom=1.0x, 2Hz when locked & zooming, ~8Hz when searching)
     CamResult Update(const domain::FrameBuffer& wide,
                      const domain::FrameBuffer& tele,
-                     bool force_now = false);
+                     bool force_now = false,
+                     bool zoom_active = false);
 
     void Reset();
     domain::SpatialAlignment GetAlignment() const;

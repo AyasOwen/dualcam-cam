@@ -12,9 +12,9 @@ namespace cam::adapters::outbound {
 
 OpenCvFrameComposer::OpenCvFrameComposer(int jpeg_quality)
     : jpeg_quality_(jpeg_quality) {
-    // Cap OpenCV internal worker threads so HTTP preview never wakes all 6 CPU cores
-    // and competes with real-time 60fps CAM0/CAM1 capture threads.
-    cv::setNumThreads(2);
+    // Keep OpenCV single-threaded NEON: avoids waking multi-core worker pools on tiny
+    // 640x360 debug tiles and reserves CPU cores for 60fps CAM0/CAM1 and co-resident apps.
+    cv::setNumThreads(1);
 }
 
 namespace {

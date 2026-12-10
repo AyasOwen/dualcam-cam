@@ -16,8 +16,9 @@ namespace {
 
 constexpr int kWorkW = 256;
 constexpr int kWorkH = 144;
-constexpr uint64_t kLockedIntervalUs = 300000ULL;    // ~3.3 Hz when locked (ultra-low CPU)
-constexpr uint64_t kUnlockedIntervalUs = 80000ULL;   // ~12.5 Hz when searching / re-locking
+constexpr uint64_t kLockedIdleIntervalUs = 2000000ULL;  // 0.5 Hz when locked & zoom=1.0x (minimal idle CPU!)
+constexpr uint64_t kLockedZoomIntervalUs = 500000ULL;   // 2.0 Hz when locked & actively zooming
+constexpr uint64_t kUnlockedIntervalUs = 120000ULL;     // ~8.3 Hz when searching / re-locking
 constexpr int kMinInliers = 10;
 constexpr float kMinInlierRatio = 0.28f;
 constexpr int kDisplaceConfirmFrames = 3;            // 3 consistent displaced frames reject parallax ping-pong
@@ -44,11 +45,11 @@ struct OnlineSpatialAligner::Impl {
     float pending_scale{1.65f};
 
     Impl() {
-        // Multi-scale ORB tuned for wide-to-tele scale ratios (1.0x .. 4.5x)
+        // Multi-scale ORB tuned for wide-to-tele scale ratios (1.0x .. 4.5x), lean CPU footprint
         orb = cv::ORB::create(
-            220,    // nfeatures (fast ~6ms @ 256x144)
-            1.2f,   // scaleFactor
-            6,      // nlevels
+            160,    // nfeatures (~2x faster than 220 while preserving 4-DoF lock accuracy)
+            1.25f,  // scaleFactor
+            4,      // nlevels
             15,     // edgeThreshold
             0,      // firstLevel
             2,      // WTA_K
@@ -77,7 +78,8 @@ domain::SpatialAlignment OnlineSpatialAligner::GetAlignment() const {
 
 CamResult OnlineSpatialAligner::Update(const domain::FrameBuffer& wide,
                                        const domain::FrameBuffer& tele,
-                                       bool force_now) {
+                                       bool force_now,
+                                       bool zoom_active) {
     if (!wide.HasValidPixels() || !tele.HasValidPixels() ||
         wide.format != domain::PixelFormat::NV12 ||
         tele.format != domain::PixelFormat::NV12) {
@@ -87,7 +89,10 @@ CamResult OnlineSpatialAligner::Update(const domain::FrameBuffer& wide,
     const uint64_t now_us = SteadyNowUs();
     {
         std::lock_guard<std::mutex> lock(impl_->mtx);
-        const uint64_t interval = impl_->state.locked ? kLockedIntervalUs : kUnlockedIntervalUs;
+        uint64_t interval = kUnlockedIntervalUs;
+        if (impl_->state.locked && impl_->displace_streak == 0) {
+            interval = zoom_active ? kLockedZoomIntervalUs : kLockedIdleIntervalUs;
+        }
         if (!force_now && impl_->last_run_ts_us > 0 && (now_us - impl_->last_run_ts_us) < interval) {
             return CAM_RESULT_SUCCESS;
         }
@@ -162,7 +167,7 @@ CamResult OnlineSpatialAligner::Update(const domain::FrameBuffer& wide,
     // 4. Fit 4-DoF Similarity Transform (scale, rotation, tx, ty) via RANSAC
     cv::Mat inlier_mask;
     cv::Mat M = cv::estimateAffinePartial2D(
-        pts_w, pts_t, inlier_mask, cv::RANSAC, 8.0, 1000, 0.99, 10);
+        pts_w, pts_t, inlier_mask, cv::RANSAC, 8.0, 400, 0.99, 10);
 
     const uint64_t align_us = SteadyNowUs() - t0;
     if (M.empty() || M.rows != 2 || M.cols != 3) {

@@ -65,7 +65,7 @@ void CropZoomNv12ToBgr(const domain::FrameBuffer& fb, float zoom, int out_w, int
     cv::Mat y_roi(ch, cw, CV_8UC1, const_cast<uint8_t*>(y_ptr), static_cast<size_t>(fb.YStride()));
     cv::Mat uv_roi(ch / 2, cw / 2, CV_8UC2, const_cast<uint8_t*>(uv_ptr), static_cast<size_t>(fb.UvStride()));
 
-    thread_local cv::Mat roi_bgr;
+    cv::Mat roi_bgr;
     cv::cvtColorTwoPlane(y_roi, uv_roi, roi_bgr, cv::COLOR_YUV2BGR_NV12);
     if (roi_bgr.cols == out_w && roi_bgr.rows == out_h) {
         roi_bgr.copyTo(dst);
@@ -214,7 +214,9 @@ CamResult ZoomSatController::OnSyncedFrame(const domain::SyncedDualFrame& frame,
     if (!frame.wide.HasValidPixels() || !frame.tele.HasValidPixels()) {
         return CAM_RESULT_SUCCESS;
     }
-    CamResult r = aligner_.Update(frame.wide, frame.tele, force_align);
+    const bool zoom_active =
+        (target_zoom_.load(std::memory_order_relaxed) > 1.05f) || (GetZoomRatio() > 1.05f);
+    CamResult r = aligner_.Update(frame.wide, frame.tele, force_align, zoom_active);
     const auto al = aligner_.GetAlignment();
     if (al.valid && al.scale >= 1.15f && al.scale <= 4.5f) {
         std::lock_guard<std::mutex> lock(state_mtx_);
@@ -299,7 +301,8 @@ CamResult ZoomSatController::BlendTransitionAntiGhost(const cv::Mat& wide_view,
     }
 
     // 2. Center-priority radial feather + parallax ghost suppression snap toward dominant lens
-    thread_local cv::Mat alpha_small_u8, alpha_full_u8;
+    thread_local cv::Mat alpha_small_u8;
+    cv::Mat alpha_full_u8;
     alpha_small_u8.create(sh, sw, CV_8UC1);
     const float cx = (sw - 1) * 0.5f;
     const float cy = (sh - 1) * 0.5f;
@@ -404,7 +407,7 @@ CamResult ZoomSatController::RenderZoomJpeg(const domain::SyncedDualFrame& frame
         cv::Mat wide_view;
         CropZoomNv12ToBgr(frame.wide, z, out_width, out_height, wide_view);
 
-        thread_local cv::Mat tele_bgr;
+        cv::Mat tele_bgr;
         Nv12ToBgrZeroCopy(frame.tele, tele_bgr);
 
         cv::Mat tele_view;
