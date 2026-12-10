@@ -42,6 +42,7 @@ void SceneAnalyzer::SetEnabled(bool enable) {
         state_.active_ev_offset = 0.0f;
         last_applied_ev_ = 0.0f;
         state_.glare_rois.clear();
+        state_.light_rois.clear();
         state_.total_glare_area_ratio = 0.0f;
         glare_tracks_.clear();
     } else {
@@ -99,6 +100,7 @@ void SceneAnalyzer::SetGlareOverlay(bool enable) {
 void SceneAnalyzer::ResetGlareTracks() {
     std::lock_guard<std::mutex> lock(mtx_);
     state_.glare_rois.clear();
+    state_.light_rois.clear();
     state_.total_glare_area_ratio = 0.0f;
     glare_tracks_.clear();
     last_eval_ts_us_ = 0;
@@ -119,15 +121,18 @@ CamResult SceneAnalyzer::GetActiveGlareRois(std::vector<domain::GlareRoi>& out_r
 }
 
 void SceneAnalyzer::SnapshotFrameOverlay(std::vector<domain::GlareRoi>& out_rois,
+                                         std::vector<domain::GlareRoi>& out_light_rois,
                                          bool& out_overlay,
                                          domain::SceneDecision& out_decision) const {
     std::lock_guard<std::mutex> lock(mtx_);
     out_overlay = state_.glare_overlay;
     out_decision = state_.decision;
-    if (!state_.enabled || state_.glare_mode == domain::GlareMode::OFF || state_.glare_rois.empty()) {
+    if (!state_.enabled || state_.glare_mode == domain::GlareMode::OFF) {
         out_rois.clear();
+        out_light_rois.clear();
     } else {
         out_rois = state_.glare_rois;
+        out_light_rois = state_.light_rois;
     }
 }
 
@@ -174,6 +179,9 @@ void SceneAnalyzer::UpdateGlareTracksLocked(const std::vector<domain::GlareRoi>&
             tr.roi.norm_h = (1.0f - kEmaAlpha) * tr.roi.norm_h + kEmaAlpha * nr.norm_h;
             tr.roi.area_ratio = tr.roi.norm_w * tr.roi.norm_h;
             tr.roi.confidence = (1.0f - kEmaAlpha) * tr.roi.confidence + kEmaAlpha * nr.confidence;
+            tr.roi.kind = nr.kind;
+            tr.roi.clipped_ratio = nr.clipped_ratio;
+            tr.roi.surround_chroma = nr.surround_chroma;
             tr.missed_evals = 0;
             ++tr.seen_streak;
             if (tr.seen_streak >= confirm_req) tr.confirmed = true;
@@ -219,25 +227,19 @@ void SceneAnalyzer::UpdateGlareTracksLocked(const std::vector<domain::GlareRoi>&
     state_.total_glare_area_ratio = acc_area;
 }
 
-CamResult SceneAnalyzer::ExtractGlareRoisLocked() {
-    if (state_.glare_mode == domain::GlareMode::OFF) {
-        state_.glare_rois.clear();
-        state_.total_glare_area_ratio = 0.0f;
-        glare_tracks_.clear();
-        return CAM_RESULT_SCENE_NOT_MATCHED;
-    }
+CamResult SceneAnalyzer::ExtractGlareRoisLocked(domain::EnvironmentType env,
+                                                uint32_t* out_non_light_cells,
+                                                uint32_t* out_rejected_lights) {
+    if (out_non_light_cells) *out_non_light_cells = 0U;
+    if (out_rejected_lights) *out_rejected_lights = 0U;
+
+    const bool glare_off = (state_.glare_mode == domain::GlareMode::OFF);
     const bool force_mode = (state_.glare_mode == domain::GlareMode::FORCE);
-    if (!force_mode &&
-        state_.decision != domain::SceneDecision::SPECULAR_GLARE &&
-        state_.metrics.specular_candidate_ratio < 0.0015f) {
-        UpdateGlareTracksLocked({});
-        return state_.glare_rois.empty() ? CAM_RESULT_SCENE_NOT_MATCHED : CAM_RESULT_SUCCESS;
-    }
 
     CAM_TRACE_SCOPE(TRACE_MASK_GLARE, "Glare::ClusterRois");
     constexpr uint32_t kTotalCells = static_cast<uint32_t>(kGridW * kGridH);
     constexpr int kMinCells = 8;               // Filter noise spots (< 0.055% area)
-    constexpr float kMaxSingleRoiArea = 0.06f; // Reject large matte walls/windows (> 6% of frame)
+    constexpr float kMaxSingleRoiArea = 0.06f; // Reject large matte walls/sky (> 6% of frame)
     constexpr float kMinFillRatio = 0.30f;     // Reject thin hollow outlines hugging dark objects
     constexpr float kMaxTotalRoiArea = 0.20f;  // Hard real-time guardrail <= 20% of frame
     constexpr size_t kMaxRois = 4U;
@@ -264,15 +266,57 @@ CamResult SceneAnalyzer::ExtractGlareRoisLocked() {
         }
     }
 
+    // Helper: sample concentric inner halo ring (r=1..2) & outer surround ring (r=4..6)
+    // outside a cluster bbox to measure position-independent radial optical bloom & diffuse chroma
+    auto sample_ring = [&](int x0, int y0, int x1, int y1, int r_in, int r_out,
+                           float& out_mean_y, float& out_mean_c) -> int {
+        double sy = 0.0;
+        double sc = 0.0;
+        int cnt = 0;
+        const int bx0 = std::max(0, x0 - r_out);
+        const int by0 = std::max(0, y0 - r_out);
+        const int bx1 = std::min(kGridW - 1, x1 + r_out);
+        const int by1 = std::min(kGridH - 1, y1 + r_out);
+        for (int y = by0; y <= by1; ++y) {
+            const int row = y * kGridW;
+            const int dy_out = (y < y0) ? (y0 - y) : ((y > y1) ? (y - y1) : 0);
+            for (int x = bx0; x <= bx1; ++x) {
+                const int dx_out = (x < x0) ? (x0 - x) : ((x > x1) ? (x - x1) : 0);
+                const int dist = std::max(dx_out, dy_out);
+                if (dist < r_in || dist > r_out) continue;
+                const int idx = row + x;
+                if (grid_spec_[idx]) continue;
+                sy += static_cast<double>(grid_y_[idx]);
+                sc += static_cast<double>(grid_chroma_[idx]);
+                ++cnt;
+            }
+        }
+        if (cnt > 0) {
+            out_mean_y = static_cast<float>(sy / static_cast<double>(cnt));
+            out_mean_c = static_cast<float>(sc / static_cast<double>(cnt));
+        } else {
+            out_mean_y = 128.0f;
+            out_mean_c = 0.0f;
+        }
+        return cnt;
+    };
+
     bfs_visited_.fill(0U);
     struct Cluster {
         int min_x, max_x, min_y, max_y;
         int cells;
         float score;
         float confidence;
+        domain::HighlightKind kind;
+        float clipped_ratio;
+        float surround_chroma;
     };
     std::vector<Cluster> clusters;
     clusters.reserve(16);
+    std::vector<domain::GlareRoi> detected_lights;
+    detected_lights.reserve(4);
+    uint32_t non_light_cells = 0U;
+    uint32_t rejected_lights = 0U;
 
     for (int gy = 0; gy < kGridH; ++gy) {
         for (int gx = 0; gx < kGridW; ++gx) {
@@ -287,13 +331,20 @@ CamResult SceneAnalyzer::ExtractGlareRoisLocked() {
             int min_x = gx, max_x = gx, min_y = gy, max_y = gy;
             int cells = 0;
             double sum_y = 0.0;
+            double sum_y2 = 0.0;
+            uint8_t peak_y = 0U;
+            int clipped_cells = 0;
 
             while (head < tail) {
                 const int cur = bfs_queue_[head++];
                 const int cy = cur / kGridW;
                 const int cx = cur % kGridW;
+                const uint8_t yv = grid_y_[cur];
                 ++cells;
-                sum_y += static_cast<double>(grid_y_[cur]);
+                sum_y += static_cast<double>(yv);
+                sum_y2 += static_cast<double>(yv) * static_cast<double>(yv);
+                if (yv > peak_y) peak_y = yv;
+                if (yv >= 246U) ++clipped_cells;
                 if (cx < min_x) min_x = cx;
                 if (cx > max_x) max_x = cx;
                 if (cy < min_y) min_y = cy;
@@ -329,11 +380,89 @@ CamResult SceneAnalyzer::ExtractGlareRoisLocked() {
             if (bbox_area > kMaxSingleRoiArea) continue;
 
             const float mean_y = static_cast<float>(sum_y / static_cast<double>(cells));
+            const float var_y = std::max(0.0f, static_cast<float>(sum_y2 / static_cast<double>(cells)) - mean_y * mean_y);
+            const float core_std = std::sqrt(var_y);
+            const float clipped_ratio = static_cast<float>(clipped_cells) / static_cast<float>(cells);
+
+            // Compute plateau ratio around cluster peak (handles ISP tone-mapped cores at Y=236..254)
+            const uint8_t plateau_thr = static_cast<uint8_t>(std::max(230, static_cast<int>(peak_y) - 6));
+            int plateau_cells = 0;
+            for (int i = 0; i < tail; ++i) {
+                if (grid_y_[bfs_queue_[i]] >= plateau_thr) ++plateau_cells;
+            }
+            const float plateau_ratio = static_cast<float>(plateau_cells) / static_cast<float>(cells);
+
+            // Sample inner halo ring (r=1..2) & outer surround ring (r=4..6)
+            float ring1_y = 128.0f, ring1_c = 0.0f;
+            float ring2_y = 128.0f, ring2_c = 0.0f;
+            (void)sample_ring(min_x, min_y, max_x, max_y, 1, 2, ring1_y, ring1_c);
+            (void)sample_ring(min_x, min_y, max_x, max_y, 4, 6, ring2_y, ring2_c);
+            const float bloom_drop = ring1_y - ring2_y;
+
+            // Position-independent Direct Light Source discriminator (ceiling lamps, desk lamps, sun, headlights):
+            //  1) Radiating radial bloom halo + flat bright emitter core (desk lamp at ANY position, bulb, headlight)
+            const bool is_bloom_emitter =
+                (bloom_drop >= 10.0f) && (ring1_y >= 115.0f) &&
+                (plateau_ratio >= 0.40f) && (core_std <= 11.0f) &&
+                ((mean_y - ring2_y) >= 48.0f) && (ring1_c < 24.0f);
+            //  2) Flush neutral-surround emitter (ceiling panel / wall lamp / backlit white diffuser)
+            const bool is_neutral_panel_light =
+                (ring2_y >= 122.0f) && (ring1_c < 14.0f) && (ring2_c < 14.0f) &&
+                (plateau_ratio >= 0.42f) && (core_std <= 11.5f);
+            //  3) Outdoor sky gap or direct sun disc (high EV100 environment)
+            const bool is_outdoor_sky_sun =
+                (env == domain::EnvironmentType::OUTDOOR) &&
+                ((min_y <= 2 && ring1_c < 20.0f) ||
+                 (peak_y >= 244U && plateau_ratio >= 0.45f && (bloom_drop >= 8.0f || ring2_y >= 130.0f)));
+
             const float conf = ClampVal((mean_y - 215.0f) / 40.0f, 0.25f, 1.0f);
+
+            if (is_bloom_emitter || is_neutral_panel_light || is_outdoor_sky_sun) {
+                ++rejected_lights;
+                if (detected_lights.size() < kMaxRois) {
+                    domain::GlareRoi lroi{};
+                    lroi.norm_x = static_cast<float>(ex0) / static_cast<float>(kGridW);
+                    lroi.norm_y = static_cast<float>(ey0) / static_cast<float>(kGridH);
+                    lroi.norm_w = static_cast<float>(ex1 - ex0 + 1) / static_cast<float>(kGridW);
+                    lroi.norm_h = static_cast<float>(ey1 - ey0 + 1) / static_cast<float>(kGridH);
+                    lroi.area_ratio = lroi.norm_w * lroi.norm_h;
+                    lroi.confidence = conf;
+                    lroi.kind = domain::HighlightKind::DIRECT_LIGHT;
+                    lroi.clipped_ratio = clipped_ratio;
+                    lroi.surround_chroma = ring1_c;
+                    detected_lights.push_back(lroi);
+                }
+                continue;  // Protect direct light source: NEVER paint lamps/sun gray!
+            }
+
+            // Classify remaining reflection: textured/soft neutral veil -> GLASS_REFLECTION;
+            // colored surface or crisp specular dot -> SURFACE_SPECULAR
+            const bool is_glass_veil =
+                (ring1_c < 14.0f && ring2_c < 14.0f) &&
+                (core_std >= 9.0f || peak_y < 242U || (mean_y - ring2_y) < 68.0f);
+            const domain::HighlightKind kind = is_glass_veil
+                                                   ? domain::HighlightKind::GLASS_REFLECTION
+                                                   : domain::HighlightKind::SURFACE_SPECULAR;
+
+            non_light_cells += static_cast<uint32_t>(cells);
             clusters.push_back(Cluster{ex0, ex1, ey0, ey1, cells,
-                                       static_cast<float>(cells) * conf, conf});
+                                       static_cast<float>(cells) * conf, conf,
+                                       kind, clipped_ratio, ring1_c});
         }
     }
+
+    if (out_non_light_cells) *out_non_light_cells = non_light_cells;
+    if (out_rejected_lights) *out_rejected_lights = rejected_lights;
+
+    if (glare_off) {
+        state_.glare_rois.clear();
+        state_.light_rois.clear();
+        state_.total_glare_area_ratio = 0.0f;
+        glare_tracks_.clear();
+        return CAM_RESULT_SCENE_NOT_MATCHED;
+    }
+
+    state_.light_rois = std::move(detected_lights);
 
     std::sort(clusters.begin(), clusters.end(), [](const Cluster& a, const Cluster& b) {
         return a.score > b.score;
@@ -354,6 +483,9 @@ CamResult SceneAnalyzer::ExtractGlareRoisLocked() {
         roi.norm_h = nh;
         roi.area_ratio = area;
         roi.confidence = c.confidence;
+        roi.kind = c.kind;
+        roi.clipped_ratio = c.clipped_ratio;
+        roi.surround_chroma = c.surround_chroma;
         raw_rois.push_back(roi);
         acc_area += area;
     }
@@ -362,23 +494,34 @@ CamResult SceneAnalyzer::ExtractGlareRoisLocked() {
 
     CAM_TRACE_COUNTER(TRACE_MASK_GLARE, "Glare_RoiCount",
                       static_cast<int64_t>(state_.glare_rois.size()));
+    CAM_TRACE_COUNTER(TRACE_MASK_GLARE, "Glare_LightRejected",
+                      static_cast<int64_t>(rejected_lights));
     CAM_TRACE_COUNTER(TRACE_MASK_GLARE, "Glare_Area_Pct10",
                       static_cast<int64_t>(state_.total_glare_area_ratio * 1000.0f));
 
     if (state_.glare_rois.empty()) {
+        if (rejected_lights > 0U) {
+            UMD_LOG_VERBOSE(UMD_LOG_GLARE,
+                            "protected %u direct light source(s) (env=%s mode=%s); 0 surface glare ROIs",
+                            rejected_lights, domain::EnvironmentTypeToStr(env),
+                            domain::GlareModeToStr(state_.glare_mode));
+        }
         return CAM_RESULT_SCENE_NOT_MATCHED;
     }
 
     UMD_LOG_VERBOSE(UMD_LOG_GLARE,
-                    "tracked %zu stable glare ROIs (raw=%zu totalArea=%.2f%% mode=%s): roi0=(%.2f,%.2f,%.2fx%.2f conf=%.2f)",
-                    state_.glare_rois.size(), raw_rois.size(),
+                    "tracked %zu glare ROIs (raw=%zu lightsRejected=%u totalArea=%.2f%% env=%s mode=%s): roi0=[%s](%.2f,%.2f,%.2fx%.2f conf=%.2f sc=%.0f)",
+                    state_.glare_rois.size(), raw_rois.size(), rejected_lights,
                     static_cast<double>(state_.total_glare_area_ratio * 100.0f),
+                    domain::EnvironmentTypeToStr(env),
                     domain::GlareModeToStr(state_.glare_mode),
+                    domain::HighlightKindToStr(state_.glare_rois[0].kind),
                     static_cast<double>(state_.glare_rois[0].norm_x),
                     static_cast<double>(state_.glare_rois[0].norm_y),
                     static_cast<double>(state_.glare_rois[0].norm_w),
                     static_cast<double>(state_.glare_rois[0].norm_h),
-                    static_cast<double>(state_.glare_rois[0].confidence));
+                    static_cast<double>(state_.glare_rois[0].confidence),
+                    static_cast<double>(state_.glare_rois[0].surround_chroma));
     return CAM_RESULT_SUCCESS;
 }
 
@@ -532,12 +675,38 @@ CamResult SceneAnalyzer::Evaluate(const domain::FrameBuffer& frame,
         }
     }
 
+    // 2.5 Hardware EV100 & Indoor/Outdoor environment classifier (zero CPU cost, hysteresis)
+    const float frame_mean_y = static_cast<float>(sum_y) / static_cast<float>(kTotalSamples);
+    float ev100 = state_.metrics.ev100;
+    domain::EnvironmentType env = state_.metrics.environment;
+    if (frame.meta.exposure_ns > 0ULL) {
+        const double exp_s = static_cast<double>(frame.meta.exposure_ns) * 1e-9;
+        const double total_gain = std::max(0.5, static_cast<double>(frame.meta.analog_gain) *
+                                                    static_cast<double>(std::max(1.0f, frame.meta.isp_digital_gain)));
+        // APEX EV100 assuming IMX219 f/2.0 (N^2 = 4.0) normalized to target mid-gray Y=118
+        const double raw_ev = std::log2(4.0 / std::max(1e-7, exp_s * total_gain)) +
+                              std::log2(std::max(12.0, static_cast<double>(frame_mean_y)) / 118.0);
+        ev100 = ClampVal(static_cast<float>(raw_ev), -4.0f, 20.0f);
+        const bool was_outdoor = (env == domain::EnvironmentType::OUTDOOR);
+        const bool cct_daylight = (frame.meta.awb_valid && frame.meta.awb_cct >= 4800U);
+        if (was_outdoor) {
+            env = (ev100 <= 9.2f) ? domain::EnvironmentType::INDOOR : domain::EnvironmentType::OUTDOOR;
+        } else {
+            env = (ev100 >= 10.5f || (ev100 >= 9.6f && cct_daylight && frame_mean_y >= 105.0f))
+                      ? domain::EnvironmentType::OUTDOOR
+                      : domain::EnvironmentType::INDOOR;
+        }
+    } else {
+        ev100 = 0.0f;
+        env = domain::EnvironmentType::UNKNOWN;
+    }
+
     // 3. Sparse specular glare candidate pass on 160x90 L1-resident grid:
     //    Use MEDIAN surround contrast (NOT min!) + adaptive luma threshold above mean_y so a flat
     //    bright matte wall next to a black monitor NEVER triggers a false-positive glare ROI!
-    const float frame_mean_y = static_cast<float>(sum_y) / static_cast<float>(kTotalSamples);
+    const int outdoor_bias = (env == domain::EnvironmentType::OUTDOOR) ? 6 : 0;
     const uint8_t adaptive_y_min = static_cast<uint8_t>(
-        ClampVal(static_cast<int>(std::round(frame_mean_y + 62.0f)), 228, 244));
+        ClampVal(static_cast<int>(std::round(frame_mean_y + 62.0f)) + outdoor_bias, 228, 246));
 
     uint32_t spec_cnt = 0;
     constexpr int kR = 6;  // ~48px surround ring on 1280x720: clears glare spot interior while staying inside walls!
@@ -574,14 +743,31 @@ CamResult SceneAnalyzer::Evaluate(const domain::FrameBuffer& frame,
         }
     }
 
+    // 3.5 Cluster & classify highlights BEFORE scene decision so direct light sources
+    //     (ceiling lamps, desk lamps, sun) are protected and do NOT falsely trigger SPECULAR_GLARE!
+    uint32_t non_light_cells = 0U;
+    uint32_t rejected_lights = 0U;
+    if (spec_cnt >= 8U || state_.glare_mode == domain::GlareMode::FORCE || !glare_tracks_.empty()) {
+        (void)ExtractGlareRoisLocked(env, &non_light_cells, &rejected_lights);
+    } else {
+        state_.light_rois.clear();
+        if (state_.glare_mode == domain::GlareMode::OFF) {
+            state_.glare_rois.clear();
+            state_.total_glare_area_ratio = 0.0f;
+        }
+    }
+
     domain::SceneMetrics m{};
     m.highlight_overflow_ratio = static_cast<float>(hi_cnt) / static_cast<float>(kTotalSamples);
     m.shadow_underexp_ratio = static_cast<float>(lo_cnt) / static_cast<float>(kTotalSamples);
     m.p05_y = static_cast<float>(p05);
     m.p98_y = static_cast<float>(p98);
     m.dynamic_range_span = m.p98_y - m.p05_y;
-    m.mean_y = static_cast<float>(sum_y) / static_cast<float>(kTotalSamples);
-    m.specular_candidate_ratio = static_cast<float>(spec_cnt) / static_cast<float>(kTotalSamples);
+    m.mean_y = frame_mean_y;
+    m.specular_candidate_ratio = static_cast<float>(non_light_cells) / static_cast<float>(kTotalSamples);
+    m.ev100 = ev100;
+    m.environment = env;
+    m.rejected_light_sources = rejected_lights;
 
     // 4. Hysteresis + N-frame consecutive confirmation + Cooldown state machine
     const domain::SceneDecision raw_cand = ClassifyWithHysteresis(m, state_.decision);
@@ -661,10 +847,8 @@ CamResult SceneAnalyzer::Evaluate(const domain::FrameBuffer& frame,
     state_.metrics = m;
     ++state_.eval_count;
 
-    // 6. Sparse Glare ROI clustering (zero-overhead CAM_RESULT_SCENE_NOT_MATCHED skip when inactive)
-    (void)ExtractGlareRoisLocked();
-
     CAM_TRACE_COUNTER(TRACE_MASK_SCENE, "Scene_Decision", static_cast<int64_t>(state_.decision));
+    CAM_TRACE_COUNTER(TRACE_MASK_SCENE, "Scene_Ev100_x10", static_cast<int64_t>(m.ev100 * 10.0f));
     CAM_TRACE_COUNTER(TRACE_MASK_SCENE, "Scene_Highlight_Pct10",
                       static_cast<int64_t>(m.highlight_overflow_ratio * 1000.0f));
     CAM_TRACE_COUNTER(TRACE_MASK_SCENE, "Scene_Shadow_Pct10",
@@ -675,8 +859,10 @@ CamResult SceneAnalyzer::Evaluate(const domain::FrameBuffer& frame,
                       static_cast<int64_t>(state_.active_ev_offset * 100.0f));
 
     UMD_LOG_VERBOSE(UMD_LOG_SCENE,
-                    "eval#%llu dec=%s(cand=%s x%u) hl=%.2f%% sh=%.2f%% dr=%.0f(%.0f..%.0f) meanY=%.1f spec=%.2f%% ev=%.2f->%.2f apply=%d us=%llu",
+                    "eval#%llu env=%s(EV=%.1f) dec=%s(cand=%s x%u) hl=%.2f%% sh=%.2f%% dr=%.0f(%.0f..%.0f) meanY=%.1f spec=%.2f%% rejLight=%u ev=%.2f->%.2f apply=%d us=%llu",
                     static_cast<unsigned long long>(state_.eval_count),
+                    domain::EnvironmentTypeToStr(m.environment),
+                    static_cast<double>(m.ev100),
                     domain::SceneDecisionToStr(state_.decision),
                     domain::SceneDecisionToStr(state_.candidate),
                     state_.candidate_streak,
@@ -686,6 +872,7 @@ CamResult SceneAnalyzer::Evaluate(const domain::FrameBuffer& frame,
                     static_cast<double>(m.p05_y), static_cast<double>(m.p98_y),
                     static_cast<double>(m.mean_y),
                     static_cast<double>(m.specular_candidate_ratio * 100.0f),
+                    m.rejected_light_sources,
                     static_cast<double>(state_.target_ev_offset),
                     static_cast<double>(state_.active_ev_offset),
                     should_apply_ev ? 1 : 0,

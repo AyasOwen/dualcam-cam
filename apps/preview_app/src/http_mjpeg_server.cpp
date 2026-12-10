@@ -270,11 +270,11 @@ void HttpMjpegServer::ServeHtmlIndex(int client_fd) {
         "bs.className='badge '+(s.decision==='HIGHLIGHT_HDR'?'hdr':(s.decision==='SPECULAR_GLARE'?'glare':(s.decision==='LOW_LIGHT'?'low':'')));"
         "document.getElementById('b_hl').innerText='HL: '+s.highlightOverflowPct.toFixed(1)+'% | DR: '+s.drSpan.toFixed(0);"
         "document.getElementById('b_ev').innerText='EV: '+(s.activeEvOffset>=0?'+':'')+s.activeEvOffset.toFixed(2);"
-        "document.getElementById('b_glare').innerText='Glare: '+s.glareMode+' ('+s.glareRoiCount+' ROIs)';"
+        "document.getElementById('b_glare').innerText='Glare: '+s.glareMode+' ('+s.glareRoiCount+' ROIs, '+s.rejectedLights+' Lights)';"
         "document.getElementById('b_photo').innerText='Photo AUTO: '+(s.decision==='HIGHLIGHT_HDR'?'AEB HDR':'ZSL');"
         "document.getElementById('scene_bar').innerText="
-        "'Scene: '+s.decision+' | HL: '+(s.highlightOverflowPct).toFixed(1)+'% | SH: '+(s.shadowUnderexpPct).toFixed(1)+"
-        "'% | DR: '+s.drSpan.toFixed(0)+' | EV: '+s.activeEvOffset.toFixed(2)+' | Glare: '+s.glareMode+'('+s.glareRoiCount+' ROIs,'+s.glareAreaPct.toFixed(1)+'%) | AE-ROI: '+(s.aeRoiActive?'CUSTOM':'AUTO')+' | eval: '+s.evalUs+'us';"
+        "'Scene: '+s.decision+' ['+s.environment+' EV'+s.ev100.toFixed(1)+'] | HL: '+(s.highlightOverflowPct).toFixed(1)+'% | SH: '+(s.shadowUnderexpPct).toFixed(1)+"
+        "'% | DR: '+s.drSpan.toFixed(0)+' | EV: '+s.activeEvOffset.toFixed(2)+' | Glare: '+s.glareMode+'('+s.glareRoiCount+' ROIs,'+s.rejectedLights+' Lights) | AE-ROI: '+(s.aeRoiActive?'CUSTOM':'AUTO')+' | eval: '+s.evalUs+'us';"
         "}).catch(()=>{});"
         "},1000);"
         "</script>"
@@ -685,10 +685,11 @@ void HttpMjpegServer::ServeScene(int client_fd, const std::string& path) {
 
     const auto s = service_->GetSceneState();
     std::ostringstream oss;
-    char head[768];
+    char head[896];
     std::snprintf(
         head, sizeof(head),
         "{\"enabled\":%s,\"highlightAeEnabled\":%s,\"decision\":\"%s\",\"candidate\":\"%s\","
+        "\"environment\":\"%s\",\"ev100\":%.1f,\"rejectedLights\":%u,"
         "\"streak\":%u,\"highlightOverflowPct\":%.2f,\"shadowUnderexpPct\":%.2f,"
         "\"p05\":%.1f,\"p98\":%.1f,\"drSpan\":%.1f,\"meanY\":%.1f,"
         "\"specularPct\":%.2f,\"targetEvOffset\":%.2f,\"activeEvOffset\":%.2f,"
@@ -699,6 +700,9 @@ void HttpMjpegServer::ServeScene(int client_fd, const std::string& path) {
         s.highlight_ae_enabled ? "true" : "false",
         domain::SceneDecisionToStr(s.decision),
         domain::SceneDecisionToStr(s.candidate),
+        domain::EnvironmentTypeToStr(s.metrics.environment),
+        static_cast<double>(s.metrics.ev100),
+        s.metrics.rejected_light_sources,
         s.candidate_streak,
         static_cast<double>(s.metrics.highlight_overflow_ratio * 100.0f),
         static_cast<double>(s.metrics.shadow_underexp_ratio * 100.0f),
@@ -723,9 +727,10 @@ void HttpMjpegServer::ServeScene(int client_fd, const std::string& path) {
     oss << head;
     for (size_t i = 0; i < s.glare_rois.size(); ++i) {
         if (i > 0) oss << ",";
-        char rb[128];
+        char rb[160];
         std::snprintf(rb, sizeof(rb),
-                      "{\"x\":%.3f,\"y\":%.3f,\"w\":%.3f,\"h\":%.3f,\"areaPct\":%.2f,\"conf\":%.2f}",
+                      "{\"kind\":\"%s\",\"x\":%.3f,\"y\":%.3f,\"w\":%.3f,\"h\":%.3f,\"areaPct\":%.2f,\"conf\":%.2f}",
+                      domain::HighlightKindToStr(s.glare_rois[i].kind),
                       static_cast<double>(s.glare_rois[i].norm_x),
                       static_cast<double>(s.glare_rois[i].norm_y),
                       static_cast<double>(s.glare_rois[i].norm_w),

@@ -1100,26 +1100,140 @@ int main() {
         cam::application::SceneEvalAction act{};
         REQUIRE(CAM_SUCCEEDED(sa.Evaluate(fb, &act, true)));
         std::vector<cam::domain::GlareRoi> rois;
+        std::vector<cam::domain::GlareRoi> lights;
         bool ov = false;
         cam::domain::SceneDecision dec = cam::domain::SceneDecision::NORMAL;
-        sa.SnapshotFrameOverlay(rois, ov, dec);
+        sa.SnapshotFrameOverlay(rois, lights, ov, dec);
         REQUIRE(!rois.empty());
         REQUIRE(ov);
 
         // ResetGlareTracks must clear active ROIs immediately (e.g., on Wide<->Tele switch)
         sa.ResetGlareTracks();
-        sa.SnapshotFrameOverlay(rois, ov, dec);
+        sa.SnapshotFrameOverlay(rois, lights, ov, dec);
         REQUIRE(rois.empty());
 
         // Re-populate then disable -> must clear ROIs, decision, and EV offset
         REQUIRE(CAM_SUCCEEDED(sa.Evaluate(fb, &act, true)));
-        sa.SnapshotFrameOverlay(rois, ov, dec);
+        sa.SnapshotFrameOverlay(rois, lights, ov, dec);
         REQUIRE(!rois.empty());
         sa.SetEnabled(false);
-        sa.SnapshotFrameOverlay(rois, ov, dec);
+        sa.SnapshotFrameOverlay(rois, lights, ov, dec);
         REQUIRE(rois.empty());
         REQUIRE(dec == cam::domain::SceneDecision::NORMAL);
         REQUIRE(sa.GetState().glare_rois.empty());
+    }
+
+    // 16. Position-Independent Light-Source Rejection (Ceiling + Desk Lamp + Outdoor) & Yang/Shen Fidelity
+    {
+        auto make_nv12_env = [](int w, int h, uint8_t yv, uint8_t cb, uint8_t cr,
+                                uint64_t exp_ns, float gain) {
+            cam::domain::FrameBuffer fb{};
+            fb.valid = true;
+            fb.format = cam::domain::PixelFormat::NV12;
+            fb.width = w;
+            fb.height = h;
+            fb.stride = w;
+            fb.uv_stride = w;
+            fb.meta.exposure_ns = exp_ns;
+            fb.meta.analog_gain = gain;
+            fb.meta.isp_digital_gain = 1.0f;
+            fb.data.resize(static_cast<size_t>(w) * static_cast<size_t>(h) * 3U / 2U);
+            std::memset(fb.data.data(), yv, static_cast<size_t>(w) * static_cast<size_t>(h));
+            uint8_t* uv = fb.data.data() + static_cast<size_t>(w) * static_cast<size_t>(h);
+            for (size_t i = 0; i < static_cast<size_t>(w) * static_cast<size_t>(h) / 2U; i += 2) {
+                uv[i] = cb;
+                uv[i + 1] = cr;
+            }
+            return fb;
+        };
+
+        cam::application::SceneAnalyzer sa;
+        sa.SetConfirmStreak(1);
+        sa.SetCooldownMs(0);
+        sa.SetGlareMode(cam::domain::GlareMode::AUTO);
+
+        // 16a. Indoor ceiling light on bright neutral ceiling (Y=148, exp=10ms, gain=10x -> EV100 ~ 5.6)
+        auto ceiling_fb = make_nv12_env(640, 360, 148, 128, 128, 10000000ULL, 10.0f);
+        for (int y = 30; y < 74; ++y) {
+            for (int x = 260; x < 340; ++x) {
+                ceiling_fb.data[static_cast<size_t>(y) * 640U + static_cast<size_t>(x)] = 244;
+            }
+        }
+        REQUIRE(CAM_SUCCEEDED(sa.Evaluate(ceiling_fb, nullptr, true)));
+        const auto st_ceil = sa.GetState();
+        REQUIRE(st_ceil.metrics.environment == cam::domain::EnvironmentType::INDOOR);
+        REQUIRE(st_ceil.metrics.ev100 > 3.5f && st_ceil.metrics.ev100 < 8.0f);
+        REQUIRE(st_ceil.metrics.rejected_light_sources >= 1U);
+        REQUIRE(st_ceil.glare_rois.empty());
+        REQUIRE(st_ceil.decision != cam::domain::SceneDecision::SPECULAR_GLARE);
+
+        // 16b. Indoor desk lamp at BOTTOM-LEFT with radial optical bloom halo (position-independent!)
+        auto desk_lamp_fb = make_nv12_env(640, 360, 75, 128, 128, 10000000ULL, 8.0f);
+        const int cx = 140, cy = 270;
+        for (int y = cy - 44; y <= cy + 44; ++y) {
+            for (int x = cx - 44; x <= cx + 44; ++x) {
+                const float d = std::hypot(static_cast<float>(x - cx), static_cast<float>(y - cy));
+                uint8_t v = 75;
+                if (d <= 18.0f) {
+                    v = 248;  // Flat bright lamp diffuser core
+                } else if (d <= 36.0f) {
+                    // Radial optical bloom halo decaying smoothly outward
+                    const float t = (d - 18.0f) / 18.0f;
+                    v = static_cast<uint8_t>(165.0f * (1.0f - t) + 78.0f * t);
+                }
+                desk_lamp_fb.data[static_cast<size_t>(y) * 640U + static_cast<size_t>(x)] = v;
+            }
+        }
+        REQUIRE(CAM_SUCCEEDED(sa.Evaluate(desk_lamp_fb, nullptr, true)));
+        const auto st_lamp = sa.GetState();
+        REQUIRE(st_lamp.metrics.rejected_light_sources >= 1U);
+        REQUIRE(st_lamp.glare_rois.empty());
+        REQUIRE(!st_lamp.light_rois.empty());
+
+        // 16c. Outdoor bright scene (exp=0.5ms, gain=1.0x -> EV100 >= 12.5) + sun disc rejected
+        auto outdoor_fb = make_nv12_env(640, 360, 138, 128, 128, 500000ULL, 1.0f);
+        for (int y = 40; y < 80; ++y) {
+            for (int x = 440; x < 490; ++x) {
+                outdoor_fb.data[static_cast<size_t>(y) * 640U + static_cast<size_t>(x)] = 252;
+            }
+        }
+        REQUIRE(CAM_SUCCEEDED(sa.Evaluate(outdoor_fb, nullptr, true)));
+        const auto st_out = sa.GetState();
+        REQUIRE(st_out.metrics.environment == cam::domain::EnvironmentType::OUTDOOR);
+        REQUIRE(st_out.metrics.ev100 >= 11.0f);
+        REQUIRE(st_out.metrics.rejected_light_sources >= 1U);
+        REQUIRE(st_out.glare_rois.empty());
+
+        // 16d. Yang/Shen exact diffuse color recovery on unclipped colored specular + DIRECT_LIGHT zero mutation
+        cv::Mat ys_bgr(240, 320, CV_8UC3, cv::Scalar(150, 90, 50));  // Rich blue-teal diffuse object
+        // Add pure white specular beta=+75 -> (225, 165, 125) inside ROI
+        cv::rectangle(ys_bgr, cv::Rect(120, 80, 60, 50), cv::Scalar(225, 165, 125), cv::FILLED);
+        cam::domain::GlareRoi spec_roi{};
+        spec_roi.norm_x = 120.0f / 320.0f;
+        spec_roi.norm_y = 80.0f / 240.0f;
+        spec_roi.norm_w = 60.0f / 320.0f;
+        spec_roi.norm_h = 50.0f / 240.0f;
+        spec_roi.kind = cam::domain::HighlightKind::SURFACE_SPECULAR;
+        spec_roi.confidence = 0.8f;
+
+        // Also test DIRECT_LIGHT protection: pixels inside a DIRECT_LIGHT ROI must stay 100% untouched!
+        cv::Mat lamp_bgr(240, 320, CV_8UC3, cv::Scalar(150, 150, 150));
+        cv::rectangle(lamp_bgr, cv::Rect(120, 80, 60, 50), cv::Scalar(252, 252, 252), cv::FILLED);
+        cam::domain::GlareRoi light_roi = spec_roi;
+        light_roi.kind = cam::domain::HighlightKind::DIRECT_LIGHT;
+
+        REQUIRE(CAM_SUCCEEDED(cam::application::SpecularGlareRemover::ProcessPreviewBgr(
+            ys_bgr.data, ys_bgr.cols, ys_bgr.rows, static_cast<int>(ys_bgr.step), {spec_roi}, false)));
+        const cv::Vec3b recovered = ys_bgr.at<cv::Vec3b>(105, 150);
+        // Must stay vivid blue-teal (B >> R) and strongly attenuate white specular
+        REQUIRE(recovered[0] > recovered[2] + 60);
+        REQUIRE(recovered[2] < 115);
+
+        (void)cam::application::SpecularGlareRemover::ProcessPreviewBgr(
+            lamp_bgr.data, lamp_bgr.cols, lamp_bgr.rows, static_cast<int>(lamp_bgr.step),
+            {light_roi}, false);
+        const cv::Vec3b lamp_px = lamp_bgr.at<cv::Vec3b>(105, 150);
+        REQUIRE(lamp_px[0] == 252 && lamp_px[1] == 252 && lamp_px[2] == 252);
     }
 
     std::cout << "[test_camera_core] ALL TESTS PASSED!\n";

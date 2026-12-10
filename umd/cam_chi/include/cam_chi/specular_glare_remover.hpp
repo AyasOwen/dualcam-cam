@@ -29,7 +29,8 @@ public:
                                        int height,
                                        int stride,
                                        const std::vector<domain::GlareRoi>& rois,
-                                       bool draw_overlay = false);
+                                       bool draw_overlay = false,
+                                       const std::vector<domain::GlareRoi>* light_rois = nullptr);
 
     static CamResult ProcessPhotoBgr(cv::Mat& bgr,
                                      const std::vector<domain::GlareRoi>& rois);
