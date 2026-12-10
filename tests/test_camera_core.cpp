@@ -975,6 +975,151 @@ int main() {
             w_view, t_view, cv::Mat(), 0.35f, blended, &ghost_ratio)));
         const cv::Vec3b px_wide_dom = blended.at<cv::Vec3b>(90, 155);
         REQUIRE(px_wide_dom[2] > 180 && px_wide_dom[0] < 70);  // Snapped cleanly to Wide!
+
+        // 13b. Tele valid mask boundary zero-bleed regression (eliminates bottom-right warp wedge)
+        cv::Mat tele_mask(180 / 4, 320 / 4, CV_8UC1, cv::Scalar(255));
+        cv::rectangle(tele_mask, cv::Rect(60, 30, 20, 15), cv::Scalar(0), cv::FILLED);
+        cv::Mat w_clean(180, 320, CV_8UC3, cv::Scalar(180, 180, 180));
+        cv::Mat t_black_corner(180, 320, CV_8UC3, cv::Scalar(180, 180, 180));
+        cv::rectangle(t_black_corner, cv::Rect(240, 120, 80, 60), cv::Scalar(0, 0, 0), cv::FILLED);
+        REQUIRE(CAM_SUCCEEDED(cam::application::ZoomSatController::BlendTransitionAntiGhost(
+            w_clean, t_black_corner, tele_mask, 0.80f, blended, &ghost_ratio)));
+        // Inside invalid Tele region (bottom-right), output MUST stay pure Wide (180), zero black bleed!
+        const cv::Vec3b px_corner = blended.at<cv::Vec3b>(160, 290);
+        REQUIRE(px_corner[0] == 180 && px_corner[1] == 180 && px_corner[2] == 180);
+    }
+
+    // 14. DRQ Parallel 6-Node DAG Fence Ordering & Zero IPC Stall on StreamDispatch
+    {
+        cam::core::DeferredRequestQueue drq("TestDAG_DRQ", 4);
+        REQUIRE(CAM_SUCCEEDED(drq.Start()));
+
+        auto f_sync = std::make_shared<cam::core::CamFence>(77, "SyncFrame_Fence");
+        auto f_master = std::make_shared<cam::core::CamFence>(77, "Master3A_Fence");
+        auto f_scene = std::make_shared<cam::core::CamFence>(77, "SceneAnalysis_Fence");
+        auto f_dispatch = std::make_shared<cam::core::CamFence>(77, "StreamDispatch_Fence");
+        auto f_slave = std::make_shared<cam::core::CamFence>(77, "Slave3A_Fence");
+        auto f_zoom = std::make_shared<cam::core::CamFence>(77, "ZoomAlign_Fence");
+        auto f_done = std::make_shared<cam::core::CamFence>(77, "HAL3_ResultDone_Fence");
+
+        std::atomic<bool> scene_done{false};
+        std::atomic<bool> dispatch_saw_scene{false};
+        std::atomic<bool> dispatch_finished_before_slow_ipc{false};
+        std::atomic<bool> slave_ipc_done{false};
+        std::atomic<bool> zoom_done{false};
+        cam::core::Hal3RequestProfile prof{};
+        prof.request_id = 77;
+        prof.submit_ts_us = cam::core::DeferredRequestQueue::SteadyNowUs();
+        std::mutex pmtx;
+        auto rec = [&](const cam::core::DrqNodeProfile& p) {
+            std::lock_guard<std::mutex> lk(pmtx);
+            prof.nodes.push_back(p);
+        };
+
+        cam::core::DrqWorkItem n_scene{77, "SceneAnalysis", {f_sync}, f_scene, [&]() {
+            scene_done.store(true, std::memory_order_release);
+            return CAM_RESULT_SUCCESS;
+        }, rec, false};
+
+        cam::core::DrqWorkItem n_master{77, "3ASyncMaster", {f_sync}, f_master, [&]() {
+            return CAM_RESULT_SUCCESS;
+        }, rec, false};
+
+        cam::core::DrqWorkItem n_dispatch{77, "StreamDispatch", {f_scene}, f_dispatch, [&]() {
+            dispatch_saw_scene.store(scene_done.load(std::memory_order_acquire));
+            dispatch_finished_before_slow_ipc.store(!slave_ipc_done.load(std::memory_order_acquire));
+            return CAM_RESULT_SUCCESS;
+        }, rec, true};
+
+        cam::core::DrqWorkItem n_slave{77, "3ASyncSlave", {f_master, f_scene}, f_slave, [&]() {
+            std::this_thread::sleep_for(std::chrono::milliseconds(12));  // Simulated Argus HW IPC
+            slave_ipc_done.store(true, std::memory_order_release);
+            return CAM_RESULT_SUCCESS;
+        }, rec, true};
+
+        cam::core::DrqWorkItem n_zoom{77, "ZoomSatAlign", {f_sync}, f_zoom, [&]() {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));  // Simulated ORB align
+            zoom_done.store(true, std::memory_order_release);
+            return CAM_RESULT_SUCCESS;
+        }, rec, false};
+
+        cam::core::DrqWorkItem n_join{77, "Hal3ResultJoin", {f_dispatch, f_slave, f_zoom}, f_done, [&]() {
+            return CAM_RESULT_SUCCESS;
+        }, [&](const cam::core::DrqNodeProfile& p) {
+            rec(p);
+            std::lock_guard<std::mutex> lk(pmtx);
+            prof.Finalize(cam::core::DeferredRequestQueue::SteadyNowUs());
+            drq.RecordHal3Profile(prof, 60);
+        }, true};
+
+        REQUIRE(CAM_SUCCEEDED(drq.Submit(std::move(n_scene))));
+        REQUIRE(CAM_SUCCEEDED(drq.Submit(std::move(n_master))));
+        REQUIRE(CAM_SUCCEEDED(drq.Submit(std::move(n_dispatch))));
+        REQUIRE(CAM_SUCCEEDED(drq.Submit(std::move(n_slave))));
+        REQUIRE(CAM_SUCCEEDED(drq.Submit(std::move(n_zoom))));
+        REQUIRE(CAM_SUCCEEDED(drq.Submit(std::move(n_join))));
+
+        REQUIRE(CAM_SUCCEEDED(f_sync->Signal(CAM_RESULT_SUCCESS)));
+        REQUIRE(CAM_SUCCEEDED(f_done->Wait(500)));
+
+        REQUIRE(dispatch_saw_scene.load());
+        REQUIRE(dispatch_finished_before_slow_ipc.load());
+        REQUIRE(slave_ipc_done.load());
+        REQUIRE(zoom_done.load());
+
+        const auto snap = drq.GetSnapshotStats();
+        REQUIRE(snap.last_hal3_kpi_line.find("req=#77") != std::string::npos);
+        REQUIRE(CAM_SUCCEEDED(drq.Stop()));
+    }
+
+    // 15. SceneAnalyzer SetEnabled(false) & ResetGlareTracks state cleanup + SnapshotFrameOverlay
+    {
+        cam::application::SceneAnalyzer sa;
+        sa.SetEnabled(true);
+        sa.SetConfirmStreak(1);
+        sa.SetCooldownMs(0);
+        sa.SetGlareMode(cam::domain::GlareMode::FORCE);
+        sa.SetGlareOverlay(true);
+
+        // Synthetic NV12 frame with a compact bright neutral specular spot at center
+        cam::domain::FrameBuffer fb{};
+        fb.valid = true;
+        fb.format = cam::domain::PixelFormat::NV12;
+        fb.width = 320;
+        fb.height = 180;
+        fb.stride = 320;
+        fb.uv_stride = 320;
+        fb.data.resize(320U * 180U * 3U / 2U);
+        std::memset(fb.data.data(), 80, 320U * 180U);
+        std::memset(fb.data.data() + 320U * 180U, 128, 320U * 90U);
+        for (int y = 78; y < 102; ++y) {
+            for (int x = 148; x < 172; ++x) {
+                fb.data[static_cast<size_t>(y) * 320U + static_cast<size_t>(x)] = 250;
+            }
+        }
+        cam::application::SceneEvalAction act{};
+        REQUIRE(CAM_SUCCEEDED(sa.Evaluate(fb, &act, true)));
+        std::vector<cam::domain::GlareRoi> rois;
+        bool ov = false;
+        cam::domain::SceneDecision dec = cam::domain::SceneDecision::NORMAL;
+        sa.SnapshotFrameOverlay(rois, ov, dec);
+        REQUIRE(!rois.empty());
+        REQUIRE(ov);
+
+        // ResetGlareTracks must clear active ROIs immediately (e.g., on Wide<->Tele switch)
+        sa.ResetGlareTracks();
+        sa.SnapshotFrameOverlay(rois, ov, dec);
+        REQUIRE(rois.empty());
+
+        // Re-populate then disable -> must clear ROIs, decision, and EV offset
+        REQUIRE(CAM_SUCCEEDED(sa.Evaluate(fb, &act, true)));
+        sa.SnapshotFrameOverlay(rois, ov, dec);
+        REQUIRE(!rois.empty());
+        sa.SetEnabled(false);
+        sa.SnapshotFrameOverlay(rois, ov, dec);
+        REQUIRE(rois.empty());
+        REQUIRE(dec == cam::domain::SceneDecision::NORMAL);
+        REQUIRE(sa.GetState().glare_rois.empty());
     }
 
     std::cout << "[test_camera_core] ALL TESTS PASSED!\n";

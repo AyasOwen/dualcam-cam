@@ -42,6 +42,7 @@ public:
     void SetCooldownMs(uint32_t cooldown_ms);
     void SetGlareMode(domain::GlareMode mode);
     void SetGlareOverlay(bool enable);
+    void ResetGlareTracks();
 
     // Priority gates: user Tap-to-AE ROI & instant AEB burst override automatic Highlight AE
     void SetAeRegionState(const domain::AeRegionConfig& region);
@@ -57,6 +58,11 @@ public:
     // is OFF or no specular glare ROIs are active (zero-overhead skip for downstream remover).
     CamResult GetActiveGlareRois(std::vector<domain::GlareRoi>& out_rois,
                                  bool* out_draw_overlay = nullptr) const;
+
+    // Single-lock fast snapshot for DRQ SceneAnalysis -> SyncedDualFrame attachment (60Hz hot path)
+    void SnapshotFrameOverlay(std::vector<domain::GlareRoi>& out_rois,
+                              bool& out_overlay,
+                              domain::SceneDecision& out_decision) const;
 
     domain::SceneState GetState() const;
 

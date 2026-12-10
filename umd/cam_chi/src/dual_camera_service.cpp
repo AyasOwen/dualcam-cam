@@ -311,19 +311,26 @@ void DualCameraService::SubmitFeederLoop() {
 void DualCameraService::ProcessResult(const InFlightRequest& inflight,
                                       CamResult sync_status,
                                       std::shared_ptr<domain::SyncedDualFrame> frame_ptr) {
-    // Non-blocking CamX DRQ DAG submission (<40us): constructs a 4-node dependency graph
-    // linked purely by CamFences so preview dispatch & Slave 3A HW IPC run in parallel!
+    // Non-blocking CamX DRQ DAG submission (<40us): 6-node parallel dependency graph linked purely
+    // by CamFences. Root SyncFrame_Fence fans out to 3 independent CPU branches (3ASyncMaster,
+    // SceneAnalysis, ZoomSatAlign). StreamDispatch depends ONLY on SceneAnalysis_Fence (pure CPU,
+    // zero HW IPC!), while all Argus HW 3A/EV IPC runs in parallel inside 3ASyncSlave!
     CAM_TRACE_SCOPE(TRACE_MASK_FRAME_PIPE, "CHI::ProcessResult");
 
     const uint64_t req_id = inflight.req.request_id;
     const uint64_t pipe_start_us = NowUs();
     CAM_TRACE_ASYNC_BEGIN(TRACE_MASK_HAL3, "HAL3::RequestPipeline", req_id);
 
+    if (frame_ptr) {
+        frame_ptr->request_id = req_id;
+    }
+
     struct ReqDagCtx {
         InFlightRequest inflight;
         CamResult sync_status{CAM_RESULT_SUCCESS};
         std::shared_ptr<domain::SyncedDualFrame> frame;
         ThreeASyncDecision three_a_decision{};
+        SceneEvalAction scene_action{};
         std::mutex prof_mtx;
         core::Hal3RequestProfile hal3_profile{};
 
@@ -344,15 +351,15 @@ void DualCameraService::ProcessResult(const InFlightRequest& inflight,
                             ? inflight.acquire_fence
                             : std::make_shared<core::CamFence>(req_id, "SyncFrame_Fence");
     auto f_master_3a = std::make_shared<core::CamFence>(req_id, "Master3A_Fence");
+    auto f_scene = std::make_shared<core::CamFence>(req_id, "SceneAnalysis_Fence");
     auto f_slave_3a = std::make_shared<core::CamFence>(req_id, "Slave3A_Fence");
     auto f_dispatch = std::make_shared<core::CamFence>(req_id, "StreamDispatch_Fence");
     auto f_zoom_align = std::make_shared<core::CamFence>(req_id, "ZoomAlign_Fence");
-    auto f_scene = std::make_shared<core::CamFence>(req_id, "SceneAnalysis_Fence");
     auto f_complete = inflight.complete_fence
                           ? inflight.complete_fence
                           : std::make_shared<core::CamFence>(req_id, "HAL3_ResultDone_Fence");
 
-    // Node 1: 3ASyncMaster (waits on SyncFrame_Fence -> signals Master3A_Fence)
+    // Stage 1A (Parallel): 3ASyncMaster (SyncFrame_Fence -> Master3A_Fence, pure CPU ~0.04ms)
     core::DrqWorkItem master_item{};
     master_item.request_id = req_id;
     master_item.node_name = "3ASyncMaster";
@@ -366,13 +373,14 @@ void DualCameraService::ProcessResult(const InFlightRequest& inflight,
         ctx->AddNodeProfile(p);
     };
 
-    // Node 2A (Parallel branch): SceneAnalysis (15Hz zero-copy NV12 grid + Highlight AE + Glare ROIs)
-    // Runs BEFORE StreamDispatch via explicit SceneAnalysis_Fence so every published frame carries
-    // its exact, race-free, fence-synchronized SceneDecision & temporally-smoothed GlareRois!
+    // Stage 1B (Parallel): SceneAnalysis (SyncFrame_Fence -> SceneAnalysis_Fence, pure CPU ~0.08ms,
+    // ZERO HW IPC). Attaches immutable glare_rois & scene_decision to ctx->frame before signaling
+    // SceneAnalysis_Fence; defers Master Highlight-AE EV IPC to Stage 2B (3ASyncSlave) so
+    // StreamDispatch is NEVER stalled by Argus IPC!
     core::DrqWorkItem scene_item{};
     scene_item.request_id = req_id;
     scene_item.node_name = "SceneAnalysis";
-    scene_item.wait_fences = {f_master_3a};
+    scene_item.wait_fences = {f_sync_frame};
     scene_item.signal_fence = f_scene;
     scene_item.work_fn = [this, ctx]() -> CamResult {
         if (!scene_analyzer_ || !ctx->frame) return CAM_RESULT_SUCCESS;
@@ -381,66 +389,21 @@ void DualCameraService::ProcessResult(const InFlightRequest& inflight,
         if (!primary.HasValidPixels() || primary.format != domain::PixelFormat::NV12) {
             return CAM_RESULT_SUCCESS;
         }
-        SceneEvalAction action{};
-        CamResult r = scene_analyzer_->Evaluate(primary, &action, false);
-        if (CAM_SUCCEEDED(r) && action.should_apply_ev) {
-            (void)ApplyMasterExposureComp(action.target_ev);
-        }
-        // Snapshot immutable fence-synced glare ROIs directly onto ctx->frame before signaling f_scene!
-        bool draw_overlay = false;
-        std::vector<domain::GlareRoi> rois;
-        if (CAM_SUCCEEDED(scene_analyzer_->GetActiveGlareRois(rois, &draw_overlay))) {
-            ctx->frame->glare_rois = std::move(rois);
-            ctx->frame->glare_overlay = draw_overlay;
-        } else {
-            ctx->frame->glare_rois.clear();
-            ctx->frame->glare_overlay = draw_overlay;
-        }
-        ctx->frame->scene_decision = scene_analyzer_->GetState().decision;
+        CamResult r = scene_analyzer_->Evaluate(primary, &ctx->scene_action, false);
+        // Single-lock fast snapshot of immutable glare ROIs & decision onto ctx->frame
+        scene_analyzer_->SnapshotFrameOverlay(
+            ctx->frame->glare_rois, ctx->frame->glare_overlay, ctx->frame->scene_decision);
         return CAM_IS_SCENE_NOT_MATCHED(r) ? CAM_RESULT_SUCCESS : r;
     };
     scene_item.on_complete = [ctx](const core::DrqNodeProfile& p) {
         ctx->AddNodeProfile(p);
     };
 
-    // Node 2B (Fence-ordered after SceneAnalysis_Fence): StreamDispatch (<1ms, never blocked by ZoomSatAlign!)
-    core::DrqWorkItem dispatch_item{};
-    dispatch_item.request_id = req_id;
-    dispatch_item.node_name = "StreamDispatch";
-    dispatch_item.wait_fences = {f_master_3a, f_scene};
-    dispatch_item.signal_fence = f_dispatch;
-    dispatch_item.run_on_dep_error = true;
-    dispatch_item.work_fn = [this, ctx]() -> CamResult {
-        if (CAM_FAILED(ctx->sync_status) || !ctx->frame) return ctx->sync_status;
-        ctx->frame->request_id = ctx->inflight.req.request_id;
-        CAM_TRACE_FRAME_PULSE(TRACE_MASK_FRAME_PIPE, "UMD_FrameOut", ctx->inflight.req.request_id);
-        return pipeline_.Dispatch(ctx->frame);
-    };
-    dispatch_item.on_complete = [ctx](const core::DrqNodeProfile& p) {
-        ctx->AddNodeProfile(p);
-    };
-
-    // Node 2C (Parallel branch): 3ASyncSlave (waits on Master3A_Fence -> signals Slave3A_Fence)
-    core::DrqWorkItem slave_item{};
-    slave_item.request_id = req_id;
-    slave_item.node_name = "3ASyncSlave";
-    slave_item.wait_fences = {f_master_3a};
-    slave_item.signal_fence = f_slave_3a;
-    slave_item.work_fn = [this, ctx]() -> CamResult {
-        if (!three_a_sync_) return CAM_RESULT_SUCCESS;
-        CamResult r = three_a_sync_->ApplySlaveControl(ctx->three_a_decision);
-        // Non-Argus backends return E_NOT_SUPPORTED; treat as non-fatal degraded compatibility
-        return (r == CAM_RESULT_E_NOT_SUPPORTED) ? CAM_RESULT_SUCCESS : r;
-    };
-    slave_item.on_complete = [ctx](const core::DrqNodeProfile& p) {
-        ctx->AddNodeProfile(p);
-    };
-
-    // Node 2D (Parallel branch): ZoomSatAlign (waits on Master3A_Fence -> signals ZoomAlign_Fence)
+    // Stage 1C (Parallel): ZoomSatAlign (SyncFrame_Fence -> ZoomAlign_Fence, 3Hz ORB+RANSAC ~14ms)
     core::DrqWorkItem zoom_item{};
     zoom_item.request_id = req_id;
     zoom_item.node_name = "ZoomSatAlign";
-    zoom_item.wait_fences = {f_master_3a};
+    zoom_item.wait_fences = {f_sync_frame};
     zoom_item.signal_fence = f_zoom_align;
     zoom_item.work_fn = [this, ctx]() -> CamResult {
         if (!zoom_sat_ || !ctx->frame) return CAM_RESULT_SUCCESS;
@@ -451,7 +414,46 @@ void DualCameraService::ProcessResult(const InFlightRequest& inflight,
         ctx->AddNodeProfile(p);
     };
 
-    // Node 3 (Join): Hal3ResultJoin (waits on all parallel branches -> signals complete_fence)
+    // Stage 2A (Critical Preview Path): StreamDispatch (waits ONLY on SceneAnalysis_Fence -> StreamDispatch_Fence)
+    // Guaranteed frame-synced glare ROIs while NEVER blocked by 3ASyncMaster, Argus IPC, or ZoomSatAlign!
+    core::DrqWorkItem dispatch_item{};
+    dispatch_item.request_id = req_id;
+    dispatch_item.node_name = "StreamDispatch";
+    dispatch_item.wait_fences = {f_scene};
+    dispatch_item.signal_fence = f_dispatch;
+    dispatch_item.run_on_dep_error = true;
+    dispatch_item.work_fn = [this, ctx]() -> CamResult {
+        if (CAM_FAILED(ctx->sync_status) || !ctx->frame) return ctx->sync_status;
+        CAM_TRACE_FRAME_PULSE(TRACE_MASK_FRAME_PIPE, "UMD_FrameOut", ctx->inflight.req.request_id);
+        return pipeline_.Dispatch(ctx->frame);
+    };
+    dispatch_item.on_complete = [ctx](const core::DrqNodeProfile& p) {
+        ctx->AddNodeProfile(p);
+    };
+
+    // Stage 2B (Parallel HW IPC branch): 3ASyncSlave (waits on {Master3A_Fence, SceneAnalysis_Fence} -> Slave3A_Fence)
+    // Applies both Master Highlight-Weighted AE EV IPC and Slave 3A control IPC off the preview critical path!
+    core::DrqWorkItem slave_item{};
+    slave_item.request_id = req_id;
+    slave_item.node_name = "3ASyncSlave";
+    slave_item.wait_fences = {f_master_3a, f_scene};
+    slave_item.signal_fence = f_slave_3a;
+    slave_item.run_on_dep_error = true;
+    slave_item.work_fn = [this, ctx]() -> CamResult {
+        if (CAM_FAILED(ctx->sync_status) || !ctx->frame) return ctx->sync_status;
+        if (ctx->scene_action.should_apply_ev) {
+            (void)ApplyMasterExposureComp(ctx->scene_action.target_ev);
+        }
+        if (!three_a_sync_) return CAM_RESULT_SUCCESS;
+        CamResult r = three_a_sync_->ApplySlaveControl(ctx->three_a_decision);
+        // Non-Argus backends return E_NOT_SUPPORTED; treat as non-fatal degraded compatibility
+        return (r == CAM_RESULT_E_NOT_SUPPORTED) ? CAM_RESULT_SUCCESS : r;
+    };
+    slave_item.on_complete = [ctx](const core::DrqNodeProfile& p) {
+        ctx->AddNodeProfile(p);
+    };
+
+    // Stage 3 (Join): Hal3ResultJoin (waits on all parallel branches -> signals complete_fence)
     core::DrqWorkItem join_item{};
     join_item.request_id = req_id;
     join_item.node_name = "Hal3ResultJoin";
@@ -514,12 +516,12 @@ void DualCameraService::ProcessResult(const InFlightRequest& inflight,
         }
     };
 
-    // Submit all 6 nodes to DRQ first, then signal root SyncFrame_Fence to trigger DAG!
+    // Submit all 6 nodes to DRQ first (Stage 1 -> Stage 2 -> Stage 3), then signal root SyncFrame_Fence!
+    (void)drq_.Submit(std::move(scene_item));
     (void)drq_.Submit(std::move(master_item));
     (void)drq_.Submit(std::move(dispatch_item));
     (void)drq_.Submit(std::move(slave_item));
     (void)drq_.Submit(std::move(zoom_item));
-    (void)drq_.Submit(std::move(scene_item));
     (void)drq_.Submit(std::move(join_item));
 
     (void)f_sync_frame->Signal(sync_status);
@@ -680,12 +682,16 @@ std::vector<core::StreamStatus> DualCameraService::GetStreamStatuses() const {
 
 CamResult DualCameraService::SetPowerMode(domain::SensorPowerMode mode) {
     if (!sync_engine_) return CAM_RESULT_E_NOT_READY;
+    const auto prev_mode = sync_engine_->GetPowerMode();
     if (three_a_sync_) {
         three_a_sync_->PreparePowerModeTransition(mode);
     }
     CamResult res = sync_engine_->SetPowerMode(mode);
     if (three_a_sync_) {
         three_a_sync_->OnPowerModeChanged(mode);
+    }
+    if (scene_analyzer_ && prev_mode != mode) {
+        scene_analyzer_->ResetGlareTracks();
     }
     degraded_.store(CAM_IS_DEGRADED(res), std::memory_order_relaxed);
     return res;
@@ -964,9 +970,37 @@ CamResult DualCameraService::GetLatestJpeg(domain::PreviewMode mode,
 
     ports::IFrameComposer::BgrTileHook glare_hook = nullptr;
     if (glare_active) {
-        glare_hook = [glare_rois, glare_overlay](uint8_t* bgr, int w, int h, int stride) {
-            (void)SpecularGlareRemover::ProcessPreviewBgr(bgr, w, h, stride, glare_rois, glare_overlay);
-        };
+        if (mode == domain::PreviewMode::ZOOM_SAT && cur_zoom > 1.01f) {
+            // Map full-frame Wide glare ROIs into the centered zoomed viewport [0..1]
+            const float crop_min = 0.5f - 0.5f / cur_zoom;
+            std::vector<domain::GlareRoi> z_rois;
+            z_rois.reserve(glare_rois.size());
+            for (const auto& r : glare_rois) {
+                const float x0 = std::max(0.0f, std::min(1.0f, (r.norm_x - crop_min) * cur_zoom));
+                const float y0 = std::max(0.0f, std::min(1.0f, (r.norm_y - crop_min) * cur_zoom));
+                const float x1 = std::max(0.0f, std::min(1.0f, (r.norm_x + r.norm_w - crop_min) * cur_zoom));
+                const float y1 = std::max(0.0f, std::min(1.0f, (r.norm_y + r.norm_h - crop_min) * cur_zoom));
+                if ((x1 - x0) > 0.01f && (y1 - y0) > 0.01f) {
+                    domain::GlareRoi zr = r;
+                    zr.norm_x = x0;
+                    zr.norm_y = y0;
+                    zr.norm_w = x1 - x0;
+                    zr.norm_h = y1 - y0;
+                    zr.area_ratio = zr.norm_w * zr.norm_h;
+                    z_rois.push_back(zr);
+                }
+            }
+            if (!z_rois.empty()) {
+                glare_hook = [z_rois = std::move(z_rois), glare_overlay](
+                                 uint8_t* bgr, int w, int h, int stride) {
+                    (void)SpecularGlareRemover::ProcessPreviewBgr(bgr, w, h, stride, z_rois, glare_overlay);
+                };
+            }
+        } else {
+            glare_hook = [glare_rois, glare_overlay](uint8_t* bgr, int w, int h, int stride) {
+                (void)SpecularGlareRemover::ProcessPreviewBgr(bgr, w, h, stride, glare_rois, glare_overlay);
+            };
+        }
     }
 
     CamResult enc_res = CAM_RESULT_SUCCESS;
@@ -976,8 +1010,13 @@ CamResult DualCameraService::GetLatestJpeg(domain::PreviewMode mode,
         enc_res = frame_composer_->EncodeSingleJpegWithHook(
             frame->wide, wide_profile_.label, st.wide_fps, tile_w, tile_h, glare_hook, out_jpeg);
     } else if (mode == domain::PreviewMode::TELE_ONLY) {
-        enc_res = frame_composer_->EncodeSingleJpeg(
-            frame->tele, tele_profile_.label, st.tele_fps, tile_w, tile_h, out_jpeg);
+        if (!frame->wide.HasValidPixels() && glare_hook) {
+            enc_res = frame_composer_->EncodeSingleJpegWithHook(
+                frame->tele, tele_profile_.label, st.tele_fps, tile_w, tile_h, glare_hook, out_jpeg);
+        } else {
+            enc_res = frame_composer_->EncodeSingleJpeg(
+                frame->tele, tele_profile_.label, st.tele_fps, tile_w, tile_h, out_jpeg);
+        }
     } else {
         enc_res = frame_composer_->ComposeDualJpegWithHook(
             frame->wide, frame->tele, st.wide_fps, st.tele_fps, tile_w, tile_h, glare_hook, out_jpeg);

@@ -34,6 +34,19 @@ uint64_t SceneAnalyzer::SteadyNowUs() {
 void SceneAnalyzer::SetEnabled(bool enable) {
     std::lock_guard<std::mutex> lock(mtx_);
     state_.enabled = enable;
+    if (!enable) {
+        state_.decision = domain::SceneDecision::NORMAL;
+        state_.candidate = domain::SceneDecision::NORMAL;
+        state_.candidate_streak = 0;
+        state_.target_ev_offset = 0.0f;
+        state_.active_ev_offset = 0.0f;
+        last_applied_ev_ = 0.0f;
+        state_.glare_rois.clear();
+        state_.total_glare_area_ratio = 0.0f;
+        glare_tracks_.clear();
+    } else {
+        last_eval_ts_us_ = 0;
+    }
     UMD_LOG(UMD_LOG_SCENE, "SceneAnalyzer enabled=%d", enable ? 1 : 0);
 }
 
@@ -68,6 +81,9 @@ void SceneAnalyzer::SetGlareMode(domain::GlareMode mode) {
             state_.glare_rois.clear();
             state_.total_glare_area_ratio = 0.0f;
             glare_tracks_.clear();
+        } else {
+            // Trigger immediate evaluation on the very next frame for responsive UI toggles
+            last_eval_ts_us_ = 0;
         }
     }
 }
@@ -80,6 +96,14 @@ void SceneAnalyzer::SetGlareOverlay(bool enable) {
     }
 }
 
+void SceneAnalyzer::ResetGlareTracks() {
+    std::lock_guard<std::mutex> lock(mtx_);
+    state_.glare_rois.clear();
+    state_.total_glare_area_ratio = 0.0f;
+    glare_tracks_.clear();
+    last_eval_ts_us_ = 0;
+}
+
 CamResult SceneAnalyzer::GetActiveGlareRois(std::vector<domain::GlareRoi>& out_rois,
                                             bool* out_draw_overlay) const {
     out_rois.clear();
@@ -87,11 +111,24 @@ CamResult SceneAnalyzer::GetActiveGlareRois(std::vector<domain::GlareRoi>& out_r
     if (out_draw_overlay) {
         *out_draw_overlay = state_.glare_overlay;
     }
-    if (state_.glare_mode == domain::GlareMode::OFF || state_.glare_rois.empty()) {
+    if (!state_.enabled || state_.glare_mode == domain::GlareMode::OFF || state_.glare_rois.empty()) {
         return CAM_RESULT_SCENE_NOT_MATCHED;
     }
     out_rois = state_.glare_rois;
     return CAM_RESULT_SUCCESS;
+}
+
+void SceneAnalyzer::SnapshotFrameOverlay(std::vector<domain::GlareRoi>& out_rois,
+                                         bool& out_overlay,
+                                         domain::SceneDecision& out_decision) const {
+    std::lock_guard<std::mutex> lock(mtx_);
+    out_overlay = state_.glare_overlay;
+    out_decision = state_.decision;
+    if (!state_.enabled || state_.glare_mode == domain::GlareMode::OFF || state_.glare_rois.empty()) {
+        out_rois.clear();
+    } else {
+        out_rois = state_.glare_rois;
+    }
 }
 
 void SceneAnalyzer::UpdateGlareTracksLocked(const std::vector<domain::GlareRoi>& raw_rois) {

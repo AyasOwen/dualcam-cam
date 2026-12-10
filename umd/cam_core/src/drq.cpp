@@ -357,7 +357,6 @@ void DeferredRequestQueue::UpdateNodeAggregate(const DrqNodeProfile& prof) {
 }
 
 void DeferredRequestQueue::RecordHal3Profile(const Hal3RequestProfile& profile, uint64_t log_every_n) {
-    const std::string line = profile.FormatHal3KpiLine();
     {
         std::lock_guard<std::mutex> lock(stats_mtx_);
         last_bottleneck_node_ = profile.bottleneck_node;
@@ -365,18 +364,21 @@ void DeferredRequestQueue::RecordHal3Profile(const Hal3RequestProfile& profile, 
                                       ? ("WAIT_DEP:" + profile.bottleneck_blocker)
                                       : "EXEC";
         last_hal3_latency_us_ = profile.total_latency_us;
-        last_hal3_kpi_line_ = line;
+        last_hal3_profile_ = profile;
     }
 
     CAM_TRACE_COUNTER(TRACE_MASK_HAL3, "HAL3_ReqLatency_us", profile.total_latency_us);
     CAM_TRACE_COUNTER(TRACE_MASK_HAL3, "HAL3_Bottleneck_us", profile.bottleneck_us);
 
-    // Genuine stall warning (>25ms) always logs at INFO; detailed per-node breakdown logs under umdVerboseMask=HAL3
+    // Genuine stall warning (>25ms) always logs at INFO; detailed per-node breakdown logs under umdVerboseMask=HAL3.
+    // Lazily format KPI line only when actually emitting a log (saves 60Hz snprintf overhead on normal frames).
     const bool genuine_stall = (profile.total_latency_us > 25000ULL);
     if (genuine_stall) {
+        const std::string line = profile.FormatHal3KpiLine();
         UMD_LOG(UMD_LOG_HAL3, "SLOW_PIPE %s", line.c_str());
     } else if (LogManager::Instance().IsUmdVerboseEnabled(UMD_LOG_HAL3) &&
                (log_every_n <= 1 || (profile.request_id % log_every_n) == 0)) {
+        const std::string line = profile.FormatHal3KpiLine();
         UMD_LOG_VERBOSE(UMD_LOG_HAL3, "%s", line.c_str());
     }
 }
@@ -432,12 +434,13 @@ DrqSnapshotStats DeferredRequestQueue::GetSnapshotStats() const {
         std::lock_guard<std::mutex> lock(pending_mtx_);
         snap.pending_count = pending_map_.size();
     }
+    Hal3RequestProfile last_profile_copy{};
     {
         std::lock_guard<std::mutex> lock(stats_mtx_);
         snap.last_bottleneck_node = last_bottleneck_node_;
         snap.last_bottleneck_reason = last_bottleneck_reason_;
         snap.last_hal3_latency_us = last_hal3_latency_us_;
-        snap.last_hal3_kpi_line = last_hal3_kpi_line_;
+        last_profile_copy = last_hal3_profile_;
         for (const auto& kv : node_stats_) {
             DrqNodeAggregateStats agg{};
             agg.node_name = kv.first;
@@ -455,6 +458,9 @@ DrqSnapshotStats DeferredRequestQueue::GetSnapshotStats() const {
             agg.last_blocker = kv.second.last_blocker;
             snap.nodes.push_back(std::move(agg));
         }
+    }
+    if (last_profile_copy.request_id > 0) {
+        snap.last_hal3_kpi_line = last_profile_copy.FormatHal3KpiLine();
     }
     return snap;
 }
