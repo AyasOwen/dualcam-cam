@@ -1,6 +1,8 @@
 #include "cam_core/drq.hpp"
 
 #include <pthread.h>
+#include <sched.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <chrono>
@@ -257,6 +259,17 @@ void DeferredRequestQueue::WorkerLoop(size_t worker_idx) {
     char tname[16];
     std::snprintf(tname, sizeof(tname), "DRQ_Worker%zu", worker_idx);
     (void)::pthread_setname_np(::pthread_self(), tname);
+    // Isolate DRQ workers off dedicated 60fps sensor cores (Core 2=CAM0, Core 3=CAM1)
+    const long ncpu = ::sysconf(_SC_NPROCESSORS_ONLN);
+    if (ncpu >= 6) {
+        cpu_set_t cpuset;
+        CPU_ZERO(&cpuset);
+        CPU_SET(0, &cpuset);
+        CPU_SET(1, &cpuset);
+        CPU_SET(4, &cpuset);
+        CPU_SET(5, &cpuset);
+        (void)::pthread_setaffinity_np(::pthread_self(), sizeof(cpuset), &cpuset);
+    }
 
     while (running_.load(std::memory_order_relaxed)) {
         std::shared_ptr<PendingEntry> entry;

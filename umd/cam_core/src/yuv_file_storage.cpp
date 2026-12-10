@@ -141,6 +141,9 @@ CamResult Nv12VideoRecorder::Start(const std::string& output_dir,
         if (tele_fp_) { std::fclose(tele_fp_); tele_fp_ = nullptr; }
         return CAM_RESULT_E_IO;
     }
+    // 512KB stdio buffers slash write() syscalls by >100x during 60fps dual NV12 recording
+    (void)std::setvbuf(wide_fp_, nullptr, _IOFBF, 512U * 1024U);
+    (void)std::setvbuf(tele_fp_, nullptr, _IOFBF, 512U * 1024U);
     frames_ = 0;
     UMD_LOG(UMD_LOG_PIPELINE, "Nv12VideoRecorder STARTED: %s_{cam0_wide,cam1_tele}.nv12",
             prefix_.c_str());

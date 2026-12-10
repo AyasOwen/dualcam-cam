@@ -150,6 +150,15 @@ void ThreeASyncController::SetMaxSlewEvPerStep(float max_ev) {
             static_cast<double>(max_slew_ev_per_step_));
 }
 
+void ThreeASyncController::SetAebSuspended(bool suspended) {
+    std::lock_guard<std::mutex> lock(mtx_);
+    aeb_suspended_ = suspended;
+    if (!suspended) {
+        // Hold Slave 3A steady for 250ms post-AEB while Master sensor I2C & ISP settle back to 0EV
+        aeb_resume_ts_us_ = SteadyNowUs() + 250000ULL;
+    }
+}
+
 void ThreeASyncController::PreparePowerModeTransition(domain::SensorPowerMode target_mode) {
     if (!slave_source_) return;
     if (target_mode == domain::SensorPowerMode::SINGLE_TELE) {
@@ -278,6 +287,13 @@ CamResult ThreeASyncController::ComputeMasterDecision(const domain::SyncedDualFr
         return CAM_RESULT_SUCCESS;
     }
 
+    const uint64_t now_us = SteadyNowUs();
+    if (aeb_suspended_ || (aeb_resume_ts_us_ > 0ULL && now_us < aeb_resume_ts_us_)) {
+        // Freeze Master EMA & Slave 3A updates during AEB burst + I2C flush so Tele never chases transient bleed!
+        ++stats_.skipped_deadband;
+        return CAM_RESULT_SUCCESS;
+    }
+
     // Mode OFF: unlock Slave back to independent AUTO once
     if (mode == domain::ThreeASyncMode::OFF) {
         if (hw_locked_) {
@@ -321,7 +337,6 @@ CamResult ThreeASyncController::ComputeMasterDecision(const domain::SyncedDualFr
         }
     }
 
-    const uint64_t now_us = SteadyNowUs();
     if (hw_locked_ && last_apply_ts_us_ > 0 && (now_us - last_apply_ts_us_) < kMinApplyIntervalUs) {
         ++stats_.skipped_deadband;
         return CAM_RESULT_SUCCESS;

@@ -161,7 +161,7 @@ private:
     core::DeferredRequestQueue drq_{"CamX_DRQ", 4};
     core::CamPipeline pipeline_{"DualCamNv12Pipeline"};
     adapters::outbound::Nv12VideoRecorder video_recorder_;
-    core::BufferQueue<std::shared_ptr<domain::SyncedDualFrame>> video_queue_{8, "VideoRecBufQ"};
+    core::BufferQueue<std::shared_ptr<domain::SyncedDualFrame>> video_queue_{4, "VideoRecBufQ"};
     std::atomic<bool> video_writer_running_{false};
     std::thread video_writer_thread_;
 
@@ -195,6 +195,8 @@ private:
     mutable std::atomic<uint64_t> jpeg_cache_hits_{0};
 
     std::atomic<uint64_t> next_request_id_{1};
+    std::atomic<bool> aeb_active_{false};
+    std::atomic<uint64_t> aeb_preview_hold_until_us_{0};
     std::atomic<bool> running_{false};
     std::atomic<bool> degraded_{false};
     std::thread submit_thread_;

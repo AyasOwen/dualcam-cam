@@ -336,7 +336,9 @@ domain::PhotoCaptureStatus PhotoCaptureService::ExecuteJob(const CaptureJob& job
     if (want_hdr && job.primary_source && job.primary_source->SupportsStillStream()) {
         CAM_TRACE_SCOPE(TRACE_MASK_CAPTURE, "Photo::AebMertens");
         if (job.aeb_gate_cb) job.aeb_gate_cb(true);
-        const std::vector<float> evs = {-1.5f, 0.0f, +1.5f};
+        // Order {-1.5, +1.5, 0.0}: Mertens fusion is order-independent, and ending strictly on 0.0EV
+        // restores IMX219 exposure/gain/ISP registers to exact baseline before preview resumes!
+        const std::vector<float> evs = {-1.5f, +1.5f, 0.0f};
         CamResult aeb_res = job.primary_source->CaptureAebBurst(evs, aeb_frames, 1800);
         if (job.aeb_gate_cb) job.aeb_gate_cb(false);
 
@@ -381,7 +383,8 @@ domain::PhotoCaptureStatus PhotoCaptureService::ExecuteJob(const CaptureJob& job
             st.executed_mode = hdr_degraded ? "HDR_AEB_DEGRADED" : "HDR_AEB";
             st.status = hdr_degraded ? CAM_RESULT_E_DEGRADED : CAM_RESULT_SUCCESS;
             if (!aeb_frames.empty()) {
-                nv12_to_save = &aeb_frames[aeb_frames.size() / 2U];
+                // Frame at index 2 (last) is the 0.0EV baseline frame
+                nv12_to_save = &aeb_frames.back();
             }
             st.detail = hdr_degraded ? "AEB supplemented with ZSL frame" : "3-frame AEB Mertens HDR";
         } else {
