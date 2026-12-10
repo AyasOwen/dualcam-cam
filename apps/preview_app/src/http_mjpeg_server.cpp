@@ -246,6 +246,7 @@ void HttpMjpegServer::ServeHtmlIndex(int client_fd) {
         "<span id='b_hl' class='badge'>HL: 0.0%</span>"
         "<span id='b_ev' class='badge'>EV: +0.00</span>"
         "<span id='b_glare' class='badge'>Glare: AUTO (0 ROIs)</span>"
+        "<span id='b_3a' class='badge'>3A Sync: ON</span>"
         "<span id='b_photo' class='badge'>Photo AUTO: ZSL</span>"
         "</div>"
         "<div id='viewwrap' style='position:relative;display:inline-block;'>"
@@ -265,17 +266,28 @@ void HttpMjpegServer::ServeHtmlIndex(int client_fd) {
         "const img=document.getElementById('liveimg');const r=img.getBoundingClientRect();"
         "let rx=(e.clientX-r.left)/r.width,ry=(e.clientY-r.top)/r.height;"
         "const isDual=img.src.endsWith('/stream');"
-        "let nx=rx;let boxL=rx-0.10,boxW=0.20;"
-        "if(isDual){nx=(rx<0.5)?(rx*2.0):((rx-0.5)*2.0);boxW=0.10;boxL=rx-0.05;}"
+        "let cam='wide';let nx=rx;let boxW=0.20;let minL=0.0,maxL=1.0-boxW;"
+        "if(isDual){"
+        "boxW=0.10;"
+        "if(rx<0.5){cam='wide';nx=rx*2.0;minL=0.0;maxL=0.5-boxW;}"
+        "else{cam='tele';nx=(rx-0.5)*2.0;minL=0.5;maxL=1.0-boxW;}"
+        "}else if(img.src.endsWith('/stream/tele')){cam='tele';}"
+        "const boxL=Math.max(minL,Math.min(maxL,rx-boxW*0.5));"
         "const box=document.getElementById('aebox');"
-        "box.style.left=(Math.max(0,Math.min(1-boxW,boxL))*100)+'%';"
+        "box.style.left=(boxL*100)+'%';"
         "box.style.top=(Math.max(0,Math.min(0.8,ry-0.10))*100)+'%';"
         "box.style.width=(boxW*100)+'%';box.style.height='20%';box.style.display='block';"
-        "fetch('/ae-roi?x='+nx.toFixed(3)+'&y='+ry.toFixed(3)+'&size=0.20&weight=1.0')"
+        "fetch('/ae-roi?cam='+cam+'&x='+nx.toFixed(3)+'&y='+ry.toFixed(3)+'&size=0.20&weight=1.0')"
         ".then(res=>res.text()).then(t=>document.getElementById('action').innerText=t);"
         "}"
         "setInterval(()=>{"
-        "fetch('/stats').then(r=>r.text()).then(t=>document.getElementById('status').innerText=t);"
+        "fetch('/stats').then(r=>r.json()).then(st=>{"
+        "document.getElementById('status').innerText=JSON.stringify(st);"
+        "const b3=document.getElementById('b_3a');"
+        "const on=(st.threeASync&&st.threeASync!=='OFF');"
+        "b3.innerText='3A Sync: '+(on?st.threeASync:'OFF');"
+        "b3.className='badge '+(on?'glare':'hdr');"
+        "}).catch(()=>{});"
         "fetch('/scene').then(r=>r.json()).then(s=>{"
         "const bs=document.getElementById('b_scene');"
         "bs.innerText='Scene: '+s.decision;"
@@ -785,7 +797,10 @@ void HttpMjpegServer::ServeAeRoi(int client_fd, const std::string& path) {
             const float y = parse_param("y", 0.5f);
             const float sz = parse_param("size", 0.20f);
             const float w = parse_param("weight", 1.0f);
-            res = service_->SetAeRegion(x, y, sz, w);
+            int target_cam = -1;
+            if (path.find("cam=wide") != std::string::npos) target_cam = 0;
+            else if (path.find("cam=tele") != std::string::npos) target_cam = 1;
+            res = service_->SetAeRegion(x, y, sz, w, target_cam);
         }
     }
 

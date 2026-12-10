@@ -111,7 +111,8 @@ public:
     CamResult SetHighlightAeEnabled(bool enable);
     CamResult SetGlareMode(domain::GlareMode mode);
     CamResult SetGlareOverlay(bool enable);
-    CamResult SetAeRegion(float norm_x, float norm_y, float box_size = 0.20f, float weight = 1.0f);
+    CamResult SetAeRegion(float norm_x, float norm_y, float box_size = 0.20f, float weight = 1.0f,
+                          int target_cam = -1);  // -1=auto(master), 0=WIDE, 1=TELE
     CamResult ResetAeRegion();
     domain::SceneState GetSceneState() const;
 
