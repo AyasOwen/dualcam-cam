@@ -932,20 +932,49 @@ CamResult LibArgusSource::CaptureAebBurst(const std::vector<float>& ev_offsets,
             const float ev = ev_offsets[i];
             const double target_et = base_et * std::exp2(static_cast<double>(ev));
 
-            // Keep frame_dur intact (no 60fps drop): prefer exposure, spill excess into analog & ISP gain
-            uint64_t exp_ns = static_cast<uint64_t>(std::round(
-                target_et / static_cast<double>(std::max(1.0f, base_meta.analog_gain))));
-            if (exp_ns < exp_rng.min()) exp_ns = exp_rng.min();
-            if (exp_ns > max_exp) exp_ns = max_exp;
+            uint64_t exp_ns = base_meta.exposure_ns;
+            float gain = std::max(gain_rng.min(), std::min(gain_rng.max(), base_meta.analog_gain));
+            float isp_g = std::max(isp_rng.min(), std::min(isp_rng.max(), base_meta.isp_digital_gain));
 
-            double rem = target_et / static_cast<double>(std::max<uint64_t>(1ULL, exp_ns));
-            float gain = static_cast<float>(rem);
-            if (gain < gain_rng.min()) gain = gain_rng.min();
-            if (gain > gain_rng.max()) gain = gain_rng.max();
-
-            float isp_g = static_cast<float>(rem / static_cast<double>(std::max(0.01f, gain)));
-            if (isp_g < isp_rng.min()) isp_g = isp_rng.min();
-            if (isp_g > isp_rng.max()) isp_g = isp_rng.max();
+            if (std::fabs(ev) < 0.01f) {
+                // 0 EV: preserve exact base exposure/gain/isp (keeps 50Hz mains antibanding grid!)
+                if (exp_ns < exp_rng.min()) exp_ns = exp_rng.min();
+                if (exp_ns > max_exp) exp_ns = max_exp;
+            } else if (ev < 0.0f) {
+                // Negative EV (-1.5EV): drop digital ISP gain -> analog gain FIRST (lower noise & keeps 50Hz exp),
+                // then shorten exposure time only if analog gain hits min_gain!
+                if (exp_ns < exp_rng.min()) exp_ns = exp_rng.min();
+                if (exp_ns > max_exp) exp_ns = max_exp;
+                isp_g = isp_rng.min();
+                double req_gain = target_et / (static_cast<double>(std::max<uint64_t>(1ULL, exp_ns)) *
+                                               static_cast<double>(isp_g));
+                if (req_gain < static_cast<double>(gain_rng.min())) {
+                    gain = gain_rng.min();
+                    exp_ns = static_cast<uint64_t>(std::round(
+                        target_et / (static_cast<double>(gain) * static_cast<double>(isp_g))));
+                    if (exp_ns < exp_rng.min()) exp_ns = exp_rng.min();
+                    if (exp_ns > max_exp) exp_ns = max_exp;
+                } else {
+                    gain = static_cast<float>(std::min(static_cast<double>(gain_rng.max()), req_gain));
+                    isp_g = static_cast<float>(target_et / (static_cast<double>(exp_ns) * static_cast<double>(gain)));
+                    if (isp_g < isp_rng.min()) isp_g = isp_rng.min();
+                    if (isp_g > isp_rng.max()) isp_g = isp_rng.max();
+                }
+            } else {
+                // Positive EV (+1.5EV): extend exposure up to 60fps frame_dur cap for best SNR,
+                // spilling remaining headroom cleanly into analog & ISP gain (never breaks 60fps!)
+                exp_ns = static_cast<uint64_t>(std::round(
+                    target_et / static_cast<double>(std::max(1.0f, base_meta.analog_gain))));
+                if (exp_ns < exp_rng.min()) exp_ns = exp_rng.min();
+                if (exp_ns > max_exp) exp_ns = max_exp;
+                double rem = target_et / static_cast<double>(std::max<uint64_t>(1ULL, exp_ns));
+                gain = static_cast<float>(rem);
+                if (gain < gain_rng.min()) gain = gain_rng.min();
+                if (gain > gain_rng.max()) gain = gain_rng.max();
+                isp_g = static_cast<float>(rem / static_cast<double>(std::max(0.01f, gain)));
+                if (isp_g < isp_rng.min()) isp_g = isp_rng.min();
+                if (isp_g > isp_rng.max()) isp_g = isp_rng.max();
+            }
 
             Argus::UniqueObj<Argus::Request> req(iSession->createRequest(Argus::CAPTURE_INTENT_PREVIEW));
             auto* iReq = Argus::interface_cast<Argus::IRequest>(req);
