@@ -46,6 +46,35 @@ void CropZoomBgr(const cv::Mat& src, float zoom, int out_w, int out_h, cv::Mat& 
                (roi.cols > out_w) ? cv::INTER_AREA : cv::INTER_LINEAR);
 }
 
+// Zero-copy NV12 ROI crop BEFORE YUV->BGR conversion: converts only the visible zoomed crop
+// (saves 2x-16x cvtColor pixels across 1.5x-4.0x zoom without touching read-only Ring Pool!)
+void CropZoomNv12ToBgr(const domain::FrameBuffer& fb, float zoom, int out_w, int out_h, cv::Mat& dst) {
+    const float z = std::max(1.0f, zoom);
+    int cw = std::max(16, static_cast<int>(std::round(static_cast<float>(fb.width) / z)));
+    int ch = std::max(16, static_cast<int>(std::round(static_cast<float>(fb.height) / z)));
+    cw = std::min(fb.width, (cw + 1) & ~1);
+    ch = std::min(fb.height, (ch + 1) & ~1);
+    int x0 = std::max(0, ((fb.width - cw) / 2) & ~1);
+    int y0 = std::max(0, ((fb.height - ch) / 2) & ~1);
+    cw = std::min(cw, (fb.width - x0) & ~1);
+    ch = std::min(ch, (fb.height - y0) & ~1);
+
+    const uint8_t* y_ptr = fb.YPlane() + static_cast<size_t>(y0) * static_cast<size_t>(fb.YStride()) + x0;
+    const uint8_t* uv_ptr = fb.UvPlane() + static_cast<size_t>(y0 / 2) * static_cast<size_t>(fb.UvStride()) + x0;
+
+    cv::Mat y_roi(ch, cw, CV_8UC1, const_cast<uint8_t*>(y_ptr), static_cast<size_t>(fb.YStride()));
+    cv::Mat uv_roi(ch / 2, cw / 2, CV_8UC2, const_cast<uint8_t*>(uv_ptr), static_cast<size_t>(fb.UvStride()));
+
+    thread_local cv::Mat roi_bgr;
+    cv::cvtColorTwoPlane(y_roi, uv_roi, roi_bgr, cv::COLOR_YUV2BGR_NV12);
+    if (roi_bgr.cols == out_w && roi_bgr.rows == out_h) {
+        roi_bgr.copyTo(dst);
+    } else {
+        cv::resize(roi_bgr, dst, cv::Size(out_w, out_h), 0, 0,
+                   (roi_bgr.cols > out_w) ? cv::INTER_AREA : cv::INTER_LINEAR);
+    }
+}
+
 }  // namespace
 
 ZoomSatController::ZoomSatController() = default;
@@ -211,8 +240,8 @@ CamResult ZoomSatController::BlendTransitionAntiGhost(const cv::Mat& wide_view,
     const int sw = std::max(32, W / 4);
     const int sh = std::max(18, H / 4);
 
-    // 1. Quarter-res color + Sobel structure discrepancy map (<0.4ms)
-    cv::Mat w_small, t_small, w_gray, t_gray;
+    // 1. Quarter-res color + Sobel structure discrepancy map (<0.4ms, thread_local scratch buffers)
+    thread_local cv::Mat w_small, t_small, w_gray, t_gray;
     cv::resize(wide_view, w_small, cv::Size(sw, sh), 0, 0, cv::INTER_AREA);
     cv::resize(tele_view, t_small, cv::Size(sw, sh), 0, 0, cv::INTER_AREA);
     cv::cvtColor(w_small, w_gray, cv::COLOR_BGR2GRAY);
@@ -221,22 +250,22 @@ CamResult ZoomSatController::BlendTransitionAntiGhost(const cv::Mat& wide_view,
     // Mean-shift equalize global exposure/tint so only local parallax & occlusion trigger
     const cv::Scalar mean_wb = cv::mean(w_small);
     const cv::Scalar mean_tb = cv::mean(t_small);
-    cv::Mat w_bgr_f, t_bgr_f, bgr_abs;
+    thread_local cv::Mat w_bgr_f, t_bgr_f, bgr_abs, color_diff;
     w_small.convertTo(w_bgr_f, CV_32FC3, 1.0 / 255.0);
     t_small.convertTo(t_bgr_f, CV_32FC3, 1.0 / 255.0);
     t_bgr_f += cv::Scalar((mean_wb[0] - mean_tb[0]) / 255.0,
                           (mean_wb[1] - mean_tb[1]) / 255.0,
                           (mean_wb[2] - mean_tb[2]) / 255.0);
     cv::absdiff(w_bgr_f, t_bgr_f, bgr_abs);
-    std::vector<cv::Mat> chs(3);
+    thread_local std::vector<cv::Mat> chs(3);
     cv::split(bgr_abs, chs);
-    cv::Mat color_diff = cv::max(chs[0], cv::max(chs[1], chs[2]));
+    cv::max(chs[0], chs[1], color_diff);
+    cv::max(color_diff, chs[2], color_diff);
 
-    cv::Mat w_f, t_f;
+    thread_local cv::Mat w_f, t_f, wgx, wgy, tgx, tgy, w_mag, t_mag, grad_diff, disc;
     w_gray.convertTo(w_f, CV_32F, 1.0 / 255.0);
     t_gray.convertTo(t_f, CV_32F, 1.0 / 255.0);
 
-    cv::Mat wgx, wgy, tgx, tgy, w_mag, t_mag, grad_diff;
     cv::Sobel(w_f, wgx, CV_32F, 1, 0, 3);
     cv::Sobel(w_f, wgy, CV_32F, 0, 1, 3);
     cv::Sobel(t_f, tgx, CV_32F, 1, 0, 3);
@@ -245,19 +274,33 @@ CamResult ZoomSatController::BlendTransitionAntiGhost(const cv::Mat& wide_view,
     cv::magnitude(tgx, tgy, t_mag);
     cv::absdiff(w_mag, t_mag, grad_diff);
 
-    cv::Mat disc = color_diff * 0.70f + grad_diff * 0.30f;
+    cv::addWeighted(color_diff, 0.70, grad_diff, 0.30, 0.0, disc);
     cv::GaussianBlur(disc, disc, cv::Size(5, 5), 1.2);
 
-    cv::Mat valid_f;
-    if (!tele_valid_small.empty() && tele_valid_small.size() == cv::Size(sw, sh)) {
-        tele_valid_small.convertTo(valid_f, CV_32F, 1.0 / 255.0);
-        cv::GaussianBlur(valid_f, valid_f, cv::Size(7, 7), 1.8);
+    thread_local cv::Mat eroded_valid, valid_f;
+    const bool has_valid_mask = (!tele_valid_small.empty() && tele_valid_small.size() == cv::Size(sw, sh));
+    if (has_valid_mask) {
+        // Erode inward before feathering AND hard-zero outside raw Tele FOV so warp boundary
+        // BORDER_REPLICATE pixels never bleed into the fused canvas (eliminates corner wedges!)
+        static const cv::Mat k5 = cv::getStructuringElement(cv::MORPH_RECT, cv::Size(5, 5));
+        cv::erode(tele_valid_small, eroded_valid, k5);
+        eroded_valid.convertTo(valid_f, CV_32F, 1.0 / 255.0);
+        cv::GaussianBlur(valid_f, valid_f, cv::Size(7, 7), 1.6);
+        for (int y = 0; y < sh; ++y) {
+            const uint8_t* raw_v = tele_valid_small.ptr<uint8_t>(y);
+            float* vf = valid_f.ptr<float>(y);
+            for (int x = 0; x < sw; ++x) {
+                if (raw_v[x] == 0U) vf[x] = 0.0f;
+            }
+        }
     } else {
-        valid_f = cv::Mat(sh, sw, CV_32F, cv::Scalar(1.0f));
+        valid_f.create(sh, sw, CV_32F);
+        valid_f.setTo(cv::Scalar(1.0f));
     }
 
     // 2. Center-priority radial feather + parallax ghost suppression snap toward dominant lens
-    cv::Mat alpha_small(sh, sw, CV_32F);
+    thread_local cv::Mat alpha_small_u8, alpha_full_u8;
+    alpha_small_u8.create(sh, sw, CV_8UC1);
     const float cx = (sw - 1) * 0.5f;
     const float cy = (sh - 1) * 0.5f;
     const float inv_cx = 1.0f / std::max(1.0f, cx);
@@ -269,7 +312,7 @@ CamResult ZoomSatController::BlendTransitionAntiGhost(const cv::Mat& wide_view,
         const float dy = (static_cast<float>(y) - cy) * inv_cy;
         const float* d_row = disc.ptr<float>(y);
         const float* v_row = valid_f.ptr<float>(y);
-        float* a_row = alpha_small.ptr<float>(y);
+        uint8_t* a_row = alpha_small_u8.ptr<uint8_t>(y);
         for (int x = 0; x < sw; ++x) {
             const float dx = (static_cast<float>(x) - cx) * inv_cx;
             const float r = std::min(1.25f, std::sqrt(dx * dx + dy * dy));
@@ -284,29 +327,31 @@ CamResult ZoomSatController::BlendTransitionAntiGhost(const cv::Mat& wide_view,
 
             // High-discrepancy near-field parallax pixels snap to ONE crisp lens instead of 50/50 ghosting!
             const float a_anti = a_rad * (1.0f - g) + dom_tele * g;
-            a_row[x] = std::min(1.0f, std::max(0.0f, a_anti * v_row[x]));
+            const float a_final = std::min(1.0f, std::max(0.0f, a_anti * v_row[x]));
+            a_row[x] = static_cast<uint8_t>(a_final * 255.0f + 0.5f);
         }
     }
 
     const float ghost_ratio = static_cast<float>(ghost_cells) / static_cast<float>(sw * sh);
     if (out_ghost_ratio) *out_ghost_ratio = ghost_ratio;
 
-    // 3. Smooth bilinear upsample & per-pixel blend
-    cv::Mat alpha_full;
-    cv::resize(alpha_small, alpha_full, cv::Size(W, H), 0, 0, cv::INTER_LINEAR);
+    // 3. Fast uint8 bilinear upsample (4x lower bandwidth) & integer fixed-point blend
+    cv::resize(alpha_small_u8, alpha_full_u8, cv::Size(W, H), 0, 0, cv::INTER_LINEAR);
 
     out_canvas.create(H, W, CV_8UC3);
     for (int y = 0; y < H; ++y) {
-        const cv::Vec3b* w_row = wide_view.ptr<cv::Vec3b>(y);
-        const cv::Vec3b* t_row = tele_view.ptr<cv::Vec3b>(y);
-        const float* a_row = alpha_full.ptr<float>(y);
-        cv::Vec3b* o_row = out_canvas.ptr<cv::Vec3b>(y);
+        const uint8_t* w_row = wide_view.ptr<uint8_t>(y);
+        const uint8_t* t_row = tele_view.ptr<uint8_t>(y);
+        const uint8_t* a_row = alpha_full_u8.ptr<uint8_t>(y);
+        uint8_t* o_row = out_canvas.ptr<uint8_t>(y);
         for (int x = 0; x < W; ++x) {
-            const float a = a_row[x];
-            const float ia = 1.0f - a;
-            o_row[x][0] = static_cast<uint8_t>(w_row[x][0] * ia + t_row[x][0] * a + 0.5f);
-            o_row[x][1] = static_cast<uint8_t>(w_row[x][1] * ia + t_row[x][1] * a + 0.5f);
-            o_row[x][2] = static_cast<uint8_t>(w_row[x][2] * ia + t_row[x][2] * a + 0.5f);
+            const uint32_t au = a_row[x];
+            const uint32_t a = au + (au >> 7);  // exact 0->0, 255->256 fixed-point scale
+            const uint32_t ia = 256U - a;
+            const int c = x * 3;
+            o_row[c + 0] = static_cast<uint8_t>((w_row[c + 0] * ia + t_row[c + 0] * a + 128U) >> 8);
+            o_row[c + 1] = static_cast<uint8_t>((w_row[c + 1] * ia + t_row[c + 1] * a + 128U) >> 8);
+            o_row[c + 2] = static_cast<uint8_t>((w_row[c + 2] * ia + t_row[c + 2] * a + 128U) >> 8);
         }
     }
     return CAM_RESULT_SUCCESS;
@@ -348,24 +393,19 @@ CamResult ZoomSatController::RenderZoomJpeg(const domain::SyncedDualFrame& frame
     float ghost_ratio = 0.0f;
 
     if (alpha <= 0.001f) {
-        // Pure Wide digital zoom
-        cv::Mat wide_bgr;
-        Nv12ToBgrZeroCopy(frame.wide, wide_bgr);
-        CropZoomBgr(wide_bgr, z, out_width, out_height, canvas);
+        // Pure Wide digital zoom (zero-copy NV12 crop BEFORE cvtColor!)
+        CropZoomNv12ToBgr(frame.wide, z, out_width, out_height, canvas);
     } else if (alpha >= 0.999f) {
-        // Pure Tele digital zoom (aligned smoothly with optical ratio s)
-        cv::Mat tele_bgr;
-        Nv12ToBgrZeroCopy(frame.tele, tele_bgr);
+        // Pure Tele digital zoom (aligned smoothly with optical ratio s, NV12 crop BEFORE cvtColor!)
         const float tele_z = std::max(1.0f, z / s);
-        CropZoomBgr(tele_bgr, tele_z, out_width, out_height, canvas);
+        CropZoomNv12ToBgr(frame.tele, tele_z, out_width, out_height, canvas);
     } else {
-        // Transition Cross-Fade Zone: warp Tele into exact Wide virtual viewport using A_w2t!
-        cv::Mat wide_bgr, tele_bgr;
-        Nv12ToBgrZeroCopy(frame.wide, wide_bgr);
-        Nv12ToBgrZeroCopy(frame.tele, tele_bgr);
-
+        // Transition Cross-Fade Zone: crop Wide directly in NV12, warp Tele into Wide viewport via A_w2t!
         cv::Mat wide_view;
-        CropZoomBgr(wide_bgr, z, out_width, out_height, wide_view);
+        CropZoomNv12ToBgr(frame.wide, z, out_width, out_height, wide_view);
+
+        thread_local cv::Mat tele_bgr;
+        Nv12ToBgrZeroCopy(frame.tele, tele_bgr);
 
         cv::Mat tele_view;
         cv::Mat tele_valid_small;

@@ -169,7 +169,7 @@ private:
     std::string last_bottleneck_node_{"NONE"};
     std::string last_bottleneck_reason_{"NONE"};
     uint64_t last_hal3_latency_us_{0};
-    std::string last_hal3_kpi_line_;
+    Hal3RequestProfile last_hal3_profile_{};
 
     std::vector<std::thread> workers_;
 };
