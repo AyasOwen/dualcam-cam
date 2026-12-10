@@ -10,6 +10,7 @@
 #include <thread>
 #include <vector>
 
+#include "cam_chi/scene_analyzer.hpp"
 #include "cam_chi/three_a_sync_node.hpp"
 #include "cam_chi/zoom_sat_controller.hpp"
 #include "cam_core/adapters/yuv_file_storage.hpp"
@@ -101,6 +102,13 @@ public:
     void ResetZoomAlignment();
     domain::ZoomSatStats GetZoomStats() const;
 
+    // Sub-Plan A: Adaptive SceneAnalyzer, Highlight-Weighted AE & Tap-to-AE
+    CamResult SetSceneEnabled(bool enable);
+    CamResult SetHighlightAeEnabled(bool enable);
+    CamResult SetAeRegion(float norm_x, float norm_y, float box_size = 0.20f, float weight = 1.0f);
+    CamResult ResetAeRegion();
+    domain::SceneState GetSceneState() const;
+
     CamResult ReloadConfig(domain::OverrideSettings* out_applied = nullptr);
     CamResult GetLatestJpeg(domain::PreviewMode mode,
                             std::vector<uint8_t>& out_jpeg) const;
@@ -116,12 +124,15 @@ private:
                        CamResult sync_status,
                        std::shared_ptr<domain::SyncedDualFrame> frame_ptr);
     void VideoWriterLoop();
+    CamResult ApplyMasterExposureComp(float ev);
     static uint64_t NowUs();
     static std::string NowTimestamp();
 
     std::shared_ptr<kmd_sync::FrameSyncEngine> sync_engine_;
+    std::shared_ptr<ports::ICameraSource> wide_source_;
     std::shared_ptr<ports::ICameraSource> tele_source_;
     std::unique_ptr<ThreeASyncController> three_a_sync_;
+    std::unique_ptr<SceneAnalyzer> scene_analyzer_;
     std::unique_ptr<ZoomSatController> zoom_sat_;
     std::shared_ptr<ports::IConfigProvider> config_provider_;
     std::shared_ptr<ports::IKmdControl> kmd_control_;
@@ -129,7 +140,7 @@ private:
     std::string capture_root_dir_;
     size_t pipeline_depth_;
 
-    core::DeferredRequestQueue drq_{"CamX_DRQ", 3};
+    core::DeferredRequestQueue drq_{"CamX_DRQ", 4};
     core::CamPipeline pipeline_{"DualCamNv12Pipeline"};
     adapters::outbound::Nv12VideoRecorder video_recorder_;
     core::BufferQueue<std::shared_ptr<domain::SyncedDualFrame>> video_queue_{8, "VideoRecBufQ"};
@@ -150,6 +161,7 @@ private:
 
     mutable std::mutex settings_mutex_;
     domain::OverrideSettings settings_;
+    std::atomic<uint32_t> hal3_summary_every_n_{60};
 
     mutable std::mutex frame_mutex_;
     std::shared_ptr<domain::SyncedDualFrame> latest_frame_;

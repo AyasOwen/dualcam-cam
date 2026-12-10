@@ -89,7 +89,7 @@ capture_trace() {
 
 capture_systrace() {
     local duration="${1:-10}"
-    local mask="${2:-0x07FE}"
+    local mask="${2:-0x3FFE}"
     local tracebox="${ROOT_DIR}/tools/tracebox"
     local pbtx_tpl="${ROOT_DIR}/config/perfetto_camera.pbtx"
 

@@ -75,6 +75,15 @@ struct LibArgusSource::Impl {
     Argus::Range<float> gain_range{1.0f, 16.0f};
     Argus::Range<float> isp_gain_range{1.0f, 8.0f};
     uint64_t frame_dur_ns{16666667ULL};
+    uint32_t sensor_mode_w{1280};
+    uint32_t sensor_mode_h{720};
+    uint32_t min_ae_region_w{64};
+    uint32_t min_ae_region_h{64};
+    uint32_t max_ae_regions{1};
+    std::vector<Argus::AcRegion> default_ae_regions;
+    bool has_custom_ae_region{false};
+    bool has_ev_comp{false};
+    float last_ev_comp{0.0f};
     bool has_initial_seed{false};
     domain::Sensor3AControl initial_seed{};
 
@@ -241,6 +250,14 @@ CamResult LibArgusSource::Open(const domain::CameraProfile& profile) {
         if (clamped_dur < dur_range.min()) clamped_dur = dur_range.min();
         if (clamped_dur > dur_range.max()) clamped_dur = dur_range.max();
         impl_->frame_dur_ns = clamped_dur;
+        impl_->sensor_mode_w = iMode->getResolution().width();
+        impl_->sensor_mode_h = iMode->getResolution().height();
+        impl_->max_ae_regions = iCamProps->getMaxAeRegions();
+        const auto min_ae_sz = iCamProps->getMinAeRegionSize();
+        impl_->min_ae_region_w = min_ae_sz.width() > 0 ? min_ae_sz.width() : 64U;
+        impl_->min_ae_region_h = min_ae_sz.height() > 0 ? min_ae_sz.height() : 64U;
+        impl_->has_ev_comp = false;
+        impl_->last_ev_comp = 0.0f;
         impl_->exp_range = iMode->getExposureTimeRange();
         impl_->gain_range = iMode->getAnalogGainRange();
         impl_->isp_gain_range = iCamProps->getIspDigitalGainRange();
@@ -277,6 +294,9 @@ CamResult LibArgusSource::Open(const domain::CameraProfile& profile) {
             iRequest->getAutoControlSettings());
         if (iAutoInit) {
             (void)iAutoInit->setAeAntibandingMode(Argus::AE_ANTIBANDING_MODE_50HZ);
+            impl_->default_ae_regions.clear();
+            (void)iAutoInit->getAeRegions(&impl_->default_ae_regions);
+            impl_->has_custom_ae_region = false;
         }
     }
 
@@ -638,6 +658,162 @@ CamResult LibArgusSource::Apply3AControl(const domain::Sensor3AControl& ctrl) {
                     impl_->profile.sensor_id);
         return CAM_RESULT_E_IO;
     }
+    return CAM_RESULT_SUCCESS;
+}
+
+CamResult LibArgusSource::SetExposureCompensation(float ev) {
+    CAM_TRACE_SCOPE(TRACE_MASK_SCENE, "LibArgusSource::SetExposureComp");
+    std::lock_guard<std::mutex> lock(impl_->ctrl_mtx);
+    if (!impl_->is_open || !impl_->capture_session || !impl_->request) {
+        return CAM_RESULT_E_NOT_READY;
+    }
+
+    float clamped = ev;
+    if (clamped < -2.0f) clamped = -2.0f;
+    if (clamped > 2.0f) clamped = 2.0f;
+    if (impl_->has_ev_comp && std::fabs(clamped - impl_->last_ev_comp) < 0.02f) {
+        return CAM_RESULT_SUCCESS;
+    }
+
+    auto* iSession = Argus::interface_cast<Argus::ICaptureSession>(impl_->capture_session);
+    auto* iRequest = Argus::interface_cast<Argus::IRequest>(impl_->request);
+    if (!iSession || !iRequest) return CAM_RESULT_E_FAILED;
+    auto* iAuto = Argus::interface_cast<Argus::IAutoControlSettings>(iRequest->getAutoControlSettings());
+    if (!iAuto) return CAM_RESULT_E_FAILED;
+
+    if (iAuto->setExposureCompensation(clamped) != Argus::STATUS_OK) {
+        UMD_LOG_ERR(UMD_LOG_AE, CAM_RESULT_E_IO,
+                    "LibArgus setExposureCompensation(%.2f) failed on sensor-id=%d",
+                    static_cast<double>(clamped), impl_->profile.sensor_id);
+        return CAM_RESULT_E_IO;
+    }
+    if (iSession->repeat(impl_->request.get()) != Argus::STATUS_OK) {
+        UMD_LOG_ERR(UMD_LOG_AE, CAM_RESULT_E_IO,
+                    "LibArgus repeat() failed after EV=%.2f on sensor-id=%d",
+                    static_cast<double>(clamped), impl_->profile.sensor_id);
+        return CAM_RESULT_E_IO;
+    }
+    impl_->has_ev_comp = true;
+    impl_->last_ev_comp = clamped;
+    UMD_LOG_VERBOSE(UMD_LOG_AE, "LibArgus sensor-id=%d setExposureCompensation=%.2f EV",
+                    impl_->profile.sensor_id, static_cast<double>(clamped));
+    return CAM_RESULT_SUCCESS;
+}
+
+CamResult LibArgusSource::SetAeRegion(float norm_x, float norm_y, float box_size, float weight) {
+    CAM_TRACE_SCOPE(TRACE_MASK_SCENE, "LibArgusSource::SetAeRegion");
+    std::lock_guard<std::mutex> lock(impl_->ctrl_mtx);
+    if (!impl_->is_open || !impl_->capture_session || !impl_->request) {
+        return CAM_RESULT_E_NOT_READY;
+    }
+    if (impl_->max_ae_regions == 0U) {
+        return CAM_RESULT_E_NOT_SUPPORTED;
+    }
+
+    auto clamp01 = [](float v) { return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v); };
+    const float cx = clamp01(norm_x);
+    const float cy = clamp01(norm_y);
+    const float bs = (box_size < 0.05f) ? 0.05f : ((box_size > 0.80f) ? 0.80f : box_size);
+    const float wt = (weight < 0.1f) ? 0.1f : ((weight > 10.0f) ? 10.0f : weight);
+
+    const uint32_t W = impl_->sensor_mode_w > 0 ? impl_->sensor_mode_w : static_cast<uint32_t>(impl_->profile.width);
+    const uint32_t H = impl_->sensor_mode_h > 0 ? impl_->sensor_mode_h : static_cast<uint32_t>(impl_->profile.height);
+
+    // Jetson Orin ISP LAC1 hardware constraint (verified via nvargus-daemon):
+    // effective LAC1 metering window after Bayer/ISP border trim MUST be >= 256x256
+    // and start offsets/sizes must be 16px-aligned inside safe margins!
+    constexpr uint32_t kMinLac1W = 320U;
+    constexpr uint32_t kMinLac1H = 288U;
+    constexpr uint32_t kBorderMargin = 16U;
+
+    const uint32_t min_w = std::max(impl_->min_ae_region_w, kMinLac1W);
+    const uint32_t min_h = std::max(impl_->min_ae_region_h, kMinLac1H);
+    const uint32_t max_w = (W > 2U * kBorderMargin) ? ((W - 2U * kBorderMargin) & ~15U) : W;
+    const uint32_t max_h = (H > 2U * kBorderMargin) ? ((H - 2U * kBorderMargin) & ~15U) : H;
+
+    uint32_t rw = (static_cast<uint32_t>(std::round(static_cast<float>(W) * bs)) + 15U) & ~15U;
+    uint32_t rh = (static_cast<uint32_t>(std::round(static_cast<float>(H) * bs)) + 15U) & ~15U;
+    if (rw < min_w) rw = min_w;
+    if (rh < min_h) rh = min_h;
+    if (rw > max_w) rw = max_w;
+    if (rh > max_h) rh = max_h;
+
+    int left = static_cast<int>(std::round(cx * static_cast<float>(W))) - static_cast<int>(rw / 2U);
+    int top = static_cast<int>(std::round(cy * static_cast<float>(H))) - static_cast<int>(rh / 2U);
+    const int min_x = static_cast<int>(kBorderMargin);
+    const int min_y = static_cast<int>(kBorderMargin);
+    const int max_x = std::max(min_x, static_cast<int>(W - kBorderMargin - rw));
+    const int max_y = std::max(min_y, static_cast<int>(H - kBorderMargin - rh));
+    if (left < min_x) left = min_x;
+    if (top < min_y) top = min_y;
+    if (left > max_x) left = max_x;
+    if (top > max_y) top = max_y;
+
+    // Align start offsets to 16px boundary (prevents Orin ISP CheckStartOffset failure)
+    const uint32_t uleft = static_cast<uint32_t>(left) & ~15U;
+    const uint32_t utop = static_cast<uint32_t>(top) & ~15U;
+    const uint32_t uright = std::min(W, uleft + rw);
+    const uint32_t ubottom = std::min(H, utop + rh);
+
+    auto* iSession = Argus::interface_cast<Argus::ICaptureSession>(impl_->capture_session);
+    auto* iRequest = Argus::interface_cast<Argus::IRequest>(impl_->request);
+    if (!iSession || !iRequest) return CAM_RESULT_E_FAILED;
+    auto* iAuto = Argus::interface_cast<Argus::IAutoControlSettings>(iRequest->getAutoControlSettings());
+    if (!iAuto) return CAM_RESULT_E_FAILED;
+
+    std::vector<Argus::AcRegion> regions;
+    regions.emplace_back(uleft, utop, uright, ubottom, wt);
+    if (iAuto->setAeRegions(regions) != Argus::STATUS_OK) {
+        UMD_LOG_ERR(UMD_LOG_AE, CAM_RESULT_E_IO,
+                    "LibArgus setAeRegions([%u,%u,%u,%u] w=%.2f) failed on sensor-id=%d",
+                    uleft, utop, uright, ubottom, static_cast<double>(wt), impl_->profile.sensor_id);
+        return CAM_RESULT_E_IO;
+    }
+    if (iSession->repeat(impl_->request.get()) != Argus::STATUS_OK) {
+        UMD_LOG_ERR(UMD_LOG_AE, CAM_RESULT_E_IO,
+                    "LibArgus repeat() failed after setAeRegions on sensor-id=%d",
+                    impl_->profile.sensor_id);
+        return CAM_RESULT_E_IO;
+    }
+    impl_->has_custom_ae_region = true;
+    UMD_LOG(UMD_LOG_AE,
+            "LibArgus sensor-id=%d Tap-to-AE ROI applied: norm=(%.2f,%.2f,sz=%.2f,w=%.1f) -> px=[%u,%u,%u,%u]/%ux%u",
+            impl_->profile.sensor_id, static_cast<double>(cx), static_cast<double>(cy),
+            static_cast<double>(bs), static_cast<double>(wt),
+            uleft, utop, uright, ubottom, W, H);
+    return CAM_RESULT_SUCCESS;
+}
+
+CamResult LibArgusSource::ResetAeRegion() {
+    CAM_TRACE_SCOPE(TRACE_MASK_SCENE, "LibArgusSource::ResetAeRegion");
+    std::lock_guard<std::mutex> lock(impl_->ctrl_mtx);
+    if (!impl_->is_open || !impl_->capture_session || !impl_->request) {
+        return CAM_RESULT_E_NOT_READY;
+    }
+    if (!impl_->has_custom_ae_region) {
+        return CAM_RESULT_SUCCESS;
+    }
+    auto* iSession = Argus::interface_cast<Argus::ICaptureSession>(impl_->capture_session);
+    auto* iRequest = Argus::interface_cast<Argus::IRequest>(impl_->request);
+    if (!iSession || !iRequest) return CAM_RESULT_E_FAILED;
+    auto* iAuto = Argus::interface_cast<Argus::IAutoControlSettings>(iRequest->getAutoControlSettings());
+    if (!iAuto) return CAM_RESULT_E_FAILED;
+
+    std::vector<Argus::AcRegion> restore_regions = impl_->default_ae_regions;
+    if (restore_regions.empty()) {
+        const uint32_t W = impl_->sensor_mode_w > 0 ? impl_->sensor_mode_w : static_cast<uint32_t>(impl_->profile.width);
+        const uint32_t H = impl_->sensor_mode_h > 0 ? impl_->sensor_mode_h : static_cast<uint32_t>(impl_->profile.height);
+        restore_regions.emplace_back(0U, 0U, W, H, 1.0f);
+    }
+    if (iAuto->setAeRegions(restore_regions) != Argus::STATUS_OK) {
+        return CAM_RESULT_E_IO;
+    }
+    if (iSession->repeat(impl_->request.get()) != Argus::STATUS_OK) {
+        return CAM_RESULT_E_IO;
+    }
+    impl_->has_custom_ae_region = false;
+    UMD_LOG(UMD_LOG_AE, "LibArgus sensor-id=%d Tap-to-AE ROI reset to full-frame metering",
+            impl_->profile.sensor_id);
     return CAM_RESULT_SUCCESS;
 }
 

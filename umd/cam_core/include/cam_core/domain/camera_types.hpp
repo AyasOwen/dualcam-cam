@@ -54,10 +54,114 @@ struct CameraProfile {
     std::string label;
 };
 
+enum class SceneDecision : int {
+    NORMAL         = 0,
+    HIGHLIGHT_HDR  = 1,
+    SPECULAR_GLARE = 2,
+    LOW_LIGHT      = 3,
+};
+
+static inline const char* SceneDecisionToStr(SceneDecision d) {
+    switch (d) {
+    case SceneDecision::NORMAL:         return "NORMAL";
+    case SceneDecision::HIGHLIGHT_HDR:  return "HIGHLIGHT_HDR";
+    case SceneDecision::SPECULAR_GLARE: return "SPECULAR_GLARE";
+    case SceneDecision::LOW_LIGHT:      return "LOW_LIGHT";
+    default:                            return "UNKNOWN";
+    }
+}
+
+enum class GlareMode : int {
+    OFF   = 0,
+    AUTO  = 1,
+    FORCE = 2,
+};
+
+static inline const char* GlareModeToStr(GlareMode m) {
+    switch (m) {
+    case GlareMode::OFF:   return "OFF";
+    case GlareMode::AUTO:  return "AUTO";
+    case GlareMode::FORCE: return "FORCE";
+    default:               return "UNKNOWN";
+    }
+}
+
+enum class PhotoMode : int {
+    AUTO = 0,
+    ZSL  = 1,
+    HDR  = 2,
+};
+
+static inline const char* PhotoModeToStr(PhotoMode m) {
+    switch (m) {
+    case PhotoMode::AUTO: return "AUTO";
+    case PhotoMode::ZSL:  return "ZSL";
+    case PhotoMode::HDR:  return "HDR";
+    default:              return "UNKNOWN";
+    }
+}
+
+struct AeRegionConfig {
+    bool active{false};
+    float norm_x{0.5f};
+    float norm_y{0.5f};
+    float box_size{0.20f};
+    float weight{1.0f};
+};
+
+struct GlareRoi {
+    float norm_x{0.0f};      // Top-left X in [0, 1]
+    float norm_y{0.0f};      // Top-left Y in [0, 1]
+    float norm_w{0.0f};      // Width in [0, 1]
+    float norm_h{0.0f};      // Height in [0, 1]
+    float area_ratio{0.0f};  // Fraction of frame area
+    float confidence{0.0f};  // Specularity score [0, 1]
+};
+
+struct SceneMetrics {
+    float highlight_overflow_ratio{0.0f};  // Fraction of pixels with Y > 240
+    float shadow_underexp_ratio{0.0f};     // Fraction of pixels with Y < 35
+    float p05_y{0.0f};
+    float p98_y{0.0f};
+    float dynamic_range_span{0.0f};        // P98 - P05
+    float mean_y{0.0f};
+    float specular_candidate_ratio{0.0f};  // Sparse bright low-chroma high-contrast grid ratio
+    uint64_t eval_us{0};
+};
+
+struct SceneState {
+    bool enabled{true};
+    bool highlight_ae_enabled{true};
+    SceneDecision decision{SceneDecision::NORMAL};
+    SceneDecision candidate{SceneDecision::NORMAL};
+    uint32_t candidate_streak{0};
+    SceneMetrics metrics{};
+    float target_ev_offset{0.0f};
+    float active_ev_offset{0.0f};
+    AeRegionConfig ae_region{};
+    GlareMode glare_mode{GlareMode::AUTO};
+    bool glare_overlay{false};
+    std::vector<GlareRoi> glare_rois;
+    float total_glare_area_ratio{0.0f};
+    uint64_t eval_count{0};
+    uint64_t transition_count{0};
+};
+
 struct OverrideSettings {
     uint32_t kmd_log_mask{KMD_LOG_DEFAULT};
     uint32_t umd_log_mask{UMD_LOG_DEFAULT};
+    uint32_t umd_verbose_mask{UMD_VERBOSE_DEFAULT};
     uint32_t trace_mask{TRACE_MASK_DEFAULT};
+    uint32_t hal3_summary_every_n{60};
+    bool scene_enable{true};
+    bool scene_highlight_ae_enable{true};
+    uint32_t scene_eval_hz{15};
+    float three_a_slew_ev_per_step{0.20f};
+    GlareMode glare_mode{GlareMode::AUTO};
+    bool glare_overlay{false};
+    PhotoMode photo_mode{PhotoMode::AUTO};
+    uint32_t zoom_smooth_ms{180};
+    bool zoom_anti_ghost{true};
 };
 
 enum class PixelFormat : int {
@@ -175,6 +279,9 @@ struct ThreeASyncStats {
     uint64_t last_apply_us{0};    // Last hardware repeat() IPC latency (us)
     uint64_t target_exp_ns{0};
     float target_gain{1.0f};
+    float max_slew_ev_per_step{0.20f};
+    bool slew_clamped{false};
+    bool sens_ratio_frozen{false};
 };
 
 /**

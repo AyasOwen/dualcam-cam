@@ -10,6 +10,7 @@
 #include <opencv2/imgproc.hpp>
 
 #include "cam_chi/dual_camera_service.hpp"
+#include "cam_chi/scene_analyzer.hpp"
 #include "cam_chi/three_a_sync_node.hpp"
 #include "cam_chi/zoom_sat_controller.hpp"
 #include "cam_core/adapters/txt_config_provider.hpp"
@@ -104,14 +105,28 @@ int main() {
     const std::string sample =
         "# comment line\n"
         "traceMask=0x0013; kmdLogMask=0x0137;\n"
-        "umdLogMask=0x991D # STATUS|STREAM|CONFIG|ZOOM|SYNC|POWER|PIPELINE|3A_SYNC\n";
+        "umdLogMask=0x5D91D; umdVerboseMask=0x10000; hal3SummaryEveryN=1;\n"
+        "sceneEnable=1; sceneHighlightAeEnable=1; sceneEvalHz=15; threeASlewEvPerStep=0.25;\n"
+        "glareMode=force; glareOverlay=1; photoMode=hdr; zoomSmoothMs=200; zoomAntiGhost=1;\n";
     CamResult r = cam::adapters::outbound::TxtConfigProvider::ParseContent(sample, parsed);
     REQUIRE(CAM_SUCCEEDED(r));
     REQUIRE(parsed.trace_mask == 0x0013U);
     REQUIRE(parsed.kmd_log_mask == 0x0137U);
     REQUIRE(parsed.umd_log_mask == UMD_LOG_DEFAULT);
+    REQUIRE(parsed.umd_verbose_mask == UMD_LOG_SCENE);
+    REQUIRE(parsed.hal3_summary_every_n == 1U);
+    REQUIRE(parsed.scene_enable);
+    REQUIRE(parsed.scene_highlight_ae_enable);
+    REQUIRE(parsed.scene_eval_hz == 15U);
+    REQUIRE(std::fabs(parsed.three_a_slew_ev_per_step - 0.25f) < 0.001f);
+    REQUIRE(parsed.glare_mode == cam::domain::GlareMode::FORCE);
+    REQUIRE(parsed.glare_overlay);
+    REQUIRE(parsed.photo_mode == cam::domain::PhotoMode::HDR);
+    REQUIRE(parsed.zoom_smooth_ms == 200U);
+    REQUIRE(parsed.zoom_anti_ghost);
     REQUIRE(CAM_MASK_ENABLED(parsed.umd_log_mask, UMD_LOG_SYNC));
     REQUIRE(CAM_MASK_ENABLED(parsed.umd_log_mask, UMD_LOG_PIPELINE));
+    REQUIRE(CAM_MASK_ENABLED(parsed.umd_log_mask, UMD_LOG_SCENE));
 
     // 1b. Verify pure NV12 FrameBuffer Y/UV plane math (1280x720 = 1,382,400 bytes)
     cam::domain::FrameBuffer nv12_fb{};
@@ -532,6 +547,166 @@ int main() {
         std::vector<uint8_t> zoom_jpg;
         REQUIRE(CAM_SUCCEEDED(sat.RenderZoomJpeg(pair, 640, 360, 80, zoom_jpg)));
         REQUIRE(zoom_jpg.size() > 1000U);
+    }
+
+    // 10. Sub-Plan A: SceneAnalyzer (metrics + hysteresis + Highlight AE) + 3A Slew Damping + Tap-to-AE
+    {
+        auto make_nv12_frame = [](int w, int h, uint8_t bg_y, uint8_t cb, uint8_t cr) {
+            cam::domain::FrameBuffer fb{};
+            fb.valid = true;
+            fb.format = cam::domain::PixelFormat::NV12;
+            fb.width = w;
+            fb.height = h;
+            fb.stride = w;
+            fb.uv_stride = w;
+            fb.data.resize(static_cast<size_t>(w) * static_cast<size_t>(h) * 3U / 2U);
+            std::memset(fb.data.data(), bg_y, static_cast<size_t>(w) * static_cast<size_t>(h));
+            uint8_t* uv = fb.data.data() + static_cast<size_t>(w) * static_cast<size_t>(h);
+            for (size_t i = 0; i < static_cast<size_t>(w) * static_cast<size_t>(h) / 2U; i += 2) {
+                uv[i] = cb;
+                uv[i + 1] = cr;
+            }
+            return fb;
+        };
+
+        cam::application::SceneAnalyzer sa;
+        sa.SetConfirmStreak(3);
+        sa.SetCooldownMs(0);
+
+        // Normal mid-gray frame -> stays NORMAL and throttle skips immediate second call
+        auto normal_fb = make_nv12_frame(640, 360, 120, 128, 128);
+        cam::application::SceneEvalAction act{};
+        REQUIRE(CAM_SUCCEEDED(sa.Evaluate(normal_fb, &act, true)));
+        REQUIRE(sa.GetState().decision == cam::domain::SceneDecision::NORMAL);
+        REQUIRE(sa.Evaluate(normal_fb, &act, false) == CAM_RESULT_SCENE_NOT_MATCHED);
+
+        // High-contrast HDR frame (15% blown highlights Y=250 + 30% dark shadows Y=15)
+        auto hdr_fb = make_nv12_frame(640, 360, 110, 128, 128);
+        for (int y = 0; y < 54; ++y) {
+            std::memset(hdr_fb.data.data() + y * 640, 250, 640);  // 15% highlight blowout
+        }
+        for (int y = 252; y < 360; ++y) {
+            std::memset(hdr_fb.data.data() + y * 640, 15, 640);   // 30% shadow
+        }
+        // 1st & 2nd frames must NOT flicker immediately (streak < 3)
+        REQUIRE(CAM_SUCCEEDED(sa.Evaluate(hdr_fb, &act, true)));
+        REQUIRE(sa.GetState().decision == cam::domain::SceneDecision::NORMAL);
+        REQUIRE(CAM_SUCCEEDED(sa.Evaluate(hdr_fb, &act, true)));
+        REQUIRE(sa.GetState().decision == cam::domain::SceneDecision::NORMAL);
+        // 3rd consecutive frame confirms HIGHLIGHT_HDR & begins smooth EV ramp
+        REQUIRE(CAM_SUCCEEDED(sa.Evaluate(hdr_fb, &act, true)));
+        const auto s_hdr = sa.GetState();
+        REQUIRE(s_hdr.decision == cam::domain::SceneDecision::HIGHLIGHT_HDR);
+        REQUIRE(s_hdr.metrics.highlight_overflow_ratio > 0.10f);
+        REQUIRE(s_hdr.metrics.dynamic_range_span >= 220.0f);
+        REQUIRE(s_hdr.target_ev_offset <= -1.20f);
+        REQUIRE(s_hdr.active_ev_offset < -0.03f);
+        // Continued evaluations smoothly ramp EV deeper without abrupt step jumps
+        for (int i = 0; i < 10; ++i) {
+            REQUIRE(CAM_SUCCEEDED(sa.Evaluate(hdr_fb, &act, true)));
+        }
+        REQUIRE(sa.GetState().active_ev_offset < -0.15f);
+
+        // Activating Tap-to-AE ROI pauses Highlight AE and ramps EV target back to 0.0
+        cam::domain::AeRegionConfig roi{true, 0.3f, 0.4f, 0.2f, 1.0f};
+        sa.SetAeRegionState(roi);
+        for (int i = 0; i < 20; ++i) {
+            REQUIRE(CAM_SUCCEEDED(sa.Evaluate(hdr_fb, &act, true)));
+        }
+        REQUIRE(std::fabs(sa.GetState().active_ev_offset) < 0.05f);
+        sa.SetAeRegionState(cam::domain::AeRegionConfig{});
+
+        // Localized specular glare spot (32x32 bright neutral patch on dark mid background)
+        auto glare_fb = make_nv12_frame(640, 360, 85, 128, 128);
+        for (int y = 140; y < 180; ++y) {
+            std::memset(glare_fb.data.data() + y * 640 + 280, 245, 48);
+        }
+        for (int i = 0; i < 3; ++i) {
+            REQUIRE(CAM_SUCCEEDED(sa.Evaluate(glare_fb, &act, true)));
+        }
+        REQUIRE(sa.GetState().decision == cam::domain::SceneDecision::SPECULAR_GLARE);
+        REQUIRE(sa.GetState().metrics.specular_candidate_ratio > 0.002f);
+
+        // Verify 3A Slew-Rate Damping caps sudden 4x exposure jump and freezes sens_ratio
+        class MockAeSource final : public cam::ports::ICameraSource {
+        public:
+            CamResult Open(const cam::domain::CameraProfile&) override { open_ = true; return CAM_RESULT_SUCCESS; }
+            CamResult ReadFrame(cam::domain::FrameBuffer&) override { return CAM_RESULT_E_TIMEOUT; }
+            CamResult Close() override { open_ = false; return CAM_RESULT_SUCCESS; }
+            bool IsOpen() const override { return open_; }
+            bool Supports3AControl() const override { return true; }
+            CamResult Apply3AControl(const cam::domain::Sensor3AControl& c) override {
+                last_3a = c;
+                return CAM_RESULT_SUCCESS;
+            }
+            CamResult SetExposureCompensation(float ev) override {
+                last_ev = ev;
+                ++ev_calls;
+                return CAM_RESULT_SUCCESS;
+            }
+            CamResult SetAeRegion(float nx, float ny, float sz, float w) override {
+                roi_set = true;
+                roi_x = nx; roi_y = ny; roi_sz = sz; roi_w = w;
+                return CAM_RESULT_SUCCESS;
+            }
+            CamResult ResetAeRegion() override {
+                roi_set = false;
+                return CAM_RESULT_SUCCESS;
+            }
+            bool open_{true};
+            cam::domain::Sensor3AControl last_3a{};
+            float last_ev{0.0f};
+            int ev_calls{0};
+            bool roi_set{false};
+            float roi_x{0}, roi_y{0}, roi_sz{0}, roi_w{0};
+        };
+
+        auto slew_slave = std::make_shared<MockAeSource>();
+        cam::application::ThreeASyncController slew_ctrl(slew_slave);
+        slew_ctrl.SetMaxSlewEvPerStep(0.20f);
+
+        cam::domain::SyncedDualFrame p1{};
+        p1.wide.valid = p1.tele.valid = true;
+        p1.wide.meta.exposure_ns = 4000000ULL;
+        p1.wide.meta.analog_gain = 2.0f;
+        p1.wide.meta.isp_digital_gain = 1.0f;
+        p1.tele.meta = p1.wide.meta;
+
+        cam::application::ThreeASyncDecision sd1{};
+        REQUIRE(CAM_SUCCEEDED(slew_ctrl.ComputeMasterDecision(p1, sd1)));
+        REQUIRE(CAM_SUCCEEDED(slew_ctrl.ApplySlaveControl(sd1)));
+        const double init_et = static_cast<double>(slew_slave->last_3a.exposure_ns) *
+                               static_cast<double>(slew_slave->last_3a.analog_gain);
+
+        // Sudden 4x Master exposure jump after 60ms -> must be slew-clamped to <= ~1.16x!
+        std::this_thread::sleep_for(std::chrono::milliseconds(60));
+        p1.wide.meta.exposure_ns = 16000000ULL;
+        p1.wide.meta.analog_gain = 4.0f;
+        cam::application::ThreeASyncDecision sd2{};
+        REQUIRE(CAM_SUCCEEDED(slew_ctrl.ComputeMasterDecision(p1, sd2)));
+        REQUIRE(sd2.should_apply_hw);
+        REQUIRE(slew_ctrl.GetStats().slew_clamped);
+        REQUIRE(CAM_SUCCEEDED(slew_ctrl.ApplySlaveControl(sd2)));
+        const double next_et = static_cast<double>(slew_slave->last_3a.exposure_ns) *
+                               static_cast<double>(slew_slave->last_3a.analog_gain) *
+                               static_cast<double>(slew_slave->last_3a.isp_digital_gain);
+        REQUIRE(next_et < init_et * 1.25);
+
+        // Verify Tap-to-AE port routing through DualCameraService
+        auto tap_wide = std::make_shared<MockAeSource>();
+        auto tap_tele = std::make_shared<MockAeSource>();
+        auto tap_cfg = std::make_shared<cam::adapters::outbound::TxtConfigProvider>(
+            "/home/aa/Camera/config/cam_override_settings.txt");
+        cam::application::DualCameraService tap_svc(
+            tap_wide, tap_tele, tap_cfg, std::make_shared<MockKmdControl>(),
+            std::make_shared<MockComposer>());
+        REQUIRE(CAM_SUCCEEDED(tap_svc.SetAeRegion(0.25f, 0.75f, 0.18f, 2.0f)));
+        REQUIRE(tap_wide->roi_set);
+        REQUIRE(std::fabs(tap_wide->roi_x - 0.25f) < 0.001f);
+        REQUIRE(tap_svc.GetSceneState().ae_region.active);
+        REQUIRE(CAM_SUCCEEDED(tap_svc.ResetAeRegion()));
+        REQUIRE(!tap_wide->roi_set);
+        REQUIRE(!tap_svc.GetSceneState().ae_region.active);
     }
 
     std::cout << "[test_camera_core] ALL TESTS PASSED!\n";

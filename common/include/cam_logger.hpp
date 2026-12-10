@@ -64,6 +64,13 @@ public:
     void SetUmdMask(uint32_t mask) noexcept { umd_mask_.store(mask, std::memory_order_relaxed); }
     uint32_t GetUmdMask() const noexcept { return umd_mask_.load(std::memory_order_relaxed); }
 
+    void SetUmdVerboseMask(uint32_t mask) noexcept {
+        umd_verbose_mask_.store(mask, std::memory_order_relaxed);
+    }
+    uint32_t GetUmdVerboseMask() const noexcept {
+        return umd_verbose_mask_.load(std::memory_order_relaxed);
+    }
+
     void SetTraceMask(uint32_t mask) noexcept
     {
         const uint32_t prev = trace_mask_.exchange(mask, std::memory_order_relaxed);
@@ -83,6 +90,11 @@ public:
     bool IsUmdEnabled(uint32_t bit) const noexcept
     {
         return CAM_MASK_ENABLED(GetUmdMask(), bit);
+    }
+
+    bool IsUmdVerboseEnabled(uint32_t bit) const noexcept
+    {
+        return CAM_MASK_ENABLED(GetUmdVerboseMask(), bit);
     }
 
     bool IsTraceEnabled(uint32_t bit) const noexcept
@@ -141,8 +153,13 @@ public:
             }
             if (umd_fp_) {
                 std::fwrite(line_buf, 1, static_cast<size_t>(n), umd_fp_);
-                std::fflush(umd_fp_);
                 umd_bytes_written_ += static_cast<size_t>(n);
+                ++umd_unflushed_lines_;
+                const bool is_err = (level && level[0] == 'E');
+                if (is_err || umd_unflushed_lines_ >= 16U) {
+                    std::fflush(umd_fp_);
+                    umd_unflushed_lines_ = 0;
+                }
             }
         }
         if (echo_console_ || !umd_fp_) {
@@ -258,8 +275,10 @@ public:
         {
             std::lock_guard<std::mutex> lock(io_mutex_);
             if (umd_fp_) {
+                std::fflush(umd_fp_);
                 std::fclose(umd_fp_);
                 umd_fp_ = nullptr;
+                umd_unflushed_lines_ = 0;
             }
         }
         {
@@ -382,6 +401,7 @@ private:
 
     int pid_{0};
     std::atomic<uint32_t> umd_mask_{UMD_LOG_DEFAULT};
+    std::atomic<uint32_t> umd_verbose_mask_{UMD_VERBOSE_DEFAULT};
     std::atomic<uint32_t> trace_mask_{TRACE_MASK_DEFAULT};
 
     mutable std::mutex io_mutex_;
@@ -389,6 +409,7 @@ private:
     std::string umd_log_path_;
     std::FILE* umd_fp_{nullptr};
     size_t umd_bytes_written_{0};
+    size_t umd_unflushed_lines_{0};
     size_t max_file_bytes_{10U * 1024U * 1024U};
     bool echo_console_{false};
 
@@ -489,6 +510,15 @@ private:
         if (::cam::LogManager::Instance().IsUmdEnabled(group_bit)) {            \
             ::cam::LogManager::Instance().Log(                                  \
                 "UMD", UmdLogGroupName(group_bit), "INFO",                      \
+                __func__, __LINE__, __VA_ARGS__);                               \
+        }                                                                       \
+    } while (0)
+
+#define UMD_LOG_VERBOSE(group_bit, ...)                                         \
+    do {                                                                        \
+        if (::cam::LogManager::Instance().IsUmdVerboseEnabled(group_bit)) {     \
+            ::cam::LogManager::Instance().Log(                                  \
+                "UMD", UmdLogGroupName(group_bit), "VERB",                      \
                 __func__, __LINE__, __VA_ARGS__);                               \
         }                                                                       \
     } while (0)

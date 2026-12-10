@@ -20,9 +20,11 @@ DualCameraService::DualCameraService(
     std::string capture_root_dir,
     size_t pipeline_depth)
     : sync_engine_(std::make_shared<kmd_sync::FrameSyncEngine>(
-          std::move(wide_source), tele_source)),
+          wide_source, tele_source)),
+      wide_source_(std::move(wide_source)),
       tele_source_(tele_source),
       three_a_sync_(std::make_unique<ThreeASyncController>(std::move(tele_source))),
+      scene_analyzer_(std::make_unique<SceneAnalyzer>()),
       zoom_sat_(std::make_unique<ZoomSatController>()),
       config_provider_(std::move(config_provider)),
       kmd_control_(std::move(kmd_control)),
@@ -73,10 +75,25 @@ CamResult DualCameraService::ReloadConfig(domain::OverrideSettings* out_applied)
     }
 
     cam::LogManager::Instance().SetUmdMask(loaded.umd_log_mask);
+    cam::LogManager::Instance().SetUmdVerboseMask(loaded.umd_verbose_mask);
     cam::LogManager::Instance().SetTraceMask(loaded.trace_mask);
+    hal3_summary_every_n_.store(loaded.hal3_summary_every_n, std::memory_order_relaxed);
 
-    UMD_LOG(UMD_LOG_CONFIG, "applied masks: kmd=0x%04x umd=0x%04x trace=0x%04x",
-            loaded.kmd_log_mask, loaded.umd_log_mask, loaded.trace_mask);
+    if (scene_analyzer_) {
+        scene_analyzer_->SetEnabled(loaded.scene_enable);
+        scene_analyzer_->SetHighlightAeEnabled(loaded.scene_highlight_ae_enable);
+        scene_analyzer_->SetEvalHz(loaded.scene_eval_hz);
+    }
+    if (three_a_sync_) {
+        three_a_sync_->SetMaxSlewEvPerStep(loaded.three_a_slew_ev_per_step);
+    }
+
+    UMD_LOG(UMD_LOG_CONFIG,
+            "applied overrides: kmd=0x%04x umd=0x%05x verb=0x%05x trace=0x%04x hal3EveryN=%u scene=%d hiAE=%d evalHz=%u slewEV=%.2f",
+            loaded.kmd_log_mask, loaded.umd_log_mask, loaded.umd_verbose_mask,
+            loaded.trace_mask, loaded.hal3_summary_every_n,
+            loaded.scene_enable ? 1 : 0, loaded.scene_highlight_ae_enable ? 1 : 0,
+            loaded.scene_eval_hz, static_cast<double>(loaded.three_a_slew_ev_per_step));
 
     if (kmd_control_) {
         CamResult kmd_res = kmd_control_->ApplyMasks(loaded.kmd_log_mask, loaded.trace_mask);
@@ -214,7 +231,7 @@ CamResult DualCameraService::Start() {
     result_thread_ = std::thread(&DualCameraService::ResultDispatchLoop, this);
     submit_thread_ = std::thread(&DualCameraService::SubmitFeederLoop, this);
     UMD_LOG(UMD_LOG_STATUS,
-            "DualCameraService started (CamX async pipeline depth=%zu, DRQ 4-node DAG, pure NV12)",
+            "DualCameraService started (CamX async pipeline depth=%zu, DRQ 6-node DAG, pure NV12)",
             pipeline_depth_);
     return CAM_RESULT_SUCCESS;
 }
@@ -309,6 +326,7 @@ void DualCameraService::ProcessResult(const InFlightRequest& inflight,
     auto f_slave_3a = std::make_shared<core::CamFence>(req_id, "Slave3A_Fence");
     auto f_dispatch = std::make_shared<core::CamFence>(req_id, "StreamDispatch_Fence");
     auto f_zoom_align = std::make_shared<core::CamFence>(req_id, "ZoomAlign_Fence");
+    auto f_scene = std::make_shared<core::CamFence>(req_id, "SceneAnalysis_Fence");
     auto f_complete = inflight.complete_fence
                           ? inflight.complete_fence
                           : std::make_shared<core::CamFence>(req_id, "HAL3_ResultDone_Fence");
@@ -374,11 +392,35 @@ void DualCameraService::ProcessResult(const InFlightRequest& inflight,
         ctx->AddNodeProfile(p);
     };
 
-    // Node 3 (Join): Hal3ResultJoin (waits on all 3 parallel branches -> signals complete_fence)
+    // Node 2D (Parallel branch): SceneAnalysis (15Hz zero-copy NV12 grid + Highlight AE)
+    core::DrqWorkItem scene_item{};
+    scene_item.request_id = req_id;
+    scene_item.node_name = "SceneAnalysis";
+    scene_item.wait_fences = {f_master_3a};
+    scene_item.signal_fence = f_scene;
+    scene_item.work_fn = [this, ctx]() -> CamResult {
+        if (!scene_analyzer_ || !ctx->frame) return CAM_RESULT_SUCCESS;
+        const domain::FrameBuffer& primary =
+            ctx->frame->wide.HasValidPixels() ? ctx->frame->wide : ctx->frame->tele;
+        if (!primary.HasValidPixels() || primary.format != domain::PixelFormat::NV12) {
+            return CAM_RESULT_SUCCESS;
+        }
+        SceneEvalAction action{};
+        CamResult r = scene_analyzer_->Evaluate(primary, &action, false);
+        if (CAM_SUCCEEDED(r) && action.should_apply_ev) {
+            (void)ApplyMasterExposureComp(action.target_ev);
+        }
+        return CAM_IS_SCENE_NOT_MATCHED(r) ? CAM_RESULT_SUCCESS : r;
+    };
+    scene_item.on_complete = [ctx](const core::DrqNodeProfile& p) {
+        ctx->AddNodeProfile(p);
+    };
+
+    // Node 3 (Join): Hal3ResultJoin (waits on all 4 parallel branches -> signals complete_fence)
     core::DrqWorkItem join_item{};
     join_item.request_id = req_id;
     join_item.node_name = "Hal3ResultJoin";
-    join_item.wait_fences = {f_slave_3a, f_dispatch, f_zoom_align};
+    join_item.wait_fences = {f_slave_3a, f_dispatch, f_zoom_align, f_scene};
     join_item.signal_fence = f_complete;
     join_item.run_on_dep_error = true;
     join_item.work_fn = [ctx]() -> CamResult {
@@ -390,7 +432,33 @@ void DualCameraService::ProcessResult(const InFlightRequest& inflight,
             std::lock_guard<std::mutex> lock(ctx->prof_mtx);
             ctx->hal3_profile.Finalize(NowUs());
         }
-        drq_.RecordHal3Profile(ctx->hal3_profile, 60);
+        const uint32_t every_n = hal3_summary_every_n_.load(std::memory_order_relaxed);
+        drq_.RecordHal3Profile(ctx->hal3_profile, every_n > 0 ? every_n : 60U);
+        if (every_n > 0U && (req_id % every_n == 0U) &&
+            cam::LogManager::Instance().IsUmdEnabled(UMD_LOG_HAL3)) {
+            const auto sc = scene_analyzer_ ? scene_analyzer_->GetState() : domain::SceneState{};
+            const auto zs = zoom_sat_ ? zoom_sat_->GetStats(GetPowerMode()) : domain::ZoomSatStats{};
+            const double w_exp_ms = ctx->frame ? static_cast<double>(ctx->frame->wide.meta.exposure_ns) / 1e6 : 0.0;
+            const double w_gain = ctx->frame ? static_cast<double>(ctx->frame->wide.meta.analog_gain) : 0.0;
+            const double t_exp_ms = ctx->frame ? static_cast<double>(ctx->frame->tele.meta.exposure_ns) / 1e6 : 0.0;
+            const double t_gain = ctx->frame ? static_cast<double>(ctx->frame->tele.meta.analog_gain) : 0.0;
+            const double dt_ms = ctx->frame ? static_cast<double>(ctx->frame->phase_delta_us) / 1000.0 : 0.0;
+            UMD_LOG(UMD_LOG_HAL3,
+                    "req#%llu mode=%s dt=%+.2fms | W:exp=%.2fms g=%.2f ev=%+.2f | T:exp=%.2fms g=%.2f yDt=%+.1f | scene=%s hl=%.1f%% sh=%.1f%% dr=%.0f | zoom=%.2fx(a=%.2f) | pipe=%.2fms btl=%s(%s)",
+                    static_cast<unsigned long long>(req_id),
+                    domain::SensorPowerModeToStr(GetPowerMode()),
+                    dt_ms,
+                    w_exp_ms, w_gain, static_cast<double>(sc.active_ev_offset),
+                    t_exp_ms, t_gain, static_cast<double>(ctx->three_a_decision.y_delta),
+                    domain::SceneDecisionToStr(sc.decision),
+                    static_cast<double>(sc.metrics.highlight_overflow_ratio * 100.0f),
+                    static_cast<double>(sc.metrics.shadow_underexp_ratio * 100.0f),
+                    static_cast<double>(sc.metrics.dynamic_range_span),
+                    static_cast<double>(zs.zoom_ratio), static_cast<double>(zs.blend_alpha),
+                    static_cast<double>(ctx->hal3_profile.total_latency_us) / 1000.0,
+                    ctx->hal3_profile.bottleneck_node.c_str(),
+                    ctx->hal3_profile.bottleneck_phase.c_str());
+        }
         CAM_TRACE_ASYNC_END(TRACE_MASK_HAL3, "HAL3::RequestPipeline", req_id);
 
         ResultCallback cb;
@@ -408,11 +476,12 @@ void DualCameraService::ProcessResult(const InFlightRequest& inflight,
         }
     };
 
-    // Submit all 5 nodes to DRQ first, then signal root SyncFrame_Fence to trigger DAG!
+    // Submit all 6 nodes to DRQ first, then signal root SyncFrame_Fence to trigger DAG!
     (void)drq_.Submit(std::move(master_item));
     (void)drq_.Submit(std::move(dispatch_item));
     (void)drq_.Submit(std::move(slave_item));
     (void)drq_.Submit(std::move(zoom_item));
+    (void)drq_.Submit(std::move(scene_item));
     (void)drq_.Submit(std::move(join_item));
 
     (void)f_sync_frame->Signal(sync_status);
@@ -633,6 +702,98 @@ void DualCameraService::ResetZoomAlignment() {
 
 domain::ZoomSatStats DualCameraService::GetZoomStats() const {
     return zoom_sat_ ? zoom_sat_->GetStats(GetPowerMode()) : domain::ZoomSatStats{};
+}
+
+CamResult DualCameraService::ApplyMasterExposureComp(float ev) {
+    const auto pmode = GetPowerMode();
+    const bool sync_off = (three_a_sync_ && three_a_sync_->GetMode() == domain::ThreeASyncMode::OFF);
+    CamResult res = CAM_RESULT_E_NOT_SUPPORTED;
+    if (pmode == domain::SensorPowerMode::SINGLE_TELE) {
+        if (tele_source_ && tele_source_->IsOpen()) {
+            res = tele_source_->SetExposureCompensation(ev);
+        }
+    } else {
+        if (wide_source_ && wide_source_->IsOpen()) {
+            res = wide_source_->SetExposureCompensation(ev);
+        }
+        if (sync_off && tele_source_ && tele_source_->IsOpen()) {
+            (void)tele_source_->SetExposureCompensation(ev);
+        }
+    }
+    return res;
+}
+
+CamResult DualCameraService::SetSceneEnabled(bool enable) {
+    if (!scene_analyzer_) return CAM_RESULT_E_NOT_READY;
+    scene_analyzer_->SetEnabled(enable);
+    if (!enable) {
+        (void)ApplyMasterExposureComp(0.0f);
+    }
+    return CAM_RESULT_SUCCESS;
+}
+
+CamResult DualCameraService::SetHighlightAeEnabled(bool enable) {
+    if (!scene_analyzer_) return CAM_RESULT_E_NOT_READY;
+    scene_analyzer_->SetHighlightAeEnabled(enable);
+    if (!enable) {
+        (void)ApplyMasterExposureComp(0.0f);
+    }
+    return CAM_RESULT_SUCCESS;
+}
+
+CamResult DualCameraService::SetAeRegion(float norm_x, float norm_y, float box_size, float weight) {
+    auto clamp01 = [](float v) { return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v); };
+    domain::AeRegionConfig cfg{};
+    cfg.active = true;
+    cfg.norm_x = clamp01(norm_x);
+    cfg.norm_y = clamp01(norm_y);
+    cfg.box_size = (box_size < 0.05f) ? 0.05f : ((box_size > 0.80f) ? 0.80f : box_size);
+    cfg.weight = (weight < 0.1f) ? 0.1f : ((weight > 10.0f) ? 10.0f : weight);
+
+    if (scene_analyzer_) {
+        scene_analyzer_->SetAeRegionState(cfg);
+    }
+    // User Tap-to-AE overrides Highlight-Weighted AE: reset EV offset cleanly to 0
+    (void)ApplyMasterExposureComp(0.0f);
+
+    const auto pmode = GetPowerMode();
+    const bool sync_off = (three_a_sync_ && three_a_sync_->GetMode() == domain::ThreeASyncMode::OFF);
+    CamResult res = CAM_RESULT_E_NOT_SUPPORTED;
+    if (pmode == domain::SensorPowerMode::SINGLE_TELE) {
+        if (tele_source_ && tele_source_->IsOpen()) {
+            res = tele_source_->SetAeRegion(cfg.norm_x, cfg.norm_y, cfg.box_size, cfg.weight);
+        }
+    } else {
+        if (wide_source_ && wide_source_->IsOpen()) {
+            res = wide_source_->SetAeRegion(cfg.norm_x, cfg.norm_y, cfg.box_size, cfg.weight);
+        }
+        if (sync_off && tele_source_ && tele_source_->IsOpen()) {
+            (void)tele_source_->SetAeRegion(cfg.norm_x, cfg.norm_y, cfg.box_size, cfg.weight);
+        }
+    }
+    return res;
+}
+
+CamResult DualCameraService::ResetAeRegion() {
+    domain::AeRegionConfig cfg{};
+    cfg.active = false;
+    if (scene_analyzer_) {
+        scene_analyzer_->SetAeRegionState(cfg);
+    }
+    CamResult res = CAM_RESULT_SUCCESS;
+    if (wide_source_ && wide_source_->IsOpen()) {
+        CamResult r = wide_source_->ResetAeRegion();
+        if (r != CAM_RESULT_E_NOT_SUPPORTED) res = r;
+    }
+    if (tele_source_ && tele_source_->IsOpen()) {
+        CamResult r = tele_source_->ResetAeRegion();
+        if (res == CAM_RESULT_E_NOT_SUPPORTED) res = r;
+    }
+    return res;
+}
+
+domain::SceneState DualCameraService::GetSceneState() const {
+    return scene_analyzer_ ? scene_analyzer_->GetState() : domain::SceneState{};
 }
 
 domain::SensorPowerMode DualCameraService::GetPowerMode() const {

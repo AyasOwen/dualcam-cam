@@ -30,6 +30,9 @@ public:
     domain::Sensor3ACapability Get3ACapability() const override;
     CamResult Apply3AControl(const domain::Sensor3AControl& ctrl) override;
     void SetInitial3ASeed(const domain::Sensor3AControl& seed, bool enable) override;
+    CamResult SetExposureCompensation(float ev) override;
+    CamResult SetAeRegion(float norm_x, float norm_y, float box_size, float weight) override;
+    CamResult ResetAeRegion() override;
 
 private:
     struct Impl;
