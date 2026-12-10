@@ -136,7 +136,8 @@ void SceneAnalyzer::SnapshotFrameOverlay(std::vector<domain::GlareRoi>& out_rois
     }
 }
 
-void SceneAnalyzer::UpdateGlareTracksLocked(const std::vector<domain::GlareRoi>& raw_rois) {
+void SceneAnalyzer::UpdateGlareTracksLocked(const std::vector<domain::GlareRoi>& raw_rois,
+                                            const std::vector<domain::GlareRoi>& light_rois) {
     auto compute_iou = [](const domain::GlareRoi& a, const domain::GlareRoi& b) -> float {
         const float x0 = std::max(a.norm_x, b.norm_x);
         const float y0 = std::max(a.norm_y, b.norm_y);
@@ -147,6 +148,25 @@ void SceneAnalyzer::UpdateGlareTracksLocked(const std::vector<domain::GlareRoi>&
         const float uni = a.norm_w * a.norm_h + b.norm_w * b.norm_h - inter;
         return (uni > 1e-6f) ? (inter / uni) : 0.0f;
     };
+
+    // Strict mutual exclusion: if a region is now classified as a protected DIRECT_LIGHT,
+    // immediately evict any overlapping glare track so LIGHT and GLASS/SPEC NEVER overlap!
+    if (!light_rois.empty() && !glare_tracks_.empty()) {
+        glare_tracks_.erase(
+            std::remove_if(glare_tracks_.begin(), glare_tracks_.end(),
+                           [&](const TrackedGlareRoi& tr) {
+                               const float tcx = tr.roi.norm_x + tr.roi.norm_w * 0.5f;
+                               const float tcy = tr.roi.norm_y + tr.roi.norm_h * 0.5f;
+                               for (const auto& lr : light_rois) {
+                                   if (compute_iou(tr.roi, lr) >= 0.12f) return true;
+                                   const float lcx = lr.norm_x + lr.norm_w * 0.5f;
+                                   const float lcy = lr.norm_y + lr.norm_h * 0.5f;
+                                   if (std::hypot(tcx - lcx, tcy - lcy) < 0.08f) return true;
+                               }
+                               return false;
+                           }),
+            glare_tracks_.end());
+    }
 
     const int confirm_req = (confirm_streak_req_ <= 1U) ? 1 : 2;
     constexpr int kMaxMissedHold = 4;  // ~270ms grace hold @ 15Hz (eliminates pop-in/out flicker!)
@@ -228,6 +248,8 @@ void SceneAnalyzer::UpdateGlareTracksLocked(const std::vector<domain::GlareRoi>&
 }
 
 CamResult SceneAnalyzer::ExtractGlareRoisLocked(domain::EnvironmentType env,
+                                                float frame_mean_y,
+                                                int frame_p98,
                                                 uint32_t* out_non_light_cells,
                                                 uint32_t* out_rejected_lights) {
     if (out_non_light_cells) *out_non_light_cells = 0U;
@@ -244,8 +266,10 @@ CamResult SceneAnalyzer::ExtractGlareRoisLocked(domain::EnvironmentType env,
     constexpr float kMaxTotalRoiArea = 0.20f;  // Hard real-time guardrail <= 20% of frame
     constexpr size_t kMaxRois = 4U;
 
-    // In FORCE mode, also accept slightly softer bright neutral peaks using median surround contrast
+    // In FORCE mode, also accept slightly softer bright neutral peaks ABOVE the white-wall p98 floor
     if (force_mode) {
+        const uint8_t force_y_min = static_cast<uint8_t>(
+            ClampVal(std::max(218, frame_p98 + 6), 218, 246));
         constexpr int kR = 2;
         for (int gy = kR; gy < kGridH - kR; ++gy) {
             const int row_off = gy * kGridW;
@@ -253,7 +277,7 @@ CamResult SceneAnalyzer::ExtractGlareRoisLocked(domain::EnvironmentType env,
                 const int idx = row_off + gx;
                 if (grid_spec_[idx]) continue;
                 const uint8_t yv = grid_y_[idx];
-                if (yv <= 218U || grid_chroma_[idx] >= 22U) continue;
+                if (yv <= force_y_min || grid_chroma_[idx] >= 22U) continue;
                 uint8_t nbs[4] = {
                     grid_y_[(gy - kR) * kGridW + gx], grid_y_[(gy + kR) * kGridW + gx],
                     grid_y_[gy * kGridW + (gx - kR)], grid_y_[gy * kGridW + (gx + kR)]};
@@ -399,15 +423,21 @@ CamResult SceneAnalyzer::ExtractGlareRoisLocked(domain::EnvironmentType env,
             (void)sample_ring(min_x, min_y, max_x, max_y, 4, 6, ring2_y, ring2_c);
             const float bloom_drop = ring1_y - ring2_y;
 
-            // Position-independent Direct Light Source discriminator (ceiling lamps, desk lamps, sun, headlights):
-            //  1) Radiating radial bloom halo + flat bright emitter core (desk lamp at ANY position, bulb, headlight)
+            // Position-independent & exposure-invariant Direct Light Source discriminator
+            // (ceiling panels, desk lamps at ANY position, bulbs, sun — robust across Tap-to-AE swings!):
+            const float rel_ring1_min = std::min(115.0f, std::max(65.0f, frame_mean_y * 1.02f));
+            const float rel_bloom_min = std::max(7.0f, std::min(10.0f, frame_mean_y * 0.08f));
+            const float rel_ceiling_min = std::min(122.0f, std::max(78.0f, frame_mean_y * 1.12f));
+
+            //  1) Radiating radial bloom halo + flat bright emitter core (desk lamp anywhere, bulb, headlight)
             const bool is_bloom_emitter =
-                (bloom_drop >= 10.0f) && (ring1_y >= 115.0f) &&
+                (bloom_drop >= rel_bloom_min) && (ring1_y >= rel_ring1_min) &&
                 (plateau_ratio >= 0.40f) && (core_std <= 11.0f) &&
                 ((mean_y - ring2_y) >= 48.0f) && (ring1_c < 24.0f);
             //  2) Flush neutral-surround emitter (ceiling panel / wall lamp / backlit white diffuser)
+            //     Works even when Tap-to-AE on a bright light darkens the ceiling below Y=122!
             const bool is_neutral_panel_light =
-                (ring2_y >= 122.0f) && (ring1_c < 14.0f) && (ring2_c < 14.0f) &&
+                (ring2_y >= rel_ceiling_min) && (ring1_c < 14.0f) && (ring2_c < 14.0f) &&
                 (plateau_ratio >= 0.42f) && (core_std <= 11.5f);
             //  3) Outdoor sky gap or direct sun disc (high EV100 environment)
             const bool is_outdoor_sky_sun =
@@ -490,7 +520,7 @@ CamResult SceneAnalyzer::ExtractGlareRoisLocked(domain::EnvironmentType env,
         acc_area += area;
     }
 
-    UpdateGlareTracksLocked(raw_rois);
+    UpdateGlareTracksLocked(raw_rois, state_.light_rois);
 
     CAM_TRACE_COUNTER(TRACE_MASK_GLARE, "Glare_RoiCount",
                       static_cast<int64_t>(state_.glare_rois.size()));
@@ -702,11 +732,13 @@ CamResult SceneAnalyzer::Evaluate(const domain::FrameBuffer& frame,
     }
 
     // 3. Sparse specular glare candidate pass on 160x90 L1-resident grid:
-    //    Use MEDIAN surround contrast (NOT min!) + adaptive luma threshold above mean_y so a flat
-    //    bright matte wall next to a black monitor NEVER triggers a false-positive glare ROI!
+    //    Combine mean_y floor AND p98+8 floor so ordinary white matte walls pushed to Y=235 during
+    //    Tap-to-AE on dark regions NEVER explode into false-positive glare/light ROIs!
     const int outdoor_bias = (env == domain::EnvironmentType::OUTDOOR) ? 6 : 0;
+    const int y_floor_mean = static_cast<int>(std::round(frame_mean_y + 68.0f)) + outdoor_bias;
+    const int y_floor_p98 = p98 + 8;
     const uint8_t adaptive_y_min = static_cast<uint8_t>(
-        ClampVal(static_cast<int>(std::round(frame_mean_y + 62.0f)) + outdoor_bias, 228, 246));
+        ClampVal(std::max(y_floor_mean, y_floor_p98), 230, 248));
 
     uint32_t spec_cnt = 0;
     constexpr int kR = 6;  // ~48px surround ring on 1280x720: clears glare spot interior while staying inside walls!
@@ -745,15 +777,24 @@ CamResult SceneAnalyzer::Evaluate(const domain::FrameBuffer& frame,
 
     // 3.5 Cluster & classify highlights BEFORE scene decision so direct light sources
     //     (ceiling lamps, desk lamps, sun) are protected and do NOT falsely trigger SPECULAR_GLARE!
+    //     During steep AE exposure ramps (e.g. immediately after Tap-to-AE click), hold existing
+    //     tracks steady rather than spawning transient false-positive ROIs mid-transition.
+    const bool ae_transient =
+        (!force && prev_mean_y_ > 1.0f && std::fabs(frame_mean_y - prev_mean_y_) > 9.0f);
+    prev_mean_y_ = frame_mean_y;
+
     uint32_t non_light_cells = 0U;
-    uint32_t rejected_lights = 0U;
-    if (spec_cnt >= 8U || state_.glare_mode == domain::GlareMode::FORCE || !glare_tracks_.empty()) {
-        (void)ExtractGlareRoisLocked(env, &non_light_cells, &rejected_lights);
-    } else {
-        state_.light_rois.clear();
-        if (state_.glare_mode == domain::GlareMode::OFF) {
-            state_.glare_rois.clear();
-            state_.total_glare_area_ratio = 0.0f;
+    uint32_t rejected_lights = state_.metrics.rejected_light_sources;
+    if (!ae_transient) {
+        rejected_lights = 0U;
+        if (spec_cnt >= 8U || state_.glare_mode == domain::GlareMode::FORCE || !glare_tracks_.empty()) {
+            (void)ExtractGlareRoisLocked(env, frame_mean_y, p98, &non_light_cells, &rejected_lights);
+        } else {
+            state_.light_rois.clear();
+            if (state_.glare_mode == domain::GlareMode::OFF) {
+                state_.glare_rois.clear();
+                state_.total_glare_area_ratio = 0.0f;
+            }
         }
     }
 
