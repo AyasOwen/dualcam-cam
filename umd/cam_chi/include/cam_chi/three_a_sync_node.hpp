@@ -50,6 +50,9 @@ public:
     // Finalize 3A state after power transition completes
     void OnPowerModeChanged(domain::SensorPowerMode new_mode);
 
+    // Pause Slave 3A tracking & EMA across AEB burst + sensor I2C settle window (zero Tele flash!)
+    void SetAebSuspended(bool suspended);
+
     // Stage 1 (DRQ Node: 3ASyncMaster)
     CamResult ComputeMasterDecision(const domain::SyncedDualFrame& frame,
                                     ThreeASyncDecision& out_decision);
@@ -82,6 +85,8 @@ private:
     float max_slew_ev_per_step_{0.20f};
     bool last_slew_clamped_{false};
     uint64_t last_feedback_ts_us_{0};
+    bool aeb_suspended_{false};
+    uint64_t aeb_resume_ts_us_{0};
 
     domain::Sensor3AControl last_applied_{};
     uint64_t last_apply_ts_us_{0};

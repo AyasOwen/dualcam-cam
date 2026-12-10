@@ -94,6 +94,17 @@ bool HttpMjpegServer::SendAll(int fd, const void* data, size_t len) {
 
 void HttpMjpegServer::AcceptLoop() {
     (void)::pthread_setname_np(::pthread_self(), "HTTP_MjpegSrv");
+    // Isolate HTTP server & all spawned MJPEG worker threads off sensor cores (Core 2 & Core 3)
+    const long ncpu = ::sysconf(_SC_NPROCESSORS_ONLN);
+    if (ncpu >= 6) {
+        cpu_set_t cpuset;
+        CPU_ZERO(&cpuset);
+        CPU_SET(0, &cpuset);
+        CPU_SET(1, &cpuset);
+        CPU_SET(4, &cpuset);
+        CPU_SET(5, &cpuset);
+        (void)::pthread_setaffinity_np(::pthread_self(), sizeof(cpuset), &cpuset);
+    }
     while (running_.load(std::memory_order_relaxed)) {
         sockaddr_in client_addr{};
         socklen_t client_len = sizeof(client_addr);
@@ -603,11 +614,6 @@ void HttpMjpegServer::ServeZoom(int client_fd, const std::string& path) {
     if (path.find("recal=1") != std::string::npos) {
         service_->ResetZoomAlignment();
     }
-    if (path.find("power_save=1") != std::string::npos) {
-        (void)service_->SetSatPowerSave(true);
-    } else if (path.find("power_save=0") != std::string::npos) {
-        (void)service_->SetSatPowerSave(false);
-    }
     if (path.find("anti_ghost=1") != std::string::npos) {
         (void)service_->SetZoomAntiGhost(true);
     } else if (path.find("anti_ghost=0") != std::string::npos) {
@@ -620,12 +626,19 @@ void HttpMjpegServer::ServeZoom(int client_fd, const std::string& path) {
             (void)service_->SetZoomSmoothMs(static_cast<uint32_t>(ms));
         }
     }
+    // Apply ratio BEFORE power_save so combined queries like ?power_save=1&ratio=1.0
+    // evaluate desired power mode using the newly requested zoom ratio!
     const auto rpos = path.find("ratio=");
     if (rpos != std::string::npos) {
         const float r = std::strtof(path.c_str() + rpos + 6, nullptr);
         if (r >= 0.5f && r <= 10.0f) {
             (void)service_->SetZoomRatio(r);
         }
+    }
+    if (path.find("power_save=1") != std::string::npos) {
+        (void)service_->SetSatPowerSave(true);
+    } else if (path.find("power_save=0") != std::string::npos) {
+        (void)service_->SetSatPowerSave(false);
     }
 
     const auto z = service_->GetZoomStats();

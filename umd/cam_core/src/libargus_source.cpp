@@ -1015,7 +1015,9 @@ CamResult LibArgusSource::CaptureAebBurst(const std::vector<float>& ev_offsets,
             }
             if (iAuto) {
                 (void)iAuto->setIspDigitalGainRange(Argus::Range<float>(isp_g, isp_g));
-                (void)iAuto->setAeLock(false);
+                // Lock AE during AEB bracket requests so Argus AE integrator does NOT absorb
+                // -1.5EV/+1.5EV frames and cause a post-burst preview brightness spike!
+                (void)iAuto->setAeLock(true);
                 if (base_meta.awb_valid) {
                     (void)iAuto->setAwbLock(false);
                     (void)iAuto->setAwbMode(Argus::AWB_MODE_MANUAL);

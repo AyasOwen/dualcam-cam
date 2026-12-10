@@ -193,10 +193,12 @@ domain::SensorPowerMode ZoomSatController::ComputeDesiredPowerMode(
     const float deep_tele_off = std::max(h_end + 0.15f, deep_tele_on - 0.20f);
 
     if (current_mode == domain::SensorPowerMode::SINGLE_WIDE) {
+        if (z >= deep_tele_on && al.valid) return domain::SensorPowerMode::SINGLE_TELE;
         if (z >= warmup_tele_on) return domain::SensorPowerMode::DUAL_SYNC;
         return domain::SensorPowerMode::SINGLE_WIDE;
     }
     if (current_mode == domain::SensorPowerMode::SINGLE_TELE) {
+        if (z <= warmup_tele_off) return domain::SensorPowerMode::SINGLE_WIDE;
         if (z <= deep_tele_off) return domain::SensorPowerMode::DUAL_SYNC;
         return domain::SensorPowerMode::SINGLE_TELE;
     }
@@ -407,8 +409,27 @@ CamResult ZoomSatController::RenderZoomJpeg(const domain::SyncedDualFrame& frame
         cv::Mat wide_view;
         CropZoomNv12ToBgr(frame.wide, z, out_width, out_height, wide_view);
 
+        // Fast 2x NV12 downscale BEFORE cvtColor when rendering lightweight <=640w streaming canvas:
+        // converts 4x fewer Tele pixels (640x360 vs 1280x720), slashing SAT streaming latency & CPU ~2x!
         cv::Mat tele_bgr;
-        Nv12ToBgrZeroCopy(frame.tele, tele_bgr);
+        double tele_scale_inv = 1.0;
+        if (out_width <= 640 && frame.tele.width >= 1280 && frame.tele.height >= 720) {
+            const int tw = frame.tele.width / 2;
+            const int th = frame.tele.height / 2;
+            cv::Mat ty_src(frame.tele.height, frame.tele.width, CV_8UC1,
+                           const_cast<uint8_t*>(frame.tele.YPlane()),
+                           static_cast<size_t>(frame.tele.YStride()));
+            cv::Mat tuv_src(frame.tele.height / 2, frame.tele.width / 2, CV_8UC2,
+                            const_cast<uint8_t*>(frame.tele.UvPlane()),
+                            static_cast<size_t>(frame.tele.UvStride()));
+            cv::Mat ty_s, tuv_s;
+            cv::resize(ty_src, ty_s, cv::Size(tw, th), 0, 0, cv::INTER_AREA);
+            cv::resize(tuv_src, tuv_s, cv::Size(tw / 2, th / 2), 0, 0, cv::INTER_NEAREST);
+            cv::cvtColorTwoPlane(ty_s, tuv_s, tele_bgr, cv::COLOR_YUV2BGR_NV12);
+            tele_scale_inv = 0.5;
+        } else {
+            Nv12ToBgrZeroCopy(frame.tele, tele_bgr);
+        }
 
         cv::Mat tele_view;
         cv::Mat tele_valid_small;
@@ -424,18 +445,18 @@ CamResult ZoomSatController::RenderZoomJpeg(const domain::SyncedDualFrame& frame
             const double sx = w_crop_w / static_cast<double>(out_width);
             const double sy = w_crop_h / static_cast<double>(out_height);
 
-            // Composite M_out2tele = A_w2t * [sx, 0, x0; 0, sy, y0; 0, 0, 1]
+            // Composite M_out2tele = tele_scale_inv * A_w2t * [sx, 0, x0; 0, sy, y0; 0, 0, 1]
             cv::Mat M(2, 3, CV_64F);
-            M.at<double>(0, 0) = static_cast<double>(al.affine_w2t[0]) * sx;
-            M.at<double>(0, 1) = static_cast<double>(al.affine_w2t[1]) * sy;
-            M.at<double>(0, 2) = static_cast<double>(al.affine_w2t[0]) * x0 +
-                                 static_cast<double>(al.affine_w2t[1]) * y0 +
-                                 static_cast<double>(al.affine_w2t[2]);
-            M.at<double>(1, 0) = static_cast<double>(al.affine_w2t[3]) * sx;
-            M.at<double>(1, 1) = static_cast<double>(al.affine_w2t[4]) * sy;
-            M.at<double>(1, 2) = static_cast<double>(al.affine_w2t[3]) * x0 +
-                                 static_cast<double>(al.affine_w2t[4]) * y0 +
-                                 static_cast<double>(al.affine_w2t[5]);
+            M.at<double>(0, 0) = static_cast<double>(al.affine_w2t[0]) * sx * tele_scale_inv;
+            M.at<double>(0, 1) = static_cast<double>(al.affine_w2t[1]) * sy * tele_scale_inv;
+            M.at<double>(0, 2) = (static_cast<double>(al.affine_w2t[0]) * x0 +
+                                  static_cast<double>(al.affine_w2t[1]) * y0 +
+                                  static_cast<double>(al.affine_w2t[2])) * tele_scale_inv;
+            M.at<double>(1, 0) = static_cast<double>(al.affine_w2t[3]) * sx * tele_scale_inv;
+            M.at<double>(1, 1) = static_cast<double>(al.affine_w2t[4]) * sy * tele_scale_inv;
+            M.at<double>(1, 2) = (static_cast<double>(al.affine_w2t[3]) * x0 +
+                                  static_cast<double>(al.affine_w2t[4]) * y0 +
+                                  static_cast<double>(al.affine_w2t[5])) * tele_scale_inv;
 
             cv::warpAffine(tele_bgr, tele_view, M, cv::Size(out_width, out_height),
                            cv::INTER_LINEAR | cv::WARP_INVERSE_MAP, cv::BORDER_REPLICATE);

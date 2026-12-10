@@ -144,12 +144,19 @@ CamResult DualCameraService::Initialize(const domain::CameraProfile& wide_profil
                              "PreviewStream"},
         true);
     preview_stream->SetConsumer([this](const std::shared_ptr<domain::SyncedDualFrame>& f) -> CamResult {
-        {
-            std::lock_guard<std::mutex> lock(frame_mutex_);
-            latest_frame_ = f;
-        }
-        if (photo_capture_) {
-            photo_capture_->PushZslFrame(f);
+        // Hold clean pre-burst 0EV frame in latest_frame_ across the ~50ms AEB burst + 180ms
+        // IMX219 I2C pipeline flush so preview never flashes dark/bright (while 60fps pipeline keeps running!)
+        const bool hold_preview =
+            aeb_active_.load(std::memory_order_relaxed) ||
+            (NowUs() < aeb_preview_hold_until_us_.load(std::memory_order_relaxed));
+        if (!hold_preview) {
+            {
+                std::lock_guard<std::mutex> lock(frame_mutex_);
+                latest_frame_ = f;
+            }
+            if (photo_capture_) {
+                photo_capture_->PushZslFrame(f);
+            }
         }
         return CAM_RESULT_SUCCESS;
     });
@@ -302,7 +309,7 @@ void DualCameraService::SubmitFeederLoop() {
         domain::CaptureRequest req{};
         req.request_id = next_request_id_.fetch_add(1, std::memory_order_relaxed);
         req.desired_mode = GetPowerMode();
-        req.timeout_ms = 60;
+        req.timeout_ms = 110;  // Clears 50ms 3-frame AEB StillStream burst with zero FrameSync timeout bubble
 
         (void)ProcessRequest(req);
     }
@@ -667,6 +674,14 @@ CamResult DualCameraService::SetVideoStreamEnabled(bool enable, std::string* out
 
 void DualCameraService::VideoWriterLoop() {
     (void)::pthread_setname_np(::pthread_self(), "CHI_VideoRec");
+    // Isolate disk I/O writer off sensor cores (Core 2=CAM0, Core 3=CAM1)
+    cpu_set_t cpuset;
+    CPU_ZERO(&cpuset);
+    CPU_SET(0, &cpuset);
+    CPU_SET(1, &cpuset);
+    CPU_SET(4, &cpuset);
+    CPU_SET(5, &cpuset);
+    (void)::pthread_setaffinity_np(::pthread_self(), sizeof(cpuset), &cpuset);
     while (video_writer_running_.load(std::memory_order_relaxed)) {
         std::shared_ptr<domain::SyncedDualFrame> f;
         CamResult r = video_queue_.PopWait(f, 50);
@@ -892,7 +907,12 @@ CamResult DualCameraService::TriggerPhotoCapture(domain::PhotoMode mode_override
         (pmode == domain::SensorPowerMode::SINGLE_TELE) ? tele_source_ : wide_source_;
 
     auto aeb_gate = [this](bool active) {
+        aeb_active_.store(active, std::memory_order_relaxed);
+        if (!active) {
+            aeb_preview_hold_until_us_.store(NowUs() + 180000ULL, std::memory_order_relaxed);
+        }
         if (scene_analyzer_) scene_analyzer_->SetAebSuspended(active);
+        if (three_a_sync_) three_a_sync_->SetAebSuspended(active);
     };
 
     return photo_capture_->TriggerCapture(
