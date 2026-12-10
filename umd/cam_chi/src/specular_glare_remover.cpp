@@ -151,7 +151,7 @@ void ApplyDichromaticRoiPatch(cv::Mat& canvas,
             const float dg = std::max(0.0f, gf - 0.72f * beta);
             const float dr = std::max(0.0f, rf - 0.72f * beta);
 
-            const float y_tgt = std::max(ref.y_ref, yv - 0.68f * (yv - ref.y_ref));
+            const float y_tgt = std::max(ref.y_ref + 8.0f, yv - 0.58f * (yv - ref.y_ref));
             const float ring_b = ClampVal(norm_b * y_tgt, 0.0f, 255.0f);
             const float ring_g = ClampVal(norm_g * y_tgt, 0.0f, 255.0f);
             const float ring_r = ClampVal(norm_r * y_tgt, 0.0f, 255.0f);
