@@ -25,9 +25,11 @@ Authoritative coding standards live in `docs/CODING_STANDARDS.md`. Follow these 
 - Sensor mode transitions (`SINGLE_* <-> DUAL_SYNC`) must pre-seed 3A (`SetInitial3ASeed`) and wait for background Warm-Up AE convergence before atomically switching active mode (zero flicker).
 - Keep all 3A/alignment/zoom/EIS algorithms cross-sensor & cross-lens compatible (no hardcoded single-lens constants; CAM1 will later swap from 77° to a 12mm M12 lens).
 
-## 4. Hardware Limits & Lightweight HTTP UI
-- Target board is **Jetson Orin Nano 4GB** (`~3,589 MB` usable RAM, **no hardware NVENC encoder**, 6 Cortex-A78AE cores). Budget memory carefully before adding libraries or TensorRT engines.
-- HTTP MJPEG (`640x360` on `:8080`) is strictly a lightweight debug UI — do NOT inflate HTTP stream resolution/bitrate (1 active stream adds ~28% CPU).
+## 4. Hardware Limits, Service Boundary & Lightweight HTTP UI
+- Target board is **Jetson Orin Nano 4GB** (`~3,589 MB` usable RAM, **no hardware NVENC encoder**, 6 Cortex-A78AE cores).
+- **Strict Service Boundary & Resource Headroom**: `/home/aa/Camera` MUST remain a completely self-contained camera service with clear boundaries — NEVER couple it to or depend on external co-resident apps (e.g. VINS-Fast, YOLO, etc., which may or may not be running on the same board). At the same time, keep camera CPU, RSS/PSS memory, GPU, and power consumption strictly minimized so ample RAM/CPU/GPU headroom is always reserved for independent co-resident apps.
+- Any new library, buffer pool expansion, or self-contained AI/TensorRT engine requires upfront PSS/CPU/GPU/power evaluation and a hot-reload switch in `config/cam_override_settings.txt` (default-off with zero resident model memory when disabled).
+- HTTP MJPEG (`640x360` on `:8080`) is strictly a lightweight debug UI — do NOT inflate HTTP stream resolution/bitrate, and keep MJPEG encoding throttled/zero-copy so active debug viewing minimizes CPU impact.
 
 ## 5. Logging, Perfetto Trace & Hot-Reload Masks
 - All one-hot `kmdLogMask`, `umdLogMask`, and `traceMask` bits live in `common/include/cam_logmask.h` and hot-reload from `config/cam_override_settings.txt` (`/reload-config`, never recompile to toggle masks). Extend masks when adding new modules/scenes.

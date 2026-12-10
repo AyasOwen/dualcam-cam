@@ -29,7 +29,7 @@ namespace cam::application {
  */
 class PhotoCaptureService {
 public:
-    static constexpr size_t kZslHistoryDepth = 4;
+    static constexpr size_t kZslHistoryDepth = 3;
 
     explicit PhotoCaptureService(std::string capture_root_dir = "/home/aa/Camera/captures");
     ~PhotoCaptureService();

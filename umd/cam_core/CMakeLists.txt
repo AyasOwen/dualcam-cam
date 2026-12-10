@@ -8,7 +8,6 @@ set(JETSON_NV_LIB_DIR "/usr/lib/aarch64-linux-gnu/nvidia")
 add_library(cam_core SHARED
     src/txt_config_provider.cpp
     src/kmd_sysfs_adapter.cpp
-    src/argus_gstreamer_source.cpp
     src/gst_appsink_source.cpp
     src/libargus_source.cpp
     src/opencv_frame_composer.cpp
@@ -41,7 +40,9 @@ target_link_libraries(cam_core
         -Wl,--no-as-needed
         /usr/lib/aarch64-linux-gnu/libjpeg.so.8
         -Wl,--as-needed
-        ${OpenCV_LIBS}
+        opencv_imgcodecs
+        opencv_imgproc
+        opencv_core
         ${GST_LIBRARIES}
         ${JETSON_NV_LIB_DIR}/libnvargus_socketclient.so
         ${JETSON_NV_LIB_DIR}/libnvbufsurface.so

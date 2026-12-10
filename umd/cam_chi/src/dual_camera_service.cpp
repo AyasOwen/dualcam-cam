@@ -918,7 +918,8 @@ domain::SyncStats DualCameraService::GetSyncStats() const {
 }
 
 CamResult DualCameraService::GetLatestJpeg(domain::PreviewMode mode,
-                                           std::vector<uint8_t>& out_jpeg) const {
+                                           std::vector<uint8_t>& out_jpeg,
+                                           bool streaming) const {
     std::shared_ptr<domain::SyncedDualFrame> frame;
     {
         std::lock_guard<std::mutex> lock(frame_mutex_);
@@ -956,6 +957,7 @@ CamResult DualCameraService::GetLatestJpeg(domain::PreviewMode mode,
         }
     }
     const uint64_t glare_sig = (roi_hash << 4) |
+                               (streaming ? 8ULL : 0ULL) |
                                ((zoom_sat_ && zoom_sat_->IsAntiGhostEnabled()) ? 4ULL : 0ULL) |
                                (glare_overlay ? 2ULL : 0ULL) |
                                (glare_active ? 1ULL : 0ULL);
@@ -1023,7 +1025,11 @@ CamResult DualCameraService::GetLatestJpeg(domain::PreviewMode mode,
 
     CamResult enc_res = CAM_RESULT_SUCCESS;
     if (mode == domain::PreviewMode::ZOOM_SAT && zoom_sat_) {
-        enc_res = zoom_sat_->RenderZoomJpeg(*frame, 960, 540, 80, out_jpeg, glare_hook);
+        // Lightweight 640x360 Q72 for live MJPEG debug stream; crisp 960x540 Q80 for on-demand /snapshot/zoom
+        const int zw = streaming ? 640 : 960;
+        const int zh = streaming ? 360 : 540;
+        const int zq = streaming ? 72 : 80;
+        enc_res = zoom_sat_->RenderZoomJpeg(*frame, zw, zh, zq, out_jpeg, glare_hook);
     } else if (mode == domain::PreviewMode::WIDE_ONLY) {
         enc_res = frame_composer_->EncodeSingleJpegWithHook(
             frame->wide, wide_profile_.label, st.wide_fps, tile_w, tile_h, glare_hook, out_jpeg);

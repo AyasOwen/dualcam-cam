@@ -1,3 +1,5 @@
+#include <malloc.h>
+
 #include <atomic>
 #include <csignal>
 #include <cstdint>
@@ -84,6 +86,12 @@ int main(int argc, char** argv) {
     std::signal(SIGINT, SignalHandler);
     std::signal(SIGTERM, SignalHandler);
 
+    // Embedded 4GB RAM allocator hygiene: cap per-thread glibc arenas & mmap/munmap large
+    // OpenCV frames (>128KB) directly back to Linux so HDR/SAT bursts leave 0 permanent RSS bloat!
+    (void)::mallopt(M_ARENA_MAX, 2);
+    (void)::mallopt(M_TRIM_THRESHOLD, 128 * 1024);
+    (void)::mallopt(M_MMAP_THRESHOLD, 128 * 1024);
+
     (void)cam::LogManager::Instance().InitFileLogging(log_dir, console_log);
 
     // Composition Root: plug LibArgusSource (true HW SOF + 3A meta) or GstAppsinkSource
@@ -98,7 +106,7 @@ int main(int argc, char** argv) {
     }
     auto cfg_provider = std::make_shared<cam::adapters::outbound::TxtConfigProvider>(config_path);
     auto kmd_ctrl = std::make_shared<cam::adapters::outbound::KmdSysfsAdapter>();
-    auto composer = std::make_shared<cam::adapters::outbound::OpenCvFrameComposer>(80);
+    auto composer = std::make_shared<cam::adapters::outbound::OpenCvFrameComposer>(72);
 
     auto service = std::make_shared<cam::application::DualCameraService>(
         wide_src, tele_src, cfg_provider, kmd_ctrl, composer);

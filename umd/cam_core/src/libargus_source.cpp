@@ -63,7 +63,7 @@ struct NvBufSlot {
 };
 
 struct LibArgusSource::Impl {
-    static constexpr size_t kNvBufRingSize = 12;  // 12-slot zero-copy ring (supports 4-frame ZSL history with 0 overflow)
+    static constexpr size_t kNvBufRingSize = 9;  // 9-slot zero-copy ring (3-frame ZSL + in-flight headroom, low DMA-BUF RAM)
 
     domain::CameraProfile profile{};
     mutable std::mutex ctrl_mtx;
@@ -94,6 +94,9 @@ struct LibArgusSource::Impl {
     domain::Sensor3AControl initial_seed{};
     domain::FrameMetadata last_meta{};
     bool has_last_meta{false};
+    std::vector<float> ccm_scratch;
+    float cached_ccm[9]{1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f};
+    bool has_cached_ccm{false};
 
     // Zero-copy Pitch-Linear NvBufSurface hardware ring pool (shared via ref-counted FrameBuffer::native_owner)
     std::vector<std::shared_ptr<NvBufSlot>> ring_pool;
@@ -458,9 +461,18 @@ CamResult LibArgusSource::ReadFrame(domain::FrameBuffer& out_frame) {
                 meta.awb_cct = iMeta->getAwbCct();
                 meta.awb_valid = (wb.r() > 0.01f && wb.b() > 0.01f);
 
-                std::vector<float> ccm;
-                if (iMeta->getColorCorrectionMatrix(&ccm) == Argus::STATUS_OK && ccm.size() == 9U) {
-                    for (size_t i = 0; i < 9U; ++i) meta.ccm[i] = ccm[i];
+                // Refresh 3x3 CCM every 6th frame (~10Hz) into preallocated scratch buffer (avoids 120Hz heap alloc)
+                if (!impl_->has_cached_ccm || (impl_->seq % 6ULL) == 0ULL) {
+                    impl_->ccm_scratch.clear();
+                    impl_->ccm_scratch.reserve(9U);
+                    if (iMeta->getColorCorrectionMatrix(&impl_->ccm_scratch) == Argus::STATUS_OK &&
+                        impl_->ccm_scratch.size() == 9U) {
+                        for (size_t i = 0; i < 9U; ++i) impl_->cached_ccm[i] = impl_->ccm_scratch[i];
+                        impl_->has_cached_ccm = true;
+                    }
+                }
+                if (impl_->has_cached_ccm) {
+                    for (size_t i = 0; i < 9U; ++i) meta.ccm[i] = impl_->cached_ccm[i];
                     meta.ccm_valid = true;
                 }
             }

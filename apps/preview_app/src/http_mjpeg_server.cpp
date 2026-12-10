@@ -1,6 +1,7 @@
 #include "http_mjpeg_server.hpp"
 
 #include <arpa/inet.h>
+#include <malloc.h>
 #include <netinet/in.h>
 #include <pthread.h>
 #include <sys/socket.h>
@@ -301,9 +302,10 @@ void HttpMjpegServer::ServeMjpegStream(int client_fd, domain::PreviewMode mode) 
         return;
     }
 
+    const int sleep_ms = (mode == domain::PreviewMode::ZOOM_SAT) ? 66 : 50;  // 15fps SAT / 20fps Dual debug UI
     std::vector<uint8_t> jpeg;
     while (running_.load(std::memory_order_relaxed)) {
-        CamResult res = service_->GetLatestJpeg(mode, jpeg);
+        CamResult res = service_->GetLatestJpeg(mode, jpeg, true);
         if (CAM_SUCCEEDED(res) && !jpeg.empty()) {
             char part_hdr[128];
             const int hlen = std::snprintf(
@@ -316,8 +318,11 @@ void HttpMjpegServer::ServeMjpegStream(int client_fd, domain::PreviewMode mode) 
                 break;
             }
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(33));
+        std::this_thread::sleep_for(std::chrono::milliseconds(sleep_ms));
     }
+    jpeg.clear();
+    jpeg.shrink_to_fit();
+    (void)::malloc_trim(0);
 }
 
 void HttpMjpegServer::ServeSnapshot(int client_fd) {
