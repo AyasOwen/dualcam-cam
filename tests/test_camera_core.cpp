@@ -1234,6 +1234,43 @@ int main() {
             {light_roi}, false);
         const cv::Vec3b lamp_px = lamp_bgr.at<cv::Vec3b>(105, 150);
         REQUIRE(lamp_px[0] == 252 && lamp_px[1] == 252 && lamp_px[2] == 252);
+
+        // 16e. Tap-to-AE regression (overexposed dark-desk tap: meanY~160, p98=235 bright white wall gaps)
+        //      Ordinary white wall (Y=235) between dark monitor/desk must NOT trigger false glare ROIs!
+        cam::application::SceneAnalyzer sa_tap;
+        sa_tap.SetConfirmStreak(1);
+        sa_tap.SetCooldownMs(0);
+        sa_tap.SetGlareMode(cam::domain::GlareMode::AUTO);
+        auto tap_bright_wall = make_nv12_env(640, 360, 235, 128, 128, 12000000ULL, 10.0f);
+        // Dark desk in bottom half + black monitor in middle so meanY ~ 155 while wall p98 = 235
+        for (int y = 180; y < 360; ++y) {
+            std::memset(tap_bright_wall.data.data() + static_cast<size_t>(y) * 640U, 85, 640U);
+        }
+        for (int y = 60; y < 180; ++y) {
+            std::memset(tap_bright_wall.data.data() + static_cast<size_t>(y) * 640U + 220U, 30, 80U);
+            std::memset(tap_bright_wall.data.data() + static_cast<size_t>(y) * 640U + 350U, 35, 60U);
+        }
+        REQUIRE(CAM_SUCCEEDED(sa_tap.Evaluate(tap_bright_wall, nullptr, true)));
+        REQUIRE(CAM_SUCCEEDED(sa_tap.Evaluate(tap_bright_wall, nullptr, true)));
+        REQUIRE(sa_tap.GetState().glare_rois.empty());
+
+        // 16f. Tap-to-AE regression (underexposed tap on bright light: meanY~80, ceiling Y=102, lamp Y=244)
+        //      Ceiling lamp MUST stay classified as DIRECT_LIGHT (never flip to GLASS)!
+        cam::application::SceneAnalyzer sa_dark;
+        sa_dark.SetConfirmStreak(1);
+        sa_dark.SetCooldownMs(0);
+        sa_dark.SetGlareMode(cam::domain::GlareMode::AUTO);
+        auto tap_light_fb = make_nv12_env(640, 360, 65, 128, 128, 6000000ULL, 6.0f);
+        for (int y = 0; y < 120; ++y) {
+            std::memset(tap_light_fb.data.data() + static_cast<size_t>(y) * 640U, 102, 640U);  // Darkened ceiling
+        }
+        for (int y = 30; y < 74; ++y) {
+            std::memset(tap_light_fb.data.data() + static_cast<size_t>(y) * 640U + 320U, 244, 64U);  // Ceiling lamp
+        }
+        REQUIRE(CAM_SUCCEEDED(sa_dark.Evaluate(tap_light_fb, nullptr, true)));
+        REQUIRE(CAM_SUCCEEDED(sa_dark.Evaluate(tap_light_fb, nullptr, true)));
+        REQUIRE(sa_dark.GetState().metrics.rejected_light_sources >= 1U);
+        REQUIRE(sa_dark.GetState().glare_rois.empty());
     }
 
     std::cout << "[test_camera_core] ALL TESTS PASSED!\n";

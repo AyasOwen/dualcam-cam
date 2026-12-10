@@ -79,9 +79,12 @@ private:
     domain::SceneDecision ClassifyWithHysteresis(const domain::SceneMetrics& m,
                                                  domain::SceneDecision current) const;
     CamResult ExtractGlareRoisLocked(domain::EnvironmentType env,
+                                     float frame_mean_y,
+                                     int frame_p98,
                                      uint32_t* out_non_light_cells,
                                      uint32_t* out_rejected_lights);
-    void UpdateGlareTracksLocked(const std::vector<domain::GlareRoi>& raw_rois);
+    void UpdateGlareTracksLocked(const std::vector<domain::GlareRoi>& raw_rois,
+                                 const std::vector<domain::GlareRoi>& light_rois);
 
     mutable std::mutex mtx_;
     domain::SceneState state_{};
@@ -95,6 +98,7 @@ private:
     uint64_t last_transition_ts_us_{0};
     uint64_t last_ev_ramp_ts_us_{0};
     float last_applied_ev_{0.0f};
+    float prev_mean_y_{0.0f};
 
     // Preallocated 160x90 scratch grids (zero per-frame heap allocation)
     std::array<uint8_t, kGridW * kGridH> grid_y_{};
