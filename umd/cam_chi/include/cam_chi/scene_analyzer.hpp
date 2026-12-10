@@ -61,6 +61,7 @@ public:
 
     // Single-lock fast snapshot for DRQ SceneAnalysis -> SyncedDualFrame attachment (60Hz hot path)
     void SnapshotFrameOverlay(std::vector<domain::GlareRoi>& out_rois,
+                              std::vector<domain::GlareRoi>& out_light_rois,
                               bool& out_overlay,
                               domain::SceneDecision& out_decision) const;
 
@@ -77,7 +78,9 @@ private:
     static uint64_t SteadyNowUs();
     domain::SceneDecision ClassifyWithHysteresis(const domain::SceneMetrics& m,
                                                  domain::SceneDecision current) const;
-    CamResult ExtractGlareRoisLocked();
+    CamResult ExtractGlareRoisLocked(domain::EnvironmentType env,
+                                     uint32_t* out_non_light_cells,
+                                     uint32_t* out_rejected_lights);
     void UpdateGlareTracksLocked(const std::vector<domain::GlareRoi>& raw_rois);
 
     mutable std::mutex mtx_;

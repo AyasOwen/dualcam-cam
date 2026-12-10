@@ -390,9 +390,10 @@ void DualCameraService::ProcessResult(const InFlightRequest& inflight,
             return CAM_RESULT_SUCCESS;
         }
         CamResult r = scene_analyzer_->Evaluate(primary, &ctx->scene_action, false);
-        // Single-lock fast snapshot of immutable glare ROIs & decision onto ctx->frame
+        // Single-lock fast snapshot of immutable glare ROIs, protected lights & decision onto ctx->frame
         scene_analyzer_->SnapshotFrameOverlay(
-            ctx->frame->glare_rois, ctx->frame->glare_overlay, ctx->frame->scene_decision);
+            ctx->frame->glare_rois, ctx->frame->light_rois,
+            ctx->frame->glare_overlay, ctx->frame->scene_decision);
         return CAM_IS_SCENE_NOT_MATCHED(r) ? CAM_RESULT_SUCCESS : r;
     };
     scene_item.on_complete = [ctx](const core::DrqNodeProfile& p) {
@@ -937,7 +938,8 @@ CamResult DualCameraService::GetLatestJpeg(domain::PreviewMode mode,
     const bool glare_enabled = (sc_state.glare_mode != domain::GlareMode::OFF);
     const bool glare_overlay = sc_state.glare_overlay;
     const std::vector<domain::GlareRoi>& glare_rois = frame->glare_rois;
-    const bool glare_active = glare_enabled && !glare_rois.empty();
+    const std::vector<domain::GlareRoi>& light_rois = frame->light_rois;
+    const bool glare_active = glare_enabled && (!glare_rois.empty() || (glare_overlay && !light_rois.empty()));
 
     uint64_t roi_hash = 0ULL;
     for (const auto& r : glare_rois) {
@@ -945,6 +947,13 @@ CamResult DualCameraService::GetLatestJpeg(domain::PreviewMode mode,
                    (static_cast<uint64_t>(r.norm_x * 200.0f) << 16) ^
                    (static_cast<uint64_t>(r.norm_y * 200.0f) << 8) ^
                    static_cast<uint64_t>(r.norm_w * 200.0f);
+    }
+    if (glare_overlay) {
+        for (const auto& lr : light_rois) {
+            roi_hash = (roi_hash * 137ULL) ^
+                       (static_cast<uint64_t>(lr.norm_x * 200.0f) << 16) ^
+                       (static_cast<uint64_t>(lr.norm_y * 200.0f) << 8) ^ 0x5AU;
+        }
     }
     const uint64_t glare_sig = (roi_hash << 4) |
                                ((zoom_sat_ && zoom_sat_->IsAntiGhostEnabled()) ? 4ULL : 0ULL) |
@@ -970,12 +979,11 @@ CamResult DualCameraService::GetLatestJpeg(domain::PreviewMode mode,
 
     ports::IFrameComposer::BgrTileHook glare_hook = nullptr;
     if (glare_active) {
-        if (mode == domain::PreviewMode::ZOOM_SAT && cur_zoom > 1.01f) {
-            // Map full-frame Wide glare ROIs into the centered zoomed viewport [0..1]
+        auto map_zoom_rois = [cur_zoom](const std::vector<domain::GlareRoi>& src) {
             const float crop_min = 0.5f - 0.5f / cur_zoom;
-            std::vector<domain::GlareRoi> z_rois;
-            z_rois.reserve(glare_rois.size());
-            for (const auto& r : glare_rois) {
+            std::vector<domain::GlareRoi> dst;
+            dst.reserve(src.size());
+            for (const auto& r : src) {
                 const float x0 = std::max(0.0f, std::min(1.0f, (r.norm_x - crop_min) * cur_zoom));
                 const float y0 = std::max(0.0f, std::min(1.0f, (r.norm_y - crop_min) * cur_zoom));
                 const float x1 = std::max(0.0f, std::min(1.0f, (r.norm_x + r.norm_w - crop_min) * cur_zoom));
@@ -987,18 +995,28 @@ CamResult DualCameraService::GetLatestJpeg(domain::PreviewMode mode,
                     zr.norm_w = x1 - x0;
                     zr.norm_h = y1 - y0;
                     zr.area_ratio = zr.norm_w * zr.norm_h;
-                    z_rois.push_back(zr);
+                    dst.push_back(zr);
                 }
             }
-            if (!z_rois.empty()) {
-                glare_hook = [z_rois = std::move(z_rois), glare_overlay](
+            return dst;
+        };
+
+        if (mode == domain::PreviewMode::ZOOM_SAT && cur_zoom > 1.01f) {
+            auto z_rois = map_zoom_rois(glare_rois);
+            auto z_lights = glare_overlay ? map_zoom_rois(light_rois) : std::vector<domain::GlareRoi>{};
+            if (!z_rois.empty() || !z_lights.empty()) {
+                glare_hook = [z_rois = std::move(z_rois), z_lights = std::move(z_lights), glare_overlay](
                                  uint8_t* bgr, int w, int h, int stride) {
-                    (void)SpecularGlareRemover::ProcessPreviewBgr(bgr, w, h, stride, z_rois, glare_overlay);
+                    (void)SpecularGlareRemover::ProcessPreviewBgr(
+                        bgr, w, h, stride, z_rois, glare_overlay,
+                        z_lights.empty() ? nullptr : &z_lights);
                 };
             }
         } else {
-            glare_hook = [glare_rois, glare_overlay](uint8_t* bgr, int w, int h, int stride) {
-                (void)SpecularGlareRemover::ProcessPreviewBgr(bgr, w, h, stride, glare_rois, glare_overlay);
+            glare_hook = [glare_rois, light_rois, glare_overlay](uint8_t* bgr, int w, int h, int stride) {
+                (void)SpecularGlareRemover::ProcessPreviewBgr(
+                    bgr, w, h, stride, glare_rois, glare_overlay,
+                    (glare_overlay && !light_rois.empty()) ? &light_rois : nullptr);
             };
         }
     }

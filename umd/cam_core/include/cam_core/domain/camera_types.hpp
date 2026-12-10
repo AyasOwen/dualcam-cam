@@ -111,6 +111,35 @@ struct AeRegionConfig {
     float weight{1.0f};
 };
 
+enum class EnvironmentType : int {
+    UNKNOWN = 0,
+    INDOOR  = 1,
+    OUTDOOR = 2,
+};
+
+static inline const char* EnvironmentTypeToStr(EnvironmentType env) {
+    switch (env) {
+    case EnvironmentType::INDOOR:  return "INDOOR";
+    case EnvironmentType::OUTDOOR: return "OUTDOOR";
+    default:                       return "UNKNOWN";
+    }
+}
+
+enum class HighlightKind : int {
+    SURFACE_SPECULAR = 0,  // Glossy object / desk / poster specular highlight (restore diffuse chroma)
+    GLASS_REFLECTION = 1,  // Semi-transparent veil over glass/window (gentle contrast lift)
+    DIRECT_LIGHT     = 2,  // Direct emitter: ceiling light, desk lamp, sun, headlight (PROTECT core!)
+};
+
+static inline const char* HighlightKindToStr(HighlightKind k) {
+    switch (k) {
+    case HighlightKind::SURFACE_SPECULAR: return "SPEC";
+    case HighlightKind::GLASS_REFLECTION: return "GLASS";
+    case HighlightKind::DIRECT_LIGHT:     return "LIGHT";
+    default:                              return "SPEC";
+    }
+}
+
 struct GlareRoi {
     float norm_x{0.0f};      // Top-left X in [0, 1]
     float norm_y{0.0f};      // Top-left Y in [0, 1]
@@ -118,6 +147,9 @@ struct GlareRoi {
     float norm_h{0.0f};      // Height in [0, 1]
     float area_ratio{0.0f};  // Fraction of frame area
     float confidence{0.0f};  // Specularity score [0, 1]
+    HighlightKind kind{HighlightKind::SURFACE_SPECULAR};
+    float clipped_ratio{0.0f};    // Fraction of saturated cells in cluster
+    float surround_chroma{0.0f};  // Mean |Cb-128|+|Cr-128| of surrounding diffuse ring
 };
 
 struct SceneMetrics {
@@ -127,7 +159,10 @@ struct SceneMetrics {
     float p98_y{0.0f};
     float dynamic_range_span{0.0f};        // P98 - P05
     float mean_y{0.0f};
-    float specular_candidate_ratio{0.0f};  // Sparse bright low-chroma high-contrast grid ratio
+    float specular_candidate_ratio{0.0f};  // Non-emitter specular glare grid ratio
+    float ev100{0.0f};                     // Hardware-estimated scene EV100 (indoor ~4-8, outdoor >= 10.5)
+    EnvironmentType environment{EnvironmentType::UNKNOWN};
+    uint32_t rejected_light_sources{0};    // Direct light sources (ceiling/desk lamps, sun) excluded
     uint64_t eval_us{0};
 };
 
@@ -144,6 +179,7 @@ struct SceneState {
     GlareMode glare_mode{GlareMode::AUTO};
     bool glare_overlay{false};
     std::vector<GlareRoi> glare_rois;
+    std::vector<GlareRoi> light_rois;      // Protected direct light sources (overlay-only diagnostics)
     float total_glare_area_ratio{0.0f};
     uint64_t eval_count{0};
     uint64_t transition_count{0};
@@ -410,6 +446,7 @@ struct SyncedDualFrame {
     SceneDecision scene_decision{SceneDecision::NORMAL};
     bool glare_overlay{false};
     std::vector<GlareRoi> glare_rois;
+    std::vector<GlareRoi> light_rois;
 };
 
 struct CaptureRequest {
