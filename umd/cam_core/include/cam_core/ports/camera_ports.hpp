@@ -102,6 +102,17 @@ public:
                                                std::vector<uint8_t>& out_jpeg) {
         return EncodeSingleJpeg(frame, label, fps, target_width, target_height, out_jpeg);
     }
+
+    // Native full-resolution side-by-side capture JPEG (no preview downscale, no HUD bar)
+    virtual CamResult ComposeNativeDualJpeg(const domain::FrameBuffer& wide,
+                                            const domain::FrameBuffer& tele,
+                                            int jpeg_quality,
+                                            std::vector<uint8_t>& out_jpeg) {
+        const int w = wide.HasValidPixels() ? wide.width : (tele.HasValidPixels() ? tele.width : 1280);
+        const int h = wide.HasValidPixels() ? wide.height : (tele.HasValidPixels() ? tele.height : 720);
+        (void)jpeg_quality;
+        return ComposeDualJpeg(wide, tele, 0.0, 0.0, w, h, out_jpeg);
+    }
 };
 
 }  // namespace cam::ports

@@ -38,5 +38,5 @@ Authoritative coding standards live in `docs/CODING_STANDARDS.md`. Follow these 
 
 ## 6. Verification & Git Discipline
 - Build C++ with `cmake --build /home/aa/Camera/build` (Ninja); run `ctest --test-dir /home/aa/Camera/build --output-on-failure`.
-- Any change touching buffer layouts, ISP/3A, alignment, or rendering MUST pass both quantitative verification (`ctest` + live Perfetto SLA via `scripts/test_trace_perf.py --capture 5`) AND visual verification of a live `/snapshot` (delegating image inspection to a subagent if session context >150k tokens).
+- Any change touching buffer layouts, ISP/3A, alignment, or rendering MUST pass both quantitative verification (`ctest` + live Perfetto SLA via `scripts/test_trace_perf.py --capture 5`) AND native-resolution IQ/visual verification using raw uncompressed `1280x720` NV12 captures (`/capture-yuv` -> `captures/snapshot/snap_*_cam{0,1}_*.nv12`, native `2560x720` `snap_*_dual.jpg`, and `captures/photo/*.jpg` via `scripts/verify_native_iq.py`; NEVER evaluate IQ/3A/alignment on the downscaled `640x360` HTTP `/snapshot` debug preview stream, which remains strictly lightweight for browser viewing; delegate image inspection to a subagent if session context >150k tokens).
 - Make atomic Conventional Commits (`feat:`, `fix:`, `refactor:`, `docs:`, `chore:`) after every verified change; never commit build artifacts.

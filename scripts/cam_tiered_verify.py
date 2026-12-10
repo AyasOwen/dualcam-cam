@@ -186,6 +186,9 @@ def run_tier_workload(kind: str, port: int, results: dict):
             time.sleep(0.35)
             http_get(port, "/zoom?ratio=1.00")
         elif kind == "photo_hdr":
+            _, cy = http_get(port, "/capture-yuv", timeout=5.0)
+            results["capture_yuv"] = json.loads(cy.decode("utf-8"))
+            time.sleep(0.3)
             _, pz = http_get(port, "/capture/photo?mode=zsl", timeout=5.0)
             results["zsl"] = json.loads(pz.decode("utf-8"))
             time.sleep(0.5)
@@ -400,6 +403,18 @@ def run_single_tier(tier_id: str, duration: int, port: int, target_fps: float):
         max_glare_ms = max(t_res["glare_remove_us"]) / 1000.0
         if max_glare_ms > 2.5:
             anomalies.append(f"Glare::RemoveRoi max={max_glare_ms:.2f}ms > 2.5ms")
+    if tier_id == "t4":
+        cy = workload_res.get("capture_yuv", {})
+        wnv = cy.get("wideNv12", "")
+        tnv = cy.get("teleNv12", "")
+        if not wnv or not os.path.exists(wnv) or os.path.getsize(wnv) < 1280 * 720 * 3 // 2:
+            anomalies.append(f"Native Wide NV12 missing/undersized: {wnv}")
+        if not tnv or not os.path.exists(tnv) or os.path.getsize(tnv) < 1280 * 720 * 3 // 2:
+            anomalies.append(f"Native Tele NV12 missing/undersized: {tnv}")
+        for key in ("zsl", "hdr"):
+            info = workload_res.get(key, {})
+            if info.get("width", 0) < 1280 or info.get("height", 0) < 720:
+                anomalies.append(f"Photo {key} not native res: {info.get('width')}x{info.get('height')}")
 
     app_cpu = cpu_samples.get("camera_preview_app", [])
     avg_cpu = sum(x[0] for x in app_cpu) / len(app_cpu) if app_cpu else 0.0
