@@ -203,7 +203,7 @@ struct OverrideSettings {
     bool tele_lsc_enable{true};
     float isp_denoise_strength{0.65f};
     float isp_edge_enhance_strength{0.20f};
-    float sat_default_scale{3.80f};
+    float sat_default_scale{7.75f};
     float tele_standalone_ev_comp{0.50f};
 };
 

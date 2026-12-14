@@ -42,22 +42,23 @@ struct OnlineSpatialAligner::Impl {
     uint64_t last_run_ts_us{0};
     int miss_streak{0};
     int displace_streak{0};
+    int locked_crop_tier{-1};  // -1=search (0:22%, 1:38%, 2:75%), >=0 remembers locked tier
     float pending_dx{0.0f};
     float pending_dy{0.0f};
-    float pending_scale{1.65f};
+    float pending_scale{7.75f};
 
     Impl() {
-        // Multi-scale ORB tuned for wide-to-tele scale ratios (1.0x .. 5.5x), lean CPU footprint
+        // Multi-scale ORB tuned for 120deg Wide -> 12mm M12 Tele (1.4x .. 9.5x)
         orb = cv::ORB::create(
-            160,    // nfeatures
+            260,    // nfeatures (50+ inliers on 7.75x 12mm Tele @ 22% crop)
             1.20f,  // scaleFactor
-            5,      // nlevels
+            6,      // nlevels
             15,     // edgeThreshold
             0,      // firstLevel
             2,      // WTA_K
             cv::ORB::HARRIS_SCORE,
             31,     // patchSize
-            14      // fastThreshold
+            12      // fastThreshold
         );
     }
 };
@@ -71,6 +72,7 @@ void OnlineSpatialAligner::Reset() {
     impl_->last_run_ts_us = 0;
     impl_->miss_streak = 0;
     impl_->displace_streak = 0;
+    impl_->locked_crop_tier = -1;
 }
 
 domain::SpatialAlignment OnlineSpatialAligner::GetAlignment() const {
@@ -90,6 +92,7 @@ CamResult OnlineSpatialAligner::Update(const domain::FrameBuffer& wide,
 
     const uint64_t now_us = SteadyNowUs();
     uint64_t attempt_idx = 0;
+    int crop_tier = 0;
     {
         std::lock_guard<std::mutex> lock(impl_->mtx);
         uint64_t interval = kUnlockedIntervalUs;
@@ -107,6 +110,9 @@ CamResult OnlineSpatialAligner::Update(const domain::FrameBuffer& wide,
         }
         impl_->last_run_ts_us = now_us;
         attempt_idx = static_cast<uint64_t>(impl_->miss_streak);
+        crop_tier = (impl_->locked_crop_tier >= 0 && impl_->miss_streak < 3)
+                        ? impl_->locked_crop_tier
+                        : static_cast<int>(attempt_idx % 3ULL);
     }
 
     CAM_TRACE_SCOPE(TRACE_MASK_ZOOM, "SAT::OnlineSpatialAlign");
@@ -120,107 +126,122 @@ CamResult OnlineSpatialAligner::Update(const domain::FrameBuffer& wide,
                         const_cast<uint8_t*>(tele.YPlane()),
                         static_cast<size_t>(tele.YStride()));
 
-    // Alternate Wide ROI crop ratio between 38% (ideal for 12mm M12 Tele ~3.5x-5.0x) and
-    // 75% (ideal for 77deg Tele ~1.4x-2.5x) so ORB pyramid overlaps cleanly across lens swaps!
-    const bool use_narrow_crop = ((attempt_idx & 1ULL) == 0ULL);
-    const int roi_w = use_narrow_crop ? ((wide.width * 38) / 100) : ((wide.width * 3) / 4);
-    const int roi_h = use_narrow_crop ? ((wide.height * 38) / 100) : ((wide.height * 3) / 4);
-    const int roi_x = (wide.width - roi_w) / 2;
-    const int roi_y = (wide.height - roi_h) / 2;
-    cv::Mat wide_roi = wide_y_full(cv::Rect(roi_x, roi_y, roi_w, roi_h));
-
-    cv::Mat wide_small, tele_small;
-    cv::resize(wide_roi, wide_small, cv::Size(kWorkW, kWorkH), 0, 0, cv::INTER_AREA);
-    cv::resize(tele_y_full, tele_small, cv::Size(kWorkW, kWorkH), 0, 0, cv::INTER_AREA);
-
-    // 2. Extract ORB features & descriptors
-    std::vector<cv::KeyPoint> kp_w, kp_t;
-    cv::Mat desc_w, desc_t;
-    impl_->orb->detectAndCompute(wide_small, cv::noArray(), kp_w, desc_w);
-    impl_->orb->detectAndCompute(tele_small, cv::noArray(), kp_t, desc_t);
-
-    if (desc_w.empty() || desc_t.empty() || kp_w.size() < 12 || kp_t.size() < 12) {
-        std::lock_guard<std::mutex> lock(impl_->mtx);
-        if (++impl_->miss_streak >= 8) impl_->state.locked = false;
-        impl_->state.last_align_us = SteadyNowUs() - t0;
-        return CAM_RESULT_E_DEGRADED;
+    // 3-tier Wide ROI crop: 22% (12mm Tele 6x-9x), 38% (3x-5.5x), 75% (77deg Tele 1.4x-2.8x)
+    static constexpr int kCropPcts[3] = {22, 38, 75};
+    std::vector<int> tiers_to_try;
+    if (force_now && impl_->locked_crop_tier < 0) {
+        tiers_to_try = {0, 2, 1};  // Try 12mm (22%) -> 77deg (75%) -> mid (38%) on explicit force/recal
+    } else {
+        tiers_to_try = {crop_tier};
     }
 
-    // 3. KNN Hamming matching + Lowe's ratio test
-    std::vector<std::vector<cv::DMatch>> knn;
-    impl_->matcher.knnMatch(desc_w, desc_t, knn, 2);
+    int used_tier = crop_tier;
+    int inliers = 0;
+    float inlier_ratio = 0.0f;
+    float scale = 1.0f, rot_deg = 0.0f, dx = 0.0f, dy = 0.0f;
+    cv::Mat M;
+    bool plausible = false;
 
-    const float sx_w = static_cast<float>(roi_w) / static_cast<float>(kWorkW);
-    const float sy_w = static_cast<float>(roi_h) / static_cast<float>(kWorkH);
-    const float sx_t = static_cast<float>(tele.width) / static_cast<float>(kWorkW);
-    const float sy_t = static_cast<float>(tele.height) / static_cast<float>(kWorkH);
+    for (int t_idx : tiers_to_try) {
+        const int crop_pct = kCropPcts[t_idx];
+        const int roi_w = (wide.width * crop_pct) / 100;
+        const int roi_h = (wide.height * crop_pct) / 100;
+        const int roi_x = (wide.width - roi_w) / 2;
+        const int roi_y = (wide.height - roi_h) / 2;
+        cv::Mat wide_roi = wide_y_full(cv::Rect(roi_x, roi_y, roi_w, roi_h));
 
-    std::vector<cv::Point2f> pts_w, pts_t;
-    pts_w.reserve(knn.size());
-    pts_t.reserve(knn.size());
-    for (const auto& m : knn) {
-        if (m.size() >= 2 && m[0].distance < 0.76f * m[1].distance) {
-            const auto& pw = kp_w[m[0].queryIdx].pt;
-            const auto& pt = kp_t[m[0].trainIdx].pt;
-            // Convert directly back to full-resolution Wide & Tele pixel coordinates!
-            pts_w.emplace_back(static_cast<float>(roi_x) + pw.x * sx_w,
-                               static_cast<float>(roi_y) + pw.y * sy_w);
-            pts_t.emplace_back(pt.x * sx_t, pt.y * sy_t);
+        const int work_w = (t_idx == 0) ? 320 : kWorkW;
+        const int work_h = (t_idx == 0) ? 180 : kWorkH;
+        cv::Mat wide_small, tele_small;
+        cv::resize(wide_roi, wide_small, cv::Size(work_w, work_h), 0, 0,
+                   (roi_w < work_w) ? cv::INTER_LINEAR : cv::INTER_AREA);
+        cv::resize(tele_y_full, tele_small, cv::Size(work_w, work_h), 0, 0, cv::INTER_AREA);
+
+        // 2. Extract ORB features & descriptors
+        std::vector<cv::KeyPoint> kp_w, kp_t;
+        cv::Mat desc_w, desc_t;
+        impl_->orb->detectAndCompute(wide_small, cv::noArray(), kp_w, desc_w);
+        impl_->orb->detectAndCompute(tele_small, cv::noArray(), kp_t, desc_t);
+        if (desc_w.empty() || desc_t.empty() || kp_w.size() < 12 || kp_t.size() < 12) {
+            continue;
+        }
+
+        // 3. KNN Hamming matching + Lowe's ratio test
+        std::vector<std::vector<cv::DMatch>> knn;
+        impl_->matcher.knnMatch(desc_w, desc_t, knn, 2);
+
+        const float sx_w = static_cast<float>(roi_w) / static_cast<float>(work_w);
+        const float sy_w = static_cast<float>(roi_h) / static_cast<float>(work_h);
+        const float sx_t = static_cast<float>(tele.width) / static_cast<float>(work_w);
+        const float sy_t = static_cast<float>(tele.height) / static_cast<float>(work_h);
+
+        std::vector<cv::Point2f> pts_w, pts_t;
+        pts_w.reserve(knn.size());
+        pts_t.reserve(knn.size());
+        for (const auto& m : knn) {
+            if (m.size() >= 2 && m[0].distance < 0.78f * m[1].distance) {
+                const auto& pw = kp_w[m[0].queryIdx].pt;
+                const auto& pt = kp_t[m[0].trainIdx].pt;
+                pts_w.emplace_back(static_cast<float>(roi_x) + pw.x * sx_w,
+                                   static_cast<float>(roi_y) + pw.y * sy_w);
+                pts_t.emplace_back(pt.x * sx_t, pt.y * sy_t);
+            }
+        }
+        if (static_cast<int>(pts_w.size()) < kMinInliers) {
+            continue;
+        }
+
+        // 4. Fit 4-DoF Similarity Transform (scale, rotation, tx, ty) via RANSAC
+        cv::Mat inlier_mask;
+        cv::Mat cand_M = cv::estimateAffinePartial2D(
+            pts_w, pts_t, inlier_mask, cv::RANSAC, 12.0, 400, 0.99, 10);
+        if (cand_M.empty() || cand_M.rows != 2 || cand_M.cols != 3) {
+            continue;
+        }
+
+        const int cand_inliers = cv::countNonZero(inlier_mask);
+        const float cand_ratio = static_cast<float>(cand_inliers) / static_cast<float>(pts_w.size());
+        const double a = cand_M.at<double>(0, 0);
+        const double b = cand_M.at<double>(1, 0);
+        const double tx = cand_M.at<double>(0, 2);
+        const double ty = cand_M.at<double>(1, 2);
+        const float cand_scale = static_cast<float>(std::hypot(a, b));
+        const float cand_rot = static_cast<float>(std::atan2(b, a) * (180.0 / 3.14159265358979323846));
+        const double cx_w = static_cast<double>(wide.width) * 0.5;
+        const double cy_w = static_cast<double>(wide.height) * 0.5;
+        const double cx_t = static_cast<double>(tele.width) * 0.5;
+        const double cy_t = static_cast<double>(tele.height) * 0.5;
+        const float cand_dx = static_cast<float>((a * cx_w - b * cy_w + tx) - cx_t);
+        const float cand_dy = static_cast<float>((b * cx_w + a * cy_w + ty) - cy_t);
+
+        const bool cand_ok = (cand_inliers >= kMinInliers) &&
+                             (cand_ratio >= kMinInlierRatio) &&
+                             (cand_scale >= 0.85f && cand_scale <= 9.5f) &&
+                             (std::fabs(cand_rot) <= 25.0f) &&
+                             (std::fabs(cand_dx) <= static_cast<float>(tele.width) * 0.65f) &&
+                             (std::fabs(cand_dy) <= static_cast<float>(tele.height) * 0.65f);
+        if (cand_ok) {
+            used_tier = t_idx;
+            inliers = cand_inliers;
+            inlier_ratio = cand_ratio;
+            scale = cand_scale;
+            rot_deg = cand_rot;
+            dx = cand_dx;
+            dy = cand_dy;
+            M = std::move(cand_M);
+            plausible = true;
+            break;
         }
     }
 
-    if (static_cast<int>(pts_w.size()) < kMinInliers) {
-        std::lock_guard<std::mutex> lock(impl_->mtx);
-        if (++impl_->miss_streak >= 8) impl_->state.locked = false;
-        impl_->state.last_align_us = SteadyNowUs() - t0;
-        return CAM_RESULT_E_DEGRADED;
-    }
-
-    // 4. Fit 4-DoF Similarity Transform (scale, rotation, tx, ty) via RANSAC
-    cv::Mat inlier_mask;
-    cv::Mat M = cv::estimateAffinePartial2D(
-        pts_w, pts_t, inlier_mask, cv::RANSAC, 8.0, 400, 0.99, 10);
-
     const uint64_t align_us = SteadyNowUs() - t0;
-    if (M.empty() || M.rows != 2 || M.cols != 3) {
-        std::lock_guard<std::mutex> lock(impl_->mtx);
-        if (++impl_->miss_streak >= 8) impl_->state.locked = false;
-        impl_->state.last_align_us = align_us;
-        return CAM_RESULT_E_DEGRADED;
-    }
-
-    const int inliers = cv::countNonZero(inlier_mask);
-    const float inlier_ratio = static_cast<float>(inliers) / static_cast<float>(pts_w.size());
-
-    const double a = M.at<double>(0, 0);
-    const double b = M.at<double>(1, 0);
-    const double tx = M.at<double>(0, 2);
-    const double ty = M.at<double>(1, 2);
-    const float scale = static_cast<float>(std::hypot(a, b));
-    const float rot_deg = static_cast<float>(std::atan2(b, a) * (180.0 / 3.14159265358979323846));
-
-    // Where Wide optical center maps inside Tele minus Tele optical center
-    const double cx_w = static_cast<double>(wide.width) * 0.5;
-    const double cy_w = static_cast<double>(wide.height) * 0.5;
-    const double cx_t = static_cast<double>(tele.width) * 0.5;
-    const double cy_t = static_cast<double>(tele.height) * 0.5;
-    const float dx = static_cast<float>((a * cx_w - b * cy_w + tx) - cx_t);
-    const float dy = static_cast<float>((b * cx_w + a * cy_w + ty) - cy_t);
-
-    // Physical plausibility gate
-    const bool plausible = (inliers >= kMinInliers) &&
-                           (inlier_ratio >= kMinInlierRatio) &&
-                           (scale >= 0.85f && scale <= 5.5f) &&
-                           (std::fabs(rot_deg) <= 25.0f) &&
-                           (std::fabs(dx) <= static_cast<float>(tele.width) * 0.65f) &&
-                           (std::fabs(dy) <= static_cast<float>(tele.height) * 0.65f);
-
     if (!plausible) {
         std::lock_guard<std::mutex> lock(impl_->mtx);
         if (++impl_->miss_streak >= 8) impl_->state.locked = false;
         impl_->state.last_align_us = align_us;
         return CAM_RESULT_E_DEGRADED;
     }
+    crop_tier = used_tier;
 
     CAM_TRACE_COUNTER(TRACE_MASK_ZOOM, "SAT_Align_Inliers", inliers);
     CAM_TRACE_COUNTER(TRACE_MASK_ZOOM, "SAT_Align_Scale_x100", static_cast<int64_t>(scale * 100.0f));
@@ -234,6 +255,7 @@ CamResult OnlineSpatialAligner::Update(const domain::FrameBuffer& wide,
 
     std::lock_guard<std::mutex> lock(impl_->mtx);
     impl_->miss_streak = 0;
+    impl_->locked_crop_tier = crop_tier;
 
     if (!impl_->state.valid) {
         impl_->state.valid = true;

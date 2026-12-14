@@ -225,13 +225,14 @@ void HttpMjpegServer::ServeHtmlIndex(int client_fd) {
         "<button onclick=\"fetch('/reload-config').then(r=>r.text()).then(t=>document.getElementById('action').innerText=t)\">Reload LogMask</button>"
         "</div>"
         "<div class='bar' style='color:#e6edf3;'>"
-        "Main Camera Zoom (1x-8x): "
+        "Main Camera Zoom (1x-12x): "
         "<button class='preset' onclick='setZoom(1.0)'>1.0x</button>"
-        "<button class='preset' onclick='setZoom(2.0)'>2.0x</button>"
-        "<button class='preset' onclick='setZoom(3.8)'>3.8x</button>"
-        "<button class='preset' onclick='setZoom(6.0)'>6.0x</button>"
-        "<button class='preset' onclick='setZoom(8.0)'>8.0x</button>"
-        "<input id='zslider' type='range' min='1.0' max='8.0' step='0.05' value='1.0' style='width:240px;vertical-align:middle;' "
+        "<button class='preset' onclick='setZoom(2.5)'>2.5x</button>"
+        "<button class='preset' onclick='setZoom(5.0)'>5.0x</button>"
+        "<button class='preset' onclick='setZoom(7.75)'>7.75x</button>"
+        "<button class='preset' onclick='setZoom(10.0)'>10.0x</button>"
+        "<button class='preset' onclick='setZoom(12.0)'>12.0x</button>"
+        "<input id='zslider' type='range' min='1.0' max='12.0' step='0.05' value='1.0' style='width:240px;vertical-align:middle;' "
         "oninput=\"setZoom(parseFloat(this.value))\"/> "
         "<span id='zval'>1.00x</span> "
         "<button class='sec' onclick=\"fetch('/zoom?anti_ghost=1').then(r=>r.text()).then(t=>document.getElementById('action').innerText=t)\">Anti-Ghost ON</button>"
@@ -674,7 +675,7 @@ void HttpMjpegServer::ServeZoom(int client_fd, const std::string& path) {
     const auto rpos = path.find("ratio=");
     if (rpos != std::string::npos) {
         const float r = std::strtof(path.c_str() + rpos + 6, nullptr);
-        if (r >= 0.5f && r <= 10.0f) {
+        if (r >= 0.5f && r <= 12.0f) {
             (void)service_->SetZoomRatio(r);
         }
     }
