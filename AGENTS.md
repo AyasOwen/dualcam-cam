@@ -35,6 +35,7 @@ Authoritative coding standards live in `docs/CODING_STANDARDS.md`. Follow these 
 - All one-hot `kmdLogMask`, `umdLogMask`, and `traceMask` bits live in `common/include/cam_logmask.h` and hot-reload from `config/cam_override_settings.txt` (`/reload-config`, never recompile to toggle masks). Extend masks when adding new modules/scenes.
 - Keep logs strictly separated into files (`logs/kmd/` via `dmesg`, `logs/umd/` without console spam by default, `logs/trace/*.pftrace` via `scripts/cam_diag.sh systrace` with official `tools/tracebox` + `config/perfetto_camera.pbtx`).
 - Sensor frame tracks in Perfetto MUST be emitted as vertical needle pulses (`0 -> frame_seq -> 0` counter), not wide duration blocks.
+- Follow the tiered Trace & Log diagnostic workflow: keep `umdLogMask` (L1 key events + HAL3 summary) and `umdVerboseMask` (L2 per-frame detail) strictly orthogonal, NEVER enable all verbose/trace bits simultaneously (disk I/O will break 60fps), and always profile new/modified hot paths with targeted `traceMask` + `umdVerboseMask` (or `scripts/cam_tiered_verify.py`) before claiming performance or bug fixes complete — restoring `config/cam_override_settings.txt` afterward.
 
 ## 6. Verification & Git Discipline
 - Build C++ with `cmake --build /home/aa/Camera/build` (Ninja); run `ctest --test-dir /home/aa/Camera/build --output-on-failure`.
