@@ -41,7 +41,7 @@ Compact lookup companion for `jetson-argus-camx-dev` (architectural contracts li
 | **UMD Core** (`libcam_core.so`) | `umd/cam_core/include/cam_core/{domain/camera_types.hpp,ports/camera_ports.hpp,drq.hpp,pipeline.hpp,sync_primitives.hpp}`, `umd/cam_core/src/{libargus_source,gst_appsink_source,txt_config_provider,kmd_sysfs_adapter,opencv_frame_composer,yuv_file_storage,drq}.cpp` |
 | **UMD CHI** (`libcam_chi.so`) | `umd/cam_chi/{include/cam_chi,src}/{dual_camera_service,three_a_sync_node,scene_analyzer,specular_glare_remover,photo_capture_service,online_spatial_aligner,zoom_sat_controller,color_shading_corrector}.*` |
 | **App Shell** | `apps/preview_app/src/{main.cpp,http_mjpeg_server.hpp,http_mjpeg_server.cpp}` |
-| **Tests & Scripts** | `tests/test_camera_core.cpp`, `scripts/{test_trace_perf.py,cam_tiered_verify.py,verify_native_iq.py,cam_diag.sh,setup_perfetto.sh}` |
+| **Tests & Scripts** | `tests/test_camera_core.cpp`, `scripts/{test_trace_perf.py,cam_tiered_verify.py,verify_native_iq.py,test_zoom_sweep.py,cam_diag.sh,setup_perfetto.sh}` |
 
 ---
 
@@ -49,9 +49,10 @@ Compact lookup companion for `jetson-argus-camx-dev` (architectural contracts li
 
 | Endpoint | Purpose |
 | :--- | :--- |
-| `GET /` | Lightweight HTML control dashboard (`640x360` preview + Scene/Glare/3A/LSC/Photo badges) |
-| `GET /stream`, `/stream/{wide,tele,zoom}` | Live MJPEG debug streams (strictly `640x360` Q72) |
-| `GET /snapshot`, `/snapshot/zoom` | Lightweight debug JPEG (`1280x360` / `960x540`; **never use for IQ verification**) |
+| `GET /` | Lightweight HTML control dashboard (defaults to Main Camera `/stream/main` SAT 1x–12x + Scene/Glare/3A/LSC/Photo badges) |
+| `GET /stream/main`, `/stream`, `/stream/{wide,tele,zoom}` | Live MJPEG debug streams (strictly `640x360` Q72; `/stream/main` is the logical SAT Main Camera) |
+| `GET /snapshot/main`, `/snapshot`, `/snapshot/zoom` | Lightweight debug JPEG (`960x540` / `1280x360`; **never use for IQ verification**) |
+| `GET /main-cam?src=auto\|wide\|tele` | Pin logical Main Camera source (`AUTO_SAT` Wide↔Tele, `FORCE_WIDE`, or `FORCE_TELE`; Photo & Tap-AE follow) |
 | `GET /capture-yuv` | **Native** `1280x720` NV12 (`snap_*_cam{0,1}_*.nv12` + `.meta.txt`) + native `2560x720` Q95 `snap_*_dual.jpg` |
 | `GET /capture/photo?mode=auto\|zsl\|hdr&save_nv12=0\|1&async=0\|1` | Native `1280x720` ZSL or 3-frame AEB Mertens HDR photo (`?status=1` polls result) |
 | `GET /stats`, `/streams`, `/drq-stats` | Telemetry: FPS, `deltaMs`, `syncLocked`, drops, stream counts, DRQ per-node `wait_dep_us`/`exec_us` |
@@ -59,7 +60,7 @@ Compact lookup companion for `jetson-argus-camx-dev` (architectural contracts li
 | `GET /scene?enable=0\|1&highlight_ae=0\|1&glare=auto\|force\|off&overlay=0\|1` | SceneAnalyzer (`EV_100`, state, Highlight AE) & ROI glare mode/overlay |
 | `GET /ae-roi?cam=wide\|tele&x=<f>&y=<f>&size=<f>&weight=<f>` / `?reset=1` | Per-camera Tap-to-AE ROI ($A_{w2t}^{-1}$ Tele->Wide projection when 3A Sync ON) or reset |
 | `GET /lsc?cal=1\|cal_radial=1\|enable=0\|1\|black=<f>&sat=<f>\|reset=1` | CAM1 12mm flat-field 2D / radial inverse LSC calibration, dehaze/sat tuning, toggle & status |
-| `GET /zoom?ratio=<f>&smooth_ms=<N>&anti_ghost=0\|1&power_save=0\|1&recal=1` | SAT S-curve zoom, anti-ghosting, power-save & re-alignment |
+| `GET /zoom?ratio=<f>&smooth_ms=<N>&anti_ghost=0\|1&power_save=0\|1&recal=1` | SAT S-curve zoom (`1.0x–12.0x`, `satDefaultScale=7.75`), anti-ghosting, power-save & re-alignment |
 | `GET /mode?m=dual\|wide\|tele` | Zero-flicker `DUAL_SYNC` / `SINGLE_WIDE` / `SINGLE_TELE` switch |
 | `GET /video?action=start\|stop` | Start/stop native `1280x720@60fps` NV12 recording under `captures/video/` |
 | `GET /reload-config` | Hot-reload `config/cam_override_settings.txt` (UMD + KMD sysfs masks) |

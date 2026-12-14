@@ -53,8 +53,9 @@ Read only in this order before planning or editing:
 | **6-Core Affinity & 4GB RAM** | Pin `CAM0 -> Core 2`, `CAM1 -> Core 3`; pin `DRQ_Worker0..3`, `CHI_VideoRec`, `CHI_PhotoWorker`, `HTTP_MjpegSrv` to `{0,1,4,5}`. Keep `opencv_videoio` stripped, `cv::setNumThreads(1)`, `mallopt(M_ARENA_MAX=2, M_TRIM/MMAP_THRESHOLD=128KB)`, and `OnlineSpatialAligner` at `0.5Hz` when locked. |
 | **Argus Manual AWB & LAC1 AE** | Manual AWB MUST set `setAwbLock(false)` + `setWbGains()` + 3x3 CCM + upfront `AE_ANTIBANDING_MODE_50HZ`. Orin ISP LAC1 `setAeRegions()` requires `>= 320x288`, 16px aligned, 16px edge margins, and restoring `Open()`-saved defaults on reset. |
 | **Zero-Flash Dual-Stream AEB** | Pre-create `StillStream` in `Open()`; set `setAeLock(true)` on AEB requests; shoot in `{-1.5, +1.5, 0.0}` order; suspend `ThreeASyncController` (250ms) & hold preview frame (180ms I2C flush). |
-| **Cross-Lens 3A & 12mm LSC** | Use $A_{w2t}$ paired overlap YUV sampling in `3ASyncMaster`; when unaligned + LSC active, clamp `wbTrim` to `[0.95, 1.05]` and call `ResetWbTrims()` + 220ms settle BEFORE LSC calibration. Match OpenCV `COLOR_YUV2BGR_NV12` **BT.601 studio-range (16..235)** (`1.164*(Y-16)+1.596*(Cr-128)`) across calibration & apply paths; store Q8 `[0..256]` weights in `uint16_t` (not `uint8_t`); acquire immutable `LutData` ONCE per frame (never lock per pixel). |
-| **ISP Fast Mode & 60fps Sync** | Keep `DENOISE_MODE_FAST` / `EDGE_ENHANCE_MODE_FAST` (0% CPU/GPU); cap FrameSync window `<= min(sync_window_ms*1000, half_period_us+500)` (`<= 8.83ms` @ 60fps). |
+| **Cross-Lens 3A & 12mm LSC** | Use $A_{w2t}$ paired overlap YUV sampling (`SampleAlignedOverlapYuv`) in `3ASyncMaster` and preserve learned `wb_trim_r/b` (`wb_trim_learned_`) across temporary unlocks so CAM0/CAM1 lens spectral differences never turn Tele pink; apply `teleStandaloneEvComp` (`+0.50 EV`) in `3A=OFF` to prevent upper-wall underexposure. Match OpenCV `COLOR_YUV2BGR_NV12` **BT.601 studio-range (16..235)** (`1.164*(Y-16)+1.596*(Cr-128)`) across `Calibrate`, `CorrectYuvSampleFast`, `ApplyNv12ToCopy`, and `ApplyBgr` (`version=2` LUT with auto-migration from `version=1`); store Q8 `[0..256]` weights in `uint16_t`; acquire immutable `LutData` ONCE per frame. |
+| **12mm `7.75x` SAT Align & Zoom** | 120° Wide vs 12mm M12 Tele true optical ratio is **`~7.75x`** (not `1.65x`/`3.8x`). `OnlineSpatialAligner` MUST include a `22%` Wide crop + `scale <= 9.5f` + `ransacReprojThreshold=12.0` + exponential backoff (`150ms->600ms->2500ms`) + DRQ load-shedding when idle. Across `alpha: 0->1`, pan virtual optical center smoothly from Wide to Tele (`pan_wx/pan_wy`) for zero `alpha=1.0` snap, and decay Tele pre-soften (`sigma: 1.1->0.0`) for gradual clarity. |
+| **ISP Fast Mode & HDR RSS** | Keep Orin hardware `DENOISE_MODE_FAST` (`ispDenoiseStrength=0.65`) + gentle `EDGE_ENHANCE_MODE_FAST` (`ispEdgeEnhanceStrength=0.20`, 0% CPU — avoid `0.50` sharpening high-gain noise); call `malloc_trim(0)` after `PhotoCaptureService::ExecuteJob` to reclaim ~50MB Mertens HDR heap immediately; cap FrameSync window `<= min(sync_window_ms*1000, half_period_us+500)` (`<= 8.83ms` @ 60fps). |
 
 ## 4. Verification & Self-Diff Gates
 
@@ -72,8 +73,9 @@ Read only in this order before planning or editing:
    python3 /home/aa/Camera/scripts/cam_tiered_verify.py --tier all --duration 4
    ```
    *(If `/sys/kernel/tracing/trace_marker` lost write permissions after reboot, notify user to run `sudo /home/aa/Camera/scripts/setup_perfetto.sh`.)*
-4. **Native `1280x720` NV12 IQ & Visual QA (Unsandboxed)** — NEVER judge IQ on `640x360` HTTP `/snapshot`:
+4. **Native `1280x720` NV12 IQ, Zoom Sweep & Visual QA (Unsandboxed)** — NEVER judge IQ on `640x360` HTTP `/snapshot`:
    ```bash
    python3 /home/aa/Camera/scripts/verify_native_iq.py --check-photo --save-qa /tmp/native_dual_qa.jpg
+   python3 /home/aa/Camera/scripts/test_zoom_sweep.py --save-strip /tmp/zoom_sweep_strip.jpg
    ```
 5. **Self-Diff Audit Before Commit**: Check `git status --short` & `git diff --stat` — verify minimal scope, zero `/tmp` artifacts, zero leftover verbose/trace masks in `config/cam_override_settings.txt`, then commit with Conventional Commits.
