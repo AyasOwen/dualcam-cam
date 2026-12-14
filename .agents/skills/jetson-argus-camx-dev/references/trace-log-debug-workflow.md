@@ -47,11 +47,31 @@ Run these zero-recompile live probes **before editing code** to prove which laye
 | **CAM1 LSC corner overshoot / NV12≠JPG** | Native `1280x720` NV12 vs `2560x720` `dual.jpg` | Align `Calibrate`, `CorrectYuvSampleFast`, `ApplyNv12ToCopy`, and OpenCV `ApplyBgr` to BT.601 studio-range (16..235) (`version=2` LUT); use `uint16_t` for Q8 `[0..256]` LUTs; run `ResetWbTrims()` + 220ms settle BEFORE calibration. |
 | **3A Sync ON pinkish/magenta vs OFF dark** | Native NV12 `.meta.txt` (`isp_digital_gain`, `awb_gains`) across `ALL/AE_ONLY/OFF` + `/zoom` `alignLocked` | Unaligned `3A=ALL` copies Wide `awb.B` onto Tele despite ~5% lens spectral offset -> ensure `OnlineSpatialAligner` locks so `SampleAlignedOverlapYuv` learns & persists `wb_trim_r/b`; in `3A=OFF`, apply `teleStandaloneEvComp` (`+0.50 EV`) against bright upper wall metering. |
 | **SAT Zoom FOV/axis jump or sudden sharpness pop** | `scripts/test_zoom_sweep.py` (`stepMAD`, `LapStd`, `alignLocked`, `scale`) | Measure true Wide/Tele scale on native NV12 (`22%` crop -> `~7.75x` for 12mm); pan virtual optical center across `alpha: 0->1` to eliminate `alpha=1.0` `dx/dy` snap; apply decaying Tele pre-soften (`sigma: 1.1->0.0`) + mild Wide unsharp mask in transition zone. |
-| **RSS / PSS creep after bursts** | `grep -E '^(Rss\|Pss\|Private_Dirty):' /proc/$(pgrep -f '/bin/camera_preview_app')/smaps_rollup` | Replace `thread_local cv::Mat` on full-res one-off buffers with local `cv::Mat` and call `malloc_trim(0)` after `PhotoCaptureService::ExecuteJob` (unmaps immediately via `M_MMAP_THRESHOLD=128KB`). |
+| **RSS / PSS creep after bursts** | `grep -E '^(Rss\|Pss\|Private_Dirty):' /proc/$(pgrep -f '/bin/camera_preview_app')/smaps_rollup` & `bash driver/scripts/tune_nvargus_mem.sh --check` | Replace `thread_local cv::Mat` with local `cv::Mat` + `malloc_trim(0)` after HDR/`CloseAll`; keep `SINGLE_WIDE` default (`satPowerSave=1`), `kNvBufRingSize=6`, `EGL_STREAM_MODE_MAILBOX`, Tele `enable_still_stream=false`; if `nvargus-daemon` retains >100MB `RssAnon`/`VmSwap` at idle (glibc multi-arena fragmentation), install reversible `sudo bash driver/scripts/tune_nvargus_mem.sh --install`. |
+| **Camera switch stalls `/zoom` or drops frames** | `cam_load_test.py` (`zoom_http_max_ms`, `delta_wide_drops`, `delta_drq_stalls`) | Run sensor power transitions off-thread in `CHI_PowerCtrl` with `StandbyReady_Fence` (never block HTTP or DRQ); keep `WARMUP_TELE`/`WARMUP_WIDE` emitting active sensor without flushing queues; pre-warm Tele at `~0.52*scale` (`~4.0x`) with `2.5s` cooldown before closing idle sensor. |
 
 ---
 
-## 5. Evidence-First Completion Report Template (`show-me-your-work`)
+## 5. Repeatable Load Testing & CPU Instruction Flame Graphs (`encode-lessons-in-structure`)
+
+All shared HTTP, Config-Guard, Perfetto, UMD log slicing, RSS/PSS, and `tegrastats` helpers live in `scripts/cam_debug_lib.py` (SSOT — do not duplicate).
+
+1. **Full-Feature 3-Core Load Test & Baseline Diff**:
+   ```bash
+   python3 /home/aa/Camera/scripts/cam_load_test.py --stress-cores 3 --save-baseline /home/aa/Camera/logs/trace/load_baseline.json
+   # After optimization, diff against baseline:
+   python3 /home/aa/Camera/scripts/cam_load_test.py --stress-cores 3 --compare /home/aa/Camera/logs/trace/load_baseline.json
+   ```
+   Verifies `SINGLE_WIDE` boot/cooldown, `<30ms` non-blocking `/zoom`, 0 DRQ stalls, 60fps under 3-core burn, ZSL/HDR photo, NV12 video, and `<300MB` (target `<=200MB`) camera RAM.
+2. **CPU Instruction-Count Flame Graph & Power Profiling**:
+   ```bash
+   python3 /home/aa/Camera/scripts/cam_flamegraph.py --target camera_preview_app --duration 5
+   ```
+   Samples hardware PMU `instructions:u` & `cycles:u` alongside `tegrastats` (`VDD_IN`/`VDD_CPU_GPU_CV` mW) to generate a standalone interactive SVG FlameGraph (`logs/trace/flame_*_instructions_*.svg`) + Top-15 IPC/instruction power table. *(If `perf` is missing on `5.15.199-tegra`, installs via `linux-tools-common linux-tools-generic`, and gracefully falls back to `tegrastats` + per-thread CPU breakdown.)*
+
+---
+
+## 6. Evidence-First Completion Report Template (`show-me-your-work`)
 
 Every verified fix/optimization reports concrete Before -> After numbers:
 - **Unit Tests**: `ctest` pass/fail + new regression test name.

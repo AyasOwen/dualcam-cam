@@ -10,19 +10,20 @@ Compact lookup companion for `jetson-argus-camx-dev` (architectural contracts li
 [KMD Kernel]  driver/src/nv_imx219.c (nv_imx219.ko + dual-cam DTBO)
                   │  CSI-A (CAM0 Wide 120°) & CSI-C (CAM1 Tele 12mm M12)
                   ▼
-[UMD Core]    LibArgusSource (9-slot Pitch-Linear NvBufSurface Ring, zero-copy NV12)
-  libcam_core.so  │  CAM0 -> Core 2, CAM1 -> Core 3 (free-running 60fps)
-                  │  Dual-OutputStream: PreviewStream + StillStream (zero-flash AEB)
+[UMD Core]    LibArgusSource (6-slot Pitch-Linear NvBufSurface Ring, MAILBOX EGLStream, zero-copy NV12)
+  libcam_core.so  │  CAM0 -> Core 2, CAM1 -> Core 3 (default SINGLE_WIDE; Tele StillStream disabled)
+                  │  Wide: PreviewStream + StillStream (zero-flash AEB); Tele: PreviewStream only
                   ▼
-[KMD-Sync]    FrameSyncEngine (libcam_kmd_sync.so: instant SOF match <= 8.83ms, warm-up gate)
+[KMD-Sync]    FrameSyncEngine (libcam_kmd_sync.so: instant SOF match <= 8.83ms, zero-drop WARMUP_* pass-through)
                   ▼
-[UMD CHI]     DualCameraService (libcam_chi.so, Depth=4 InFlight + 6-Node Async DRQ DAG)
-  Cores {0,1,4,5}  ├─ Stage 1A: 3ASyncMaster (A_w2t overlap YUV + slew-rate + LSC-aware)
+[UMD CHI]     DualCameraService (libcam_chi.so, Depth=4 InFlight + 6-Node Async DRQ DAG + CHI_PowerCtrl)
+  Cores {0,1,4,5}  ├─ Async Power: CHI_PowerCtrl + StandbyReady_Fence (SINGLE_WIDE <-> WARMUP_* <-> DUAL_SYNC <-> SINGLE_TELE)
+                   ├─ Stage 1A: 3ASyncMaster (single-cam: SCENE_NOT_MATCHED pass-through)
                    ├─ Stage 1B: SceneAnalysis (15Hz 160x90 NV12, EV100 light protect, Glare ROIs)
-                   ├─ Stage 1C: ZoomSatAlign (ORB+RANSAC 4-DoF, 0.5Hz idle locked)
-                   ├─ Stage 2A: StreamDispatch (waits ONLY on SceneAnalysis_Fence, <1ms)
+                   ├─ Stage 1C: ZoomSatAlign (single-cam: SCENE_NOT_MATCHED; dual: ORB+RANSAC 4-DoF)
+                   ├─ Stage 2A: StreamDispatch (waits ONLY on pure-CPU SceneAnalysis_Fence, <1ms)
                    ├─ Stage 2B: 3ASyncSlave (parallel HW EV + Slave 3A IPC)
-                   ├─ Stage 3 : Hal3ResultJoin (per-node wait_dep_us / exec_us KPI)
+                   ├─ Stage 3 : Hal3ResultJoin (run_on_dep_error=true, per-node wait_dep_us / exec_us KPI)
                    └─ On-Demand / Async: PhotoCaptureService (ZSL 3-slot + AEB Mertens HDR),
                                          SpecularGlareRemover (ROI Yang/Shen + Telea),
                                          ColorShadingCorrector (CAM1 32x18 inverse LSC NEON)
@@ -41,7 +42,7 @@ Compact lookup companion for `jetson-argus-camx-dev` (architectural contracts li
 | **UMD Core** (`libcam_core.so`) | `umd/cam_core/include/cam_core/{domain/camera_types.hpp,ports/camera_ports.hpp,drq.hpp,pipeline.hpp,sync_primitives.hpp}`, `umd/cam_core/src/{libargus_source,gst_appsink_source,txt_config_provider,kmd_sysfs_adapter,opencv_frame_composer,yuv_file_storage,drq}.cpp` |
 | **UMD CHI** (`libcam_chi.so`) | `umd/cam_chi/{include/cam_chi,src}/{dual_camera_service,three_a_sync_node,scene_analyzer,specular_glare_remover,photo_capture_service,online_spatial_aligner,zoom_sat_controller,color_shading_corrector}.*` |
 | **App Shell** | `apps/preview_app/src/{main.cpp,http_mjpeg_server.hpp,http_mjpeg_server.cpp}` |
-| **Tests & Scripts** | `tests/test_camera_core.cpp`, `scripts/{test_trace_perf.py,cam_tiered_verify.py,verify_native_iq.py,test_zoom_sweep.py,cam_diag.sh,setup_perfetto.sh}` |
+| **Tests & Scripts** | `tests/test_camera_core.cpp`, `scripts/{cam_debug_lib.py,cam_load_test.py,cam_flamegraph.py,test_trace_perf.py,cam_tiered_verify.py,verify_native_iq.py,test_zoom_sweep.py,cam_diag.sh,setup_perfetto.sh}`, `driver/scripts/tune_nvargus_mem.sh` |
 
 ---
 
