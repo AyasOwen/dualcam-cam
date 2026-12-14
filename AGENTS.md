@@ -1,43 +1,41 @@
 # Camera Project Rules (Jetson Orin Nano Dual-IMX219 CamX/CHI)
 
-Authoritative coding standards live in `docs/CODING_STANDARDS.md`. Follow these hard guardrails on every change in `/home/aa/Camera`. For onboarding reading order, modification playbooks, hardware gotchas, and verification commands, activate the workspace skill `jetson-argus-camx-dev`.
+Authoritative contracts live in `docs/CODING_STANDARDS.md`; task playbooks, hardware gotchas, and Trace/Log triage live in workspace skill `jetson-argus-camx-dev`. Follow these hard guardrails on every change in `/home/aa/Camera`.
+
+## 0. Named Engineering Principles (Cite or Invoke by Name)
+- **`go-deep-before-coding`**: Read exact interfaces/hardware specs and collect live native/trace evidence before editing.
+- **`attack-the-premise`**: Isolate root assumptions with fast A/B probes (e.g., `3A Sync ON/OFF`, `LSC ON/OFF`, `black=0&sat=1.0`) before tuning heuristics.
+- **`fix-root-causes`**: Trace every bug/bottleneck to the first broken invariant; never mask symptoms with magic clamps.
+- **`subtract-before-you-add`**: Strip dead code, redundant locks/deps, and unused abstractions before adding new logic; keep diffs minimal and free of AI slop.
+- **`encode-lessons-in-structure`**: Turn repeated bugs or rules into `ctest` regressions, `verify_native_iq.py` assertions, or `cam_tiered_verify.py` checks rather than longer prose.
 
 ## 1. Workspace & Safety Boundaries
-- Only create, edit, or delete files inside `/home/aa/Camera` (never touch other repositories under `~/`).
+- Touch files strictly inside `/home/aa/Camera` (never other repos under `~/`).
 - Never run `sudo reboot` without explicit user confirmation.
-- System-level driver/DTBO installs must stay inside `driver/scripts/install.sh` / `uninstall.sh` with `.orig.bak` backups, `--check`, and `--dry-run`.
+- Keep system-level driver/DTBO installs inside `driver/scripts/{install,uninstall}.sh` with `.orig.bak` backups, `--check`, and `--dry-run`.
 
-## 2. Hexagonal `.so` & CamX/CHI Architecture
-- Layering and build split:
-  - `driver/` (Make / Kbuild): minimal stable kernel module (`nv_imx219.ko`) + DTBO only. Never put rapidly iterated sync/algorithm logic in `.ko`.
-  - `driver/sync/` (CMake + Ninja): KMD-domain user-space `.so` (`libcam_kmd_sync.so`) for `FrameSyncEngine` and sensor power/warm-up gating.
-  - `umd/cam_core/` (CMake + Ninja): CamX core `.so` (`libcam_core.so`) — domain models, pure-virtual `ports/`, and adapters (`LibArgusSource`, `GstAppsinkSource`, `DeferredRequestQueue`, `CamFence`, `BufferQueue`, `CamPipeline`).
-  - `umd/cam_chi/` (CMake + Ninja): CHI policy/algorithm `.so` (`libcam_chi.so`) — `DualCameraService`, `ThreeASyncController`, `ZoomSatController`, `OnlineSpatialAligner`, future EIS/RSC and AI nodes.
-  - `apps/` (CMake + Ninja): thin executable linking `.so` only; no core camera algorithms.
+## 2. Hexagonal `.so` & CamX/CHI Layering
+- Build split: `driver/` (minimal `nv_imx219.ko` + DTBO, Make) -> `driver/sync/` (`libcam_kmd_sync.so`) -> `umd/cam_core/` (`libcam_core.so`, Domain/Ports/Adapters) -> `umd/cam_chi/` (`libcam_chi.so`, all camera/3A/glare/HDR/SAT/LSC/EIS/AI algorithms) -> `apps/` (thin executable shell only).
 - Strict inward dependency: `umd/cam_core/domain/` and `umd/cam_chi/` must NEVER `#include` OS, socket, GStreamer, Argus, or sysfs headers.
-- Return `CamResult` (`common/include/cam_result.h`) from all non-trivial functions; use `CAM_RESULT_E_DEGRADED`, `CAM_RESULT_SCENE_NOT_MATCHED`, and `CAM_RESULT_E_BUSY` for graceful degradation, scene gating, and backpressure.
+- Return `CamResult` (`common/include/cam_result.h`) from all non-trivial functions; return `CAM_RESULT_SCENE_NOT_MATCHED` for zero-cost skip, `CAM_RESULT_E_DEGRADED` for graceful fallback, and `CAM_RESULT_E_BUSY` for backpressure.
 
-## 3. Non-Blocking CamX Pipeline, Zero-Copy & Mode Switching
-- KMD capture threads run free-running at sensor cadence (e.g., 60fps / 16.67ms) and MUST NOT block on upper-layer algorithms or frame sync.
-- `FrameSyncEngine` evaluation must stay an instant, event-driven SOF/EOF delta check: drop/skip out-of-window frames to re-align on the next frame; never block waiting.
-- `ProcessRequest` must stay non-blocking (`<0.1ms`), dispatching into `InFlightRequestQueue` + parallel `DeferredRequestQueue` (DRQ) DAG with dependency/fence tracking and HAL3 per-node bottleneck attribution (`wait_dep_us`, `blocker_dep_name`, `exec_us`).
-- Pass images zero-copy from driver ring buffers (`FrameBuffer::YPlane()`, `UvPlane()`, `dmabuf_fd`); avoid extra full-frame `memcpy` or unnecessary CPU `BGR` conversions.
-- Sensor mode transitions (`SINGLE_* <-> DUAL_SYNC`) must pre-seed 3A (`SetInitial3ASeed`) and wait for background Warm-Up AE convergence before atomically switching active mode (zero flicker).
-- Keep all 3A/alignment/zoom/EIS algorithms cross-sensor & cross-lens compatible (no hardcoded single-lens constants; CAM1 will later swap from 77° to a 12mm M12 lens).
+## 3. Real-Time 60fps Pipeline & Zero-Copy
+- Keep KMD capture threads free-running at sensor cadence (60fps); `FrameSyncEngine` stays an instant non-blocking SOF/EOF check.
+- Keep `ProcessRequest < 0.1ms` and `StreamDispatch < 1ms` via the parallel DRQ DAG (`StreamDispatch` waits ONLY on pure-CPU `SceneAnalysis_Fence`; HW IPC stays in `3ASyncSlave`).
+- Pass images zero-copy via read-only `NvBufSurface` ring pointers (`YPlane()`, `UvPlane()`, `dmabuf_fd`); never mutate ring buffers in place or read Tegra Block-Linear `EGLStream` memory directly.
+- Pre-seed 3A (`SetInitial3ASeed`) and wait for Warm-Up AE convergence before mode switches; keep algorithms cross-sensor/cross-lens compatible (CAM0 120° Wide + CAM1 12mm M12 Tele).
 
-## 4. Hardware Limits, Service Boundary & Lightweight HTTP UI
-- Target board is **Jetson Orin Nano 4GB** (`~3,589 MB` usable RAM, **no hardware NVENC encoder**, 6 Cortex-A78AE cores).
-- **Strict Service Boundary & Resource Headroom**: `/home/aa/Camera` MUST remain a completely self-contained camera service with clear boundaries — NEVER couple it to or depend on external co-resident apps (e.g. VINS-Fast, YOLO, etc., which may or may not be running on the same board). At the same time, keep camera CPU, RSS/PSS memory, GPU, and power consumption strictly minimized so ample RAM/CPU/GPU headroom is always reserved for independent co-resident apps.
-- Any new library, buffer pool expansion, or self-contained AI/TensorRT engine requires upfront PSS/CPU/GPU/power evaluation and a hot-reload switch in `config/cam_override_settings.txt` (default-off with zero resident model memory when disabled).
-- HTTP MJPEG (`640x360` on `:8080`) is strictly a lightweight debug UI — do NOT inflate HTTP stream resolution/bitrate, and keep MJPEG encoding throttled/zero-copy so active debug viewing minimizes CPU impact.
+## 4. 4GB Orin Nano Limits, Service Boundary & Lightweight HTTP UI
+- Target board: **Jetson Orin Nano 4GB** (`~3,589 MB` usable RAM, **no NVENC**, 6 Cortex-A78AE cores; sensor threads on Cores 2/3, workers/HTTP/video on `{0,1,4,5}`).
+- **Strict Service Boundary**: `/home/aa/Camera` MUST remain completely self-contained — NEVER couple to external co-resident apps (VINS-Fast, YOLO, etc.), while minimizing CPU/RSS/PSS/GPU footprint to preserve maximum headroom for them.
+- Any new library, pool expansion, or local AI/TensorRT engine requires upfront PSS/CPU/GPU evaluation and a hot-reload switch in `config/cam_override_settings.txt` (default-off, zero resident memory when disabled).
+- Keep HTTP MJPEG (`:8080`, `640x360` Q72) strictly a lightweight debug UI — never inflate preview resolution/bitrate.
 
-## 5. Logging, Perfetto Trace & Hot-Reload Masks
-- All one-hot `kmdLogMask`, `umdLogMask`, and `traceMask` bits live in `common/include/cam_logmask.h` and hot-reload from `config/cam_override_settings.txt` (`/reload-config`, never recompile to toggle masks). Extend masks when adding new modules/scenes.
-- Keep logs strictly separated into files (`logs/kmd/` via `dmesg`, `logs/umd/` without console spam by default, `logs/trace/*.pftrace` via `scripts/cam_diag.sh systrace` with official `tools/tracebox` + `config/perfetto_camera.pbtx`).
-- Sensor frame tracks in Perfetto MUST be emitted as vertical needle pulses (`0 -> frame_seq -> 0` counter), not wide duration blocks.
-- Follow the tiered Trace & Log diagnostic workflow: keep `umdLogMask` (L1 key events + HAL3 summary) and `umdVerboseMask` (L2 per-frame detail) strictly orthogonal, NEVER enable all verbose/trace bits simultaneously (disk I/O will break 60fps), and always profile new/modified hot paths with targeted `traceMask` + `umdVerboseMask` (or `scripts/cam_tiered_verify.py`) before claiming performance or bug fixes complete — restoring `config/cam_override_settings.txt` afterward.
+## 5. Orthogonal Logging & Perfetto Trace
+- Define all one-hot `kmdLogMask`, `umdLogMask` (L1), `umdVerboseMask` (L2), and `traceMask` bits in `common/include/cam_logmask.h` with `/reload-config` hot-reload; keep logs separated in `logs/{kmd,umd,trace}/` and emit sensor frames as vertical needle pulses (`0 -> seq -> 0`).
+- **NEVER enable all verbose/trace bits simultaneously** (disk I/O breaks 60fps). Profile hot paths with targeted masks or `scripts/cam_tiered_verify.py`, and always restore `config/cam_override_settings.txt` afterward.
 
-## 6. Verification & Git Discipline
-- Build C++ with `cmake --build /home/aa/Camera/build` (Ninja); run `ctest --test-dir /home/aa/Camera/build --output-on-failure`.
-- Any change touching buffer layouts, ISP/3A, alignment, or rendering MUST pass both quantitative verification (`ctest` + live Perfetto SLA via `scripts/test_trace_perf.py --capture 5`) AND native-resolution IQ/visual verification using raw uncompressed `1280x720` NV12 captures (`/capture-yuv` -> `captures/snapshot/snap_*_cam{0,1}_*.nv12`, native `2560x720` `snap_*_dual.jpg`, and `captures/photo/*.jpg` via `scripts/verify_native_iq.py`; NEVER evaluate IQ/3A/alignment on the downscaled `640x360` HTTP `/snapshot` debug preview stream, which remains strictly lightweight for browser viewing; delegate image inspection to a subagent if session context >150k tokens).
-- Make atomic Conventional Commits (`feat:`, `fix:`, `refactor:`, `docs:`, `chore:`) after every verified change; never commit build artifacts.
+## 6. Evidence-First Verification, Diff Audit & Git Discipline
+- Build/test sandboxed: `cmake --build /home/aa/Camera/build` && `ctest --test-dir /home/aa/Camera/build --output-on-failure`.
+- Compilation/tests alone are NOT proof of done. Any buffer/ISP/3A/alignment/LSC/render change MUST pass: (a) live Perfetto SLA (`scripts/test_trace_perf.py --capture 5`), and (b) **native-resolution IQ verification** on uncompressed `1280x720` NV12 (`/capture-yuv` -> `captures/snapshot/snap_*_cam{0,1}_*.nv12`, native `2560x720` `snap_*_dual.jpg`, `captures/photo/*.jpg`, via `scripts/verify_native_iq.py`; **NEVER evaluate IQ on `640x360` HTTP `/snapshot`**; delegate image QA to a `research` subagent when session context >150k tokens).
+- Run a **Self-Diff Audit** before committing (minimal diff, no dead code/debug spam, no `/tmp` leftovers, clean `cam_override_settings.txt`), then make an atomic Conventional Commit (`feat:`, `fix:`, `perf:`, `refactor:`, `docs:`, `chore:`); never commit build artifacts.
