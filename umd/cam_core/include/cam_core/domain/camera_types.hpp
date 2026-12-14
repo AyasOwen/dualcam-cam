@@ -215,6 +215,8 @@ struct LscStatus {
     float max_gain_r{1.0f};
     float min_gain_b{1.0f};
     float max_gain_b{1.0f};
+    float black_floor{0.0f};
+    float sat_gain{1.0f};
     uint64_t last_exec_us{0};
     std::string lut_path;
 };

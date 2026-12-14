@@ -30,7 +30,7 @@ struct CenterYuvStats {
 // Zero-copy ultra-fast (<5us) center-weighted sparse Y/Cb/Cr sampler directly from DMA-BUF!
 // Samples a 24x14 grid in the central 70% ROI (avoiding 120-deg wide lens corner vignetting).
 CenterYuvStats SampleCenterYuv(const domain::FrameBuffer& fb,
-                               const ColorShadingCorrector* lsc = nullptr) {
+                               const ColorShadingCorrector::LutData* lsc_lut = nullptr) {
     CenterYuvStats out{};
     if (!fb.HasValidPixels() || fb.format != domain::PixelFormat::NV12) {
         return out;
@@ -44,7 +44,7 @@ CenterYuvStats SampleCenterYuv(const domain::FrameBuffer& fb,
     const int ys = fb.YStride();
     const int uvs = fb.UvStride();
     if (w < 32 || h < 32) return out;
-    const bool use_lsc = (lsc != nullptr && lsc->IsActive());
+    const bool use_lsc = (lsc_lut != nullptr && lsc_lut->valid);
     const float inv_w = 1.0f / static_cast<float>(std::max(1, w - 1));
     const float inv_h = 1.0f / static_cast<float>(std::max(1, h - 1));
 
@@ -73,7 +73,7 @@ CenterYuvStats SampleCenterYuv(const domain::FrameBuffer& fb,
             int cbv = uv_row[uv_x];
             int crv = uv_row[uv_x + 1];
             if (use_lsc) {
-                lsc->CorrectYuvSample(static_cast<float>(x) * inv_w, ny, yv, cbv, crv);
+                ColorShadingCorrector::CorrectYuvSampleFast(*lsc_lut, static_cast<float>(x) * inv_w, ny, yv, cbv, crv);
             }
             sum_y += static_cast<double>(yv);
             sum_cb += static_cast<double>(cbv);
@@ -111,7 +111,7 @@ bool SampleAlignedOverlapYuv(const domain::FrameBuffer& wide,
                              const domain::SpatialAlignment& al,
                              CenterYuvStats& out_w,
                              CenterYuvStats& out_t,
-                             const ColorShadingCorrector* tele_lsc = nullptr) {
+                             const ColorShadingCorrector::LutData* tele_lsc_lut = nullptr) {
     out_w = CenterYuvStats{};
     out_t = CenterYuvStats{};
     if (!al.valid || !wide.HasValidPixels() || !tele.HasValidPixels() ||
@@ -179,8 +179,9 @@ bool SampleAlignedOverlapYuv(const domain::FrameBuffer& wide,
             int tyv_c = tyv;
             int tcb = tuv_row[tuv_x];
             int tcr = tuv_row[tuv_x + 1];
-            if (tele_lsc && tele_lsc->IsActive()) {
-                tele_lsc->CorrectYuvSample(
+            if (tele_lsc_lut && tele_lsc_lut->valid) {
+                ColorShadingCorrector::CorrectYuvSampleFast(
+                    *tele_lsc_lut,
                     static_cast<float>(xt) / static_cast<float>(std::max(1, tw - 1)),
                     static_cast<float>(yt) / static_cast<float>(std::max(1, th - 1)),
                     tyv_c, tcb, tcr);
@@ -343,6 +344,13 @@ void ThreeASyncController::OnPowerModeChanged(domain::SensorPowerMode new_mode) 
     }
 }
 
+void ThreeASyncController::ResetWbTrims() {
+    std::lock_guard<std::mutex> lock(mtx_);
+    wb_trim_r_ = 1.0f;
+    wb_trim_b_ = 1.0f;
+    last_feedback_ts_us_ = 0;
+}
+
 CamResult ThreeASyncController::ComputeMasterDecision(const domain::SyncedDualFrame& frame,
                                                       ThreeASyncDecision& out_decision,
                                                       const domain::SpatialAlignment* alignment,
@@ -357,16 +365,21 @@ CamResult ThreeASyncController::ComputeMasterDecision(const domain::SyncedDualFr
     const bool dual_meta_valid =
         frame.wide.valid && frame.tele.valid && wm.exposure_ns > 0 && tm.exposure_ns > 0;
 
+    // Acquire active Tele LSC LUT ONCE per frame (0 per-pixel mutex locks / 0 4.6KB copies!)
+    std::shared_ptr<const ColorShadingCorrector::LutData> lsc_lut =
+        tele_lsc ? tele_lsc->AcquireActiveLut() : nullptr;
+
     // 1. Zero-copy image-space Y/Cb/Cr measurement:
     //    Prefer geometrically paired overlap pixels via A_w2t so Wide (120deg) & Tele (77deg/12mm)
     //    always match luminance & tint on the EXACT SAME physical surfaces!
     CenterYuvStats wy{};
     CenterYuvStats ty{};
     const bool aligned_overlap =
-        (alignment != nullptr) && SampleAlignedOverlapYuv(frame.wide, frame.tele, *alignment, wy, ty, tele_lsc);
+        (alignment != nullptr) &&
+        SampleAlignedOverlapYuv(frame.wide, frame.tele, *alignment, wy, ty, lsc_lut.get());
     if (!aligned_overlap) {
         wy = SampleCenterYuv(frame.wide, nullptr);
-        ty = SampleCenterYuv(frame.tele, tele_lsc);
+        ty = SampleCenterYuv(frame.tele, lsc_lut.get());
     }
     const bool yuv_valid = wy.valid && ty.valid;
     const float luma_deadband = aligned_overlap ? 2.0f : kLumaDeadband;
@@ -499,11 +512,16 @@ CamResult ThreeASyncController::ComputeMasterDecision(const domain::SyncedDualFr
                 trim_adjusted = true;
             }
         }
-        // 3b. Neutral-pixel chromaticity feedback -> adapts R/B WB trim across lenses/sensors
+        // 3b. Neutral-pixel chromaticity feedback -> adapts R/B WB trim across lenses/sensors.
+        //     When Tele LSC is calibrated AND sensors are NOT geometrically aligned (viewing
+        //     different scenes), clamp WB trim tightly around 1.0 so unaligned scene content
+        //     cannot drag CAM1's neutral white wall into yellow/green!
         if (mode == domain::ThreeASyncMode::MASTER_SLAVE_ALL) {
+            const float wb_min = (lsc_lut && !aligned_overlap) ? 0.95f : 0.70f;
+            const float wb_max = (lsc_lut && !aligned_overlap) ? 1.05f : 1.45f;
             if (std::fabs(cb_delta) > kChromaDeadband) {
                 const float b_step = ClampVal(1.0f - 0.010f * cb_delta, 0.90f, 1.10f);
-                const float next_b = ClampVal(wb_trim_b_ * b_step, 0.70f, 1.45f);
+                const float next_b = ClampVal(wb_trim_b_ * b_step, wb_min, wb_max);
                 if (std::fabs(next_b - wb_trim_b_) > 0.005f) {
                     wb_trim_b_ = next_b;
                     trim_adjusted = true;
@@ -511,7 +529,7 @@ CamResult ThreeASyncController::ComputeMasterDecision(const domain::SyncedDualFr
             }
             if (std::fabs(cr_delta) > kChromaDeadband) {
                 const float r_step = ClampVal(1.0f - 0.010f * cr_delta, 0.90f, 1.10f);
-                const float next_r = ClampVal(wb_trim_r_ * r_step, 0.70f, 1.45f);
+                const float next_r = ClampVal(wb_trim_r_ * r_step, wb_min, wb_max);
                 if (std::fabs(next_r - wb_trim_r_) > 0.005f) {
                     wb_trim_r_ = next_r;
                     trim_adjusted = true;

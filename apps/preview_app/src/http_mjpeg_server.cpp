@@ -899,8 +899,10 @@ void HttpMjpegServer::ServeLsc(int client_fd, const std::string& path) {
     domain::LscStatus st{};
     std::string detail;
 
-    if (path.find("cal=1") != std::string::npos) {
-        res = service_->CalibrateTeleLsc(st, &detail);
+    if (path.find("cal_radial=1") != std::string::npos) {
+        res = service_->CalibrateTeleLsc(st, &detail, true);
+    } else if (path.find("cal=1") != std::string::npos) {
+        res = service_->CalibrateTeleLsc(st, &detail, false);
     } else if (path.find("reset=1") != std::string::npos) {
         res = service_->ResetTeleLsc();
         st = service_->GetTeleLscStatus();
@@ -911,15 +913,33 @@ void HttpMjpegServer::ServeLsc(int client_fd, const std::string& path) {
         } else if (path.find("enable=0") != std::string::npos) {
             res = service_->SetTeleLscEnabled(false);
         }
+        const auto cur = service_->GetTeleLscStatus();
+        float bf = cur.black_floor;
+        float sg = cur.sat_gain;
+        bool tone_changed = false;
+        const size_t bp = path.find("black=");
+        if (bp != std::string::npos) {
+            bf = std::strtof(path.c_str() + bp + 6, nullptr);
+            tone_changed = true;
+        }
+        const size_t sp = path.find("sat=");
+        if (sp != std::string::npos) {
+            sg = std::strtof(path.c_str() + sp + 4, nullptr);
+            tone_changed = true;
+        }
+        if (tone_changed) {
+            res = service_->SetTeleLscToneParams(bf, sg);
+        }
         st = service_->GetTeleLscStatus();
     }
 
-    char body[768];
+    char body[896];
     const int blen = std::snprintf(
         body, sizeof(body),
         "{\"result\":\"%s\",\"enabled\":%s,\"calibrated\":%s,\"gridW\":%d,\"gridH\":%d,"
         "\"centerRg\":%.3f,\"centerBg\":%.3f,\"edgeRgBefore\":%.3f,"
         "\"minGainR\":%.3f,\"maxGainR\":%.3f,\"minGainB\":%.3f,\"maxGainB\":%.3f,"
+        "\"blackFloor\":%.1f,\"satGain\":%.2f,"
         "\"execUs\":%llu,\"lutPath\":\"%s\",\"detail\":\"%s\"}\n",
         CamResultToStr(res),
         st.enabled ? "true" : "false",
@@ -929,6 +949,7 @@ void HttpMjpegServer::ServeLsc(int client_fd, const std::string& path) {
         static_cast<double>(st.edge_rg_before),
         static_cast<double>(st.min_gain_r), static_cast<double>(st.max_gain_r),
         static_cast<double>(st.min_gain_b), static_cast<double>(st.max_gain_b),
+        static_cast<double>(st.black_floor), static_cast<double>(st.sat_gain),
         static_cast<unsigned long long>(st.last_exec_us),
         st.lut_path.c_str(), detail.c_str());
 

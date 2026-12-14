@@ -54,6 +54,9 @@ public:
     // Pause Slave 3A tracking & EMA across AEB burst + sensor I2C settle window (zero Tele flash!)
     void SetAebSuspended(bool suspended);
 
+    // Reset closed-loop WB trims back to 1.0 (e.g. immediately after CAM1 LSC calibration)
+    void ResetWbTrims();
+
     // Stage 1 (DRQ Node: 3ASyncMaster). Optional SpatialAlignment enables exact
     // matched-object overlap sampling; optional ColorShadingCorrector applies inverse LSC
     // to sparse Tele YUV samples (~1us) so 3A Sync AWB sees color-corrected Tele!

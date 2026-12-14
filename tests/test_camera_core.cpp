@@ -1411,7 +1411,8 @@ int main() {
         REQUIRE(st.edge_rg_before > 1.35f);
         REQUIRE(st.min_gain_r < 0.75f);
 
-        // Reload LUT from disk in a fresh instance to verify persistence
+        // Reload LUT from disk in a fresh instance to verify persistence (with neutral tone for exact ratio check)
+        lsc.SetToneParams(0.0f, 1.0f);
         cam::application::ColorShadingCorrector lsc_reloaded(lut_file);
         REQUIRE(CAM_SUCCEEDED(lsc_reloaded.LoadFromFile()));
         REQUIRE(lsc_reloaded.IsActive());
@@ -1430,6 +1431,14 @@ int main() {
         REQUIRE(std::fabs(check_rg(corr_bgr, 40, 680) - 1.0f) < 0.05f);
         REQUIRE(std::fabs(check_rg(corr_bgr, 1240, 680) - 1.0f) < 0.05f);
 
+        // Clipped highlight guard: clipped white corner (R=254, G=215, B=220) must NOT drop R below G!
+        cv::Mat clipped_corner(H, W, CV_8UC3, cv::Scalar(220, 215, 254));
+        REQUIRE(CAM_SUCCEEDED(lsc_reloaded.ApplyBgr(
+            clipped_corner.data, clipped_corner.cols, clipped_corner.rows,
+            static_cast<int>(clipped_corner.step))));
+        const cv::Vec3b cpx = clipped_corner.at<cv::Vec3b>(10, W - 10);
+        REQUIRE(cpx[2] >= 205);  // Protected neutral white (not dragged down to ~165 cyan-green!)
+
         // Verify ApplyNv12ToCopy also neutralizes corners without mutating raw_fb
         cam::domain::FrameBuffer corr_nv12{};
         REQUIRE(CAM_SUCCEEDED(lsc_reloaded.ApplyNv12ToCopy(raw_fb, corr_nv12)));
@@ -1438,6 +1447,12 @@ int main() {
         cv::cvtColor(nv12_mat, nv12_bgr, cv::COLOR_YUV2BGR_NV12);
         REQUIRE(std::fabs(check_rg(nv12_bgr, 1240, 40) - 1.0f) < 0.06f);
         REQUIRE(std::fabs(check_rg(nv12_bgr, 40, 680) - 1.0f) < 0.06f);
+
+        // Verify radial auto-fit from scene white wall patches
+        cam::application::ColorShadingCorrector lsc_rad("/tmp/cam_test_tele_lsc_rad.txt");
+        REQUIRE(CAM_SUCCEEDED(lsc_rad.CalibrateRadialFromSceneNv12({raw_fb}, &detail)));
+        REQUIRE(lsc_rad.IsActive());
+        REQUIRE(CAM_SUCCEEDED(lsc_rad.Reset()));
 
         // Verify Reset cleans LUT file & returns to inactive
         REQUIRE(CAM_SUCCEEDED(lsc_reloaded.Reset()));
