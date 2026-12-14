@@ -38,6 +38,11 @@ public:
         return CAM_RESULT_E_NOT_SUPPORTED;
     }
 
+    // Optional hardware ISP Denoise & Edge-Enhance tuning (0% CPU/GPU on Orin ISP FAST mode)
+    virtual CamResult SetIspTuning(float /*denoise_strength*/, float /*edge_enhance_strength*/) {
+        return CAM_RESULT_E_NOT_SUPPORTED;
+    }
+
     // Optional dedicated Qualcomm-style StillStream AEB burst capture (never stops preview repeat())
     virtual bool SupportsStillStream() const { return false; }
     virtual CamResult CaptureAebBurst(const std::vector<float>& /*ev_offsets*/,

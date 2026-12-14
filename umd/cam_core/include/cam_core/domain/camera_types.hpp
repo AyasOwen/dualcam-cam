@@ -201,6 +201,8 @@ struct OverrideSettings {
     uint32_t zoom_smooth_ms{180};
     bool zoom_anti_ghost{true};
     bool tele_lsc_enable{true};
+    float isp_denoise_strength{0.65f};
+    float isp_edge_enhance_strength{0.20f};
 };
 
 struct LscStatus {

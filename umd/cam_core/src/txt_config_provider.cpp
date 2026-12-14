@@ -143,12 +143,19 @@ CamResult TxtConfigProvider::ParseContent(const std::string& content,
                 } else if (key == "telelscenable") {
                     out_settings.tele_lsc_enable = b;
                 }
-            } else if (key == "threeaslewevperstep") {
-                float f = 0.20f;
+            } else if (key == "threeaslewevperstep" || key == "ispdenoisestrength" ||
+                       key == "ispedgeenhancestrength") {
+                float f = 0.0f;
                 if (!ParseFloat(val_str, f)) {
                     return CAM_RESULT_E_INVALID_PARAM;
                 }
-                out_settings.three_a_slew_ev_per_step = std::max(0.05f, std::min(2.0f, f));
+                if (key == "threeaslewevperstep") {
+                    out_settings.three_a_slew_ev_per_step = std::max(0.05f, std::min(2.0f, f));
+                } else if (key == "ispdenoisestrength") {
+                    out_settings.isp_denoise_strength = std::max(0.0f, std::min(1.0f, f));
+                } else if (key == "ispedgeenhancestrength") {
+                    out_settings.isp_edge_enhance_strength = std::max(0.0f, std::min(1.0f, f));
+                }
             } else if (key == "glaremode") {
                 if (val_low == "off") {
                     out_settings.glare_mode = domain::GlareMode::OFF;

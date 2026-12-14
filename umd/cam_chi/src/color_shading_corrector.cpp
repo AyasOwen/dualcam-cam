@@ -38,12 +38,43 @@ inline uint64_t SteadyNowUs() noexcept {
 }
 
 inline void YuvToRgbFloat(int y, int cb, int cr, float& r, float& g, float& b) noexcept {
-    const float yf = static_cast<float>(y);
+    // BT.601 studio-range (16..235) — exact match to OpenCV COLOR_YUV2BGR_NV12 & ApplyNv12ToCopy
+    const float cy = std::max(0.0f, static_cast<float>(y - 16)) * 1.164383f;
     const float cbf = static_cast<float>(cb - 128);
     const float crf = static_cast<float>(cr - 128);
-    r = ClampF(yf + 1.402f * crf, 0.0f, 255.0f);
-    g = ClampF(yf - 0.344136f * cbf - 0.714136f * crf, 0.0f, 255.0f);
-    b = ClampF(yf + 1.772f * cbf, 0.0f, 255.0f);
+    r = ClampF(cy + 1.596027f * crf, 0.0f, 255.0f);
+    g = ClampF(cy - 0.391762f * cbf - 0.812968f * crf, 0.0f, 255.0f);
+    b = ClampF(cy + 2.017232f * cbf, 0.0f, 255.0f);
+}
+
+// Convert legacy version=1 (BT.601 full-range) inverse LSC gains to version=2 (BT.601 studio-range)
+inline void ConvertFullRangeGainToStudioRange(float gain_r_v1, float gain_b_v1,
+                                              float& out_gain_r, float& out_gain_b) noexcept {
+    const float rg_f = 1.0f / std::max(0.15f, gain_r_v1);
+    const float bg_f = 1.0f / std::max(0.15f, gain_b_v1);
+    const float a11 = 0.344136f * rg_f;
+    const float a12 = 1.402f + 0.714136f * rg_f;
+    const float c1 = rg_f - 1.0f;
+    const float a21 = 1.772f + 0.344136f * bg_f;
+    const float a22 = 0.714136f * bg_f;
+    const float c2 = bg_f - 1.0f;
+    const float det = a11 * a22 - a12 * a21;
+    if (std::fabs(det) < 1e-6f) {
+        out_gain_r = gain_r_v1;
+        out_gain_b = gain_b_v1;
+        return;
+    }
+    const float u = (c1 * a22 - c2 * a12) / det;
+    const float v = (a11 * c2 - a21 * c1) / det;
+    constexpr float kRefY = 155.0f;
+    const float cy = (kRefY - 16.0f) * 1.164383f;
+    const float cb_off = kRefY * u;
+    const float cr_off = kRefY * v;
+    const float r_s = std::max(1.0f, cy + 1.596027f * cr_off);
+    const float g_s = std::max(1.0f, cy - 0.391762f * cb_off - 0.812968f * cr_off);
+    const float b_s = std::max(1.0f, cy + 2.017232f * cb_off);
+    out_gain_r = ClampF(g_s / r_s, kMinGain, kMaxGain);
+    out_gain_b = ClampF(g_s / b_s, kMinGain, kMaxGain);
 }
 
 inline void BilinearLookupQ8(const uint16_t* grid, int gw, int gh,
@@ -94,11 +125,11 @@ void ColorShadingCorrector::BuildDerivedTables(LutData& d) noexcept {
 
     d.do_sat = (std::fabs(d.sat_gain - 1.0f) >= 0.02f);
     for (int luma = 0; luma < 256; ++luma) {
-        if (!d.do_sat || luma <= 42) {
+        if (!d.do_sat || luma <= 52) {
             d.sat_extra_q8_lut[luma] = 0;
         } else {
-            // Smooth shadow taper [42..96]: zero dark chroma noise boost, crisp midtone/color pop!
-            const float w = ClampF((static_cast<float>(luma) - 42.0f) / 54.0f, 0.0f, 1.0f);
+            // Smooth shadow taper [52..108]: zero dark chroma noise boost, clean midtone color!
+            const float w = ClampF((static_cast<float>(luma) - 52.0f) / 56.0f, 0.0f, 1.0f);
             d.sat_extra_q8_lut[luma] = static_cast<int16_t>(
                 std::lround((d.sat_gain - 1.0f) * w * 256.0f));
         }
@@ -517,7 +548,7 @@ CamResult ColorShadingCorrector::SaveToFile(const std::string& path) const {
     if (target.empty()) return CAM_RESULT_E_INVALID_PARAM;
 
     std::shared_ptr<const LutData> snap;
-    float c_rg = 1.0f, c_bg = 1.0f, e_rg = 1.0f, bf = 12.0f, sg = 1.28f;
+    float c_rg = 1.0f, c_bg = 1.0f, e_rg = 1.0f, bf = 6.0f, sg = 1.12f;
     {
         std::lock_guard<std::mutex> lock(mtx_);
         if (!active_lut_ || !active_lut_->valid) return CAM_RESULT_E_NOT_READY;
@@ -539,8 +570,8 @@ CamResult ColorShadingCorrector::SaveToFile(const std::string& path) const {
     if (!ofs.is_open()) {
         return CAM_RESULT_E_IO;
     }
-    ofs << "# CAM1 Flat-Field Inverse LSC LUT (gain_R gain_B per cell, 32x18)\n";
-    ofs << "version=1\n";
+    ofs << "# CAM1 Flat-Field Inverse LSC LUT (gain_R gain_B per cell, 32x18, BT.601 studio-range)\n";
+    ofs << "version=2\n";
     ofs << "grid_w=" << kGridW << "\n";
     ofs << "grid_h=" << kGridH << "\n";
     ofs << "center_rg=" << c_rg << "\n";
@@ -572,7 +603,8 @@ CamResult ColorShadingCorrector::LoadFromFile(const std::string& path) {
 
     auto loaded = std::make_shared<LutData>();
     loaded->valid = true;
-    float c_rg = 1.0f, c_bg = 1.0f, e_rg = 1.0f, bf = 12.0f, sg = 1.28f;
+    float c_rg = 1.0f, c_bg = 1.0f, e_rg = 1.0f, bf = 6.0f, sg = 1.12f;
+    int file_version = 1;
     int gw = 0, gh = 0;
     int row = 0;
     std::string line;
@@ -594,6 +626,7 @@ CamResult ColorShadingCorrector::LoadFromFile(const std::string& path) {
         } else if (line.rfind("sat_gain=", 0) == 0) {
             sg = ClampF(std::strtof(line.c_str() + 9, nullptr), 0.50f, 1.80f);
         } else if (line.rfind("version=", 0) == 0) {
+            file_version = std::atoi(line.c_str() + 8);
             continue;
         } else if (row < kGridH) {
             std::istringstream iss(line);
@@ -602,8 +635,11 @@ CamResult ColorShadingCorrector::LoadFromFile(const std::string& path) {
             while (iss >> tok && col < kGridW) {
                 const size_t comma = tok.find(',');
                 if (comma == std::string::npos) return CAM_RESULT_E_INVALID_PARAM;
-                const float gr = ClampF(std::strtof(tok.substr(0, comma).c_str(), nullptr), kMinGain, kMaxGain);
-                const float gb = ClampF(std::strtof(tok.substr(comma + 1).c_str(), nullptr), kMinGain, kMaxGain);
+                float gr = ClampF(std::strtof(tok.substr(0, comma).c_str(), nullptr), kMinGain, kMaxGain);
+                float gb = ClampF(std::strtof(tok.substr(comma + 1).c_str(), nullptr), kMinGain, kMaxGain);
+                if (file_version < 2) {
+                    ConvertFullRangeGainToStudioRange(gr, gb, gr, gb);
+                }
                 loaded->gain_r[row * kGridW + col] = gr;
                 loaded->gain_b[row * kGridW + col] = gb;
                 ++col;
@@ -688,11 +724,14 @@ void ColorShadingCorrector::CorrectYuvSampleFast(const LutData& lut, float nx, f
     BilinearLookupQ8(lut.gain_r_q8, kGridW, kGridH, nx, ny, gr_q8);
     BilinearLookupQ8(lut.gain_b_q8, kGridW, kGridH, nx, ny, gb_q8);
 
+    // Pure fixed-point Q8 BT.601 studio-range (16..235) — exact match to ApplyNv12ToCopy & OpenCV
+    const int c_y = std::max(0, yv - 16);
+    const int y_sc = 298 * c_y + 128;
     const int cb = cbv - 128;
     const int cr = crv - 128;
-    const int r_in = ClampU8(yv + ((359 * cr + 128) >> 8));
-    const int g_in = ClampU8(yv - ((88 * cb + 183 * cr + 128) >> 8));
-    const int b_in = ClampU8(yv + ((454 * cb + 128) >> 8));
+    const int r_in = ClampU8((y_sc + 409 * cr) >> 8);
+    const int g_in = ClampU8((y_sc - 100 * cb - 208 * cr) >> 8);
+    const int b_in = ClampU8((y_sc + 516 * cb) >> 8);
 
     int nr = static_cast<int>((static_cast<uint32_t>(r_in) * gr_q8 + 128U) >> 8);
     int nb = static_cast<int>((static_cast<uint32_t>(b_in) * gb_q8 + 128U) >> 8);
@@ -709,9 +748,9 @@ void ColorShadingCorrector::CorrectYuvSampleFast(const LutData& lut, float nx, f
     nr = ClampU8(nr);
     nb = ClampU8(nb);
 
-    yv  = ClampU8((77 * nr + 150 * g_in + 29 * nb + 128) >> 8);
-    cbv = ClampU8(128 + ((-43 * nr - 85 * g_in + 128 * nb + 128) >> 8));
-    crv = ClampU8(128 + ((128 * nr - 107 * g_in - 21 * nb + 128) >> 8));
+    yv  = ClampU8(16 + ((66 * nr + 129 * g_in + 25 * nb + 128) >> 8));
+    cbv = ClampU8(128 + ((-38 * nr - 74 * g_in + 112 * nb + 128) >> 8));
+    crv = ClampU8(128 + ((112 * nr - 94 * g_in - 18 * nb + 128) >> 8));
 }
 
 CamResult ColorShadingCorrector::ApplyBgr(uint8_t* bgr, int width, int height, int stride,
@@ -813,7 +852,7 @@ CamResult ColorShadingCorrector::ApplyBgr(uint8_t* bgr, int width, int height, i
                 do_dehaze ? static_cast<uint16_t>(std::lround(256.0f * 255.0f / (255.0f - snap->black_floor))) : 256U);
             const int16x8_t v_sat_extra_q8 = vdupq_n_s16(
                 static_cast<int16_t>(std::lround((snap->sat_gain - 1.0f) * 256.0f)));
-            const uint8x8_t v_42_8 = vdup_n_u8(42);
+            const uint8x8_t v_52_8 = vdup_n_u8(52);
             const uint8x8_t v_77_8 = vdup_n_u8(77);
             const uint8x8_t v_150_8 = vdup_n_u8(150);
             const uint8x8_t v_29_8 = vdup_n_u8(29);
@@ -880,9 +919,9 @@ CamResult ColorShadingCorrector::ApplyBgr(uint8_t* bgr, int width, int height, i
                     const uint16x8_t luma16 = vshrq_n_u16(
                         vmlal_u8(vmlal_u8(vmull_u8(nr8, v_77_8), ng8, v_150_8), nb8, v_29_8), 8);
                     const uint8x8_t luma8 = vmovn_u16(luma16);
-                    // Shadow taper weight [42..96]: (luma - 42) * 256 / 54 ~ (luma - 42) * 4.74
-                    const uint8x8_t w_raw = vqsub_u8(luma8, v_42_8);
-                    const uint16x8_t w_q8 = vminq_u16(v_256_16, vshrq_n_u16(vmull_u8(w_raw, vdup_n_u8(152)), 5));
+                    // Shadow taper weight [52..108]: (luma - 52) * 256 / 56 ~ (luma - 52) * 4.57
+                    const uint8x8_t w_raw = vqsub_u8(luma8, v_52_8);
+                    const uint16x8_t w_q8 = vminq_u16(v_256_16, vshrq_n_u16(vmull_u8(w_raw, vdup_n_u8(146)), 5));
                     const int16x8_t extra_q8 = vshrq_n_s16(vmulq_s16(v_sat_extra_q8, vreinterpretq_s16_u16(w_q8)), 8);
                     const int16x8_t luma_s16 = vreinterpretq_s16_u16(luma16);
 
