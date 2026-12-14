@@ -34,6 +34,7 @@ private:
     void ServeThreeASync(int client_fd, const std::string& path);
     void ServeDrqStats(int client_fd);
     void ServeZoom(int client_fd, const std::string& path);
+    void ServeMainCam(int client_fd, const std::string& path);
     void ServeScene(int client_fd, const std::string& path);
     void ServeAeRoi(int client_fd, const std::string& path);
     void ServeLsc(int client_fd, const std::string& path);

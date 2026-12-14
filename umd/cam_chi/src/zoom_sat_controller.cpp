@@ -15,8 +15,8 @@ namespace cam::application {
 namespace {
 
 constexpr float kMinZoom = 1.0f;
-constexpr float kMaxZoom = 4.0f;
-constexpr float kDefaultOpticalScale = 1.65f;
+constexpr float kMaxZoom = 8.0f;
+constexpr float kDefaultOpticalScale = 3.80f;
 
 void Nv12ToBgrZeroCopy(const domain::FrameBuffer& fb, cv::Mat& out_bgr) {
     const uint8_t* y_ptr = fb.YPlane();
@@ -154,6 +154,24 @@ CamResult ZoomSatController::SetPowerSaveEnabled(bool enable) {
     return CAM_RESULT_SUCCESS;
 }
 
+CamResult ZoomSatController::SetMainCameraSource(domain::MainCameraSource src) {
+    const auto prev = main_source_.exchange(src, std::memory_order_relaxed);
+    if (prev != src) {
+        UMD_LOG(UMD_LOG_ZOOM, "Main Camera source changed: %s -> %s",
+                domain::MainCameraSourceToStr(prev), domain::MainCameraSourceToStr(src));
+    }
+    return CAM_RESULT_SUCCESS;
+}
+
+void ZoomSatController::SetDefaultOpticalScale(float scale) {
+    const float clamped = std::max(1.20f, std::min(6.00f, scale));
+    std::lock_guard<std::mutex> lock(state_mtx_);
+    default_scale_ = clamped;
+    if (!aligner_.GetAlignment().valid) {
+        learned_scale_ = clamped;
+    }
+}
+
 void ZoomSatController::ResetAlignment() {
     aligner_.Reset();
     UMD_LOG(UMD_LOG_ZOOM, "SAT Online Alignment reset requested");
@@ -164,7 +182,7 @@ void ZoomSatController::ComputeHandoffParams(const domain::SpatialAlignment& al,
                                              float& out_end,
                                              float& out_scale) const {
     float s = kDefaultOpticalScale;
-    if (al.valid && al.scale >= 1.15f && al.scale <= 4.5f) {
+    if (al.valid && al.scale >= 1.15f && al.scale <= 5.5f) {
         s = al.scale;
     } else {
         std::lock_guard<std::mutex> lock(state_mtx_);
@@ -220,7 +238,7 @@ CamResult ZoomSatController::OnSyncedFrame(const domain::SyncedDualFrame& frame,
         (target_zoom_.load(std::memory_order_relaxed) > 1.05f) || (GetZoomRatio() > 1.05f);
     CamResult r = aligner_.Update(frame.wide, frame.tele, force_align, zoom_active);
     const auto al = aligner_.GetAlignment();
-    if (al.valid && al.scale >= 1.15f && al.scale <= 4.5f) {
+    if (al.valid && al.scale >= 1.15f && al.scale <= 5.5f) {
         std::lock_guard<std::mutex> lock(state_mtx_);
         learned_scale_ = al.scale;
     }
@@ -382,11 +400,16 @@ CamResult ZoomSatController::RenderZoomJpeg(const domain::SyncedDualFrame& frame
         return CAM_RESULT_E_NOT_READY;
     }
 
+    const auto msrc = main_source_.load(std::memory_order_relaxed);
     float alpha = 0.0f;
     if (!has_wide) {
         alpha = 1.0f;
     } else if (!has_tele) {
         alpha = 0.0f;
+    } else if (msrc == domain::MainCameraSource::FORCE_WIDE) {
+        alpha = 0.0f;
+    } else if (msrc == domain::MainCameraSource::FORCE_TELE) {
+        alpha = 1.0f;
     } else if (z <= h_start) {
         alpha = 0.0f;
     } else if (z >= h_end) {
@@ -402,8 +425,10 @@ CamResult ZoomSatController::RenderZoomJpeg(const domain::SyncedDualFrame& frame
         // Pure Wide digital zoom (zero-copy NV12 crop BEFORE cvtColor!)
         CropZoomNv12ToBgr(frame.wide, z, out_width, out_height, canvas);
     } else if (alpha >= 0.999f) {
-        // Pure Tele digital zoom (aligned smoothly with optical ratio s, NV12 crop BEFORE cvtColor!)
-        const float tele_z = std::max(1.0f, z / s);
+        // Pure Tele digital zoom: in FORCE_TELE mode z is direct Tele zoom; in AUTO_SAT aligned to z/s
+        const float tele_z = (msrc == domain::MainCameraSource::FORCE_TELE)
+                                 ? std::max(1.0f, z)
+                                 : std::max(1.0f, z / s);
         CropZoomNv12ToBgr(frame.tele, tele_z, out_width, out_height, canvas);
         if (tele_lsc && tele_lsc->IsActive()) {
             const float inv_z = 1.0f / tele_z;
@@ -416,11 +441,10 @@ CamResult ZoomSatController::RenderZoomJpeg(const domain::SyncedDualFrame& frame
         cv::Mat wide_view;
         CropZoomNv12ToBgr(frame.wide, z, out_width, out_height, wide_view);
 
-        // Fast 2x NV12 downscale BEFORE cvtColor when rendering lightweight <=640w streaming canvas:
-        // converts 4x fewer Tele pixels (640x360 vs 1280x720), slashing SAT streaming latency & CPU ~2x!
+        // Fast 2x NV12 downscale BEFORE cvtColor for <=960w canvases (4x fewer Tele pixels -> ~3x faster!)
         cv::Mat tele_bgr;
         double tele_scale_inv = 1.0;
-        if (out_width <= 640 && frame.tele.width >= 1280 && frame.tele.height >= 720) {
+        if (out_width <= 960 && frame.tele.width >= 1280 && frame.tele.height >= 720) {
             const int tw = frame.tele.width / 2;
             const int th = frame.tele.height / 2;
             cv::Mat ty_src(frame.tele.height, frame.tele.width, CV_8UC1,
@@ -437,10 +461,6 @@ CamResult ZoomSatController::RenderZoomJpeg(const domain::SyncedDualFrame& frame
         } else {
             Nv12ToBgrZeroCopy(frame.tele, tele_bgr);
         }
-        if (tele_lsc && tele_lsc->IsActive() && !tele_bgr.empty()) {
-            (void)tele_lsc->ApplyBgr(tele_bgr.data, tele_bgr.cols, tele_bgr.rows,
-                                     static_cast<int>(tele_bgr.step));
-        }
 
         cv::Mat tele_view;
         cv::Mat tele_valid_small;
@@ -448,6 +468,11 @@ CamResult ZoomSatController::RenderZoomJpeg(const domain::SyncedDualFrame& frame
         const int sh = std::max(18, out_height / 4);
 
         if (al.valid) {
+            // Apply inverse LSC on 640x360 downscaled tele_bgr BEFORE warp so edge gains match sensor coords
+            if (tele_lsc && tele_lsc->IsActive() && !tele_bgr.empty()) {
+                (void)tele_lsc->ApplyBgr(tele_bgr.data, tele_bgr.cols, tele_bgr.rows,
+                                         static_cast<int>(tele_bgr.step));
+            }
             // Map output canvas (u, v) -> Wide crop (xw, yw) -> Tele (xt, yt) via A_w2t
             const double w_crop_w = static_cast<double>(frame.wide.width) / static_cast<double>(z);
             const double w_crop_h = static_cast<double>(frame.wide.height) / static_cast<double>(z);
@@ -482,7 +507,14 @@ CamResult ZoomSatController::RenderZoomJpeg(const domain::SyncedDualFrame& frame
             cv::warpAffine(ones_mask, tele_valid_small, Ms, cv::Size(sw, sh),
                            cv::INTER_NEAREST | cv::WARP_INVERSE_MAP, cv::BORDER_CONSTANT, cv::Scalar(0));
         } else {
-            CropZoomBgr(tele_bgr, std::max(1.0f, z / s), out_width, out_height, tele_view);
+            const float tele_z = std::max(1.0f, z / s);
+            CropZoomBgr(tele_bgr, tele_z, out_width, out_height, tele_view);
+            if (tele_lsc && tele_lsc->IsActive() && !tele_view.empty()) {
+                const float inv_z = 1.0f / tele_z;
+                const float u0 = 0.5f - 0.5f * inv_z;
+                (void)tele_lsc->ApplyBgr(tele_view.data, tele_view.cols, tele_view.rows,
+                                         static_cast<int>(tele_view.step), u0, u0, inv_z, inv_z);
+            }
         }
 
         if (anti_ghost_.load(std::memory_order_relaxed)) {
@@ -510,15 +542,14 @@ CamResult ZoomSatController::RenderZoomJpeg(const domain::SyncedDualFrame& frame
     cv::rectangle(canvas, cv::Point(0, 0), cv::Point(out_width, 32),
                   cv::Scalar(16, 18, 22), cv::FILLED);
     const char* active_str = (alpha <= 0.001f) ? "WIDE" : ((alpha >= 0.999f) ? "TELE" : "FUSION");
-    char hud[224];
+    char hud[240];
     std::snprintf(hud, sizeof(hud),
-                  "SAT ZOOM %.2fx [%s a=%.2f AG=%s g=%.0f%%] | Align:%s (s=%.2fx dx=%+.0f dy=%+.0f r=%+.1fd in=%d)",
+                  "MAIN[%s] %.2fx [%s a=%.2f AG=%s] | Align:%s (s=%.2fx in=%d)",
+                  domain::MainCameraSourceToStr(msrc),
                   static_cast<double>(z), active_str, static_cast<double>(alpha),
                   anti_ghost_.load(std::memory_order_relaxed) ? "ON" : "OFF",
-                  static_cast<double>(ghost_ratio * 100.0f),
                   al.locked ? "LOCKED" : (al.valid ? "HOLD" : "SEARCH"),
-                  static_cast<double>(al.scale), static_cast<double>(al.dx),
-                  static_cast<double>(al.dy), static_cast<double>(al.rot_deg), al.inliers);
+                  static_cast<double>(al.scale), al.inliers);
     cv::putText(canvas, hud, cv::Point(10, 22),
                 cv::FONT_HERSHEY_SIMPLEX, 0.52,
                 al.locked ? cv::Scalar(80, 240, 140) : cv::Scalar(80, 200, 255),
@@ -538,18 +569,21 @@ domain::ZoomSatStats ZoomSatController::GetStats(domain::SensorPowerMode current
     st.smooth_ms = smooth_ms_.load(std::memory_order_relaxed);
     st.anti_ghost_enabled = anti_ghost_.load(std::memory_order_relaxed);
     st.last_ghost_ratio = last_ghost_ratio_.load(std::memory_order_relaxed);
+    st.main_source = main_source_.load(std::memory_order_relaxed);
     st.sat_power_save = power_save_.load(std::memory_order_relaxed);
     st.power_mode = current_power_mode;
     st.alignment = aligner_.GetAlignment();
 
-    float h_start = 1.55f, h_end = 1.85f, s = kDefaultOpticalScale;
+    float h_start = 3.50f, h_end = 4.25f, s = kDefaultOpticalScale;
     ComputeHandoffParams(st.alignment, h_start, h_end, s);
     st.handoff_zoom = s;
 
-    if (current_power_mode == domain::SensorPowerMode::SINGLE_WIDE) {
+    if (current_power_mode == domain::SensorPowerMode::SINGLE_WIDE ||
+        st.main_source == domain::MainCameraSource::FORCE_WIDE) {
         st.blend_alpha = 0.0f;
         st.active_camera = domain::CameraId::WIDE;
-    } else if (current_power_mode == domain::SensorPowerMode::SINGLE_TELE) {
+    } else if (current_power_mode == domain::SensorPowerMode::SINGLE_TELE ||
+               st.main_source == domain::MainCameraSource::FORCE_TELE) {
         st.blend_alpha = 1.0f;
         st.active_camera = domain::CameraId::TELE;
     } else if (st.zoom_ratio <= h_start) {

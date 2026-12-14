@@ -91,6 +91,11 @@ CamResult YuvFileStorage::SaveFrameNv12(const domain::FrameBuffer& frame,
              << "exposure_ns=" << frame.meta.exposure_ns << "\n"
              << "readout_time_ns=" << frame.meta.readout_time_ns << "\n"
              << "analog_gain=" << frame.meta.analog_gain << "\n"
+             << "isp_digital_gain=" << frame.meta.isp_digital_gain << "\n"
+             << "awb_valid=" << (frame.meta.awb_valid ? 1 : 0) << "\n"
+             << "awb_gains=" << frame.meta.awb_gains[0] << "," << frame.meta.awb_gains[1]
+             << "," << frame.meta.awb_gains[2] << "," << frame.meta.awb_gains[3] << "\n"
+             << "awb_cct=" << frame.meta.awb_cct << "\n"
              << "scene_lux=" << frame.meta.scene_lux << "\n"
              << "bytes=" << written << "\n";
     }

@@ -141,11 +141,11 @@ void HttpMjpegServer::HandleClient(int client_fd) {
         ServeMjpegStream(client_fd, domain::PreviewMode::WIDE_ONLY);
     } else if (path == "/stream/tele") {
         ServeMjpegStream(client_fd, domain::PreviewMode::TELE_ONLY);
-    } else if (path == "/stream/zoom") {
+    } else if (path == "/stream/zoom" || path == "/stream/main") {
         ServeMjpegStream(client_fd, domain::PreviewMode::ZOOM_SAT);
     } else if (path == "/snapshot") {
         ServeSnapshot(client_fd);
-    } else if (path == "/snapshot/zoom") {
+    } else if (path == "/snapshot/zoom" || path == "/snapshot/main") {
         ServeSnapshotMode(client_fd, domain::PreviewMode::ZOOM_SAT);
     } else if (path == "/reload-config") {
         ServeReloadConfig(client_fd);
@@ -167,6 +167,8 @@ void HttpMjpegServer::HandleClient(int client_fd) {
         ServeDrqStats(client_fd);
     } else if (path.rfind("/zoom", 0) == 0) {
         ServeZoom(client_fd, path);
+    } else if (path.rfind("/main-cam", 0) == 0) {
+        ServeMainCam(client_fd, path);
     } else if (path.rfind("/scene", 0) == 0) {
         ServeScene(client_fd, path);
     } else if (path.rfind("/ae-roi", 0) == 0) {
@@ -201,13 +203,14 @@ void HttpMjpegServer::ServeHtmlIndex(int client_fd) {
         "</style></head><body>"
         "<header><h3>Jetson Orin Nano Dual IMX219 &mdash; CAM0 Wide (120&deg;) | CAM1 Tele (77&deg; + 12mm)</h3></header>"
         "<div class='bar'>"
-        "<a href='/stream' target='_blank'>Dual Stream</a>"
-        "<a class='sec' href='/stream/zoom' target='_blank'>SAT Zoom Stream</a>"
-        "<a class='sec' href='/stream/wide' target='_blank'>Wide Only</a>"
-        "<a class='sec' href='/stream/tele' target='_blank'>Tele Only</a>"
-        "<a class='sec' href='/snapshot' target='_blank'>Snapshot JPEG</a>"
-        "<button onclick=\"document.getElementById('liveimg').src='/stream/zoom'\">View SAT Zoom</button>"
-        "<button onclick=\"document.getElementById('liveimg').src='/stream'\">View Dual</button>"
+        "<button style='background:#1f6feb;font-weight:bold;' onclick=\"setView('/stream/main')\">Main Camera (SAT)</button>"
+        "<button onclick=\"setView('/stream')\">Dual (Wide|Tele)</button>"
+        "<button class='sec' onclick=\"setView('/stream/wide')\">Wide Only</button>"
+        "<button class='sec' onclick=\"setView('/stream/tele')\">Tele Only</button>"
+        "<button class='sec' onclick=\"setMainSrc('auto')\">Main: AUTO(SAT)</button>"
+        "<button class='sec' onclick=\"setMainSrc('wide')\">Main: WIDE</button>"
+        "<button class='sec' onclick=\"setMainSrc('tele')\">Main: TELE</button>"
+        "<a class='sec' href='/snapshot/main' target='_blank'>Main Snap</a>"
         "<button onclick=\"fetch('/capture-yuv').then(r=>r.text()).then(t=>document.getElementById('action').innerText=t)\">Capture NV12+JPG</button>"
         "<button style='background:#d29922;color:#0d1117;font-weight:bold;' onclick=\"fetch('/capture/photo?mode=auto').then(r=>r.text()).then(t=>document.getElementById('action').innerText=t)\">Photo (AUTO ZSL/HDR)</button>"
         "<button onclick=\"fetch('/capture/photo?mode=zsl').then(r=>r.text()).then(t=>document.getElementById('action').innerText=t)\">Photo ZSL</button>"
@@ -216,17 +219,19 @@ void HttpMjpegServer::ServeHtmlIndex(int client_fd) {
         "<button onclick=\"fetch('/mode?m=wide').then(r=>r.text()).then(t=>document.getElementById('action').innerText=t)\">Single Wide</button>"
         "<button onclick=\"fetch('/mode?m=tele').then(r=>r.text()).then(t=>document.getElementById('action').innerText=t)\">Single Tele</button>"
         "<button onclick=\"fetch('/3a-sync?mode=all').then(r=>r.text()).then(t=>document.getElementById('action').innerText=t)\">3A Sync ON</button>"
+        "<button class='sec' onclick=\"fetch('/3a-sync?mode=ae_only').then(r=>r.text()).then(t=>document.getElementById('action').innerText=t)\">3A AE-Only</button>"
         "<button onclick=\"fetch('/3a-sync?mode=off').then(r=>r.text()).then(t=>document.getElementById('action').innerText=t)\">3A Sync OFF</button>"
         "<button onclick=\"fetch('/drq-stats').then(r=>r.text()).then(t=>document.getElementById('action').innerText=t)\">DRQ/HAL3 Stats</button>"
         "<button onclick=\"fetch('/reload-config').then(r=>r.text()).then(t=>document.getElementById('action').innerText=t)\">Reload LogMask</button>"
         "</div>"
         "<div class='bar' style='color:#e6edf3;'>"
-        "SAT Smooth Zoom: "
+        "Main Camera Zoom (1x-8x): "
         "<button class='preset' onclick='setZoom(1.0)'>1.0x</button>"
-        "<button class='preset' onclick='setZoom(1.8)'>1.8x</button>"
-        "<button class='preset' onclick='setZoom(2.5)'>2.5x</button>"
-        "<button class='preset' onclick='setZoom(4.0)'>4.0x</button>"
-        "<input id='zslider' type='range' min='1.0' max='4.0' step='0.05' value='1.0' style='width:240px;vertical-align:middle;' "
+        "<button class='preset' onclick='setZoom(2.0)'>2.0x</button>"
+        "<button class='preset' onclick='setZoom(3.8)'>3.8x</button>"
+        "<button class='preset' onclick='setZoom(6.0)'>6.0x</button>"
+        "<button class='preset' onclick='setZoom(8.0)'>8.0x</button>"
+        "<input id='zslider' type='range' min='1.0' max='8.0' step='0.05' value='1.0' style='width:240px;vertical-align:middle;' "
         "oninput=\"setZoom(parseFloat(this.value))\"/> "
         "<span id='zval'>1.00x</span> "
         "<button class='sec' onclick=\"fetch('/zoom?anti_ghost=1').then(r=>r.text()).then(t=>document.getElementById('action').innerText=t)\">Anti-Ghost ON</button>"
@@ -247,6 +252,7 @@ void HttpMjpegServer::ServeHtmlIndex(int client_fd) {
         "<button class='sec' onclick=\"fetch('/lsc?enable=0').then(r=>r.text()).then(t=>document.getElementById('action').innerText=t)\">CAM1 LSC OFF</button>"
         "</div>"
         "<div class='badges'>"
+        "<span id='b_main' class='badge low'>Main: AUTO_SAT (WIDE 1.00x)</span>"
         "<span id='b_scene' class='badge'>Scene: NORMAL</span>"
         "<span id='b_hl' class='badge'>HL: 0.0%</span>"
         "<span id='b_ev' class='badge'>EV: +0.00</span>"
@@ -256,28 +262,36 @@ void HttpMjpegServer::ServeHtmlIndex(int client_fd) {
         "<span id='b_photo' class='badge'>Photo AUTO: ZSL</span>"
         "</div>"
         "<div id='viewwrap' style='position:relative;display:inline-block;'>"
-        "<img id='liveimg' src='/stream' alt='Dual IMX219 Live Stream' style='display:block;cursor:crosshair;' onclick='tapAe(event)'/>"
+        "<img id='liveimg' src='/stream/main' alt='Main Camera Live Stream' style='display:block;cursor:crosshair;' onclick='tapAe(event)'/>"
         "<div id='aebox' style='display:none;position:absolute;border:2px solid #f0c040;box-shadow:0 0 6px #000;pointer-events:none;'></div>"
         "</div>"
         "<div id='scene_bar' style='margin-top:6px;font-size:13px;color:#7ee787;'>Scene: Loading...</div>"
         "<div id='status'>Loading sync stats...</div>"
-        "<div id='action' style='margin-top:6px;font-size:12px;color:#58a6ff;'>Pipeline: NV12 PreviewStream Active (Click image for Tap-to-AE)</div>"
+        "<div id='action' style='margin-top:6px;font-size:12px;color:#58a6ff;'>Pipeline: Main Camera (SAT) Active &mdash; drag Zoom slider (1x-8x) or click for Tap-to-AE</div>"
         "<script>"
+        "let curView='/stream/main';"
+        "let activeMainCam='wide';"
+        "function setView(v){curView=v;document.getElementById('liveimg').src=v;}"
+        "function setMainSrc(s){"
+        "if(curView!=='/stream/main')setView('/stream/main');"
+        "fetch('/main-cam?src='+s).then(r=>r.text()).then(t=>document.getElementById('action').innerText=t);"
+        "}"
         "function setZoom(z){"
         "document.getElementById('zslider').value=z;"
         "document.getElementById('zval').innerText=z.toFixed(2)+'x';"
+        "if(z>1.01&&curView==='/stream')setView('/stream/main');"
         "fetch('/zoom?ratio='+z.toFixed(2)).then(r=>r.text()).then(t=>document.getElementById('action').innerText=t);"
         "}"
         "function tapAe(e){"
         "const img=document.getElementById('liveimg');const r=img.getBoundingClientRect();"
         "let rx=(e.clientX-r.left)/r.width,ry=(e.clientY-r.top)/r.height;"
-        "const isDual=img.src.endsWith('/stream');"
-        "let cam='wide';let nx=rx;let boxW=0.20;let minL=0.0,maxL=1.0-boxW;"
+        "const isDual=(curView==='/stream');"
+        "let cam=activeMainCam;let nx=rx;let boxW=0.20;let minL=0.0,maxL=1.0-boxW;"
         "if(isDual){"
         "boxW=0.10;"
         "if(rx<0.5){cam='wide';nx=rx*2.0;minL=0.0;maxL=0.5-boxW;}"
         "else{cam='tele';nx=(rx-0.5)*2.0;minL=0.5;maxL=1.0-boxW;}"
-        "}else if(img.src.endsWith('/stream/tele')){cam='tele';}"
+        "}else if(curView==='/stream/tele'){cam='tele';}else if(curView==='/stream/wide'){cam='wide';}"
         "const boxL=Math.max(minL,Math.min(maxL,rx-boxW*0.5));"
         "const box=document.getElementById('aebox');"
         "box.style.left=(boxL*100)+'%';"
@@ -305,6 +319,11 @@ void HttpMjpegServer::ServeHtmlIndex(int client_fd) {
         "document.getElementById('scene_bar').innerText="
         "'Scene: '+s.decision+' ['+s.environment+' EV'+s.ev100.toFixed(1)+'] | HL: '+(s.highlightOverflowPct).toFixed(1)+'% | SH: '+(s.shadowUnderexpPct).toFixed(1)+"
         "'% | DR: '+s.drSpan.toFixed(0)+' | EV: '+s.activeEvOffset.toFixed(2)+' | Glare: '+s.glareMode+'('+s.glareRoiCount+' ROIs,'+s.rejectedLights+' Lights) | AE-ROI: '+(s.aeRoiActive?'CUSTOM':'AUTO')+' | eval: '+s.evalUs+'us';"
+        "}).catch(()=>{});"
+        "fetch('/zoom').then(r=>r.json()).then(z=>{"
+        "activeMainCam=(z.activeCamera==='TELE')?'tele':'wide';"
+        "const bm=document.getElementById('b_main');"
+        "bm.innerText='Main: '+z.mainSource+' -> '+z.activeCamera+' '+z.zoomRatio.toFixed(2)+'x (H:'+z.handoffZoom.toFixed(1)+'x)';"
         "}).catch(()=>{});"
         "fetch('/lsc').then(r=>r.json()).then(l=>{"
         "const bl=document.getElementById('b_lsc');"
@@ -672,7 +691,7 @@ void HttpMjpegServer::ServeZoom(int client_fd, const std::string& path) {
         body, sizeof(body),
         "{\"zoomRatio\":%.2f,\"targetZoom\":%.2f,\"handoffZoom\":%.2f,\"blendAlpha\":%.2f,"
         "\"smoothMs\":%u,\"antiGhost\":%s,\"ghostRatioPct\":%.1f,"
-        "\"activeCamera\":\"%s\",\"powerMode\":\"%s\",\"satPowerSave\":%s,"
+        "\"mainSource\":\"%s\",\"activeCamera\":\"%s\",\"powerMode\":\"%s\",\"satPowerSave\":%s,"
         "\"alignValid\":%s,\"alignLocked\":%s,\"scale\":%.3f,"
         "\"dx\":%.1f,\"dy\":%.1f,\"rotDeg\":%.2f,\"inliers\":%d,\"inlierRatio\":%.2f,"
         "\"updates\":%llu,\"recalCount\":%llu,\"lastAlignMs\":%.2f}\n",
@@ -681,6 +700,7 @@ void HttpMjpegServer::ServeZoom(int client_fd, const std::string& path) {
         static_cast<double>(z.blend_alpha),
         z.smooth_ms, z.anti_ghost_enabled ? "true" : "false",
         static_cast<double>(z.last_ghost_ratio * 100.0f),
+        domain::MainCameraSourceToStr(z.main_source),
         (z.active_camera == domain::CameraId::WIDE) ? "WIDE" : "TELE",
         domain::SensorPowerModeToStr(z.power_mode),
         z.sat_power_save ? "true" : "false",
@@ -692,6 +712,32 @@ void HttpMjpegServer::ServeZoom(int client_fd, const std::string& path) {
         static_cast<unsigned long long>(al.recal_count),
         static_cast<double>(al.last_align_us) / 1000.0);
 
+    char hdr[160];
+    const int hlen = std::snprintf(
+        hdr, sizeof(hdr),
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n",
+        blen);
+    (void)SendAll(client_fd, hdr, static_cast<size_t>(hlen));
+    (void)SendAll(client_fd, body, static_cast<size_t>(blen));
+}
+
+void HttpMjpegServer::ServeMainCam(int client_fd, const std::string& path) {
+    if (path.find("src=wide") != std::string::npos) {
+        (void)service_->SetMainCameraSource(domain::MainCameraSource::FORCE_WIDE);
+    } else if (path.find("src=tele") != std::string::npos) {
+        (void)service_->SetMainCameraSource(domain::MainCameraSource::FORCE_TELE);
+    } else if (path.find("src=auto") != std::string::npos) {
+        (void)service_->SetMainCameraSource(domain::MainCameraSource::AUTO_SAT);
+    }
+    const auto z = service_->GetZoomStats();
+    char body[256];
+    const int blen = std::snprintf(
+        body, sizeof(body),
+        "{\"mainSource\":\"%s\",\"activeCamera\":\"%s\",\"zoomRatio\":%.2f,\"handoffZoom\":%.2f}\n",
+        domain::MainCameraSourceToStr(z.main_source),
+        (z.active_camera == domain::CameraId::WIDE) ? "WIDE" : "TELE",
+        static_cast<double>(z.zoom_ratio),
+        static_cast<double>(z.handoff_zoom));
     char hdr[160];
     const int hlen = std::snprintf(
         hdr, sizeof(hdr),

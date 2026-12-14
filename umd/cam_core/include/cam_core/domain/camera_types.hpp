@@ -203,6 +203,8 @@ struct OverrideSettings {
     bool tele_lsc_enable{true};
     float isp_denoise_strength{0.65f};
     float isp_edge_enhance_strength{0.20f};
+    float sat_default_scale{3.80f};
+    float tele_standalone_ev_comp{0.50f};
 };
 
 struct LscStatus {
@@ -363,14 +365,30 @@ struct SpatialAlignment {
     float affine_w2t[6]{1.60f, 0.0f, 0.0f, 0.0f, 1.60f, 0.0f};
 };
 
+enum class MainCameraSource : int {
+    AUTO_SAT   = 0,  // Logical SAT Main Camera (Wide 1.0x -> seamless handoff -> Tele up to 8.0x)
+    FORCE_WIDE = 1,  // Pin Main Camera to CAM0 Wide (digital zoom only)
+    FORCE_TELE = 2,  // Pin Main Camera to CAM1 Tele (optical Tele + digital zoom)
+};
+
+inline const char* MainCameraSourceToStr(MainCameraSource src) noexcept {
+    switch (src) {
+    case MainCameraSource::AUTO_SAT:   return "AUTO_SAT";
+    case MainCameraSource::FORCE_WIDE: return "WIDE";
+    case MainCameraSource::FORCE_TELE: return "TELE";
+    default:                           return "AUTO_SAT";
+    }
+}
+
 struct ZoomSatStats {
     float zoom_ratio{1.0f};
     float target_zoom{1.0f};
-    float handoff_zoom{1.75f};
+    float handoff_zoom{3.80f};
     float blend_alpha{0.0f};  // 0.0 = pure Wide, 0..1 = cross-fade transition, 1.0 = pure Tele
     uint32_t smooth_ms{180};
     bool anti_ghost_enabled{true};
     float last_ghost_ratio{0.0f};
+    MainCameraSource main_source{MainCameraSource::AUTO_SAT};
     CameraId active_camera{CameraId::WIDE};
     SensorPowerMode power_mode{SensorPowerMode::DUAL_SYNC};
     bool sat_power_save{false};
