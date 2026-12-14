@@ -1004,8 +1004,16 @@ domain::PhotoCaptureStatus DualCameraService::GetLastPhotoStatus() const {
 }
 
 CamResult DualCameraService::CalibrateTeleLsc(domain::LscStatus& out_status,
-                                              std::string* out_detail) {
+                                              std::string* out_detail,
+                                              bool radial_scene_fit) {
     if (!tele_lsc_) return CAM_RESULT_E_NOT_READY;
+
+    // Reset closed-loop 3A WB trims back to 1.0 BEFORE capturing raw calibration frames so
+    // stale pre-LSC trims (e.g. wbTrimB=0.87) never contaminate the calibrated LUT!
+    if (three_a_sync_) {
+        three_a_sync_->ResetWbTrims();
+        std::this_thread::sleep_for(std::chrono::milliseconds(220));
+    }
 
     // Collect up to 5 distinct raw uncorrected zero-copy Tele NV12 frames (~85ms at 60fps)
     std::vector<std::shared_ptr<domain::SyncedDualFrame>> held_refs;
@@ -1031,13 +1039,28 @@ CamResult DualCameraService::CalibrateTeleLsc(domain::LscStatus& out_status,
         }
     }
 
-    CamResult res = tele_lsc_->CalibrateFromNv12Frames(raw_frames, out_detail);
+    CamResult res = radial_scene_fit
+                        ? tele_lsc_->CalibrateRadialFromSceneNv12(raw_frames, out_detail)
+                        : tele_lsc_->CalibrateFromNv12Frames(raw_frames, out_detail);
     out_status = tele_lsc_->GetStatus();
     if (CAM_SUCCEEDED(res)) {
+        if (three_a_sync_) {
+            three_a_sync_->ResetWbTrims();
+        }
         std::lock_guard<std::mutex> lock(jpeg_cache_mtx_);
         cached_jpeg_.clear();
     }
     return res;
+}
+
+CamResult DualCameraService::SetTeleLscToneParams(float black_floor, float sat_gain) {
+    if (!tele_lsc_) return CAM_RESULT_E_NOT_READY;
+    tele_lsc_->SetToneParams(black_floor, sat_gain);
+    {
+        std::lock_guard<std::mutex> lock(jpeg_cache_mtx_);
+        cached_jpeg_.clear();
+    }
+    return CAM_RESULT_SUCCESS;
 }
 
 CamResult DualCameraService::SetTeleLscEnabled(bool enable) {

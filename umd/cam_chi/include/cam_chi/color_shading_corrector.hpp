@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -17,19 +18,36 @@ namespace cam::application {
  * Eliminates radial pink/magenta edge shading caused by CRA/LSC mismatch when swapping
  * stock IMX219 short-focal lenses for low-CRA telephoto M12 lenses (e.g., 12mm).
  *
- * Design principles:
- *  - Pure multiplicative spatial R/G and B/G ratio equalization relative to the central
- *    4x4 cells: immune to uneven room lighting brightness gradients across a white wall,
- *    and preserves global scene white-balance invariance across color temperatures!
- *  - Zero mutation of read-only zero-copy DMA-BUF ring buffers.
+ * Performance architecture:
+ *  - Immutable shared LutData published on calibration/parameter update -> 1 lock per frame
+ *    (0 per-pixel locks or 4.6KB copies in 3ASyncMaster!).
+ *  - Fixed-point Q8 grid interpolation + 256-entry L1-resident LUTs for dehaze, clipped-highlight
+ *    reconstruction guard, and shadow-tapered saturation -> zero float ops and zero integer
+ *    divisions in the pixel loop (<1ms on 640x360 preview, <3ms on 1280x720 native capture).
  *  - Zero-cost skip returning CAM_RESULT_SCENE_NOT_MATCHED when disabled or uncalibrated.
- *  - Thread-safe snapshot lookup & fixed-point Q8 row-interpolated BGR/NV12 application (<0.5ms on 640x360).
+ *  - Never mutates read-only zero-copy DMA-BUF ring buffers.
  */
 class ColorShadingCorrector {
 public:
     static constexpr int kGridW = 32;
     static constexpr int kGridH = 18;
     static constexpr size_t kGridSize = static_cast<size_t>(kGridW * kGridH);
+
+    // Immutable, lock-free-readable LUT snapshot acquired ONCE per frame by callers
+    struct LutData {
+        float gain_r[kGridSize];
+        float gain_b[kGridSize];
+        uint16_t gain_r_q8[kGridSize];
+        uint16_t gain_b_q8[kGridSize];
+        uint8_t dehaze_lut[256];
+        int16_t sat_extra_q8_lut[256];
+        uint16_t clip_t_q8_lut[256];
+        bool do_dehaze{false};
+        bool do_sat{false};
+        float black_floor{12.0f};
+        float sat_gain{1.28f};
+        bool valid{false};
+    };
 
     explicit ColorShadingCorrector(
         std::string lut_path = "/home/aa/Camera/config/cam1_tele_lsc_lut.txt");
@@ -42,9 +60,19 @@ public:
                calibrated_.load(std::memory_order_relaxed);
     }
 
+    // Acquire immutable active LUT snapshot ONCE per frame (returns nullptr if inactive)
+    std::shared_ptr<const LutData> AcquireActiveLut() const;
+
     // Calibrate 32x18 inverse (gain_R, gain_B) LUT from 1..N raw uncorrected NV12 white-wall frames
     CamResult CalibrateFromNv12Frames(const std::vector<domain::FrameBuffer>& raw_frames,
                                       std::string* out_detail = nullptr);
+
+    // Auto-fit saturating radial inverse LSC LUT from unclipped white/neutral wall patches in any scene
+    CamResult CalibrateRadialFromSceneNv12(const std::vector<domain::FrameBuffer>& raw_frames,
+                                           std::string* out_detail = nullptr);
+
+    // Optional lens stray-light black-floor dehaze [0..35] and shadow-tapered saturation [0.5..1.8]
+    void SetToneParams(float black_floor, float sat_gain) noexcept;
 
     CamResult LoadFromFile(const std::string& path = "");
     CamResult SaveToFile(const std::string& path = "") const;
@@ -53,8 +81,9 @@ public:
     // Fast bilinear gain lookup at normalized sensor coordinate (nx, ny) in [0, 1]
     void LookupGains(float nx, float ny, float& out_gain_r, float& out_gain_b) const;
 
-    // Sparse YUV sample correction for ThreeASyncController (~1us over 24x14 grid)
-    void CorrectYuvSample(float nx, float ny, int& yv, int& cbv, int& crv) const;
+    // Zero-lock sparse YUV sample correction using a frame-acquired LutData (~1us over 24x14 grid)
+    static void CorrectYuvSampleFast(const LutData& lut, float nx, float ny,
+                                     int& yv, int& cbv, int& crv) noexcept;
 
     // Apply inverse LSC in-place on a BGR output canvas covering normalized ROI [u0..u0+uw, v0..v0+vh]
     CamResult ApplyBgr(uint8_t* bgr, int width, int height, int stride,
@@ -67,13 +96,7 @@ public:
     domain::LscStatus GetStatus() const;
 
 private:
-    struct LutSnapshot {
-        float gain_r[kGridSize];
-        float gain_b[kGridSize];
-        bool valid{false};
-    };
-
-    void CopyActiveLut(LutSnapshot& out) const;
+    static void BuildDerivedTables(LutData& d) noexcept;
     static void SmoothGrid(float* grid, int w, int h, int iterations);
 
     std::string lut_path_;
@@ -82,7 +105,7 @@ private:
     mutable std::atomic<uint64_t> last_exec_us_{0};
 
     mutable std::mutex mtx_;
-    LutSnapshot lut_{};
+    std::shared_ptr<const LutData> active_lut_;
     float center_rg_{1.0f};
     float center_bg_{1.0f};
     float edge_rg_before_{1.0f};
@@ -90,6 +113,8 @@ private:
     float max_gain_r_{1.0f};
     float min_gain_b_{1.0f};
     float max_gain_b_{1.0f};
+    float black_floor_{12.0f};
+    float sat_gain_{1.28f};
 };
 
 }  // namespace cam::application

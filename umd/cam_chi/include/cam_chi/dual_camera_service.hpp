@@ -128,8 +128,11 @@ public:
     domain::PhotoCaptureStatus GetLastPhotoStatus() const;
 
     // CAM1 Tele Flat-Field Inverse LSC Calibration & Control
-    CamResult CalibrateTeleLsc(domain::LscStatus& out_status, std::string* out_detail = nullptr);
+    CamResult CalibrateTeleLsc(domain::LscStatus& out_status,
+                               std::string* out_detail = nullptr,
+                               bool radial_scene_fit = false);
     CamResult SetTeleLscEnabled(bool enable);
+    CamResult SetTeleLscToneParams(float black_floor, float sat_gain);
     CamResult ResetTeleLsc();
     domain::LscStatus GetTeleLscStatus() const;
 

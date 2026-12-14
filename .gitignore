@@ -33,3 +33,5 @@ tools/tracebox
 *.mp4
 *.log
 *.orig.bak
+__pycache__/
+config/*_lsc_lut.txt
