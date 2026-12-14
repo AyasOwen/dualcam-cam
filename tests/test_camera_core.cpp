@@ -216,8 +216,13 @@ int main() {
 
     cam::application::DualCameraService svc(wide_good, tele_bad, real_cfg, mock_kmd, mock_comp,
                                             "/tmp/cam_test_cap", 4);
+    // With satPowerSave=1 default, Initialize boots cleanly in SINGLE_WIDE (Wide only),
+    // and explicitly requesting DUAL_SYNC degrades gracefully when Tele fails to open!
     CamResult init_res = svc.Initialize(wp, tp);
-    REQUIRE(CAM_IS_DEGRADED(init_res));
+    REQUIRE(CAM_SUCCEEDED(init_res));
+    REQUIRE(svc.GetPowerMode() == cam::domain::SensorPowerMode::SINGLE_WIDE);
+    CamResult dual_res = svc.SetPowerMode(cam::domain::SensorPowerMode::DUAL_SYNC);
+    REQUIRE(CAM_IS_DEGRADED(dual_res));
     REQUIRE(svc.IsDegraded());
     REQUIRE(mock_kmd->last_kmd == KMD_LOG_DEFAULT);
 
@@ -531,6 +536,7 @@ int main() {
         // Verify ZoomSatController Early Warm-Up + Hysteresis power-save state machine
         cam::application::ZoomSatController sat;
         REQUIRE(CAM_SUCCEEDED(sat.SetPowerSaveEnabled(true)));
+        sat.SetCooldownMs(0);
         cam::domain::SyncedDualFrame pair{};
         pair.wide = wide_fb;
         pair.tele = tele_fb1;
@@ -1512,15 +1518,77 @@ int main() {
         REQUIRE(st.active_camera == cam::domain::CameraId::TELE);
         REQUIRE(st.blend_alpha >= 0.999f);
 
-        // Verify TxtConfigProvider parses satDefaultScale=7.75, teleStandaloneEvComp, ispDenoiseStrength
+        // Verify TxtConfigProvider parses satDefaultScale=7.75, teleStandaloneEvComp, ispDenoiseStrength, satPowerSave, satCooldownMs
         cam::domain::OverrideSettings parsed{};
         REQUIRE(CAM_SUCCEEDED(cam::adapters::outbound::TxtConfigProvider::ParseContent(
-            "satDefaultScale=7.75;teleStandaloneEvComp=0.50;ispDenoiseStrength=0.65;ispEdgeEnhanceStrength=0.20;",
+            "satDefaultScale=7.75;teleStandaloneEvComp=0.50;ispDenoiseStrength=0.65;ispEdgeEnhanceStrength=0.20;satPowerSave=1;satCooldownMs=2500;",
             parsed)));
         REQUIRE(std::fabs(parsed.sat_default_scale - 7.75f) < 0.01f);
         REQUIRE(std::fabs(parsed.tele_standalone_ev_comp - 0.50f) < 0.01f);
         REQUIRE(std::fabs(parsed.isp_denoise_strength - 0.65f) < 0.01f);
         REQUIRE(std::fabs(parsed.isp_edge_enhance_strength - 0.20f) < 0.01f);
+        REQUIRE(parsed.sat_power_save == true);
+        REQUIRE(parsed.sat_cooldown_ms == 2500U);
+    }
+
+    // 20. Async Single<->Dual Power Transition, StandbyReady_Fence, Hysteresis/Cooldown & Single-Cam DRQ Pass-Through
+    {
+        // 20a. SAT hysteresis & cooldown prevent sensor open/close ping-pong
+        cam::application::ZoomSatController zc;
+        zc.SetDefaultOpticalScale(7.75f);
+        REQUIRE(zc.IsPowerSaveEnabled());
+        zc.SetCooldownMs(120);
+        REQUIRE(CAM_SUCCEEDED(zc.SetZoomRatio(1.0f)));
+        REQUIRE(zc.ComputeDesiredPowerMode(cam::domain::SensorPowerMode::SINGLE_WIDE) ==
+                cam::domain::SensorPowerMode::SINGLE_WIDE);
+        // Crossing ~4.0x pre-warm threshold upgrades immediately to DUAL_SYNC
+        REQUIRE(CAM_SUCCEEDED(zc.SetZoomRatio(4.2f)));
+        REQUIRE(zc.ComputeDesiredPowerMode(cam::domain::SensorPowerMode::SINGLE_WIDE) ==
+                cam::domain::SensorPowerMode::DUAL_SYNC);
+        // Dropping back to 1.0x holds DUAL_SYNC during cooldown, then downgrades to SINGLE_WIDE
+        REQUIRE(CAM_SUCCEEDED(zc.SetZoomRatio(1.0f)));
+        REQUIRE(zc.ComputeDesiredPowerMode(cam::domain::SensorPowerMode::DUAL_SYNC) ==
+                cam::domain::SensorPowerMode::DUAL_SYNC);
+        std::this_thread::sleep_for(std::chrono::milliseconds(140));
+        REQUIRE(zc.ComputeDesiredPowerMode(cam::domain::SensorPowerMode::DUAL_SYNC) ==
+                cam::domain::SensorPowerMode::SINGLE_WIDE);
+
+        // 20b. Async RequestPowerModeAsync + StandbyReady_Fence + Single-Cam DRQ pass-through (0 stalls)
+        auto wide_m = std::make_shared<MockCameraSource>(true);
+        auto tele_m = std::make_shared<MockCameraSource>(true);
+        auto cfg_m = std::make_shared<cam::adapters::outbound::TxtConfigProvider>(
+            "/home/aa/Camera/config/cam_override_settings.txt");
+        auto kmd_m = std::make_shared<MockKmdControl>();
+        auto comp_m = std::make_shared<MockComposer>();
+
+        cam::application::DualCameraService svc_p(wide_m, tele_m, cfg_m, kmd_m, comp_m,
+                                                  "/tmp/cam_test_power", 4);
+        REQUIRE(CAM_SUCCEEDED(svc_p.Initialize(wp, tp)));
+        REQUIRE(svc_p.GetPowerMode() == cam::domain::SensorPowerMode::SINGLE_WIDE);
+        REQUIRE(wide_m->IsOpen());
+        REQUIRE(!tele_m->IsOpen());
+        REQUIRE(CAM_SUCCEEDED(svc_p.Start()));
+
+        std::this_thread::sleep_for(std::chrono::milliseconds(60));
+        auto drq0 = svc_p.GetDrqStats();
+        REQUIRE(drq0.total_completed > 0U);
+        REQUIRE(drq0.total_stalls == 0U);
+
+        // Non-blocking async upgrade to DUAL_SYNC via StandbyReady_Fence
+        auto f_ready = svc_p.RequestPowerModeAsync(cam::domain::SensorPowerMode::DUAL_SYNC);
+        REQUIRE(f_ready != nullptr);
+        REQUIRE(CAM_SUCCEEDED(f_ready->Wait(1000)));
+        REQUIRE(svc_p.GetPowerMode() == cam::domain::SensorPowerMode::DUAL_SYNC);
+        REQUIRE(wide_m->IsOpen() && tele_m->IsOpen());
+
+        // Non-blocking async downgrade back to SINGLE_WIDE closes Tele cleanly
+        auto f_back = svc_p.RequestPowerModeAsync(cam::domain::SensorPowerMode::SINGLE_WIDE);
+        REQUIRE(f_back != nullptr);
+        REQUIRE(CAM_SUCCEEDED(f_back->Wait(1000)));
+        REQUIRE(svc_p.GetPowerMode() == cam::domain::SensorPowerMode::SINGLE_WIDE);
+        REQUIRE(wide_m->IsOpen() && !tele_m->IsOpen());
+
+        REQUIRE(CAM_SUCCEEDED(svc_p.Stop()));
     }
 
     std::cout << "[test_camera_core] ALL TESTS PASSED!\n";

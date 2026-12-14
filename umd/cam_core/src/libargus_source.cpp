@@ -5,6 +5,7 @@
 #include <EGLStream/EGLStream.h>
 #include <EGLStream/NV/ImageNativeBuffer.h>
 #include <nvbufsurface.h>
+#include <malloc.h>
 
 #include <chrono>
 #include <cmath>
@@ -63,7 +64,7 @@ struct NvBufSlot {
 };
 
 struct LibArgusSource::Impl {
-    static constexpr size_t kNvBufRingSize = 9;  // 9-slot zero-copy ring (3-frame ZSL + in-flight headroom, low DMA-BUF RAM)
+    static constexpr size_t kNvBufRingSize = 6;  // 6-slot zero-copy ring (3-frame ZSL + 3 in-flight, minimal DMA-BUF RAM)
 
     domain::CameraProfile profile{};
     mutable std::mutex ctrl_mtx;
@@ -144,6 +145,7 @@ struct LibArgusSource::Impl {
         output_stream.reset();
         capture_session.reset();
         active_sensor_mode = nullptr;
+        (void)::malloc_trim(0);
     }
 };
 
@@ -254,6 +256,7 @@ CamResult LibArgusSource::Open(const domain::CameraProfile& profile) {
 
     iEglSettings->setPixelFormat(Argus::PIXEL_FMT_YCbCr_420_888);
     iEglSettings->setEGLDisplay(EGL_NO_DISPLAY);
+    iEglSettings->setMode(Argus::EGL_STREAM_MODE_MAILBOX);
     iEglSettings->setResolution(Argus::Size2D<uint32_t>(
         static_cast<uint32_t>(profile.width), static_cast<uint32_t>(profile.height)));
     iEglSettings->setMetadataEnable(true);
@@ -272,16 +275,18 @@ CamResult LibArgusSource::Open(const domain::CameraProfile& profile) {
         return CAM_RESULT_E_IO;
     }
 
-    // Qualcomm-style Dual-OutputStream: create dedicated StillStream upfront (0% CPU when idle;
-    // only attached to explicit AEB/still captureBurst() requests -> zero preview flicker!)
-    iEglSettings->setResolution(Argus::Size2D<uint32_t>(impl_->still_w, impl_->still_h));
-    iEglSettings->setMetadataEnable(true);
-    impl_->still_output_stream.reset(iSession->createOutputStream(stream_settings.get()));
-    if (impl_->still_output_stream) {
-        impl_->still_frame_consumer.reset(
-            EGLStream::FrameConsumer::create(impl_->still_output_stream.get()));
-        if (!impl_->still_frame_consumer) {
-            impl_->still_output_stream.reset();
+    // Qualcomm-style Dual-OutputStream: create dedicated StillStream only when enabled on profile
+    // (disabled on Tele to save ~30-50MB idle EGL/ISP buffers inside nvargus-daemon).
+    if (profile.enable_still_stream) {
+        iEglSettings->setResolution(Argus::Size2D<uint32_t>(impl_->still_w, impl_->still_h));
+        iEglSettings->setMetadataEnable(true);
+        impl_->still_output_stream.reset(iSession->createOutputStream(stream_settings.get()));
+        if (impl_->still_output_stream) {
+            impl_->still_frame_consumer.reset(
+                EGLStream::FrameConsumer::create(impl_->still_output_stream.get()));
+            if (!impl_->still_frame_consumer) {
+                impl_->still_output_stream.reset();
+            }
         }
     }
 

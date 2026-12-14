@@ -49,6 +49,10 @@ public:
 
     CamResult SetPowerSaveEnabled(bool enable);
     bool IsPowerSaveEnabled() const noexcept { return power_save_.load(std::memory_order_relaxed); }
+    void SetCooldownMs(uint32_t cooldown_ms) noexcept {
+        cooldown_ms_.store(cooldown_ms, std::memory_order_relaxed);
+    }
+    uint32_t GetCooldownMs() const noexcept { return cooldown_ms_.load(std::memory_order_relaxed); }
 
     CamResult SetMainCameraSource(domain::MainCameraSource src);
     domain::MainCameraSource GetMainCameraSource() const noexcept {
@@ -89,7 +93,8 @@ private:
     std::atomic<float> target_zoom_{1.0f};
     std::atomic<uint32_t> smooth_ms_{180};
     std::atomic<bool> anti_ghost_{true};
-    std::atomic<bool> power_save_{false};
+    std::atomic<bool> power_save_{true};
+    std::atomic<uint32_t> cooldown_ms_{2500};
     std::atomic<domain::MainCameraSource> main_source_{domain::MainCameraSource::AUTO_SAT};
     mutable std::atomic<float> last_ghost_ratio_{0.0f};
     mutable std::mutex state_mtx_;
@@ -97,6 +102,8 @@ private:
     uint64_t ramp_start_us_{0};
     float default_scale_{7.75f};
     float learned_scale_{7.75f};
+    mutable domain::SensorPowerMode pending_downgrade_mode_{domain::SensorPowerMode::DUAL_SYNC};
+    mutable uint64_t pending_downgrade_since_us_{0};
 };
 
 }  // namespace cam::application

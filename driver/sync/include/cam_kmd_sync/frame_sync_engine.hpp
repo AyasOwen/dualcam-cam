@@ -46,6 +46,7 @@ public:
                         const domain::CameraProfile& tele_profile);
 
     CamResult SetPowerMode(domain::SensorPowerMode mode);
+    void CancelWarmup() noexcept;
     domain::SensorPowerMode GetPowerMode() const noexcept {
         return power_mode_.load(std::memory_order_relaxed);
     }
@@ -101,6 +102,8 @@ private:
     std::atomic<bool> tele_running_{false};
     std::atomic<bool> wide_warmed_{false};
     std::atomic<bool> tele_warmed_{false};
+    std::atomic<bool> cancel_warmup_{false};
+    std::atomic<uint64_t> dual_grace_until_us_{0};
     mutable std::mutex warmup_mtx_;
     std::condition_variable warmup_cv_;
     std::thread wide_thread_;

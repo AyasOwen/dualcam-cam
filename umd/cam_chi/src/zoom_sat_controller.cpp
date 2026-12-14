@@ -205,35 +205,70 @@ domain::SensorPowerMode ZoomSatController::ComputeDesiredPowerMode(
         return current_mode;
     }
 
+    const auto src = main_source_.load(std::memory_order_relaxed);
     const float z = target_zoom_.load(std::memory_order_relaxed);
     const auto al = aligner_.GetAlignment();
-    float h_start = 1.55f, h_end = 1.85f, s = kDefaultOpticalScale;
+    float h_start = 5.50f, h_end = 8.10f, s = kDefaultOpticalScale;
     ComputeHandoffParams(al, h_start, h_end, s);
 
-    // Early Warm-Up & Hysteresis thresholds (prevents sensor on/off ping-pong)
-    const float warmup_tele_on = std::max(1.10f, h_start - 0.25f);
-    const float warmup_tele_off = std::max(1.05f, warmup_tele_on - 0.12f);
+    // Early Warm-Up & Hysteresis thresholds tuned for wide optical ratios (e.g. 12mm ~7.75x):
+    //   - Pre-warm Tele ~0.52*s (~4.0x) so ~400-500ms Argus Open + AE warm-up completes
+    //     in background BEFORE reaching blend start (~5.5x).
+    //   - Hysteresis + cooldown prevents sensor open/close ping-pong during fine zoom nudges.
+    const float warmup_tele_on = std::max(1.20f, std::min(h_start - 0.35f, s * 0.52f));
+    const float warmup_tele_off = std::max(1.08f, warmup_tele_on - std::min(0.70f, s * 0.10f));
     const float deep_tele_on = std::min(kMaxZoom - 0.15f, h_end + 0.45f);
-    const float deep_tele_off = std::max(h_end + 0.15f, deep_tele_on - 0.20f);
+    const float deep_tele_off = std::max(h_end + 0.15f, deep_tele_on - 0.25f);
 
-    if (current_mode == domain::SensorPowerMode::SINGLE_WIDE) {
-        if (z >= deep_tele_on && al.valid) return domain::SensorPowerMode::SINGLE_TELE;
-        if (z >= warmup_tele_on) return domain::SensorPowerMode::DUAL_SYNC;
-        return domain::SensorPowerMode::SINGLE_WIDE;
+    domain::SensorPowerMode raw_desired = current_mode;
+    if (src == domain::MainCameraSource::FORCE_WIDE) {
+        raw_desired = domain::SensorPowerMode::SINGLE_WIDE;
+    } else if (src == domain::MainCameraSource::FORCE_TELE) {
+        raw_desired = domain::SensorPowerMode::SINGLE_TELE;
+    } else if (current_mode == domain::SensorPowerMode::SINGLE_WIDE) {
+        if (z >= warmup_tele_on) raw_desired = domain::SensorPowerMode::DUAL_SYNC;
+        else raw_desired = domain::SensorPowerMode::SINGLE_WIDE;
+    } else if (current_mode == domain::SensorPowerMode::SINGLE_TELE) {
+        if (z <= deep_tele_off) raw_desired = domain::SensorPowerMode::DUAL_SYNC;
+        else raw_desired = domain::SensorPowerMode::SINGLE_TELE;
+    } else {
+        // Currently DUAL_SYNC / WARMUP_*
+        if (z <= warmup_tele_off) {
+            raw_desired = domain::SensorPowerMode::SINGLE_WIDE;
+        } else if (z >= deep_tele_on && al.valid) {
+            raw_desired = domain::SensorPowerMode::SINGLE_TELE;
+        } else {
+            raw_desired = domain::SensorPowerMode::DUAL_SYNC;
+        }
     }
-    if (current_mode == domain::SensorPowerMode::SINGLE_TELE) {
-        if (z <= warmup_tele_off) return domain::SensorPowerMode::SINGLE_WIDE;
-        if (z <= deep_tele_off) return domain::SensorPowerMode::DUAL_SYNC;
-        return domain::SensorPowerMode::SINGLE_TELE;
+
+    // Upgrades (SINGLE -> DUAL) fire immediately; downgrades (DUAL -> SINGLE) wait for cooldown_ms_
+    const bool is_downgrade =
+        (current_mode == domain::SensorPowerMode::DUAL_SYNC) &&
+        (raw_desired == domain::SensorPowerMode::SINGLE_WIDE ||
+         raw_desired == domain::SensorPowerMode::SINGLE_TELE);
+    const uint64_t cooldown_us =
+        static_cast<uint64_t>(cooldown_ms_.load(std::memory_order_relaxed)) * 1000ULL;
+
+    std::lock_guard<std::mutex> lock(state_mtx_);
+    if (!is_downgrade || cooldown_us == 0ULL) {
+        pending_downgrade_since_us_ = 0ULL;
+        pending_downgrade_mode_ = current_mode;
+        return raw_desired;
     }
-    // Currently DUAL_SYNC / WARMUP
-    if (z <= warmup_tele_off) {
-        return domain::SensorPowerMode::SINGLE_WIDE;
+
+    const uint64_t now_us = SteadyNowUs();
+    if (pending_downgrade_mode_ != raw_desired || pending_downgrade_since_us_ == 0ULL) {
+        pending_downgrade_mode_ = raw_desired;
+        pending_downgrade_since_us_ = now_us;
+        return current_mode;
     }
-    if (z >= deep_tele_on && al.valid) {
-        return domain::SensorPowerMode::SINGLE_TELE;
+    if ((now_us - pending_downgrade_since_us_) >= cooldown_us) {
+        pending_downgrade_since_us_ = 0ULL;
+        pending_downgrade_mode_ = raw_desired;
+        return raw_desired;
     }
-    return domain::SensorPowerMode::DUAL_SYNC;
+    return current_mode;
 }
 
 CamResult ZoomSatController::OnSyncedFrame(const domain::SyncedDualFrame& frame, bool force_align) {

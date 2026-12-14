@@ -123,9 +123,16 @@ void FrameSyncEngine::StartSensorThread(bool is_wide, bool wait_warmup) {
         std::unique_lock<std::mutex> wl(warmup_mtx_);
         const bool ok = warmup_cv_.wait_for(
             wl, std::chrono::milliseconds(1300),
-            [&]() { return warmed.load(std::memory_order_relaxed) || !running.load(); });
+            [&]() {
+                return warmed.load(std::memory_order_relaxed) ||
+                       cancel_warmup_.load(std::memory_order_relaxed) ||
+                       !running.load();
+            });
         UMD_LOG(UMD_LOG_POWER, "sensor %s warm-up %s",
-                is_wide ? "WIDE" : "TELE", ok ? "CONVERGED" : "TIMEOUT_CONTINUE");
+                is_wide ? "WIDE" : "TELE",
+                cancel_warmup_.load(std::memory_order_relaxed)
+                    ? "CANCELED"
+                    : (ok ? "CONVERGED" : "TIMEOUT_CONTINUE"));
     }
 }
 
@@ -157,10 +164,19 @@ void FrameSyncEngine::StopSensorThread(bool is_wide) {
     UMD_LOG(UMD_LOG_POWER, "sensor %s POWER OFF (standby)", is_wide ? "WIDE" : "TELE");
 }
 
+void FrameSyncEngine::CancelWarmup() noexcept {
+    cancel_warmup_.store(true, std::memory_order_relaxed);
+    warmup_cv_.notify_all();
+}
+
 CamResult FrameSyncEngine::SetPowerMode(domain::SensorPowerMode mode) {
     CAM_TRACE_SCOPE(TRACE_MASK_SYNC, "FrameSyncEngine::SetPowerMode");
     std::lock_guard<std::mutex> lock(lifecycle_mtx_);
+    cancel_warmup_.store(false, std::memory_order_relaxed);
     const auto prev = power_mode_.load();
+    if (prev == mode && started_.load()) {
+        return CAM_RESULT_SUCCESS;
+    }
     UMD_LOG(UMD_LOG_POWER, "power mode transition: %s -> %s",
             domain::SensorPowerModeToStr(prev), domain::SensorPowerModeToStr(mode));
 
@@ -177,15 +193,38 @@ CamResult FrameSyncEngine::SetPowerMode(domain::SensorPowerMode mode) {
     const bool hw_warmup_wide = waking_wide && wide_source_ && wide_source_->SupportsZeroCopy();
     const bool hw_warmup_tele = waking_tele && tele_source_ && tele_source_->SupportsZeroCopy();
 
-    // 1. Start waking sensor(s) FIRST while keeping existing single-sensor preview uninterrupted!
+    // 1. Expose WARMUP_* state while waking standby sensor so active camera keeps 60fps
+    //    pass-through with ZERO queue flush and ZERO frame drops!
+    if (waking_tele && wide_running_.load() && !waking_wide) {
+        power_mode_.store(domain::SensorPowerMode::WARMUP_TELE);
+    } else if (waking_wide && tele_running_.load() && !waking_tele) {
+        power_mode_.store(domain::SensorPowerMode::WARMUP_WIDE);
+    }
+
     if (waking_wide) StartSensorThread(true, hw_warmup_wide);
     if (waking_tele) StartSensorThread(false, hw_warmup_tele);
 
-    // 2. Atomically switch active power_mode_ & flush stale pre-switch queues
+    // If caller canceled warm-up mid-flight, cleanly tear down waking sensor & preserve prev mode
+    if (cancel_warmup_.load(std::memory_order_relaxed)) {
+        if (waking_wide) StopSensorThread(true);
+        if (waking_tele) StopSensorThread(false);
+        power_mode_.store(prev);
+        ready_cv_.notify_all();
+        return CAM_RESULT_E_NOT_READY;
+    }
+
+    // 2. Atomically switch active power_mode_ WITHOUT flushing the currently active sensor's
+    //    queue (eliminates switch-boundary frame drops!). Set a brief 150ms dual grace window
+    //    so primary frames pass through smoothly while the newly woken sensor phase-locks.
     {
         std::lock_guard<std::mutex> ql(sync_mtx_);
-        wide_q_.clear();
-        tele_q_.clear();
+        if (mode == domain::SensorPowerMode::DUAL_SYNC && (waking_wide || waking_tele)) {
+            dual_grace_until_us_.store(SteadyNowUs() + 150000ULL, std::memory_order_relaxed);
+        } else {
+            dual_grace_until_us_.store(0ULL, std::memory_order_relaxed);
+        }
+        if (!need_wide) wide_q_.clear();
+        if (!need_tele) tele_q_.clear();
         power_mode_.store(mode);
     }
 
@@ -371,22 +410,33 @@ void FrameSyncEngine::EvaluateSyncInstant() {
     {
         std::lock_guard<std::mutex> lock(sync_mtx_);
 
-        // 1. Single-sensor modes: emit immediately without waiting for standby sensor
-        if (mode == domain::SensorPowerMode::SINGLE_WIDE) {
+        // 1. Single-sensor & WARMUP modes: emit active sensor immediately (ZERO blocking/drops)
+        if (mode == domain::SensorPowerMode::SINGLE_WIDE ||
+            mode == domain::SensorPowerMode::WARMUP_TELE) {
+            if (mode == domain::SensorPowerMode::WARMUP_TELE && tele_q_.size() > 1) {
+                // Keep only freshest converged Tele frame ready for instant handoff
+                while (tele_q_.size() > 1) tele_q_.pop_front();
+            }
             while (!wide_q_.empty()) {
                 auto out = AllocatePooledSyncedFrame();
                 out->power_mode = mode;
                 out->wide = std::move(*wide_q_.front());
                 wide_q_.pop_front();
+                stats_.wide_meta = out->wide.meta;
                 out->stats = stats_;
                 emitted.emplace_back(CAM_RESULT_SUCCESS, std::move(out));
             }
-        } else if (mode == domain::SensorPowerMode::SINGLE_TELE) {
+        } else if (mode == domain::SensorPowerMode::SINGLE_TELE ||
+                   mode == domain::SensorPowerMode::WARMUP_WIDE) {
+            if (mode == domain::SensorPowerMode::WARMUP_WIDE && wide_q_.size() > 1) {
+                while (wide_q_.size() > 1) wide_q_.pop_front();
+            }
             while (!tele_q_.empty()) {
                 auto out = AllocatePooledSyncedFrame();
                 out->power_mode = mode;
                 out->tele = std::move(*tele_q_.front());
                 tele_q_.pop_front();
+                stats_.tele_meta = out->tele.meta;
                 out->stats = stats_;
                 emitted.emplace_back(CAM_RESULT_SUCCESS, std::move(out));
             }
@@ -403,6 +453,31 @@ void FrameSyncEngine::EvaluateSyncInstant() {
             }
         } else {
             // 2. Dual-sensor instant SOF/EOF evaluation (ZERO blocking!)
+            // During the brief 150ms post-warmup grace window, if the newly woken sensor has not
+            // pushed a matching frame yet and the active queue is building up, pass through the
+            // active frame cleanly instead of overflowing/dropping!
+            const uint64_t grace_until = dual_grace_until_us_.load(std::memory_order_relaxed);
+            if (grace_until > 0 && SteadyNowUs() < grace_until) {
+                if (tele_q_.empty() && wide_q_.size() >= 2) {
+                    auto out = AllocatePooledSyncedFrame();
+                    out->power_mode = mode;
+                    out->degraded = true;
+                    out->wide = std::move(*wide_q_.front());
+                    wide_q_.pop_front();
+                    stats_.wide_meta = out->wide.meta;
+                    out->stats = stats_;
+                    emitted.emplace_back(CAM_RESULT_E_DEGRADED, std::move(out));
+                } else if (wide_q_.empty() && tele_q_.size() >= 2) {
+                    auto out = AllocatePooledSyncedFrame();
+                    out->power_mode = mode;
+                    out->degraded = true;
+                    out->tele = std::move(*tele_q_.front());
+                    tele_q_.pop_front();
+                    stats_.tele_meta = out->tele.meta;
+                    out->stats = stats_;
+                    emitted.emplace_back(CAM_RESULT_E_DEGRADED, std::move(out));
+                }
+            }
             while (!wide_q_.empty() && !tele_q_.empty()) {
                 const int64_t w_sof = static_cast<int64_t>(wide_q_.front()->sof_ts_us);
                 const int64_t t_sof = static_cast<int64_t>(tele_q_.front()->sof_ts_us);

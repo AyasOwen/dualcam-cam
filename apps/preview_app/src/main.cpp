@@ -113,10 +113,10 @@ int main(int argc, char** argv) {
 
     cam::domain::CameraProfile wide_prof{
         cam::domain::CameraId::WIDE, 0, width, height, fps, "CAM0: WIDE (120deg)",
-        still_width, still_height};
+        still_width, still_height, true};
     cam::domain::CameraProfile tele_prof{
         cam::domain::CameraId::TELE, 1, width, height, fps, "CAM1: TELE (77deg+12mm)",
-        still_width, still_height};
+        still_width, still_height, false};
 
     CamResult init_res = service->Initialize(wide_prof, tele_prof);
     if (CAM_FAILED(init_res)) {
