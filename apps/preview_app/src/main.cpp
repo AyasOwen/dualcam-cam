@@ -92,6 +92,10 @@ int main(int argc, char** argv) {
     (void)::mallopt(M_TRIM_THRESHOLD, 128 * 1024);
     (void)::mallopt(M_MMAP_THRESHOLD, 128 * 1024);
 
+    // Prevent SSH X11 forwarding (e.g. DISPLAY=localhost:10.0) from breaking headless Tegra
+    // EGLStream::FrameConsumer::create() with BadParameter!
+    (void)::unsetenv("DISPLAY");
+
     (void)cam::LogManager::Instance().InitFileLogging(log_dir, console_log);
 
     // Composition Root: plug LibArgusSource (true HW SOF + 3A meta) or GstAppsinkSource
