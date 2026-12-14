@@ -191,12 +191,13 @@ void ZoomSatController::ComputeHandoffParams(const domain::SpatialAlignment& al,
         s = learned_scale_;
     }
     out_scale = s;
-    // When geometrically aligned (al.valid), start gentle feathered center-fusion earlier (~0.72*s)
-    // and finish cleanly right at full Tele coverage (~1.05*s) for zero FOV jump & gradual clarity!
-    const float start_ratio = al.valid ? 0.72f : 0.90f;
-    const float end_ratio = al.valid ? 1.05f : 1.10f;
-    out_start = std::max(1.15f, s * start_ratio);
-    out_end = std::min(kMaxZoom - 0.1f, std::max(out_start + 0.30f, s * end_ratio));
+    // Qualcomm SAT geometric invariant: NEVER start blending Tele before Tele's physical FOV
+    // covers 100% of the output viewport (z >= 1.02*s). Blending at z < s leaves missing Tele
+    // borders that fall back to blurry upscaled Wide pixels, creating a sharp split-seam!
+    const float start_ratio = 1.02f;
+    const float end_ratio = 1.15f;
+    out_start = std::max(1.20f, std::min(kMaxZoom - 0.50f, s * start_ratio));
+    out_end = std::min(kMaxZoom - 0.10f, std::max(out_start + 0.35f, s * end_ratio));
 }
 
 domain::SensorPowerMode ZoomSatController::ComputeDesiredPowerMode(
@@ -472,9 +473,43 @@ CamResult ZoomSatController::RenderZoomJpeg(const domain::SyncedDualFrame& frame
                         blur_im, -static_cast<double>(amt), 0.0, img);
     };
 
+    // Smooth pre-pan of virtual optical center from Wide center (at z <= 0.58*s) to Tele center
+    // (by z >= h_start) while STILL in pure Wide, so by the time cross-fade begins at h_start,
+    // Wide & Tele share the exact same center with 100% full-frame overlap -> ZERO snap & ZERO edge seam!
+    double pan_wx = 0.0;
+    double pan_wy = 0.0;
+    if (al.valid && has_wide && msrc == domain::MainCameraSource::AUTO_SAT) {
+        const float pan_start = std::max(1.10f, s * 0.58f);
+        float pan_t = 0.0f;
+        if (z >= h_start) {
+            pan_t = 1.0f;
+        } else if (z > pan_start) {
+            const float lt = (z - pan_start) / std::max(0.05f, h_start - pan_start);
+            pan_t = lt * lt * (3.0f - 2.0f * lt);  // Smoothstep
+        }
+        if (pan_t > 0.001f) {
+            const double a = static_cast<double>(al.affine_w2t[0]);
+            const double b = static_cast<double>(al.affine_w2t[1]);
+            const double c = static_cast<double>(al.affine_w2t[2]);
+            const double d = static_cast<double>(al.affine_w2t[3]);
+            const double e = static_cast<double>(al.affine_w2t[4]);
+            const double f = static_cast<double>(al.affine_w2t[5]);
+            const double det = a * e - b * d;
+            if (std::fabs(det) > 1e-6) {
+                const double tc_x = static_cast<double>(frame.tele.width > 0 ? frame.tele.width : frame.wide.width) * 0.5 - c;
+                const double tc_y = static_cast<double>(frame.tele.height > 0 ? frame.tele.height : frame.wide.height) * 0.5 - f;
+                const double tele_c_in_wide_x = (e * tc_x - b * tc_y) / det;
+                const double tele_c_in_wide_y = (-d * tc_x + a * tc_y) / det;
+                pan_wx = static_cast<double>(pan_t) * (tele_c_in_wide_x - static_cast<double>(frame.wide.width) * 0.5);
+                pan_wy = static_cast<double>(pan_t) * (tele_c_in_wide_y - static_cast<double>(frame.wide.height) * 0.5);
+            }
+        }
+    }
+
     if (alpha <= 0.001f) {
-        // Pure Wide digital zoom (zero-copy NV12 crop BEFORE cvtColor!)
-        CropZoomNv12ToBgr(frame.wide, z, out_width, out_height, canvas);
+        // Pure Wide digital zoom with smooth pre-pan toward Tele optical center (zero-copy NV12 crop!)
+        CropZoomNv12ToBgr(frame.wide, z, out_width, out_height, canvas,
+                          static_cast<float>(pan_wx), static_cast<float>(pan_wy));
         apply_mild_wide_sharpen(canvas, z);
     } else if (alpha >= 0.999f) {
         // Pure Tele digital zoom: in FORCE_TELE mode z is direct Tele zoom; in AUTO_SAT aligned to z/s
@@ -489,27 +524,8 @@ CamResult ZoomSatController::RenderZoomJpeg(const domain::SyncedDualFrame& frame
                                      static_cast<int>(canvas.step), u0, u0, inv_z, inv_z);
         }
     } else {
-        // Transition Cross-Fade Zone: glide virtual optical center smoothly from Wide center (alpha=0)
-        // to Tele center (alpha=1) while keeping Wide & Tele 100% pixel-aligned via A_w2t -> ZERO snap at alpha=1!
-        double pan_wx = 0.0;
-        double pan_wy = 0.0;
-        if (al.valid) {
-            const double a = static_cast<double>(al.affine_w2t[0]);
-            const double b = static_cast<double>(al.affine_w2t[1]);
-            const double c = static_cast<double>(al.affine_w2t[2]);
-            const double d = static_cast<double>(al.affine_w2t[3]);
-            const double e = static_cast<double>(al.affine_w2t[4]);
-            const double f = static_cast<double>(al.affine_w2t[5]);
-            const double det = a * e - b * d;
-            if (std::fabs(det) > 1e-6) {
-                const double tc_x = static_cast<double>(frame.tele.width) * 0.5 - c;
-                const double tc_y = static_cast<double>(frame.tele.height) * 0.5 - f;
-                const double tele_c_in_wide_x = (e * tc_x - b * tc_y) / det;
-                const double tele_c_in_wide_y = (-d * tc_x + a * tc_y) / det;
-                pan_wx = static_cast<double>(alpha) * (tele_c_in_wide_x - static_cast<double>(frame.wide.width) * 0.5);
-                pan_wy = static_cast<double>(alpha) * (tele_c_in_wide_y - static_cast<double>(frame.wide.height) * 0.5);
-            }
-        }
+        // Transition Cross-Fade Zone (z >= 1.02*s): Wide & Tele are already centered on Tele's
+        // optical center and overlap 100% full-frame (zero missing-border blurry seam!).
         cv::Mat wide_view;
         CropZoomNv12ToBgr(frame.wide, z, out_width, out_height, wide_view,
                           static_cast<float>(pan_wx), static_cast<float>(pan_wy));
@@ -557,31 +573,61 @@ CamResult ZoomSatController::RenderZoomJpeg(const domain::SyncedDualFrame& frame
             const double sx = w_crop_w / static_cast<double>(out_width);
             const double sy = w_crop_h / static_cast<double>(out_height);
 
-            // Composite M_out2tele = tele_scale_inv * A_w2t * [sx, 0, x0; 0, sy, y0; 0, 0, 1]
-            cv::Mat M(2, 3, CV_64F);
-            M.at<double>(0, 0) = static_cast<double>(al.affine_w2t[0]) * sx * tele_scale_inv;
-            M.at<double>(0, 1) = static_cast<double>(al.affine_w2t[1]) * sy * tele_scale_inv;
-            M.at<double>(0, 2) = (static_cast<double>(al.affine_w2t[0]) * x0 +
-                                  static_cast<double>(al.affine_w2t[1]) * y0 +
-                                  static_cast<double>(al.affine_w2t[2])) * tele_scale_inv;
-            M.at<double>(1, 0) = static_cast<double>(al.affine_w2t[3]) * sx * tele_scale_inv;
-            M.at<double>(1, 1) = static_cast<double>(al.affine_w2t[4]) * sy * tele_scale_inv;
-            M.at<double>(1, 2) = (static_cast<double>(al.affine_w2t[3]) * x0 +
-                                  static_cast<double>(al.affine_w2t[4]) * y0 +
-                                  static_cast<double>(al.affine_w2t[5])) * tele_scale_inv;
+            // Composite M_out2tele = tele_scale_inv * A_w2t * [sx, 0, x0; 0, sy, y0; 0, 0, 1],
+            // smoothly decaying residual roll rotation (rot_deg -> 0) as alpha -> 1.0 so there
+            // is ZERO rotation snap when handing off to pure unrotated Tele!
+            cv::Mat M_align(2, 3, CV_64F);
+            M_align.at<double>(0, 0) = static_cast<double>(al.affine_w2t[0]) * sx * tele_scale_inv;
+            M_align.at<double>(0, 1) = static_cast<double>(al.affine_w2t[1]) * sy * tele_scale_inv;
+            M_align.at<double>(0, 2) = (static_cast<double>(al.affine_w2t[0]) * x0 +
+                                        static_cast<double>(al.affine_w2t[1]) * y0 +
+                                        static_cast<double>(al.affine_w2t[2])) * tele_scale_inv;
+            M_align.at<double>(1, 0) = static_cast<double>(al.affine_w2t[3]) * sx * tele_scale_inv;
+            M_align.at<double>(1, 1) = static_cast<double>(al.affine_w2t[4]) * sy * tele_scale_inv;
+            M_align.at<double>(1, 2) = (static_cast<double>(al.affine_w2t[3]) * x0 +
+                                        static_cast<double>(al.affine_w2t[4]) * y0 +
+                                        static_cast<double>(al.affine_w2t[5])) * tele_scale_inv;
+
+            const double tele_z = std::max(1.0, static_cast<double>(z) / static_cast<double>(s));
+            const double t_cw = static_cast<double>(tele_bgr.cols) / tele_z;
+            const double t_ch = static_cast<double>(tele_bgr.rows) / tele_z;
+            cv::Mat M_pure(2, 3, CV_64F);
+            M_pure.at<double>(0, 0) = t_cw / static_cast<double>(out_width);
+            M_pure.at<double>(0, 1) = 0.0;
+            M_pure.at<double>(0, 2) = (static_cast<double>(tele_bgr.cols) - t_cw) * 0.5;
+            M_pure.at<double>(1, 0) = 0.0;
+            M_pure.at<double>(1, 1) = t_ch / static_cast<double>(out_height);
+            M_pure.at<double>(1, 2) = (static_cast<double>(tele_bgr.rows) - t_ch) * 0.5;
+
+            const double w_pure = static_cast<double>(alpha) * static_cast<double>(alpha);
+            cv::Mat M = M_align * (1.0 - w_pure) + M_pure * w_pure;
 
             cv::warpAffine(tele_bgr, tele_view, M, cv::Size(out_width, out_height),
                            cv::INTER_LINEAR | cv::WARP_INVERSE_MAP, cv::BORDER_REPLICATE);
 
-            // Quarter-res valid Tele coverage mask (prevents BORDER_REPLICATE edge smears!)
-            cv::Mat Ms = M.clone();
-            Ms.at<double>(0, 0) *= static_cast<double>(out_width) / static_cast<double>(sw);
-            Ms.at<double>(0, 1) *= static_cast<double>(out_height) / static_cast<double>(sh);
-            Ms.at<double>(1, 0) *= static_cast<double>(out_width) / static_cast<double>(sw);
-            Ms.at<double>(1, 1) *= static_cast<double>(out_height) / static_cast<double>(sh);
-            cv::Mat ones_mask(tele_bgr.rows, tele_bgr.cols, CV_8UC1, cv::Scalar(255));
-            cv::warpAffine(ones_mask, tele_valid_small, Ms, cv::Size(sw, sh),
-                           cv::INTER_NEAREST | cv::WARP_INVERSE_MAP, cv::BORDER_CONSTANT, cv::Scalar(0));
+            // Fast corner coverage check: when all 4 output corners map strictly inside tele_bgr
+            // (always true for z >= 1.02*s!), skip ones_mask allocation & second warpAffine copy!
+            auto corner_inside = [&](double u, double v) {
+                const double tx = M.at<double>(0, 0) * u + M.at<double>(0, 1) * v + M.at<double>(0, 2);
+                const double ty = M.at<double>(1, 0) * u + M.at<double>(1, 1) * v + M.at<double>(1, 2);
+                return tx >= 0.0 && tx <= static_cast<double>(tele_bgr.cols - 1) &&
+                       ty >= 0.0 && ty <= static_cast<double>(tele_bgr.rows - 1);
+            };
+            const bool full_coverage =
+                corner_inside(0.0, 0.0) &&
+                corner_inside(static_cast<double>(out_width - 1), 0.0) &&
+                corner_inside(0.0, static_cast<double>(out_height - 1)) &&
+                corner_inside(static_cast<double>(out_width - 1), static_cast<double>(out_height - 1));
+            if (!full_coverage) {
+                cv::Mat Ms = M.clone();
+                Ms.at<double>(0, 0) *= static_cast<double>(out_width) / static_cast<double>(sw);
+                Ms.at<double>(0, 1) *= static_cast<double>(out_height) / static_cast<double>(sh);
+                Ms.at<double>(1, 0) *= static_cast<double>(out_width) / static_cast<double>(sw);
+                Ms.at<double>(1, 1) *= static_cast<double>(out_height) / static_cast<double>(sh);
+                cv::Mat ones_mask(tele_bgr.rows, tele_bgr.cols, CV_8UC1, cv::Scalar(255));
+                cv::warpAffine(ones_mask, tele_valid_small, Ms, cv::Size(sw, sh),
+                               cv::INTER_NEAREST | cv::WARP_INVERSE_MAP, cv::BORDER_CONSTANT, cv::Scalar(0));
+            }
         } else {
             const float tele_z = std::max(1.0f, z / s);
             CropZoomBgr(tele_bgr, tele_z, out_width, out_height, tele_view);
