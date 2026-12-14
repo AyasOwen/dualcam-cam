@@ -44,8 +44,8 @@ public:
         uint16_t clip_t_q8_lut[256];
         bool do_dehaze{false};
         bool do_sat{false};
-        float black_floor{12.0f};
-        float sat_gain{1.28f};
+        float black_floor{6.0f};
+        float sat_gain{1.12f};
         bool valid{false};
     };
 
@@ -113,8 +113,8 @@ private:
     float max_gain_r_{1.0f};
     float min_gain_b_{1.0f};
     float max_gain_b_{1.0f};
-    float black_floor_{12.0f};
-    float sat_gain_{1.28f};
+    float black_floor_{6.0f};
+    float sat_gain_{1.12f};
 };
 
 }  // namespace cam::application

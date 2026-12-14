@@ -1425,11 +1425,11 @@ int main() {
             const cv::Vec3b px = im.at<cv::Vec3b>(cy, cx);
             return static_cast<float>(px[2]) / std::max(1.0f, static_cast<float>(px[1]));
         };
-        REQUIRE(std::fabs(check_rg(corr_bgr, 640, 360) - 1.0f) < 0.04f);
-        REQUIRE(std::fabs(check_rg(corr_bgr, 40, 40) - 1.0f) < 0.05f);
-        REQUIRE(std::fabs(check_rg(corr_bgr, 1240, 40) - 1.0f) < 0.05f);
-        REQUIRE(std::fabs(check_rg(corr_bgr, 40, 680) - 1.0f) < 0.05f);
-        REQUIRE(std::fabs(check_rg(corr_bgr, 1240, 680) - 1.0f) < 0.05f);
+        REQUIRE(std::fabs(check_rg(corr_bgr, 640, 360) - 1.0f) < 0.018f);
+        REQUIRE(std::fabs(check_rg(corr_bgr, 40, 40) - 1.0f) < 0.020f);
+        REQUIRE(std::fabs(check_rg(corr_bgr, 1240, 40) - 1.0f) < 0.020f);
+        REQUIRE(std::fabs(check_rg(corr_bgr, 40, 680) - 1.0f) < 0.020f);
+        REQUIRE(std::fabs(check_rg(corr_bgr, 1240, 680) - 1.0f) < 0.020f);
 
         // Clipped highlight guard: clipped white corner (R=254, G=215, B=220) must NOT drop R below G!
         cv::Mat clipped_corner(H, W, CV_8UC3, cv::Scalar(220, 215, 254));
@@ -1439,14 +1439,33 @@ int main() {
         const cv::Vec3b cpx = clipped_corner.at<cv::Vec3b>(10, W - 10);
         REQUIRE(cpx[2] >= 205);  // Protected neutral white (not dragged down to ~165 cyan-green!)
 
-        // Verify ApplyNv12ToCopy also neutralizes corners without mutating raw_fb
+        // Verify ApplyNv12ToCopy also neutralizes corners to <2.5% without mutating raw_fb
         cam::domain::FrameBuffer corr_nv12{};
         REQUIRE(CAM_SUCCEEDED(lsc_reloaded.ApplyNv12ToCopy(raw_fb, corr_nv12)));
         cv::Mat nv12_mat(H * 3 / 2, W, CV_8UC1, corr_nv12.data.data());
         cv::Mat nv12_bgr;
         cv::cvtColor(nv12_mat, nv12_bgr, cv::COLOR_YUV2BGR_NV12);
-        REQUIRE(std::fabs(check_rg(nv12_bgr, 1240, 40) - 1.0f) < 0.06f);
-        REQUIRE(std::fabs(check_rg(nv12_bgr, 40, 680) - 1.0f) < 0.06f);
+        REQUIRE(std::fabs(check_rg(nv12_bgr, 1240, 40) - 1.0f) < 0.025f);
+        REQUIRE(std::fabs(check_rg(nv12_bgr, 40, 680) - 1.0f) < 0.025f);
+
+        // Verify CorrectYuvSampleFast matches ApplyNv12ToCopy (BT.601 studio-range consistency!)
+        auto snap_lut = lsc_reloaded.AcquireActiveLut();
+        REQUIRE(snap_lut != nullptr);
+        {
+            const int tx = 1240, ty = 40;
+            int yv = raw_fb.YPlane()[ty * raw_fb.YStride() + tx];
+            int cbv = raw_fb.UvPlane()[(ty / 2) * raw_fb.UvStride() + (tx & ~1)];
+            int crv = raw_fb.UvPlane()[(ty / 2) * raw_fb.UvStride() + (tx & ~1) + 1];
+            cam::application::ColorShadingCorrector::CorrectYuvSampleFast(
+                *snap_lut, static_cast<float>(tx) / static_cast<float>(W - 1),
+                static_cast<float>(ty) / static_cast<float>(H - 1), yv, cbv, crv);
+            const int ref_y = corr_nv12.YPlane()[ty * corr_nv12.YStride() + tx];
+            const int ref_cb = corr_nv12.UvPlane()[(ty / 2) * corr_nv12.UvStride() + (tx & ~1)];
+            const int ref_cr = corr_nv12.UvPlane()[(ty / 2) * corr_nv12.UvStride() + (tx & ~1) + 1];
+            REQUIRE(std::abs(yv - ref_y) <= 2);
+            REQUIRE(std::abs(cbv - ref_cb) <= 2);
+            REQUIRE(std::abs(crv - ref_cr) <= 2);
+        }
 
         // Verify radial auto-fit from scene white wall patches
         cam::application::ColorShadingCorrector lsc_rad("/tmp/cam_test_tele_lsc_rad.txt");

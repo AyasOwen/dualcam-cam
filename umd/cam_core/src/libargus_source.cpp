@@ -90,6 +90,8 @@ struct LibArgusSource::Impl {
     bool has_custom_ae_region{false};
     bool has_ev_comp{false};
     float last_ev_comp{0.0f};
+    float denoise_strength{0.65f};
+    float edge_enhance_strength{0.20f};
     bool has_initial_seed{false};
     domain::Sensor3AControl initial_seed{};
     domain::FrameMetadata last_meta{};
@@ -326,15 +328,22 @@ CamResult LibArgusSource::Open(const domain::CameraProfile& profile) {
     // Configure zero-overhead hardware ISP FAST Denoise + FAST Edge Enhancement
     // (pure hardware registers on Orin ISP: 0% CPU/GPU, 0 MB RAM, no FPS impact).
     {
+        float dn = 0.65f;
+        float ee = 0.20f;
+        {
+            std::lock_guard<std::mutex> lock(impl_->ctrl_mtx);
+            dn = impl_->denoise_strength;
+            ee = impl_->edge_enhance_strength;
+        }
         auto* iDenoise = Argus::interface_cast<Argus::IDenoiseSettings>(impl_->request);
         if (iDenoise) {
-            (void)iDenoise->setDenoiseMode(Argus::DENOISE_MODE_FAST);
-            (void)iDenoise->setDenoiseStrength(0.25f);
+            (void)iDenoise->setDenoiseMode(dn > 0.001f ? Argus::DENOISE_MODE_FAST : Argus::DENOISE_MODE_OFF);
+            (void)iDenoise->setDenoiseStrength(dn);
         }
         auto* iEdge = Argus::interface_cast<Argus::IEdgeEnhanceSettings>(impl_->request);
         if (iEdge) {
-            (void)iEdge->setEdgeEnhanceMode(Argus::EDGE_ENHANCE_MODE_FAST);
-            (void)iEdge->setEdgeEnhanceStrength(0.50f);
+            (void)iEdge->setEdgeEnhanceMode(ee > 0.001f ? Argus::EDGE_ENHANCE_MODE_FAST : Argus::EDGE_ENHANCE_MODE_OFF);
+            (void)iEdge->setEdgeEnhanceStrength(ee);
         }
     }
 
@@ -763,6 +772,44 @@ CamResult LibArgusSource::SetExposureCompensation(float ev) {
     impl_->last_ev_comp = clamped;
     UMD_LOG_VERBOSE(UMD_LOG_AE, "LibArgus sensor-id=%d setExposureCompensation=%.2f EV",
                     impl_->profile.sensor_id, static_cast<double>(clamped));
+    return CAM_RESULT_SUCCESS;
+}
+
+CamResult LibArgusSource::SetIspTuning(float denoise_strength, float edge_enhance_strength) {
+    CAM_TRACE_SCOPE(TRACE_MASK_UMD_ENTRY, "LibArgusSource::SetIspTuning");
+    auto clamp01 = [](float v) { return (v < 0.0f) ? 0.0f : ((v > 1.0f) ? 1.0f : v); };
+    const float dn = clamp01(denoise_strength);
+    const float ee = clamp01(edge_enhance_strength);
+
+    std::lock_guard<std::mutex> lock(impl_->ctrl_mtx);
+    const bool changed = (std::fabs(dn - impl_->denoise_strength) >= 0.005f) ||
+                         (std::fabs(ee - impl_->edge_enhance_strength) >= 0.005f);
+    impl_->denoise_strength = dn;
+    impl_->edge_enhance_strength = ee;
+    if (!impl_->is_open || !impl_->capture_session || !impl_->request || !changed) {
+        return CAM_RESULT_SUCCESS;
+    }
+
+    auto* iSession = Argus::interface_cast<Argus::ICaptureSession>(impl_->capture_session);
+    if (!iSession) return CAM_RESULT_E_FAILED;
+    auto* iDenoise = Argus::interface_cast<Argus::IDenoiseSettings>(impl_->request);
+    if (iDenoise) {
+        (void)iDenoise->setDenoiseMode(dn > 0.001f ? Argus::DENOISE_MODE_FAST : Argus::DENOISE_MODE_OFF);
+        (void)iDenoise->setDenoiseStrength(dn);
+    }
+    auto* iEdge = Argus::interface_cast<Argus::IEdgeEnhanceSettings>(impl_->request);
+    if (iEdge) {
+        (void)iEdge->setEdgeEnhanceMode(ee > 0.001f ? Argus::EDGE_ENHANCE_MODE_FAST : Argus::EDGE_ENHANCE_MODE_OFF);
+        (void)iEdge->setEdgeEnhanceStrength(ee);
+    }
+    if (iSession->repeat(impl_->request.get()) != Argus::STATUS_OK) {
+        UMD_LOG_ERR(UMD_LOG_CONFIG, CAM_RESULT_E_IO,
+                    "LibArgus repeat() failed applying ISP tuning (dn=%.2f ee=%.2f) on sensor-id=%d",
+                    static_cast<double>(dn), static_cast<double>(ee), impl_->profile.sensor_id);
+        return CAM_RESULT_E_IO;
+    }
+    UMD_LOG(UMD_LOG_CONFIG, "LibArgus sensor-id=%d ISP FAST tuning updated: denoise=%.2f edgeEnhance=%.2f",
+            impl_->profile.sensor_id, static_cast<double>(dn), static_cast<double>(ee));
     return CAM_RESULT_SUCCESS;
 }
 

@@ -41,6 +41,8 @@
 #   zoomSmoothMs=180          (0..1000: S-curve zoom transition duration in ms)
 #   zoomAntiGhost=1           (0/1: enable SAT parallax anti-ghosting fusion)
 #   teleLscEnable=1           (0/1: enable CAM1 flat-field inverse LSC color shading correction)
+#   ispDenoiseStrength=0.65   (0.0..1.0: Orin hardware ISP DENOISE_MODE_FAST strength, 0% CPU)
+#   ispEdgeEnhanceStrength=0.20 (0.0..1.0: Orin hardware ISP EDGE_ENHANCE_MODE_FAST strength, 0% CPU)
 # ==============================================================================
 
 traceMask=0x0000;
@@ -58,3 +60,5 @@ photoMode=auto;
 zoomSmoothMs=180;
 zoomAntiGhost=1;
 teleLscEnable=1;
+ispDenoiseStrength=0.65;
+ispEdgeEnhanceStrength=0.20;

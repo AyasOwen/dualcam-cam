@@ -101,6 +101,12 @@ CamResult DualCameraService::ReloadConfig(domain::OverrideSettings* out_applied)
     if (tele_lsc_) {
         tele_lsc_->SetEnabled(loaded.tele_lsc_enable);
     }
+    if (wide_source_) {
+        (void)wide_source_->SetIspTuning(loaded.isp_denoise_strength, loaded.isp_edge_enhance_strength);
+    }
+    if (tele_source_) {
+        (void)tele_source_->SetIspTuning(loaded.isp_denoise_strength, loaded.isp_edge_enhance_strength);
+    }
 
     UMD_LOG(UMD_LOG_CONFIG,
             "applied overrides: kmd=0x%04x umd=0x%05x verb=0x%05x trace=0x%04x hal3EveryN=%u scene=%d hiAE=%d evalHz=%u slewEV=%.2f",

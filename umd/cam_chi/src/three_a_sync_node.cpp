@@ -514,25 +514,33 @@ CamResult ThreeASyncController::ComputeMasterDecision(const domain::SyncedDualFr
         }
         // 3b. Neutral-pixel chromaticity feedback -> adapts R/B WB trim across lenses/sensors.
         //     When Tele LSC is calibrated AND sensors are NOT geometrically aligned (viewing
-        //     different scenes), clamp WB trim tightly around 1.0 so unaligned scene content
-        //     cannot drag CAM1's neutral white wall into yellow/green!
+        //     different FOVs, e.g. 120deg Wide vs 12mm Tele), hold wb_trim neutral (1.00) so
+        //     unaligned FOV content never drags CAM1's calibrated neutral white pink or green!
         if (mode == domain::ThreeASyncMode::MASTER_SLAVE_ALL) {
-            const float wb_min = (lsc_lut && !aligned_overlap) ? 0.95f : 0.70f;
-            const float wb_max = (lsc_lut && !aligned_overlap) ? 1.05f : 1.45f;
-            if (std::fabs(cb_delta) > kChromaDeadband) {
-                const float b_step = ClampVal(1.0f - 0.010f * cb_delta, 0.90f, 1.10f);
-                const float next_b = ClampVal(wb_trim_b_ * b_step, wb_min, wb_max);
-                if (std::fabs(next_b - wb_trim_b_) > 0.005f) {
-                    wb_trim_b_ = next_b;
+            if (lsc_lut && !aligned_overlap) {
+                if (std::fabs(wb_trim_r_ - 1.0f) > 0.005f || std::fabs(wb_trim_b_ - 1.0f) > 0.005f) {
+                    wb_trim_r_ = 1.0f;
+                    wb_trim_b_ = 1.0f;
                     trim_adjusted = true;
                 }
-            }
-            if (std::fabs(cr_delta) > kChromaDeadband) {
-                const float r_step = ClampVal(1.0f - 0.010f * cr_delta, 0.90f, 1.10f);
-                const float next_r = ClampVal(wb_trim_r_ * r_step, wb_min, wb_max);
-                if (std::fabs(next_r - wb_trim_r_) > 0.005f) {
-                    wb_trim_r_ = next_r;
-                    trim_adjusted = true;
+            } else {
+                constexpr float wb_min = 0.70f;
+                constexpr float wb_max = 1.45f;
+                if (std::fabs(cb_delta) > kChromaDeadband) {
+                    const float b_step = ClampVal(1.0f - 0.010f * cb_delta, 0.90f, 1.10f);
+                    const float next_b = ClampVal(wb_trim_b_ * b_step, wb_min, wb_max);
+                    if (std::fabs(next_b - wb_trim_b_) > 0.005f) {
+                        wb_trim_b_ = next_b;
+                        trim_adjusted = true;
+                    }
+                }
+                if (std::fabs(cr_delta) > kChromaDeadband) {
+                    const float r_step = ClampVal(1.0f - 0.010f * cr_delta, 0.90f, 1.10f);
+                    const float next_r = ClampVal(wb_trim_r_ * r_step, wb_min, wb_max);
+                    if (std::fabs(next_r - wb_trim_r_) > 0.005f) {
+                        wb_trim_r_ = next_r;
+                        trim_adjusted = true;
+                    }
                 }
             }
         }
