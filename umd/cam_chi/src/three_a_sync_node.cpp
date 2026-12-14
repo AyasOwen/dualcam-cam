@@ -145,8 +145,8 @@ bool SampleAlignedOverlapYuv(const domain::FrameBuffer& wide,
     const int ty1 = (th * 90) / 100;
     const int step_x = std::max(2, ((tx1 - tx0) / 24) & ~1);
     const int step_y = std::max(2, ((ty1 - ty0) / 14) & ~1);
-    const int w_margin_x = ww / 25;
-    const int w_margin_y = wh / 25;
+    const int w_margin_x = ww / 40;
+    const int w_margin_y = wh / 40;
 
     double sum_wy = 0.0, sum_ty = 0.0;
     double sum_wcb = 0.0, sum_wcr = 0.0, sum_tcb = 0.0, sum_tcr = 0.0;
@@ -260,6 +260,7 @@ CamResult ThreeASyncController::SetMode(domain::ThreeASyncMode mode) {
                 sens_ratio_ = 1.0f;
                 wb_trim_r_ = 1.0f;
                 wb_trim_b_ = 1.0f;
+                wb_trim_learned_ = false;
             }
         }
     }
@@ -348,6 +349,7 @@ void ThreeASyncController::ResetWbTrims() {
     std::lock_guard<std::mutex> lock(mtx_);
     wb_trim_r_ = 1.0f;
     wb_trim_b_ = 1.0f;
+    wb_trim_learned_ = false;
     last_feedback_ts_us_ = 0;
 }
 
@@ -513,34 +515,39 @@ CamResult ThreeASyncController::ComputeMasterDecision(const domain::SyncedDualFr
             }
         }
         // 3b. Neutral-pixel chromaticity feedback -> adapts R/B WB trim across lenses/sensors.
-        //     When Tele LSC is calibrated AND sensors are NOT geometrically aligned (viewing
-        //     different FOVs, e.g. 120deg Wide vs 12mm Tele), hold wb_trim neutral (1.00) so
-        //     unaligned FOV content never drags CAM1's calibrated neutral white pink or green!
+        //     When geometrically aligned (aligned_overlap=true), SampleAlignedOverlapYuv compares
+        //     exact same physical pixels -> learns true cross-lens spectral offset (e.g. wbTrimB~0.95).
+        //     When unaligned + LSC active: preserve already-learned cross-lens WB offset (or hold 1.00
+        //     if not yet learned) so unaligned FOV content never drags CAM1 pink or green!
         if (mode == domain::ThreeASyncMode::MASTER_SLAVE_ALL) {
             if (lsc_lut && !aligned_overlap) {
-                if (std::fabs(wb_trim_r_ - 1.0f) > 0.005f || std::fabs(wb_trim_b_ - 1.0f) > 0.005f) {
+                if (!wb_trim_learned_ &&
+                    (std::fabs(wb_trim_r_ - 1.0f) > 0.005f || std::fabs(wb_trim_b_ - 1.0f) > 0.005f)) {
                     wb_trim_r_ = 1.0f;
                     wb_trim_b_ = 1.0f;
                     trim_adjusted = true;
                 }
             } else {
-                constexpr float wb_min = 0.70f;
-                constexpr float wb_max = 1.45f;
+                constexpr float wb_min = 0.75f;
+                constexpr float wb_max = 1.35f;
                 if (std::fabs(cb_delta) > kChromaDeadband) {
-                    const float b_step = ClampVal(1.0f - 0.010f * cb_delta, 0.90f, 1.10f);
+                    const float b_step = ClampVal(1.0f - 0.012f * cb_delta, 0.90f, 1.10f);
                     const float next_b = ClampVal(wb_trim_b_ * b_step, wb_min, wb_max);
-                    if (std::fabs(next_b - wb_trim_b_) > 0.005f) {
+                    if (std::fabs(next_b - wb_trim_b_) > 0.004f) {
                         wb_trim_b_ = next_b;
                         trim_adjusted = true;
                     }
                 }
                 if (std::fabs(cr_delta) > kChromaDeadband) {
-                    const float r_step = ClampVal(1.0f - 0.010f * cr_delta, 0.90f, 1.10f);
+                    const float r_step = ClampVal(1.0f - 0.012f * cr_delta, 0.90f, 1.10f);
                     const float next_r = ClampVal(wb_trim_r_ * r_step, wb_min, wb_max);
-                    if (std::fabs(next_r - wb_trim_r_) > 0.005f) {
+                    if (std::fabs(next_r - wb_trim_r_) > 0.004f) {
                         wb_trim_r_ = next_r;
                         trim_adjusted = true;
                     }
+                }
+                if (aligned_overlap) {
+                    wb_trim_learned_ = true;
                 }
             }
         }

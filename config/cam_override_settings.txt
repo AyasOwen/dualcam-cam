@@ -43,7 +43,7 @@
 #   teleLscEnable=1           (0/1: enable CAM1 flat-field inverse LSC color shading correction)
 #   ispDenoiseStrength=0.65   (0.0..1.0: Orin hardware ISP DENOISE_MODE_FAST strength, 0% CPU)
 #   ispEdgeEnhanceStrength=0.20 (0.0..1.0: Orin hardware ISP EDGE_ENHANCE_MODE_FAST strength, 0% CPU)
-#   satDefaultScale=3.80      (1.2..6.0: fallback Wide->Tele optical zoom handoff ratio for 12mm M12 Tele)
+#   satDefaultScale=7.75      (1.2..10.0: fallback Wide->Tele optical zoom handoff ratio for 12mm M12 Tele)
 #   teleStandaloneEvComp=0.50 (-2.0..2.0: Auto-AE EV boost on Tele when 3A Sync is OFF)
 # ==============================================================================
 
@@ -64,5 +64,5 @@ zoomAntiGhost=1;
 teleLscEnable=1;
 ispDenoiseStrength=0.65;
 ispEdgeEnhanceStrength=0.20;
-satDefaultScale=3.80;
+satDefaultScale=7.75;
 teleStandaloneEvComp=0.50;

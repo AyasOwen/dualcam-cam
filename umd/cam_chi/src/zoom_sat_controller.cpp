@@ -15,8 +15,8 @@ namespace cam::application {
 namespace {
 
 constexpr float kMinZoom = 1.0f;
-constexpr float kMaxZoom = 8.0f;
-constexpr float kDefaultOpticalScale = 3.80f;
+constexpr float kMaxZoom = 12.0f;
+constexpr float kDefaultOpticalScale = 7.75f;
 
 void Nv12ToBgrZeroCopy(const domain::FrameBuffer& fb, cv::Mat& out_bgr) {
     const uint8_t* y_ptr = fb.YPlane();
@@ -46,16 +46,18 @@ void CropZoomBgr(const cv::Mat& src, float zoom, int out_w, int out_h, cv::Mat& 
                (roi.cols > out_w) ? cv::INTER_AREA : cv::INTER_LINEAR);
 }
 
-// Zero-copy NV12 ROI crop BEFORE YUV->BGR conversion: converts only the visible zoomed crop
-// (saves 2x-16x cvtColor pixels across 1.5x-4.0x zoom without touching read-only Ring Pool!)
-void CropZoomNv12ToBgr(const domain::FrameBuffer& fb, float zoom, int out_w, int out_h, cv::Mat& dst) {
+// Zero-copy NV12 ROI crop BEFORE YUV->BGR conversion (optional center offset in source pixels)
+void CropZoomNv12ToBgr(const domain::FrameBuffer& fb, float zoom, int out_w, int out_h, cv::Mat& dst,
+                       float center_offset_x = 0.0f, float center_offset_y = 0.0f) {
     const float z = std::max(1.0f, zoom);
     int cw = std::max(16, static_cast<int>(std::round(static_cast<float>(fb.width) / z)));
     int ch = std::max(16, static_cast<int>(std::round(static_cast<float>(fb.height) / z)));
     cw = std::min(fb.width, (cw + 1) & ~1);
     ch = std::min(fb.height, (ch + 1) & ~1);
-    int x0 = std::max(0, ((fb.width - cw) / 2) & ~1);
-    int y0 = std::max(0, ((fb.height - ch) / 2) & ~1);
+    const int ideal_x0 = static_cast<int>(std::lround((static_cast<float>(fb.width - cw) * 0.5f) + center_offset_x));
+    const int ideal_y0 = static_cast<int>(std::lround((static_cast<float>(fb.height - ch) * 0.5f) + center_offset_y));
+    int x0 = std::max(0, std::min(fb.width - cw, ideal_x0)) & ~1;
+    int y0 = std::max(0, std::min(fb.height - ch, ideal_y0)) & ~1;
     cw = std::min(cw, (fb.width - x0) & ~1);
     ch = std::min(ch, (fb.height - y0) & ~1);
 
@@ -164,7 +166,7 @@ CamResult ZoomSatController::SetMainCameraSource(domain::MainCameraSource src) {
 }
 
 void ZoomSatController::SetDefaultOpticalScale(float scale) {
-    const float clamped = std::max(1.20f, std::min(6.00f, scale));
+    const float clamped = std::max(1.20f, std::min(10.00f, scale));
     std::lock_guard<std::mutex> lock(state_mtx_);
     default_scale_ = clamped;
     if (!aligner_.GetAlignment().valid) {
@@ -182,15 +184,19 @@ void ZoomSatController::ComputeHandoffParams(const domain::SpatialAlignment& al,
                                              float& out_end,
                                              float& out_scale) const {
     float s = kDefaultOpticalScale;
-    if (al.valid && al.scale >= 1.15f && al.scale <= 5.5f) {
+    if (al.valid && al.scale >= 1.15f && al.scale <= 9.5f) {
         s = al.scale;
     } else {
         std::lock_guard<std::mutex> lock(state_mtx_);
         s = learned_scale_;
     }
     out_scale = s;
-    out_start = std::max(1.15f, s * 0.92f);
-    out_end = std::min(kMaxZoom - 0.1f, std::max(out_start + 0.25f, s * 1.12f));
+    // When geometrically aligned (al.valid), start gentle feathered center-fusion earlier (~0.72*s)
+    // and finish cleanly right at full Tele coverage (~1.05*s) for zero FOV jump & gradual clarity!
+    const float start_ratio = al.valid ? 0.72f : 0.90f;
+    const float end_ratio = al.valid ? 1.05f : 1.10f;
+    out_start = std::max(1.15f, s * start_ratio);
+    out_end = std::min(kMaxZoom - 0.1f, std::max(out_start + 0.30f, s * end_ratio));
 }
 
 domain::SensorPowerMode ZoomSatController::ComputeDesiredPowerMode(
@@ -238,7 +244,7 @@ CamResult ZoomSatController::OnSyncedFrame(const domain::SyncedDualFrame& frame,
         (target_zoom_.load(std::memory_order_relaxed) > 1.05f) || (GetZoomRatio() > 1.05f);
     CamResult r = aligner_.Update(frame.wide, frame.tele, force_align, zoom_active);
     const auto al = aligner_.GetAlignment();
-    if (al.valid && al.scale >= 1.15f && al.scale <= 5.5f) {
+    if (al.valid && al.scale >= 1.15f && al.scale <= 9.5f) {
         std::lock_guard<std::mutex> lock(state_mtx_);
         learned_scale_ = al.scale;
     }
@@ -415,15 +421,26 @@ CamResult ZoomSatController::RenderZoomJpeg(const domain::SyncedDualFrame& frame
     } else if (z >= h_end) {
         alpha = 1.0f;
     } else {
-        alpha = (z - h_start) / std::max(0.01f, h_end - h_start);
+        const float lin_a = (z - h_start) / std::max(0.01f, h_end - h_start);
+        alpha = lin_a * lin_a * (3.0f - 2.0f * lin_a);  // Smoothstep S-curve transition
     }
 
     cv::Mat canvas(out_height, out_width, CV_8UC3);
     float ghost_ratio = 0.0f;
 
+    auto apply_mild_wide_sharpen = [](cv::Mat& img, float zoom_val) {
+        if (zoom_val <= 2.5f || img.empty()) return;
+        const float amt = 0.25f * std::min(1.0f, (zoom_val - 2.5f) / 3.0f);
+        cv::Mat blur_im;
+        cv::GaussianBlur(img, blur_im, cv::Size(3, 3), 0.8);
+        cv::addWeighted(img, 1.0 + static_cast<double>(amt),
+                        blur_im, -static_cast<double>(amt), 0.0, img);
+    };
+
     if (alpha <= 0.001f) {
         // Pure Wide digital zoom (zero-copy NV12 crop BEFORE cvtColor!)
         CropZoomNv12ToBgr(frame.wide, z, out_width, out_height, canvas);
+        apply_mild_wide_sharpen(canvas, z);
     } else if (alpha >= 0.999f) {
         // Pure Tele digital zoom: in FORCE_TELE mode z is direct Tele zoom; in AUTO_SAT aligned to z/s
         const float tele_z = (msrc == domain::MainCameraSource::FORCE_TELE)
@@ -437,9 +454,31 @@ CamResult ZoomSatController::RenderZoomJpeg(const domain::SyncedDualFrame& frame
                                      static_cast<int>(canvas.step), u0, u0, inv_z, inv_z);
         }
     } else {
-        // Transition Cross-Fade Zone: crop Wide directly in NV12, warp Tele into Wide viewport via A_w2t!
+        // Transition Cross-Fade Zone: glide virtual optical center smoothly from Wide center (alpha=0)
+        // to Tele center (alpha=1) while keeping Wide & Tele 100% pixel-aligned via A_w2t -> ZERO snap at alpha=1!
+        double pan_wx = 0.0;
+        double pan_wy = 0.0;
+        if (al.valid) {
+            const double a = static_cast<double>(al.affine_w2t[0]);
+            const double b = static_cast<double>(al.affine_w2t[1]);
+            const double c = static_cast<double>(al.affine_w2t[2]);
+            const double d = static_cast<double>(al.affine_w2t[3]);
+            const double e = static_cast<double>(al.affine_w2t[4]);
+            const double f = static_cast<double>(al.affine_w2t[5]);
+            const double det = a * e - b * d;
+            if (std::fabs(det) > 1e-6) {
+                const double tc_x = static_cast<double>(frame.tele.width) * 0.5 - c;
+                const double tc_y = static_cast<double>(frame.tele.height) * 0.5 - f;
+                const double tele_c_in_wide_x = (e * tc_x - b * tc_y) / det;
+                const double tele_c_in_wide_y = (-d * tc_x + a * tc_y) / det;
+                pan_wx = static_cast<double>(alpha) * (tele_c_in_wide_x - static_cast<double>(frame.wide.width) * 0.5);
+                pan_wy = static_cast<double>(alpha) * (tele_c_in_wide_y - static_cast<double>(frame.wide.height) * 0.5);
+            }
+        }
         cv::Mat wide_view;
-        CropZoomNv12ToBgr(frame.wide, z, out_width, out_height, wide_view);
+        CropZoomNv12ToBgr(frame.wide, z, out_width, out_height, wide_view,
+                          static_cast<float>(pan_wx), static_cast<float>(pan_wy));
+        apply_mild_wide_sharpen(wide_view, z);
 
         // Fast 2x NV12 downscale BEFORE cvtColor for <=960w canvases (4x fewer Tele pixels -> ~3x faster!)
         cv::Mat tele_bgr;
@@ -473,11 +512,13 @@ CamResult ZoomSatController::RenderZoomJpeg(const domain::SyncedDualFrame& frame
                 (void)tele_lsc->ApplyBgr(tele_bgr.data, tele_bgr.cols, tele_bgr.rows,
                                          static_cast<int>(tele_bgr.step));
             }
-            // Map output canvas (u, v) -> Wide crop (xw, yw) -> Tele (xt, yt) via A_w2t
+            // Map output canvas (u, v) -> panned Wide crop (xw, yw) -> Tele (xt, yt) via A_w2t
             const double w_crop_w = static_cast<double>(frame.wide.width) / static_cast<double>(z);
             const double w_crop_h = static_cast<double>(frame.wide.height) / static_cast<double>(z);
-            const double x0 = (static_cast<double>(frame.wide.width) - w_crop_w) * 0.5;
-            const double y0 = (static_cast<double>(frame.wide.height) - w_crop_h) * 0.5;
+            const double x0 = std::max(0.0, std::min(static_cast<double>(frame.wide.width) - w_crop_w,
+                                                     (static_cast<double>(frame.wide.width) - w_crop_w) * 0.5 + pan_wx));
+            const double y0 = std::max(0.0, std::min(static_cast<double>(frame.wide.height) - w_crop_h,
+                                                     (static_cast<double>(frame.wide.height) - w_crop_h) * 0.5 + pan_wy));
             const double sx = w_crop_w / static_cast<double>(out_width);
             const double sy = w_crop_h / static_cast<double>(out_height);
 
@@ -514,6 +555,15 @@ CamResult ZoomSatController::RenderZoomJpeg(const domain::SyncedDualFrame& frame
                 const float u0 = 0.5f - 0.5f * inv_z;
                 (void)tele_lsc->ApplyBgr(tele_view.data, tele_view.cols, tele_view.rows,
                                          static_cast<int>(tele_view.step), u0, u0, inv_z, inv_z);
+            }
+        }
+
+        // Progressive clarity ramp: softly match Wide's resolution at low alpha (sigma: 1.1 -> 0.0)
+        // so clarity increases smoothly across handoff instead of popping abruptly!
+        if (alpha < 0.90f && !tele_view.empty()) {
+            const double sig = 1.1 * static_cast<double>(1.0f - alpha);
+            if (sig >= 0.20) {
+                cv::GaussianBlur(tele_view, tele_view, cv::Size(5, 5), sig);
             }
         }
 

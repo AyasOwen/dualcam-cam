@@ -95,8 +95,8 @@ private:
     mutable std::mutex state_mtx_;
     float ramp_start_zoom_{1.0f};
     uint64_t ramp_start_us_{0};
-    float default_scale_{3.80f};
-    float learned_scale_{3.80f};
+    float default_scale_{7.75f};
+    float learned_scale_{7.75f};
 };
 
 }  // namespace cam::application
