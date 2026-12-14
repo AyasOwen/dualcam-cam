@@ -1,5 +1,6 @@
 #include "cam_chi/photo_capture_service.hpp"
 
+#include <malloc.h>
 #include <pthread.h>
 #include <sched.h>
 
@@ -213,7 +214,9 @@ CamResult PhotoCaptureService::TriggerCapture(domain::PhotoMode requested_mode,
                                               std::shared_ptr<ports::ICameraSource> primary_source,
                                               std::function<void(bool)> aeb_gate_cb,
                                               bool wait_complete,
-                                              domain::PhotoCaptureStatus& out_status) {
+                                              domain::PhotoCaptureStatus& out_status,
+                                              domain::CameraId primary_camera,
+                                              const ColorShadingCorrector* tele_lsc) {
     if (!running_.load(std::memory_order_relaxed)) {
         (void)Start();
     }
@@ -237,6 +240,7 @@ CamResult PhotoCaptureService::TriggerCapture(domain::PhotoMode requested_mode,
         pending_job_ = CaptureJob{
             cap_id, requested_mode, save_nv12, scene_decision,
             std::move(glare_rois), std::move(primary_source),
+            primary_camera, tele_lsc,
             std::move(aeb_gate_cb), std::move(zsl_snap)};
         has_pending_job_ = true;
         last_status_.busy = true;
@@ -293,6 +297,8 @@ void PhotoCaptureService::WorkerLoop() {
         }
 
         domain::PhotoCaptureStatus result = ExecuteJob(job);
+        // Release temporary Mertens HDR / ZSL scratch buffers back to OS immediately (4GB Orin Nano!)
+        (void)::malloc_trim(0);
 
         {
             std::lock_guard<std::mutex> lock(job_mtx_);
@@ -403,8 +409,11 @@ domain::PhotoCaptureStatus PhotoCaptureService::ExecuteJob(const CaptureJob& job
             st.total_ms = static_cast<double>(SteadyNowUs() - t0) / 1000.0;
             return st;
         }
+        const bool prefer_tele = (job.primary_camera == domain::CameraId::TELE) &&
+                                 zsl_best->tele.HasValidPixels();
         const domain::FrameBuffer& primary =
-            zsl_best->wide.HasValidPixels() ? zsl_best->wide : zsl_best->tele;
+            prefer_tele ? zsl_best->tele
+                        : (zsl_best->wide.HasValidPixels() ? zsl_best->wide : zsl_best->tele);
         if (!Nv12ToBgrZeroCopy(primary, final_bgr)) {
             st.status = CAM_RESULT_E_FAILED;
             st.executed_mode = "FAILED";
@@ -419,6 +428,13 @@ domain::PhotoCaptureStatus PhotoCaptureService::ExecuteJob(const CaptureJob& job
         st.executed_mode = hdr_degraded ? "ZSL_FALLBACK" : "ZSL";
         st.status = hdr_degraded ? CAM_RESULT_E_DEGRADED : CAM_RESULT_SUCCESS;
         st.detail = hdr_degraded ? "HDR unavailable; captured best ZSL frame" : "Zero-copy ZSL best frame";
+    }
+
+    // Apply CAM1 Tele inverse LSC when capturing from Tele Main Camera
+    if (job.primary_camera == domain::CameraId::TELE &&
+        job.tele_lsc && job.tele_lsc->IsActive() && !final_bgr.empty()) {
+        (void)job.tele_lsc->ApplyBgr(final_bgr.data, final_bgr.cols, final_bgr.rows,
+                                     static_cast<int>(final_bgr.step));
     }
 
     // Synergy with Sub-Plan B: high-quality ROI glare removal (Dichromatic + Telea inpaint)

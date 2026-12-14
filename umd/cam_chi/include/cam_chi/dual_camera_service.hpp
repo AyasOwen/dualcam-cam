@@ -104,6 +104,8 @@ public:
     CamResult SetZoomSmoothMs(uint32_t smooth_ms);
     CamResult SetZoomAntiGhost(bool enable);
     CamResult SetSatPowerSave(bool enable);
+    CamResult SetMainCameraSource(domain::MainCameraSource src);
+    domain::MainCameraSource GetMainCameraSource() const;
     void ResetZoomAlignment();
     domain::ZoomSatStats GetZoomStats() const;
 

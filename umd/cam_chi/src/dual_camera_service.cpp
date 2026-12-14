@@ -97,6 +97,7 @@ CamResult DualCameraService::ReloadConfig(domain::OverrideSettings* out_applied)
     if (zoom_sat_) {
         (void)zoom_sat_->SetSmoothDurationMs(loaded.zoom_smooth_ms);
         (void)zoom_sat_->SetAntiGhostEnabled(loaded.zoom_anti_ghost);
+        zoom_sat_->SetDefaultOpticalScale(loaded.sat_default_scale);
     }
     if (tele_lsc_) {
         tele_lsc_->SetEnabled(loaded.tele_lsc_enable);
@@ -434,6 +435,10 @@ void DualCameraService::ProcessResult(const InFlightRequest& inflight,
     zoom_item.signal_fence = f_zoom_align;
     zoom_item.work_fn = [this, ctx]() -> CamResult {
         if (!zoom_sat_ || !ctx->frame) return CAM_RESULT_SUCCESS;
+        // Load-shedding under CPU pressure: skip non-critical alignment when pipeline is saturated & idle zoom
+        if (InFlightCount() >= pipeline_depth_ && zoom_sat_->GetTargetZoomRatio() <= 1.05f) {
+            return CAM_RESULT_SUCCESS;
+        }
         CamResult r = zoom_sat_->OnSyncedFrame(*ctx->frame);
         return CAM_IS_DEGRADED(r) ? CAM_RESULT_SUCCESS : r;
     };
@@ -746,7 +751,18 @@ CamResult DualCameraService::SetPowerMode(domain::SensorPowerMode mode) {
 
 CamResult DualCameraService::SetThreeASyncMode(domain::ThreeASyncMode mode) {
     if (!three_a_sync_) return CAM_RESULT_E_NOT_READY;
-    return three_a_sync_->SetMode(mode);
+    CamResult res = three_a_sync_->SetMode(mode);
+    // When unlocking Tele to standalone AUTO AE (3A OFF), apply configurable EV compensation
+    // so narrow-FOV Tele is not pulled dark by bright upper background walls; reset to 0 when synced.
+    if (tele_source_ && tele_source_->IsOpen()) {
+        float tele_ev = 0.0f;
+        if (mode == domain::ThreeASyncMode::OFF) {
+            std::lock_guard<std::mutex> lock(settings_mutex_);
+            tele_ev = settings_.tele_standalone_ev_comp;
+        }
+        (void)tele_source_->SetExposureCompensation(tele_ev);
+    }
+    return res;
 }
 
 domain::ThreeASyncStats DualCameraService::GetThreeASyncStats() const {
@@ -795,6 +811,15 @@ CamResult DualCameraService::SetSatPowerSave(bool enable) {
         }
     }
     return r;
+}
+
+CamResult DualCameraService::SetMainCameraSource(domain::MainCameraSource src) {
+    if (!zoom_sat_) return CAM_RESULT_E_NOT_READY;
+    return zoom_sat_->SetMainCameraSource(src);
+}
+
+domain::MainCameraSource DualCameraService::GetMainCameraSource() const {
+    return zoom_sat_ ? zoom_sat_->GetMainCameraSource() : domain::MainCameraSource::AUTO_SAT;
 }
 
 void DualCameraService::ResetZoomAlignment() {
@@ -988,8 +1013,13 @@ CamResult DualCameraService::TriggerPhotoCapture(domain::PhotoMode mode_override
     }
 
     const auto pmode = GetPowerMode();
+    domain::CameraId active_cam =
+        (pmode == domain::SensorPowerMode::SINGLE_TELE) ? domain::CameraId::TELE : domain::CameraId::WIDE;
+    if (zoom_sat_ && pmode == domain::SensorPowerMode::DUAL_SYNC) {
+        active_cam = zoom_sat_->GetStats(pmode).active_camera;
+    }
     std::shared_ptr<ports::ICameraSource> primary =
-        (pmode == domain::SensorPowerMode::SINGLE_TELE) ? tele_source_ : wide_source_;
+        (active_cam == domain::CameraId::TELE) ? tele_source_ : wide_source_;
 
     auto aeb_gate = [this](bool active) {
         aeb_active_.store(active, std::memory_order_relaxed);
@@ -1002,7 +1032,8 @@ CamResult DualCameraService::TriggerPhotoCapture(domain::PhotoMode mode_override
 
     return photo_capture_->TriggerCapture(
         mode, save_nv12, sc.decision, std::move(glare_rois),
-        std::move(primary), std::move(aeb_gate), wait_complete, out_status);
+        std::move(primary), std::move(aeb_gate), wait_complete, out_status,
+        active_cam, tele_lsc_.get());
 }
 
 domain::PhotoCaptureStatus DualCameraService::GetLastPhotoStatus() const {
@@ -1146,7 +1177,9 @@ CamResult DualCameraService::GetLatestJpeg(domain::PreviewMode mode,
         }
     }
     const bool tele_lsc_active = (tele_lsc_ && tele_lsc_->IsActive());
-    const uint64_t glare_sig = (roi_hash << 5) |
+    const uint64_t main_src_bits = zoom_sat_ ? static_cast<uint64_t>(zoom_sat_->GetMainCameraSource()) : 0ULL;
+    const uint64_t glare_sig = (roi_hash << 7) |
+                               ((main_src_bits & 3ULL) << 5) |
                                (tele_lsc_active ? 16ULL : 0ULL) |
                                (streaming ? 8ULL : 0ULL) |
                                ((zoom_sat_ && zoom_sat_->IsAntiGhostEnabled()) ? 4ULL : 0ULL) |

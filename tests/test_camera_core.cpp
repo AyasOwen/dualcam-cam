@@ -1478,6 +1478,51 @@ int main() {
         REQUIRE(!lsc_reloaded.IsActive());
     }
 
+    // 19. Main Camera Source + 1.0x-8.0x 12mm SAT Zoom + Config Override Parsing
+    {
+        cam::application::ZoomSatController zc;
+        REQUIRE(CAM_SUCCEEDED(zc.SetSmoothDurationMs(0)));
+        zc.SetDefaultOpticalScale(3.80f);
+
+        // AUTO_SAT: 1.0x -> WIDE, 3.8x -> transition, 6.0x -> TELE, 8.0x -> clamped 8.0x TELE
+        REQUIRE(CAM_SUCCEEDED(zc.SetZoomRatio(1.0f)));
+        auto st = zc.GetStats(cam::domain::SensorPowerMode::DUAL_SYNC);
+        REQUIRE(st.main_source == cam::domain::MainCameraSource::AUTO_SAT);
+        REQUIRE(st.active_camera == cam::domain::CameraId::WIDE);
+        REQUIRE(std::fabs(st.handoff_zoom - 3.80f) < 0.05f);
+
+        REQUIRE(CAM_SUCCEEDED(zc.SetZoomRatio(6.0f)));
+        st = zc.GetStats(cam::domain::SensorPowerMode::DUAL_SYNC);
+        REQUIRE(st.active_camera == cam::domain::CameraId::TELE);
+        REQUIRE(st.blend_alpha >= 0.99f);
+
+        REQUIRE(CAM_SUCCEEDED(zc.SetZoomRatio(9.5f)));
+        REQUIRE(std::fabs(zc.GetZoomRatio() - 8.0f) < 0.01f);
+
+        // FORCE_WIDE pins active camera to WIDE even at 6.0x; FORCE_TELE pins to TELE even at 1.0x
+        REQUIRE(CAM_SUCCEEDED(zc.SetMainCameraSource(cam::domain::MainCameraSource::FORCE_WIDE)));
+        REQUIRE(CAM_SUCCEEDED(zc.SetZoomRatio(6.0f)));
+        st = zc.GetStats(cam::domain::SensorPowerMode::DUAL_SYNC);
+        REQUIRE(st.active_camera == cam::domain::CameraId::WIDE);
+        REQUIRE(st.blend_alpha <= 0.001f);
+
+        REQUIRE(CAM_SUCCEEDED(zc.SetMainCameraSource(cam::domain::MainCameraSource::FORCE_TELE)));
+        REQUIRE(CAM_SUCCEEDED(zc.SetZoomRatio(1.0f)));
+        st = zc.GetStats(cam::domain::SensorPowerMode::DUAL_SYNC);
+        REQUIRE(st.active_camera == cam::domain::CameraId::TELE);
+        REQUIRE(st.blend_alpha >= 0.999f);
+
+        // Verify TxtConfigProvider parses satDefaultScale, teleStandaloneEvComp, ispDenoiseStrength
+        cam::domain::OverrideSettings parsed{};
+        REQUIRE(CAM_SUCCEEDED(cam::adapters::outbound::TxtConfigProvider::ParseContent(
+            "satDefaultScale=3.80;teleStandaloneEvComp=0.50;ispDenoiseStrength=0.65;ispEdgeEnhanceStrength=0.20;",
+            parsed)));
+        REQUIRE(std::fabs(parsed.sat_default_scale - 3.80f) < 0.01f);
+        REQUIRE(std::fabs(parsed.tele_standalone_ev_comp - 0.50f) < 0.01f);
+        REQUIRE(std::fabs(parsed.isp_denoise_strength - 0.65f) < 0.01f);
+        REQUIRE(std::fabs(parsed.isp_edge_enhance_strength - 0.20f) < 0.01f);
+    }
+
     std::cout << "[test_camera_core] ALL TESTS PASSED!\n";
     return 0;
 }

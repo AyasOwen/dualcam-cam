@@ -144,7 +144,8 @@ CamResult TxtConfigProvider::ParseContent(const std::string& content,
                     out_settings.tele_lsc_enable = b;
                 }
             } else if (key == "threeaslewevperstep" || key == "ispdenoisestrength" ||
-                       key == "ispedgeenhancestrength") {
+                       key == "ispedgeenhancestrength" || key == "satdefaultscale" ||
+                       key == "telestandaloneevcomp") {
                 float f = 0.0f;
                 if (!ParseFloat(val_str, f)) {
                     return CAM_RESULT_E_INVALID_PARAM;
@@ -155,6 +156,10 @@ CamResult TxtConfigProvider::ParseContent(const std::string& content,
                     out_settings.isp_denoise_strength = std::max(0.0f, std::min(1.0f, f));
                 } else if (key == "ispedgeenhancestrength") {
                     out_settings.isp_edge_enhance_strength = std::max(0.0f, std::min(1.0f, f));
+                } else if (key == "satdefaultscale") {
+                    out_settings.sat_default_scale = std::max(1.2f, std::min(6.0f, f));
+                } else if (key == "telestandaloneevcomp") {
+                    out_settings.tele_standalone_ev_comp = std::max(-2.0f, std::min(2.0f, f));
                 }
             } else if (key == "glaremode") {
                 if (val_low == "off") {

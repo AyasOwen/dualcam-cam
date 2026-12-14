@@ -50,6 +50,12 @@ public:
     CamResult SetPowerSaveEnabled(bool enable);
     bool IsPowerSaveEnabled() const noexcept { return power_save_.load(std::memory_order_relaxed); }
 
+    CamResult SetMainCameraSource(domain::MainCameraSource src);
+    domain::MainCameraSource GetMainCameraSource() const noexcept {
+        return main_source_.load(std::memory_order_relaxed);
+    }
+    void SetDefaultOpticalScale(float scale);
+
     // Trigger explicit re-calibration (e.g. from /zoom?recal=1)
     void ResetAlignment();
 
@@ -84,11 +90,13 @@ private:
     std::atomic<uint32_t> smooth_ms_{180};
     std::atomic<bool> anti_ghost_{true};
     std::atomic<bool> power_save_{false};
+    std::atomic<domain::MainCameraSource> main_source_{domain::MainCameraSource::AUTO_SAT};
     mutable std::atomic<float> last_ghost_ratio_{0.0f};
     mutable std::mutex state_mtx_;
     float ramp_start_zoom_{1.0f};
     uint64_t ramp_start_us_{0};
-    float learned_scale_{1.65f};
+    float default_scale_{3.80f};
+    float learned_scale_{3.80f};
 };
 
 }  // namespace cam::application

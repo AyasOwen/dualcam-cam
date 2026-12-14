@@ -18,7 +18,9 @@ constexpr int kWorkW = 256;
 constexpr int kWorkH = 144;
 constexpr uint64_t kLockedIdleIntervalUs = 2000000ULL;  // 0.5 Hz when locked & zoom=1.0x (minimal idle CPU!)
 constexpr uint64_t kLockedZoomIntervalUs = 500000ULL;   // 2.0 Hz when locked & actively zooming
-constexpr uint64_t kUnlockedIntervalUs = 120000ULL;     // ~8.3 Hz when searching / re-locking
+constexpr uint64_t kUnlockedIntervalUs = 150000ULL;     // ~6.7 Hz initial search
+constexpr uint64_t kBackoffMidIntervalUs = 600000ULL;   // Backoff after 3 misses
+constexpr uint64_t kBackoffMaxIntervalUs = 2500000ULL;  // 0.4 Hz deep backoff when unalignable & idle (0 stalls!)
 constexpr int kMinInliers = 10;
 constexpr float kMinInlierRatio = 0.28f;
 constexpr int kDisplaceConfirmFrames = 3;            // 3 consistent displaced frames reject parallax ping-pong
@@ -45,17 +47,17 @@ struct OnlineSpatialAligner::Impl {
     float pending_scale{1.65f};
 
     Impl() {
-        // Multi-scale ORB tuned for wide-to-tele scale ratios (1.0x .. 4.5x), lean CPU footprint
+        // Multi-scale ORB tuned for wide-to-tele scale ratios (1.0x .. 5.5x), lean CPU footprint
         orb = cv::ORB::create(
-            160,    // nfeatures (~2x faster than 220 while preserving 4-DoF lock accuracy)
-            1.25f,  // scaleFactor
-            4,      // nlevels
+            160,    // nfeatures
+            1.20f,  // scaleFactor
+            5,      // nlevels
             15,     // edgeThreshold
             0,      // firstLevel
             2,      // WTA_K
             cv::ORB::HARRIS_SCORE,
             31,     // patchSize
-            15      // fastThreshold (sensitive enough for indoor walls/posters)
+            14      // fastThreshold
         );
     }
 };
@@ -87,16 +89,24 @@ CamResult OnlineSpatialAligner::Update(const domain::FrameBuffer& wide,
     }
 
     const uint64_t now_us = SteadyNowUs();
+    uint64_t attempt_idx = 0;
     {
         std::lock_guard<std::mutex> lock(impl_->mtx);
         uint64_t interval = kUnlockedIntervalUs;
         if (impl_->state.locked && impl_->displace_streak == 0) {
             interval = zoom_active ? kLockedZoomIntervalUs : kLockedIdleIntervalUs;
+        } else if (!zoom_active) {
+            if (impl_->miss_streak >= 6) {
+                interval = kBackoffMaxIntervalUs;
+            } else if (impl_->miss_streak >= 3) {
+                interval = kBackoffMidIntervalUs;
+            }
         }
         if (!force_now && impl_->last_run_ts_us > 0 && (now_us - impl_->last_run_ts_us) < interval) {
             return CAM_RESULT_SUCCESS;
         }
         impl_->last_run_ts_us = now_us;
+        attempt_idx = static_cast<uint64_t>(impl_->miss_streak);
     }
 
     CAM_TRACE_SCOPE(TRACE_MASK_ZOOM, "SAT::OnlineSpatialAlign");
@@ -110,11 +120,13 @@ CamResult OnlineSpatialAligner::Update(const domain::FrameBuffer& wide,
                         const_cast<uint8_t*>(tele.YPlane()),
                         static_cast<size_t>(tele.YStride()));
 
-    // Crop central 75% of Wide to boost scale overlap with Tele (works for 77deg AND 12mm lenses!)
-    const int roi_x = wide.width / 8;
-    const int roi_y = wide.height / 8;
-    const int roi_w = (wide.width * 3) / 4;
-    const int roi_h = (wide.height * 3) / 4;
+    // Alternate Wide ROI crop ratio between 38% (ideal for 12mm M12 Tele ~3.5x-5.0x) and
+    // 75% (ideal for 77deg Tele ~1.4x-2.5x) so ORB pyramid overlaps cleanly across lens swaps!
+    const bool use_narrow_crop = ((attempt_idx & 1ULL) == 0ULL);
+    const int roi_w = use_narrow_crop ? ((wide.width * 38) / 100) : ((wide.width * 3) / 4);
+    const int roi_h = use_narrow_crop ? ((wide.height * 38) / 100) : ((wide.height * 3) / 4);
+    const int roi_x = (wide.width - roi_w) / 2;
+    const int roi_y = (wide.height - roi_h) / 2;
     cv::Mat wide_roi = wide_y_full(cv::Rect(roi_x, roi_y, roi_w, roi_h));
 
     cv::Mat wide_small, tele_small;

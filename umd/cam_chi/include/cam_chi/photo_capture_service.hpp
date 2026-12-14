@@ -11,6 +11,7 @@
 #include <thread>
 #include <vector>
 
+#include "cam_chi/color_shading_corrector.hpp"
 #include "cam_core/domain/camera_types.hpp"
 #include "cam_core/ports/camera_ports.hpp"
 #include "cam_result.h"
@@ -59,7 +60,9 @@ public:
                              std::shared_ptr<ports::ICameraSource> primary_source,
                              std::function<void(bool)> aeb_gate_cb,
                              bool wait_complete,
-                             domain::PhotoCaptureStatus& out_status);
+                             domain::PhotoCaptureStatus& out_status,
+                             domain::CameraId primary_camera = domain::CameraId::WIDE,
+                             const ColorShadingCorrector* tele_lsc = nullptr);
 
     domain::PhotoCaptureStatus GetLastStatus() const;
 
@@ -71,6 +74,8 @@ private:
         domain::SceneDecision scene_decision{domain::SceneDecision::NORMAL};
         std::vector<domain::GlareRoi> glare_rois;
         std::shared_ptr<ports::ICameraSource> primary_source;
+        domain::CameraId primary_camera{domain::CameraId::WIDE};
+        const ColorShadingCorrector* tele_lsc{nullptr};
         std::function<void(bool)> aeb_gate_cb;
         std::vector<std::shared_ptr<domain::SyncedDualFrame>> zsl_snapshot;
     };
