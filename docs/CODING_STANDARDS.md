@@ -42,8 +42,18 @@
 - **`== CAM_RESULT_SUCCESS`**：正常推进。
 - **`< 0`（`E_FAILED` / `E_TIMEOUT` / `E_INVALID_PARAM` / `E_IO` / `E_NOT_READY` / `E_BUSY` / `E_NOT_SUPPORTED`）**：调用方必须用 `CAM_FAILED(res)` 检查并按对应 `LogMask` 打印 `CamResultToStr(res)`，决定透传或降级。
 - **`> 0`（非致命可控状态）**：
-  - `CAM_RESULT_E_DEGRADED`：局部降级但主流程继续（如单摄在线、AEB 缺帧由 ZSL 补帧）。
+  - `CAM_RESULT_E_DEGRADED`：局部降级但主流程继续（如单摄在线、AEB 缺帧由 ZSL 补帧、切模式宽限期单帧透传）。
   - `CAM_RESULT_SCENE_NOT_MATCHED`：场景未命中或模块未激活，零开销跳过。
+
+### 3.1 高通 CamX/CHI 节点健壮性与透传兼容哲学
+- **全量拓扑、按需透传**：Pipeline DAG 保持完整结构（如单摄下的 `3ASync`/`ZoomSatAlign`，或未来未开启的 `EIS`），节点未启用或前置条件不满足时返回 `CAM_RESULT_SCENE_NOT_MATCHED`（或 `CAM_RESULT_E_DEGRADED`），**严禁阻塞或破坏下游节点执行**。
+- **返回值变更原则**：不为了新特性随意破坏既有 `CamResult` 语义；只在需要区分“可降级透传”与“硬错误中止”时收敛返回码，确保前向/后向兼容。
+
+### 3.2 DRQ Dependency 与 `CamFence` 强制契约
+1. **预览关键路径隔离**：`StreamDispatch` 只允许等待纯 CPU 节点（当前 `SceneAnalysis_Fence`，未来 `EisWarp_Fence`），**严禁**依赖 HW IPC（`3ASyncSlave`）、重特征匹配（`ZoomSatAlign`）或传感器异步唤醒（`StandbyReady_Fence`）。
+2. **Submit-Before-Signal & 全路径必 Signal**：同一 `request_id` 的所有 DRQ 节点必须全部 `Submit()` 后再 `Signal(SyncFrame_Fence)`；无论节点成功、跳过还是失败，输出 Fence 必须被 Signal，且汇聚节点（`StreamDispatch` / `3ASyncSlave` / `Hal3ResultJoin`）必须设置 `run_on_dep_error = true`，防止 `HAL3_ResultDone_Fence` 泄漏或 `inflight_q_` 死锁。
+3. **跨请求生命周期 Fence 非阻塞观测**：传感器冷启/热切换等跨多帧操作使用独立 `StandbyReady_Fence` 在 `CHI_PowerCtrl` 后台线程执行，由 `FrameSyncEngine` 非阻塞感知；切入 `DUAL_SYNC` 时不清空活跃路队列，取消唤醒时立即 Signal 防止悬空。
+4. **低频卡死可观测（Stall Watchdog）**：`CHI_ResultPipe` 以低频（~1Hz）调用 `DRQ::DumpPendingStalls(15000us)`，仅在真实超时卡死时通过 `UMD_LOG_FENCE`/`UMD_LOG_DRQ` 输出 `blocker_dep_name` 与未就绪依赖列表，平时零日志刷屏。
 
 ---
 
@@ -62,7 +72,7 @@
 ### 4.3 离线分离落盘与分层验证
 - **严格分目录落盘（默认不刷终端）**：KMD -> `logs/kmd/`（`cam_diag.sh grab-kmd`），UMD -> `logs/umd/cam_umd_*.log`（10MB 轮转，仅 `--console-log` 回显），Trace -> `logs/trace/`。
 - **Perfetto 双模抓取**：关键函数/异步 Span 使用 `CAM_TRACE_SCOPE` / `CAM_TRACE_ASYNC_*` / `CAM_TRACE_COUNTER`，传感器出帧统一发射 `0 -> frame_seq -> 0` 竖针脉冲。优先 `cam_diag.sh systrace [sec] [mask]`（官方 `tools/tracebox` + `config/perfetto_camera.pbtx` -> `.pftrace`）；无 `trace_marker` 权限时自动降级 `.json`。
-- **严禁一次性全开 `umdVerboseMask` + `traceMask`**：使用 `scripts/cam_tiered_verify.py`（4 层正交掩码）或最小定向掩码定位瓶颈，验收后恢复默认配置；画质与 3A 量化验收统一通过 `scripts/verify_native_iq.py` 读取 `/capture-yuv` 原生 `1280×720` NV12。
+- **严禁一次性全开 `umdVerboseMask` + `traceMask`**：公共 Trace/Log/配置热重载/进程占用采样统一封装在 `scripts/cam_debug_lib.py`（禁止重复造轮子）。日常按 `scripts/cam_tiered_verify.py`（4 层正交掩码）排查，负载压测用 `scripts/cam_load_test.py --stress-cores 3`，CPU 指令数/功耗热点用 `scripts/cam_flamegraph.py`（`perf` 硬件 `instructions`/`cycles` 火焰图 + `tegrastats` mW），画质验收统一通过 `scripts/verify_native_iq.py` 读取 `/capture-yuv` 原生 `1280×720` NV12。
 
 ---
 
