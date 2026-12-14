@@ -31,12 +31,13 @@ import cam_debug_lib as dbg  # noqa: E402
 
 
 def find_perf_binary() -> str:
+    # Prefer versioned real perf binary directly; Ubuntu's /usr/bin/perf wrapper fails on -tegra kernels
+    for cand in sorted(glob.glob("/usr/lib/linux-tools*/perf"), reverse=True):
+        if os.access(cand, os.X_OK):
+            return cand
     p = shutil.which("perf")
     if p:
         return p
-    for cand in sorted(glob.glob("/usr/lib/linux-tools*/perf") + glob.glob("/usr/bin/perf*")):
-        if os.access(cand, os.X_OK):
-            return cand
     return ""
 
 
