@@ -54,6 +54,7 @@ struct CameraProfile {
     std::string label;
     int still_width{0};   // Optional dedicated StillStream width (0 = sensor mode native)
     int still_height{0};  // Optional dedicated StillStream height (0 = sensor mode native)
+    bool enable_still_stream{true};  // Set false on Tele to save idle EGL/ISP StillStream RAM
 };
 
 enum class SceneDecision : int {
@@ -205,6 +206,8 @@ struct OverrideSettings {
     float isp_edge_enhance_strength{0.20f};
     float sat_default_scale{7.75f};
     float tele_standalone_ev_comp{0.50f};
+    bool sat_power_save{true};
+    uint32_t sat_cooldown_ms{2500};
 };
 
 struct LscStatus {
@@ -390,8 +393,8 @@ struct ZoomSatStats {
     float last_ghost_ratio{0.0f};
     MainCameraSource main_source{MainCameraSource::AUTO_SAT};
     CameraId active_camera{CameraId::WIDE};
-    SensorPowerMode power_mode{SensorPowerMode::DUAL_SYNC};
-    bool sat_power_save{false};
+    SensorPowerMode power_mode{SensorPowerMode::SINGLE_WIDE};
+    bool sat_power_save{true};
     SpatialAlignment alignment{};
 };
 

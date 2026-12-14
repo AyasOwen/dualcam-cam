@@ -357,6 +357,15 @@ void HttpMjpegServer::ServeMjpegStream(int client_fd, domain::PreviewMode mode) 
         return;
     }
 
+    // Automatically hold a Dual-Cam lease while a dual side-by-side debug client is connected
+    struct ScopedDualStreamLease {
+        application::DualCameraService* svc{nullptr};
+        ~ScopedDualStreamLease() { if (svc) svc->ReleaseDualLease(); }
+    } dual_lease{(mode == domain::PreviewMode::DUAL_SIDE_BY_SIDE) ? service_.get() : nullptr};
+    if (dual_lease.svc) {
+        (void)dual_lease.svc->AcquireDualLease();
+    }
+
     const int sleep_ms = (mode == domain::PreviewMode::ZOOM_SAT) ? 66 : 50;  // 15fps SAT / 20fps Dual debug UI
     std::vector<uint8_t> jpeg;
     while (running_.load(std::memory_order_relaxed)) {

@@ -45,6 +45,8 @@
 #   ispEdgeEnhanceStrength=0.20 (0.0..1.0: Orin hardware ISP EDGE_ENHANCE_MODE_FAST strength, 0% CPU)
 #   satDefaultScale=7.75      (1.2..10.0: fallback Wide->Tele optical zoom handoff ratio for 12mm M12 Tele)
 #   teleStandaloneEvComp=0.50 (-2.0..2.0: Auto-AE EV boost on Tele when 3A Sync is OFF)
+#   satPowerSave=1            (0/1: single-cam on-demand streaming; async pre-warm standby sensor on zoom)
+#   satCooldownMs=2500        (0..30000: cooldown ms before powering off unused sensor after leaving handoff zone)
 # ==============================================================================
 
 traceMask=0x0000;
@@ -66,3 +68,5 @@ ispDenoiseStrength=0.65;
 ispEdgeEnhanceStrength=0.20;
 satDefaultScale=7.75;
 teleStandaloneEvComp=0.50;
+satPowerSave=1;
+satCooldownMs=2500;

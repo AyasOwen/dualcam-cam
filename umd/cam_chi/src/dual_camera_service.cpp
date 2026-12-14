@@ -98,6 +98,8 @@ CamResult DualCameraService::ReloadConfig(domain::OverrideSettings* out_applied)
         (void)zoom_sat_->SetSmoothDurationMs(loaded.zoom_smooth_ms);
         (void)zoom_sat_->SetAntiGhostEnabled(loaded.zoom_anti_ghost);
         zoom_sat_->SetDefaultOpticalScale(loaded.sat_default_scale);
+        (void)zoom_sat_->SetPowerSaveEnabled(loaded.sat_power_save);
+        zoom_sat_->SetCooldownMs(loaded.sat_cooldown_ms);
     }
     if (tele_lsc_) {
         tele_lsc_->SetEnabled(loaded.tele_lsc_enable);
@@ -202,6 +204,18 @@ CamResult DualCameraService::Initialize(const domain::CameraProfile& wide_profil
         return conf_res;
     }
 
+    // Boot directly into SINGLE_WIDE when satPowerSave is enabled (saves ~50% CPU & ~150MB nvargus RAM)
+    {
+        bool power_save = true;
+        {
+            std::lock_guard<std::mutex> lock(settings_mutex_);
+            power_save = settings_.sat_power_save;
+        }
+        if (power_save) {
+            (void)sync_engine_->SetPowerMode(domain::SensorPowerMode::SINGLE_WIDE);
+        }
+    }
+
     CamResult start_res = sync_engine_->Start();
     if (CAM_FAILED(start_res)) {
         UMD_LOG_ERR(UMD_LOG_STATUS, start_res, "FrameSyncEngine failed to start both sensors");
@@ -269,9 +283,10 @@ CamResult DualCameraService::Start() {
     }
     result_thread_ = std::thread(&DualCameraService::ResultDispatchLoop, this);
     submit_thread_ = std::thread(&DualCameraService::SubmitFeederLoop, this);
+    power_thread_ = std::thread(&DualCameraService::PowerTransitionLoop, this);
     UMD_LOG(UMD_LOG_STATUS,
-            "DualCameraService started (CamX async pipeline depth=%zu, DRQ 6-node DAG, pure NV12)",
-            pipeline_depth_);
+            "DualCameraService started (CamX async pipeline depth=%zu, DRQ 6-node DAG, pure NV12, mode=%s)",
+            pipeline_depth_, domain::SensorPowerModeToStr(GetPowerMode()));
     return CAM_RESULT_SUCCESS;
 }
 
@@ -282,8 +297,23 @@ CamResult DualCameraService::Stop() {
         if (sync_engine_) (void)sync_engine_->Stop();
         return CAM_RESULT_SUCCESS;
     }
+    if (sync_engine_) {
+        sync_engine_->CancelWarmup();
+    }
+    power_cv_.notify_all();
     inflight_has_req_cv_.notify_all();
     inflight_has_slot_cv_.notify_all();
+    if (power_thread_.joinable()) {
+        power_thread_.join();
+    }
+    {
+        std::lock_guard<std::mutex> pl(power_mtx_);
+        if (pending_standby_fence_) {
+            (void)pending_standby_fence_->Signal(CAM_RESULT_E_NOT_READY);
+            pending_standby_fence_.reset();
+        }
+        has_pending_power_req_ = false;
+    }
     if (submit_thread_.joinable()) {
         submit_thread_.join();
     }
@@ -381,6 +411,8 @@ void DualCameraService::ProcessResult(const InFlightRequest& inflight,
                           : std::make_shared<core::CamFence>(req_id, "HAL3_ResultDone_Fence");
 
     // Stage 1A (Parallel): 3ASyncMaster (SyncFrame_Fence -> Master3A_Fence, pure CPU ~0.04ms)
+    // Qualcomm pass-through: in single-cam mode, returns SCENE_NOT_MATCHED cleanly so downstream
+    // fences still signal with zero overhead and zero pipeline disruption.
     core::DrqWorkItem master_item{};
     master_item.request_id = req_id;
     master_item.node_name = "3ASyncMaster";
@@ -388,6 +420,9 @@ void DualCameraService::ProcessResult(const InFlightRequest& inflight,
     master_item.signal_fence = f_master_3a;
     master_item.work_fn = [this, ctx]() -> CamResult {
         if (!ctx->frame || !three_a_sync_) return CAM_RESULT_SUCCESS;
+        if (!ctx->frame->wide.HasValidPixels() || !ctx->frame->tele.HasValidPixels()) {
+            return CAM_RESULT_SCENE_NOT_MATCHED;
+        }
         domain::SpatialAlignment al{};
         if (zoom_sat_) {
             al = zoom_sat_->GetAlignment();
@@ -435,6 +470,9 @@ void DualCameraService::ProcessResult(const InFlightRequest& inflight,
     zoom_item.signal_fence = f_zoom_align;
     zoom_item.work_fn = [this, ctx]() -> CamResult {
         if (!zoom_sat_ || !ctx->frame) return CAM_RESULT_SUCCESS;
+        if (!ctx->frame->wide.HasValidPixels() || !ctx->frame->tele.HasValidPixels()) {
+            return CAM_RESULT_SCENE_NOT_MATCHED;
+        }
         // Load-shedding under CPU pressure: skip non-critical alignment when pipeline is saturated & idle zoom
         if (InFlightCount() >= pipeline_depth_ && zoom_sat_->GetTargetZoomRatio() <= 1.05f) {
             return CAM_RESULT_SUCCESS;
@@ -476,7 +514,10 @@ void DualCameraService::ProcessResult(const InFlightRequest& inflight,
         if (ctx->scene_action.should_apply_ev) {
             (void)ApplyMasterExposureComp(ctx->scene_action.target_ev);
         }
-        if (!three_a_sync_) return CAM_RESULT_SUCCESS;
+        if (!three_a_sync_ ||
+            !ctx->frame->wide.HasValidPixels() || !ctx->frame->tele.HasValidPixels()) {
+            return CAM_RESULT_SCENE_NOT_MATCHED;
+        }
         CamResult r = three_a_sync_->ApplySlaveControl(ctx->three_a_decision);
         // Non-Argus backends return E_NOT_SUPPORTED; treat as non-fatal degraded compatibility
         return (r == CAM_RESULT_E_NOT_SUPPORTED) ? CAM_RESULT_SUCCESS : r;
@@ -605,6 +646,27 @@ void DualCameraService::ResultDispatchLoop() {
 CamResult DualCameraService::TriggerSnapshot(SnapshotReport& out_report) {
     CAM_TRACE_SCOPE(TRACE_MASK_PIPELINE, "CHI::SnapshotStream_Capture");
     out_report = SnapshotReport{};
+
+    // Auto-wake both sensors temporarily for native dual NV12 + dual.jpg capture if in single-cam mode
+    struct ScopedDualLease {
+        DualCameraService* svc{nullptr};
+        ~ScopedDualLease() { if (svc) svc->ReleaseDualLease(); }
+    } lease{this};
+    auto ready_fence = AcquireDualLease();
+    if (ready_fence) {
+        (void)ready_fence->Wait(1600);
+        // Wait briefly for first synced dual frame to arrive in latest_frame_
+        const uint64_t deadline = NowUs() + 350000ULL;
+        while (NowUs() < deadline) {
+            {
+                std::lock_guard<std::mutex> lock(frame_mutex_);
+                if (latest_frame_ && latest_frame_->wide.valid && latest_frame_->tele.valid) {
+                    break;
+                }
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        }
+    }
 
     (void)pipeline_.SetStreamEnabled(domain::StreamType::SNAPSHOT, true);
 
@@ -749,6 +811,110 @@ CamResult DualCameraService::SetPowerMode(domain::SensorPowerMode mode) {
     return res;
 }
 
+std::shared_ptr<core::CamFence> DualCameraService::RequestPowerModeAsync(
+    domain::SensorPowerMode mode) {
+    const uint64_t fid = next_power_fence_id_.fetch_add(1, std::memory_order_relaxed);
+    auto fence = std::make_shared<core::CamFence>(fid, "StandbyReady_Fence");
+
+    if (!running_.load(std::memory_order_relaxed)) {
+        CamResult r = SetPowerMode(mode);
+        (void)fence->Signal(r);
+        return fence;
+    }
+
+    if (GetPowerMode() == mode) {
+        (void)fence->Signal(CAM_RESULT_SUCCESS);
+        return fence;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(power_mtx_);
+        if (pending_standby_fence_ && !pending_standby_fence_->IsSignaled()) {
+            (void)pending_standby_fence_->Signal(CAM_RESULT_E_NOT_READY);
+        }
+        // If canceling an active warmup back to single-cam, interrupt warmup wait immediately
+        if (sync_engine_ &&
+            (mode == domain::SensorPowerMode::SINGLE_WIDE ||
+             mode == domain::SensorPowerMode::SINGLE_TELE)) {
+            sync_engine_->CancelWarmup();
+        }
+        pending_power_target_ = mode;
+        pending_standby_fence_ = fence;
+        has_pending_power_req_ = true;
+    }
+    power_cv_.notify_one();
+    return fence;
+}
+
+std::shared_ptr<core::CamFence> DualCameraService::AcquireDualLease() {
+    dual_lease_count_.fetch_add(1, std::memory_order_relaxed);
+    if (GetPowerMode() != domain::SensorPowerMode::DUAL_SYNC) {
+        return RequestPowerModeAsync(domain::SensorPowerMode::DUAL_SYNC);
+    }
+    auto fence = std::make_shared<core::CamFence>(
+        next_power_fence_id_.fetch_add(1, std::memory_order_relaxed), "StandbyReady_Fence");
+    (void)fence->Signal(CAM_RESULT_SUCCESS);
+    return fence;
+}
+
+void DualCameraService::ReleaseDualLease() {
+    int prev = dual_lease_count_.fetch_sub(1, std::memory_order_relaxed);
+    if (prev <= 1) {
+        if (prev <= 0) dual_lease_count_.store(0, std::memory_order_relaxed);
+        power_cv_.notify_one();
+    }
+}
+
+void DualCameraService::PowerTransitionLoop() {
+    (void)::pthread_setname_np(::pthread_self(), "CHI_PowerCtrl");
+    // Pin off sensor cores (Core 2=CAM0, Core 3=CAM1)
+    cpu_set_t cpuset;
+    CPU_ZERO(&cpuset);
+    CPU_SET(0, &cpuset);
+    CPU_SET(1, &cpuset);
+    CPU_SET(4, &cpuset);
+    CPU_SET(5, &cpuset);
+    (void)::pthread_setaffinity_np(::pthread_self(), sizeof(cpuset), &cpuset);
+
+    while (running_.load(std::memory_order_relaxed)) {
+        bool has_req = false;
+        domain::SensorPowerMode target = domain::SensorPowerMode::SINGLE_WIDE;
+        std::shared_ptr<core::CamFence> fence;
+
+        {
+            std::unique_lock<std::mutex> lock(power_mtx_);
+            power_cv_.wait_for(lock, std::chrono::milliseconds(250), [this]() {
+                return has_pending_power_req_ || !running_.load(std::memory_order_relaxed);
+            });
+            if (!running_.load(std::memory_order_relaxed)) break;
+            if (has_pending_power_req_) {
+                has_req = true;
+                target = pending_power_target_;
+                fence = std::move(pending_standby_fence_);
+                has_pending_power_req_ = false;
+            }
+        }
+
+        if (has_req) {
+            CamResult res = SetPowerMode(target);
+            if (fence && !fence->IsSignaled()) {
+                (void)fence->Signal(res);
+            }
+            continue;
+        }
+
+        // Periodic 4Hz cooldown evaluation when no explicit transition is pending
+        if (zoom_sat_ && zoom_sat_->IsPowerSaveEnabled() &&
+            dual_lease_count_.load(std::memory_order_relaxed) <= 0) {
+            const auto cur = GetPowerMode();
+            const auto desired = zoom_sat_->ComputeDesiredPowerMode(cur);
+            if (desired != cur) {
+                (void)SetPowerMode(desired);
+            }
+        }
+    }
+}
+
 CamResult DualCameraService::SetThreeASyncMode(domain::ThreeASyncMode mode) {
     if (!three_a_sync_) return CAM_RESULT_E_NOT_READY;
     CamResult res = three_a_sync_->SetMode(mode);
@@ -780,11 +946,12 @@ core::ByteBufferPool::Stats DualCameraService::GetBufferPoolStats() const {
 CamResult DualCameraService::SetZoomRatio(float ratio) {
     if (!zoom_sat_) return CAM_RESULT_E_NOT_READY;
     CamResult r = zoom_sat_->SetZoomRatio(ratio);
-    if (zoom_sat_->IsPowerSaveEnabled()) {
+    if (zoom_sat_->IsPowerSaveEnabled() &&
+        dual_lease_count_.load(std::memory_order_relaxed) <= 0) {
         const auto cur = GetPowerMode();
         const auto desired = zoom_sat_->ComputeDesiredPowerMode(cur);
         if (desired != cur) {
-            (void)SetPowerMode(desired);
+            (void)RequestPowerModeAsync(desired);
         }
     }
     return r;
@@ -803,11 +970,11 @@ CamResult DualCameraService::SetZoomAntiGhost(bool enable) {
 CamResult DualCameraService::SetSatPowerSave(bool enable) {
     if (!zoom_sat_) return CAM_RESULT_E_NOT_READY;
     CamResult r = zoom_sat_->SetPowerSaveEnabled(enable);
-    if (enable) {
+    if (enable && dual_lease_count_.load(std::memory_order_relaxed) <= 0) {
         const auto cur = GetPowerMode();
         const auto desired = zoom_sat_->ComputeDesiredPowerMode(cur);
         if (desired != cur) {
-            (void)SetPowerMode(desired);
+            (void)RequestPowerModeAsync(desired);
         }
     }
     return r;
@@ -815,7 +982,16 @@ CamResult DualCameraService::SetSatPowerSave(bool enable) {
 
 CamResult DualCameraService::SetMainCameraSource(domain::MainCameraSource src) {
     if (!zoom_sat_) return CAM_RESULT_E_NOT_READY;
-    return zoom_sat_->SetMainCameraSource(src);
+    CamResult r = zoom_sat_->SetMainCameraSource(src);
+    if (zoom_sat_->IsPowerSaveEnabled() &&
+        dual_lease_count_.load(std::memory_order_relaxed) <= 0) {
+        const auto cur = GetPowerMode();
+        const auto desired = zoom_sat_->ComputeDesiredPowerMode(cur);
+        if (desired != cur) {
+            (void)RequestPowerModeAsync(desired);
+        }
+    }
+    return r;
 }
 
 domain::MainCameraSource DualCameraService::GetMainCameraSource() const {

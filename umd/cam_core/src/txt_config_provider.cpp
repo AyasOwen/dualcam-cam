@@ -105,7 +105,7 @@ CamResult TxtConfigProvider::ParseContent(const std::string& content,
             if (key == "kmdlogmask" || key == "umdlogmask" ||
                 key == "umdverbosemask" || key == "tracemask" ||
                 key == "hal3summaryeveryn" || key == "sceneevalhz" ||
-                key == "zoomsmoothms") {
+                key == "zoomsmoothms" || key == "satcooldownms") {
                 uint32_t val = 0;
                 if (!ParseUint32(val_str, val)) {
                     return CAM_RESULT_E_INVALID_PARAM;
@@ -124,10 +124,12 @@ CamResult TxtConfigProvider::ParseContent(const std::string& content,
                     out_settings.scene_eval_hz = std::max(1U, std::min(60U, val));
                 } else if (key == "zoomsmoothms") {
                     out_settings.zoom_smooth_ms = std::min(2000U, val);
+                } else if (key == "satcooldownms") {
+                    out_settings.sat_cooldown_ms = std::min(30000U, val);
                 }
             } else if (key == "sceneenable" || key == "scenehighlightaeenable" ||
                        key == "glareoverlay" || key == "zoomantighost" ||
-                       key == "telelscenable") {
+                       key == "telelscenable" || key == "satpowersave") {
                 bool b = false;
                 if (!ParseBool(val_str, b)) {
                     return CAM_RESULT_E_INVALID_PARAM;
@@ -142,6 +144,8 @@ CamResult TxtConfigProvider::ParseContent(const std::string& content,
                     out_settings.zoom_anti_ghost = b;
                 } else if (key == "telelscenable") {
                     out_settings.tele_lsc_enable = b;
+                } else if (key == "satpowersave") {
+                    out_settings.sat_power_save = b;
                 }
             } else if (key == "threeaslewevperstep" || key == "ispdenoisestrength" ||
                        key == "ispedgeenhancestrength" || key == "satdefaultscale" ||

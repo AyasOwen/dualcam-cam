@@ -90,6 +90,9 @@ public:
     std::vector<core::StreamStatus> GetStreamStatuses() const;
 
     CamResult SetPowerMode(domain::SensorPowerMode mode);
+    std::shared_ptr<core::CamFence> RequestPowerModeAsync(domain::SensorPowerMode mode);
+    std::shared_ptr<core::CamFence> AcquireDualLease();
+    void ReleaseDualLease();
     domain::SensorPowerMode GetPowerMode() const;
 
     // Sub-Plan 4B: Dual-Cam 3A Sync & CamX DRQ / HAL3 KPI observability
@@ -150,6 +153,7 @@ public:
 private:
     void SubmitFeederLoop();
     void ResultDispatchLoop();
+    void PowerTransitionLoop();
     void ProcessResult(const InFlightRequest& inflight,
                        CamResult sync_status,
                        std::shared_ptr<domain::SyncedDualFrame> frame_ptr);
@@ -215,6 +219,16 @@ private:
     std::atomic<bool> degraded_{false};
     std::thread submit_thread_;
     std::thread result_thread_;
+
+    // Async Sensor Power-Transition Worker + StandbyReady_Fence (off HTTP & DRQ critical paths)
+    mutable std::mutex power_mtx_;
+    std::condition_variable power_cv_;
+    bool has_pending_power_req_{false};
+    domain::SensorPowerMode pending_power_target_{domain::SensorPowerMode::SINGLE_WIDE};
+    std::shared_ptr<core::CamFence> pending_standby_fence_;
+    std::atomic<int> dual_lease_count_{0};
+    std::atomic<uint64_t> next_power_fence_id_{1};
+    std::thread power_thread_;
 };
 
 }  // namespace cam::application

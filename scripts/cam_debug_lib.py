@@ -1,0 +1,384 @@
+#!/usr/bin/env python3
+"""
+Shared CamX/CHI Debug, Trace, Log, Footprint & Power Library (SSOT).
+
+Consolidates common utilities so cam_load_test.py, cam_flamegraph.py,
+cam_tiered_verify.py, and future diagnostic tools never reinvent the wheel:
+  - CamHttpClient: typed HTTP JSON/text access to camera_preview_app (:8080)
+  - OverrideConfigGuard: safe backup/apply/reload/restore of cam_override_settings.txt
+  - sample_process_footprint(): instantaneous CPU% + RSS/PSS/Private_Dirty/VmData
+    for both camera_preview_app and nvargus-daemon
+  - TegrastatsMonitor: background Jetson Orin power (VDD_IN / VDD_CPU_GPU_CV mW)
+  - UmdLogWindow: exact UMD log window slicing & [ERR]/stall detection
+  - capture_perfetto_summary(): unified Perfetto .pftrace/.json capture & parse
+"""
+
+import glob
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+ROOT_DIR = os.path.abspath(os.path.join(SCRIPT_DIR, ".."))
+CFG_FILE = os.path.join(ROOT_DIR, "config", "cam_override_settings.txt")
+UMD_LOG_DIR = os.path.join(ROOT_DIR, "logs", "umd")
+TRACE_DIR = os.path.join(ROOT_DIR, "logs", "trace")
+DIAG_SH = os.path.join(SCRIPT_DIR, "cam_diag.sh")
+
+
+class CamHttpClient:
+    """Thin HTTP client for camera_preview_app (:8080)."""
+
+    def __init__(self, base_url: str = "http://127.0.0.1:8080", timeout: float = 5.0):
+        self.base_url = base_url.rstrip("/")
+        self.timeout = timeout
+
+    def get_text(self, path: str, timeout: float = None) -> tuple:
+        t0 = time.monotonic()
+        url = f"{self.base_url}{path}"
+        req = urllib.request.Request(url, method="GET")
+        with urllib.request.urlopen(req, timeout=timeout or self.timeout) as resp:
+            text = resp.read().decode("utf-8", errors="replace")
+        return text, (time.monotonic() - t0) * 1000.0
+
+    def get_json(self, path: str, timeout: float = None) -> tuple:
+        text, lat_ms = self.get_text(path, timeout=timeout)
+        return json.loads(text), lat_ms
+
+    def stats(self) -> dict:
+        data, _ = self.get_json("/stats")
+        return data
+
+    def drq_stats(self) -> dict:
+        data, _ = self.get_json("/drq-stats")
+        return data
+
+    def zoom(self, params: dict = None) -> tuple:
+        q = ("?" + urllib.parse.urlencode(params)) if params else ""
+        return self.get_json(f"/zoom{q}")
+
+    def mode(self, m: str) -> tuple:
+        return self.get_json(f"/mode?m={m}", timeout=8.0)
+
+    def scene(self, params: dict = None) -> tuple:
+        q = ("?" + urllib.parse.urlencode(params)) if params else ""
+        return self.get_json(f"/scene{q}")
+
+    def reload_config(self) -> dict:
+        data, _ = self.get_json("/reload-config")
+        return data
+
+    def capture_photo(self, mode: str = "auto", save_nv12: int = 0, async_mode: int = 0) -> tuple:
+        return self.get_json(
+            f"/capture/photo?mode={mode}&save_nv12={save_nv12}&async={async_mode}",
+            timeout=15.0,
+        )
+
+    def video(self, action: str) -> tuple:
+        return self.get_json(f"/video?action={action}", timeout=8.0)
+
+
+class OverrideConfigGuard:
+    """Context manager to patch config/cam_override_settings.txt and ALWAYS restore it."""
+
+    def __init__(self, updates: dict, http: CamHttpClient = None, cfg_path: str = CFG_FILE):
+        self.updates = updates or {}
+        self.http = http or CamHttpClient()
+        self.cfg_path = cfg_path
+        self._orig_content = None
+
+    def __enter__(self):
+        with open(self.cfg_path, "r", encoding="utf-8") as f:
+            self._orig_content = f.read()
+        if self.updates:
+            self._apply(self.updates)
+            try:
+                self.http.reload_config()
+            except Exception:
+                pass
+        return self
+
+    def _apply(self, updates: dict):
+        lines = self._orig_content.splitlines()
+        remaining = {k.lower(): (k, str(v)) for k, v in updates.items()}
+        out = []
+        for line in lines:
+            stripped = line.strip()
+            if stripped and not stripped.startswith("#") and "=" in stripped:
+                key_raw = stripped.split("=", 1)[0].strip()
+                k_low = key_raw.lower()
+                if k_low in remaining:
+                    orig_k, val = remaining.pop(k_low)
+                    out.append(f"{orig_k}={val};")
+                    continue
+            out.append(line)
+        for _, (orig_k, val) in remaining.items():
+            out.append(f"{orig_k}={val};")
+        with open(self.cfg_path, "w", encoding="utf-8") as f:
+            f.write("\n".join(out) + "\n")
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        if self._orig_content is not None:
+            with open(self.cfg_path, "w", encoding="utf-8") as f:
+                f.write(self._orig_content)
+            try:
+                self.http.reload_config()
+            except Exception:
+                pass
+
+
+def _find_pid(pattern: str, exact: bool = False) -> int:
+    cmd = ["pgrep", "-x", pattern] if exact else ["pgrep", "-f", pattern]
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode != 0 or not res.stdout.strip():
+        return 0
+    return int(res.stdout.strip().splitlines()[0])
+
+
+def _read_proc_cpu_ticks(pid: int) -> int:
+    try:
+        with open(f"/proc/{pid}/stat", "r", encoding="utf-8") as f:
+            raw = f.read()
+        rparen = raw.rfind(")")
+        fields = raw[rparen + 2 :].split()
+        # utime (idx 11) + stime (idx 12) after state field
+        return int(fields[11]) + int(fields[12])
+    except Exception:
+        return 0
+
+
+def _read_proc_status_kb(pid: int) -> dict:
+    out = {}
+    try:
+        with open(f"/proc/{pid}/status", "r", encoding="utf-8") as f:
+            for line in f:
+                if ":" not in line:
+                    continue
+                k, v = line.split(":", 1)
+                if k in ("VmRSS", "RssAnon", "RssFile", "VmData", "VmSwap", "VmHWM", "Threads"):
+                    parts = v.strip().split()
+                    if parts:
+                        out[k] = int(parts[0])
+    except Exception:
+        pass
+    return out
+
+
+def _read_smaps_rollup_kb(pid: int) -> dict:
+    out = {}
+    try:
+        with open(f"/proc/{pid}/smaps_rollup", "r", encoding="utf-8") as f:
+            for line in f:
+                if ":" not in line:
+                    continue
+                k, v = line.split(":", 1)
+                if k in ("Rss", "Pss", "Private_Dirty", "Shared_Clean", "Swap"):
+                    parts = v.strip().split()
+                    if parts:
+                        out[k] = int(parts[0])
+    except Exception:
+        pass
+    return out
+
+
+def sample_process_footprint(sample_sec: float = 0.5) -> dict:
+    """Measure instantaneous CPU% and RSS/PSS/VmData for camera_preview_app & nvargus-daemon."""
+    clk_tck = os.sysconf(os.sysconf_names["SC_CLK_TCK"])
+    app_pid = _find_pid("/bin/camera_preview_app", exact=False)
+    argus_pid = _find_pid("nvargus-daemon", exact=True)
+
+    t0 = time.monotonic()
+    app_c0 = _read_proc_cpu_ticks(app_pid) if app_pid else 0
+    argus_c0 = _read_proc_cpu_ticks(argus_pid) if argus_pid else 0
+    time.sleep(max(0.1, sample_sec))
+    dt = max(1e-3, time.monotonic() - t0)
+    app_c1 = _read_proc_cpu_ticks(app_pid) if app_pid else 0
+    argus_c1 = _read_proc_cpu_ticks(argus_pid) if argus_pid else 0
+
+    app_cpu = ((app_c1 - app_c0) / clk_tck) / dt * 100.0 if app_pid else 0.0
+    argus_cpu = ((argus_c1 - argus_c0) / clk_tck) / dt * 100.0 if argus_pid else 0.0
+
+    app_smaps = _read_smaps_rollup_kb(app_pid) if app_pid else {}
+    app_stat = _read_proc_status_kb(app_pid) if app_pid else {}
+    argus_stat = _read_proc_status_kb(argus_pid) if argus_pid else {}
+
+    app_rss_mb = round(app_smaps.get("Rss", app_stat.get("VmRSS", 0)) / 1024.0, 1)
+    app_pss_mb = round(app_smaps.get("Pss", 0) / 1024.0, 1)
+    app_priv_mb = round(app_smaps.get("Private_Dirty", 0) / 1024.0, 1)
+    argus_rss_mb = round(argus_stat.get("VmRSS", 0) / 1024.0, 1)
+
+    return {
+        "camera_preview_app": {
+            "pid": app_pid,
+            "cpu_pct": round(app_cpu, 1),
+            "rss_mb": app_rss_mb,
+            "pss_mb": app_pss_mb,
+            "private_dirty_mb": app_priv_mb,
+            "threads": app_stat.get("Threads", 0),
+        },
+        "nvargus_daemon": {
+            "pid": argus_pid,
+            "cpu_pct": round(argus_cpu, 1),
+            "rss_mb": argus_rss_mb,
+            "rss_anon_mb": round(argus_stat.get("RssAnon", 0) / 1024.0, 1),
+            "vm_data_mb": round(argus_stat.get("VmData", 0) / 1024.0, 1),
+            "swap_mb": round(argus_stat.get("VmSwap", 0) / 1024.0, 1),
+            "threads": argus_stat.get("Threads", 0),
+        },
+        "total_camera_cpu_pct": round(app_cpu + argus_cpu, 1),
+        "total_camera_rss_mb": round(app_rss_mb + argus_rss_mb, 1),
+        "total_camera_pss_est_mb": round((app_pss_mb or app_rss_mb) + argus_rss_mb, 1),
+    }
+
+
+class TegrastatsMonitor:
+    """Background Jetson Orin power monitor parsing tegrastats mW rails."""
+
+    _RAIL_RE = re.compile(r"(VDD_IN|VDD_CPU_GPU_CV|VDD_SOC)\s+(\d+)mW/(\d+)mW")
+
+    def __init__(self, interval_ms: int = 500):
+        self.interval_ms = interval_ms
+        self._proc = None
+        self._thread = None
+        self._samples = {"VDD_IN": [], "VDD_CPU_GPU_CV": [], "VDD_SOC": []}
+
+    def __enter__(self):
+        if shutil.which("tegrastats") is None:
+            return self
+        self._proc = subprocess.Popen(
+            ["tegrastats", "--interval", str(self.interval_ms)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+        )
+        self._thread = threading.Thread(target=self._reader, daemon=True)
+        self._thread.start()
+        return self
+
+    def _reader(self):
+        assert self._proc and self._proc.stdout
+        for line in self._proc.stdout:
+            for m in self._RAIL_RE.finditer(line):
+                self._samples[m.group(1)].append(int(m.group(2)))
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        if self._proc:
+            self._proc.terminate()
+            try:
+                self._proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                self._proc.kill()
+        if self._thread:
+            self._thread.join(timeout=1)
+
+    def summary(self) -> dict:
+        out = {}
+        for rail, vals in self._samples.items():
+            if vals:
+                out[rail] = {
+                    "avg_mw": round(sum(vals) / len(vals), 1),
+                    "max_mw": max(vals),
+                    "samples": len(vals),
+                }
+        return out
+
+
+class UmdLogWindow:
+    """Captures only UMD log lines appended during a test window."""
+
+    def __init__(self, log_dir: str = UMD_LOG_DIR):
+        self.log_dir = log_dir
+        self._path = None
+        self._offset = 0
+        self.lines = []
+
+    def _latest_log(self):
+        files = sorted(glob.glob(os.path.join(self.log_dir, "cam_umd_*.log")), key=os.path.getmtime)
+        return files[-1] if files else None
+
+    def __enter__(self):
+        self._path = self._latest_log()
+        if self._path and os.path.exists(self._path):
+            self._offset = os.path.getsize(self._path)
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        path = self._latest_log()
+        if not path or not os.path.exists(path):
+            return
+        start = self._offset if path == self._path else 0
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            f.seek(start)
+            self.lines = f.read().splitlines()
+
+    def errors(self) -> list:
+        return [ln for ln in self.lines if "[ERR]" in ln]
+
+    def stalls(self) -> list:
+        return [ln for ln in self.lines if "STALL" in ln or "unsignaled_deps" in ln]
+
+
+def capture_perfetto_summary(duration_sec: int = 4, trace_mask: str = "0x01D4") -> dict:
+    """Run cam_diag.sh systrace and parse FPS & slice stats via test_trace_perf.py."""
+    sys.path.insert(0, SCRIPT_DIR)
+    import test_trace_perf as ttp  # noqa: E402
+
+    res = subprocess.run(
+        ["bash", DIAG_SH, "systrace", str(duration_sec), trace_mask],
+        capture_output=True,
+        text=True,
+        timeout=duration_sec + 25,
+    )
+    trace_file = None
+    for line in (res.stdout + "\n" + res.stderr).splitlines():
+        m = re.search(r"(/home/aa/Camera/logs/trace/\S+\.(?:pftrace|json))", line)
+        if m:
+            trace_file = m.group(1)
+    if not trace_file or not os.path.exists(trace_file):
+        return {"ok": False, "error": "trace file not produced", "rc": res.returncode}
+
+    if trace_file.endswith(".pftrace"):
+        parsed = ttp.parse_pftrace(trace_file)
+    else:
+        parsed = ttp.parse_json_trace(trace_file)
+
+    counters = parsed.get("counters", {})
+    slices = parsed.get("slices", {})
+    fps_summary = {}
+    for name in ("CAM0_Wide_Frame", "CAM1_Tele_Frame", "UMD_FrameOut"):
+        pts = counters.get(name, [])
+        # Count rising needle pulses (val > 0)
+        pulses = [ts for ts, val in pts if val > 0]
+        if len(pulses) >= 2:
+            span_s = max(1e-6, (pulses[-1] - pulses[0]) / 1e6)
+            fps_summary[name] = round((len(pulses) - 1) / span_s, 1)
+        else:
+            fps_summary[name] = 0.0
+
+    slice_summary = {}
+    for sname in ("CHI::ProcessRequest", "CHI::ProcessResult", "CamPipeline::Dispatch", "FrameSync::Evaluate"):
+        durs = sorted(slices.get(sname, []))
+        if durs:
+            p95 = durs[int(0.95 * (len(durs) - 1))]
+            slice_summary[sname] = {
+                "count": len(durs),
+                "avg_ms": round(sum(durs) / len(durs) / 1000.0, 3),
+                "p95_ms": round(p95 / 1000.0, 3),
+                "max_ms": round(durs[-1] / 1000.0, 3),
+            }
+
+    return {
+        "ok": True,
+        "trace_file": trace_file,
+        "format": "pftrace" if trace_file.endswith(".pftrace") else "json",
+        "fps": fps_summary,
+        "slices": slice_summary,
+    }
