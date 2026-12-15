@@ -27,9 +27,9 @@ Read only in this order before planning or editing:
 4. **Prove & Audit**: Run `ctest`, native `1280x720` A/B + Visual QA, 5s Perfetto SLA, Self-Diff Audit, atomic commit.
 
 ### Playbook B: Performance / Memory Optimization
-1. **Measure Baseline**: Capture targeted `traceMask` + `umdVerboseMask` slices (`avg/p95/max`), CPU%, and `/proc/<pid>/smaps_rollup` (`Rss`/`Pss`/`Private_Dirty`) under identical live workload.
-2. **`subtract-before-you-add`**: Remove per-pixel locks/copies, float divisions, unused linked libraries, or `thread_local` full-frame buffers before introducing SIMD/caching.
-3. **Verify Under Load**: Re-run the exact same trace workload + 3-core CPU storm test; confirm `CAM0/CAM1/UMD ≈ 60.0 FPS`, `PulseMax < 0.5ms`, `StreamDispatch < 1ms`, and lower RSS/CPU.
+1. **Measure Baseline**: Follow the 5-phase closed-loop workflow in [references/trace-log-debug-workflow.md](./references/trace-log-debug-workflow.md) (`sudo cam_load_test.py --stress-cores 3` for `TotRSS`/`TotPSS` + `cam_flamegraph.py` for PMU `instructions`/`cycles`).
+2. **`subtract-before-you-add`**: Remove per-pixel locks/copies, hot-loop divisions, unused linked libraries, or `thread_local` full-frame buffers before introducing SIMD/caching.
+3. **Verify Under Load**: Re-run `cam_load_test.py --compare` + 5s Perfetto SLA; confirm `0/0/0` drops, `CAM0/CAM1/UMD ≈ 60.0 FPS`, `PulseMax < 0.5ms`, `StreamDispatch < 1ms`, and lower `TotRSS`/`TotPSS`/CPU.
 
 ### Playbook C: New CHI Feature / DRQ Node
 1. **Budget & Masks First**: Evaluate RAM/CPU/GPU headroom upfront; reserve one-hot `UMD_LOG_*` + `TRACE_MASK_*` in `common/include/cam_logmask.h` and hot-reload keys in `config/cam_override_settings.txt` & `txt_config_provider.cpp`.
@@ -70,7 +70,7 @@ Read only in this order before planning or editing:
 3. **Trace, Load & FlameGraph Verification (Unsandboxed)** — details in [references/trace-log-debug-workflow.md](./references/trace-log-debug-workflow.md):
    ```bash
    python3 /home/aa/Camera/scripts/test_trace_perf.py --capture 5
-   python3 /home/aa/Camera/scripts/cam_load_test.py --stress-cores 3 --compare /home/aa/Camera/logs/trace/load_baseline.json
+   sudo python3 /home/aa/Camera/scripts/cam_load_test.py --stress-cores 3 --compare /home/aa/Camera/logs/trace/load_baseline.json
    python3 /home/aa/Camera/scripts/cam_flamegraph.py --target camera_preview_app --duration 5
    sudo python3 /home/aa/Camera/scripts/test_rapid_zoom_switch.py --duration 8 --trace-mask 0x05D4
    ```

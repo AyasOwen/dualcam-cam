@@ -41,13 +41,13 @@ Run these zero-recompile live probes **before editing code** to prove which laye
 | Symptom | Signals to Inspect | Proven Root Causes & Fixes |
 | :--- | :--- | :--- |
 | **60fps drop / `PulseMax > 0.5ms` under load** | `test_trace_perf.py` + 3-core CPU burn | Worker/HTTP/video threads preempting Cores 2/3 -> enforce `{0,1,4,5}` affinity; check `OnlineSpatialAligner` retry rate if `alignLocked=false`. |
-| **`StreamDispatch` wait `> 1ms`** | `/drq-stats` (`blocker_dep_name`, `wait_dep_us`) | Never wait on HW IPC (`3ASyncSlave`) or `ZoomSatAlign`; wait ONLY on pure-CPU `SceneAnalysis_Fence`. |
+| **`StreamDispatch` wait `> 1ms`** | `/drq-stats` (`blocker_dep_name`, `wait_dep_us`) | Never wait on HW IPC (`Slave3AIpc`) or `ZoomSatAlign`; wait ONLY on pure-CPU `Scene_EarlyFence`. |
 | **`3ASyncMaster` latency `> 0.3ms`** | `traceMask=0x0280` (`DRQ\|3A`) | Per-pixel mutex lock or struct copy inside YUV sampler -> acquire immutable `std::shared_ptr<const LutData>` ONCE per frame. |
 | **Photo HDR preview flash** | T4 `StillStream AEB got[...]` + preview Y trace | Require `setAeLock(true)`, order `{-1.5,+1.5,0.0}`, `SetAebSuspended(250ms)`, preview hold `180ms`. |
 | **CAM1 LSC corner overshoot / NV12≠JPG** | Native `1280x720` NV12 vs `2560x720` `dual.jpg` | Align `Calibrate`, `CorrectYuvSampleFast`, `ApplyNv12ToCopy`, and OpenCV `ApplyBgr` to BT.601 studio-range (16..235) (`version=2` LUT); use `uint16_t` for Q8 `[0..256]` LUTs; run `ResetWbTrims()` + 220ms settle BEFORE calibration. |
 | **3A Sync ON pinkish/magenta vs OFF dark** | Native NV12 `.meta.txt` (`isp_digital_gain`, `awb_gains`) across `ALL/AE_ONLY/OFF` + `/zoom` `alignLocked` | Unaligned `3A=ALL` copies Wide `awb.B` onto Tele despite ~5% lens spectral offset -> ensure `OnlineSpatialAligner` locks so `SampleAlignedOverlapYuv` learns & persists `wb_trim_r/b`; in `3A=OFF`, apply `teleStandaloneEvComp` (`+0.50 EV`) against bright upper wall metering. |
 | **SAT Zoom FOV/axis jump or sudden sharpness pop** | `scripts/test_zoom_sweep.py` (`stepMAD`, `LapStd`, `alignLocked`, `scale`) | Measure true Wide/Tele scale on native NV12 (`22%` crop -> `~7.75x` for 12mm); pan virtual optical center across `alpha: 0->1` to eliminate `alpha=1.0` `dx/dy` snap; apply decaying Tele pre-soften (`sigma: 1.1->0.0`) + mild Wide unsharp mask in transition zone. |
-| **RSS / PSS creep after bursts** | `grep -E '^(Rss\|Pss\|Private_Dirty):' /proc/$(pgrep -f '/bin/camera_preview_app')/smaps_rollup` & `bash driver/scripts/tune_nvargus_mem.sh --check` | Replace `thread_local cv::Mat` with local `cv::Mat` + `malloc_trim(0)` after HDR/`CloseAll`; keep `SINGLE_WIDE` default (`satPowerSave=1`), `kNvBufRingSize=6`, `EGL_STREAM_MODE_MAILBOX`, Tele `enable_still_stream=false`; if `nvargus-daemon` retains >100MB `RssAnon`/`VmSwap` at idle (glibc multi-arena fragmentation), install reversible `sudo bash driver/scripts/tune_nvargus_mem.sh --install`. |
+| **RSS / PSS creep after bursts** | `sudo python3 scripts/cam_load_test.py` (`TotRSS` vs `TotPSS` via dual-process `smaps_rollup`) & `bash driver/scripts/tune_nvargus_mem.sh --check` | Replace `thread_local cv::Mat` with local `cv::Mat` + `malloc_trim(0)` after HDR/`CloseAll`; keep `SINGLE_WIDE` default (`satPowerSave=1`), `lazyStillStream=1`, `kNvBufRingSize=5`, `kZslHistoryDepth=2`, `CAM_ENABLE_GST_BACKEND=OFF`, `EGL_STREAM_MODE_MAILBOX`; install reversible `sudo bash driver/scripts/tune_nvargus_mem.sh --install` (`MALLOC_ARENA_MAX=1`, `64KB` mmap/trim + `CUDA_MODULE_LOADING=LAZY` to prevent eager `libnvscf.so` CUDA cubin preload -> saves `~100-158 MB` in `nvargus-daemon`). |
 | **Camera switch stalls `/zoom` or drops frames** | `cam_load_test.py` & `test_rapid_zoom_switch.py` (`MasterCam_Frame`, `SlaveCam_Active`, `SensorPowerMode`) | Run power transitions off-thread in `CHI_PowerCtrl` with `StandbyReady_Fence`; never cancel `WARMUP_TELE` on `12x` or `WARMUP_WIDE` on `1x`; use monotonic logical `master_frame_seq_` on `MasterCam_Frame`. Note: a 1-frame `~10ms` `Uninterruptible Sleep` on `nvargus-daemon`'s `CaptureSchedule` during cold sensor `Open()` is Tegra VI/ISP kernel power-domain reconfiguration, not a UMD lock bug. |
 | **HAL3 stalls (`>15ms`) from `ZoomSatAlign`** | `/drq-stats` (`stalls`, `Hal3ResultJoin maxWaitDepMs`) | Heavy low-frequency nodes (`>3ms`, e.g., 20ms ORB `ZoomSatAlignNode`) MUST run as `NodePriority::BACKGROUND` + `detached=true` side-branch writing sticky `kPropSpatialAlignment` to `PropertyBus`, never inside 60Hz `Hal3ResultJoin.wait_fences`. |
 
@@ -64,10 +64,10 @@ Run these zero-recompile live probes **before editing code** to prove which laye
 
 ### Phase 1: 10 阶段 3 核全功能负载压测（含并发 MJPEG）
 ```bash
-# 首次建立基线：
-python3 /home/aa/Camera/scripts/cam_load_test.py --stress-cores 3 --save-baseline /home/aa/Camera/logs/trace/load_baseline.json
-# 优化后回归对比（目标 RAM < 260 MB、全阶段 0 新增丢帧、0 DRQ Stall、11/11 功能 PASS）：
-python3 /home/aa/Camera/scripts/cam_load_test.py --stress-cores 3 --compare /home/aa/Camera/logs/trace/load_baseline.json
+# 首次建立基线（推荐 sudo，同时获取内核 .pftrace 与双进程去重 TotPSS）：
+sudo python3 /home/aa/Camera/scripts/cam_load_test.py --stress-cores 3 --save-baseline /home/aa/Camera/logs/trace/load_baseline.json
+# 优化后回归对比（目标 TotRSS/TotPSS < 260 MB、全阶段 0/0/0 丢帧、0 DRQ Stall、11/11 功能 PASS）：
+sudo python3 /home/aa/Camera/scripts/cam_load_test.py --stress-cores 3 --compare /home/aa/Camera/logs/trace/load_baseline.json
 ```
 10 阶段依次覆盖：`S1 单摄稳态` -> `S2 并发 MJPEG + /reload-config` -> `S3 1x→12x 缩放 + 12x↔1x 快速拖拽` -> `S4 /main-cam 锁定 + /mode 双摄` -> `S5 3A Sync 三模式矩阵` -> `S6 Scene + Highlight-AE + Wide/Tele Tap-AE + Glare` -> `S7 Tele 逆 LSC` -> `S8 ZSL + Lazy-StillStream AEB HDR + AUTO 拍照` -> `S9 /capture-yuv + 60fps NV12 录像（自动清理临时录像）` -> `S10 自动冷却回 SINGLE_WIDE + Perfetto/Log 审计`。
 
@@ -76,7 +76,7 @@ python3 /home/aa/Camera/scripts/cam_load_test.py --stress-cores 3 --compare /hom
 | 异常指标 | 定向掩码 / 工具 | 判据与根因定位 |
 | :--- | :--- | :--- |
 | **出现丢帧 (`wide/tele/umdDrops > 0`)** | `sudo python3 scripts/test_rapid_zoom_switch.py --duration 8 --trace-mask 0x05D4` + 查 `CAM0/1_Interval_us`、`PowerTransition_Active`、`UMD_FrameDrop` | 区分三类来源：(a) `CAM0/1_Interval_us > 25ms` 且处于 `PowerTransition_Active=1` -> Tegra VI 停流瞬停；(b) 反相 `sof_delta` 超窗 -> 核对 `half_period + 3.5ms` 与宽限期首帧对齐；(c) 线程被压测抢占 -> 确认 `CAM0/1` 独占 Core 2/3、其余线程全绑 `{0,1,4,5}`。 |
-| **总内存 >= 260 MB** | `umdLogMask |= 0x100000 (MEM)`、`traceMask = 0x81D4` + `/proc/<app>/smaps_rollup` + `tune_nvargus_mem.sh --check` | 拆分 `camera_preview_app`（目标 `<= 40 MB RSS`、`Private_Dirty <= 11 MB`，核查 `thread_local cv::Mat`、`FramePool_Hits`、`CAM_ENABLE_GST_BACKEND=OFF`）与 `nvargus-daemon`（核查 `EglStrmComm` 线程数是否仅 1 条、`lazyStillStream=1`、`VmSwap=0`）。 |
+| **总内存 >= 260 MB** | `umdLogMask |= 0x100000 (MEM)`、`traceMask = 0x81D4` + `sudo` 读双进程 `smaps_rollup` (`TotRSS` vs `TotPSS`) + `tune_nvargus_mem.sh --check` | 先剔除两进程共享 `.so` 约 `~20 MB` 重复计账（核对 `TotPSS`）；拆分 `camera_preview_app`（目标 `<= 40 MB RSS`、`Private_Dirty <= 11 MB`，核查 `thread_local cv::Mat`、`FramePool_Hits`、`CAM_ENABLE_GST_BACKEND=OFF`）与 `nvargus-daemon`（核查 `EglStrmComm` 仅 1 条、`lazyStillStream=1`、`CUDA_MODULE_LOADING=LAZY`、`MALLOC_ARENA_MAX=1`、`VmSwap=0`）。 |
 | **CPU% / 功耗偏高** | `python3 scripts/cam_flamegraph.py --target camera_preview_app --duration 5` | 用硬件 PMU `instructions:u` / `cycles:u` SVG 火焰图 + `tegrastats` (`VDD_CPU_GPU_CV` mW) 锁定 Top-5 函数（优先查 `malloc/free`、热循环除法、`SceneAnalyzer` 频次、每帧拷贝）。 |
 | **某项业务功能 FAIL** | `scripts/cam_tiered_verify.py`（T2=3A/Scene、T3=Glare/Zoom、T4=Photo/HDR、LSC） | 单模块定向抓日志与 Trace，确认是否缺少 `ScopedDualLease`、参数边界越界或异步竞态。 |
 
@@ -102,4 +102,4 @@ Every verified fix/optimization reports concrete Before -> After numbers:
 - **Native `1280x720` IQ**: `verify_native_iq.py` matched-pixel `Y/Cb/Cr` or corner `R/G, B/G` Before vs After + Visual QA verdict (subagent text summary).
 - **Live Trace SLA**: `CAM0/CAM1/UMD` FPS & delivery%, target slice `avg/p95/max`, `StreamDispatch` exec, `OVERALL SLA RESULT: PASS` (plus 3-core storm result if threading/perf changed).
 - **Footprint**: `camera_preview_app` `avg_CPU%`, `RSS/PSS/Private_Dirty` from `smaps_rollup`.
-- **Offline Bundle (when debugging)**: `bash scripts/cam_diag.sh grab-kmd && bash scripts/cam_diag.sh systrace 5 0x7FFE && bash scripts/cam_diag.sh dump`.
+- **Offline Bundle (when debugging)**: `bash scripts/cam_diag.sh grab-kmd && sudo bash scripts/cam_diag.sh systrace 5 0x81D4 && bash scripts/cam_diag.sh dump`.

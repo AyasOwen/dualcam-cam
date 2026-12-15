@@ -10,11 +10,11 @@ Compact lookup companion for `jetson-argus-camx-dev` (architectural contracts li
 [KMD Kernel]  driver/src/nv_imx219.c (nv_imx219.ko + dual-cam DTBO)
                   │  CSI-A (CAM0 Wide 120°) & CSI-C (CAM1 Tele 12mm M12)
                   ▼
-[UMD Core]    LibArgusSource (6-slot Pitch-Linear NvBufSurface Ring, MAILBOX EGLStream, zero-copy NV12)
+[UMD Core]    LibArgusSource (5-slot Pitch-Linear NvBufSurface Ring, MAILBOX EGLStream, zero-copy NV12)
   libcam_core.so  │  CAM0 -> Core 2, CAM1 -> Core 3 (default SINGLE_WIDE; Tele StillStream disabled)
-                  │  Wide: PreviewStream + StillStream (zero-flash AEB); Tele: PreviewStream only
+                  │  Wide: PreviewStream + Lazy On-Demand StillStream (lazyStillStream=1); Tele: PreviewStream only
                   ▼
-[KMD-Sync]    FrameSyncEngine (libcam_kmd_sync.so: instant SOF match <= 8.83ms, zero-drop WARMUP_* pass-through)
+[KMD-Sync]    FrameSyncEngine (libcam_kmd_sync.so: instant SOF match <= 11.83ms, ObjectPool, zero-drop WARMUP_* & CRM drop_ack)
                   ▼
 [UMD CHI]     DualCameraService (libcam_chi.so, Depth=4 InFlight + DRQ 2.0 Priority Shared Pool + PropertyBus)
   Cores {0,1,4,5}  ├─ Async Power: CHI_PowerCtrl + StandbyReady_Fence (SINGLE_WIDE <-> WARMUP_* <-> DUAL_SYNC <-> SINGLE_TELE)
@@ -22,7 +22,7 @@ Compact lookup companion for `jetson-argus-camx-dev` (architectural contracts li
                    ├─ Dual-Cam Topology  : + AeSyncNode(NORMAL) -> AwbSyncNode(NORMAL, kPropAeDecision) -> Slave3AIpcNode(NORMAL) + Detached ZoomSatAlignNode(BACKGROUND, max=1 -> sticky kPropSpatialAlignment)
                    ├─ Master/Slave Trace : Monotonic MasterCam_Frame + MasterCam_Source(0=W,1=F,2=T) + SlaveCam_Active(0=OFF,1=WARMUP,2=SYNCED)
                    └─ Future Nodes       : EisNode / OisNode / AiNode follow identical ICamNode + PropertyBus contract
-                   └─ On-Demand / Async: PhotoCaptureService (ZSL 3-slot + AEB Mertens HDR),
+                   └─ On-Demand / Async: PhotoCaptureService (ZSL 2-slot + Lazy-StillStream AEB Mertens HDR),
                                          SpecularGlareRemover (ROI Yang/Shen + Telea),
                                          ColorShadingCorrector (CAM1 32x18 inverse LSC NEON)
                   ▼
@@ -37,10 +37,10 @@ Compact lookup companion for `jetson-argus-camx-dev` (architectural contracts li
 | :--- | :--- |
 | **Common & Config** | `common/include/{cam_result.h,cam_logmask.h,cam_logger.hpp}`, `config/{cam_override_settings.txt,perfetto_camera.pbtx}`, `config/cam1_tele_lsc_lut.txt` *(runtime, gitignored)* |
 | **KMD & Sync** | `driver/src/{nv_imx219.c,imx219_mode_tbls.h}`, `driver/dts/*.dts`, `driver/scripts/{install,uninstall,gen_dts,apply_logmask}.sh`, `driver/sync/{include,src}/frame_sync_engine.*` |
-| **UMD Core** (`libcam_core.so`) | `umd/cam_core/include/cam_core/{domain/camera_types.hpp,ports/camera_ports.hpp,cam_node.hpp,drq.hpp,pipeline.hpp,sync_primitives.hpp}`, `umd/cam_core/src/{libargus_source,gst_appsink_source,txt_config_provider,kmd_sysfs_adapter,opencv_frame_composer,yuv_file_storage,drq}.cpp` |
+| **UMD Core** (`libcam_core.so`) | `umd/cam_core/include/cam_core/{domain/camera_types.hpp,ports/camera_ports.hpp,cam_node.hpp,drq.hpp,pipeline.hpp,sync_primitives.hpp}`, `umd/cam_core/src/{libargus_source,txt_config_provider,kmd_sysfs_adapter,opencv_frame_composer,yuv_file_storage,drq}.cpp` *(optional `gst_appsink_source.cpp` via `-DCAM_ENABLE_GST_BACKEND=ON`)* |
 | **UMD CHI** (`libcam_chi.so`) | `umd/cam_chi/{include/cam_chi,src}/{chi_nodes,dual_camera_service,three_a_sync_node,scene_analyzer,specular_glare_remover,photo_capture_service,online_spatial_aligner,zoom_sat_controller,color_shading_corrector}.*` |
 | **App Shell** | `apps/preview_app/src/{main.cpp,http_mjpeg_server.hpp,http_mjpeg_server.cpp}` |
-| **Tests & Scripts** | `tests/test_camera_core.cpp`, `scripts/{cam_debug_lib.py,cam_load_test.py,cam_flamegraph.py,test_trace_perf.py,cam_tiered_verify.py,verify_native_iq.py,test_zoom_sweep.py,cam_diag.sh,setup_perfetto.sh}`, `driver/scripts/tune_nvargus_mem.sh` |
+| **Tests & Scripts** | `tests/test_camera_core.cpp`, `scripts/{cam_debug_lib.py,cam_load_test.py,cam_flamegraph.py,test_trace_perf.py,test_rapid_zoom_switch.py,cam_tiered_verify.py,verify_native_iq.py,test_zoom_sweep.py,cam_diag.sh,setup_perfetto.sh}`, `driver/scripts/tune_nvargus_mem.sh` |
 
 ---
 
