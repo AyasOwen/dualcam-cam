@@ -53,28 +53,45 @@ Run these zero-recompile live probes **before editing code** to prove which laye
 
 ---
 
-## 5. Repeatable Load Testing & CPU Instruction Flame Graphs (`encode-lessons-in-structure`)
+## 5. 负载场景全功能测试与性能优化闭环工作流 (`encode-lessons-in-structure`)
 
-All shared HTTP, Config-Guard, Perfetto, UMD log slicing, RSS/PSS, and `tegrastats` helpers live in `scripts/cam_debug_lib.py` (SSOT — do not duplicate).
+所有公共 HTTP、配置热重载保护、Perfetto、UMD 日志切片、进程 RSS/PSS/CPU 采样与 `tegrastats` 功耗监控均统一封装在 `scripts/cam_debug_lib.py`（SSOT，禁止重复造轮子）。每次在负载场景下排查丢帧、压降内存或优化功耗时，严格按以下 5 阶段闭环执行：
 
-1. **Full-Feature 3-Core Load Test & Baseline Diff**:
-   ```bash
-   python3 /home/aa/Camera/scripts/cam_load_test.py --stress-cores 3 --save-baseline /home/aa/Camera/logs/trace/load_baseline.json
-   # After optimization, diff against baseline:
-   python3 /home/aa/Camera/scripts/cam_load_test.py --stress-cores 3 --compare /home/aa/Camera/logs/trace/load_baseline.json
-   ```
-   Verifies `SINGLE_WIDE` boot/cooldown, `<30ms` non-blocking `/zoom`, 0 DRQ stalls, 60fps under 3-core burn, ZSL/HDR photo, NV12 video, and `<300MB` (target `<=200MB`) camera RAM.
-2. **CPU Instruction-Count Flame Graph & Power Profiling**:
-   ```bash
-   python3 /home/aa/Camera/scripts/cam_flamegraph.py --target camera_preview_app --duration 5
-   ```
-   Samples hardware PMU `instructions:u` & `cycles:u` alongside `tegrastats` (`VDD_IN`/`VDD_CPU_GPU_CV` mW) to generate a standalone interactive SVG FlameGraph (`logs/trace/flame_*_instructions_*.svg`) + Top-15 IPC/instruction power table. *(Automatically prefers `/usr/lib/linux-tools*/perf` directly because Ubuntu's `/usr/bin/perf` wrapper fails on `5.15.199-tegra`; falls back to `tegrastats` + per-thread CPU if `perf` is absent.)*
-3. **Periodic Log, Trace & Test-Capture Cleanup**:
-   Keep only the latest 5 traces/flamegraphs/logs + `load_baseline.json`, and prune temporary `captures/video/*.nv12` after load tests:
+### Phase 0: 压测前环境与基线预检
+1. 确认 `config/cam_override_settings.txt` 处于干净默认值（`traceMask=0x0000`、`umdVerboseMask=0x00000`、`satPowerSave=1`、`lazyStillStream=1`、`sceneEvalHz=10`）。
+2. 检查 `nvargus-daemon` 内存调优与历史 Swap：`bash /home/aa/Camera/driver/scripts/tune_nvargus_mem.sh --check`（若未安装或长期运行累积 `VmSwap > 10MB`，先由用户执行 `sudo bash /home/aa/Camera/driver/scripts/tune_nvargus_mem.sh --install` 刷新干净基线）。
+3. 检查内核 Perfetto 写权限：若重启后 `/sys/kernel/tracing/trace_marker` 不可写，运行 `sudo /home/aa/Camera/scripts/setup_perfetto.sh`。
+
+### Phase 1: 10 阶段 3 核全功能负载压测（含并发 MJPEG）
+```bash
+# 首次建立基线：
+python3 /home/aa/Camera/scripts/cam_load_test.py --stress-cores 3 --save-baseline /home/aa/Camera/logs/trace/load_baseline.json
+# 优化后回归对比（目标 RAM < 260 MB、全阶段 0 新增丢帧、0 DRQ Stall、11/11 功能 PASS）：
+python3 /home/aa/Camera/scripts/cam_load_test.py --stress-cores 3 --compare /home/aa/Camera/logs/trace/load_baseline.json
+```
+10 阶段依次覆盖：`S1 单摄稳态` -> `S2 并发 MJPEG + /reload-config` -> `S3 1x→12x 缩放 + 12x↔1x 快速拖拽` -> `S4 /main-cam 锁定 + /mode 双摄` -> `S5 3A Sync 三模式矩阵` -> `S6 Scene + Highlight-AE + Wide/Tele Tap-AE + Glare` -> `S7 Tele 逆 LSC` -> `S8 ZSL + Lazy-StillStream AEB HDR + AUTO 拍照` -> `S9 /capture-yuv + 60fps NV12 录像（自动清理临时录像）` -> `S10 自动冷却回 SINGLE_WIDE + Perfetto/Log 审计`。
+
+### Phase 2: 按失败指标路由正交诊断（严禁全开掩码）
+
+| 异常指标 | 定向掩码 / 工具 | 判据与根因定位 |
+| :--- | :--- | :--- |
+| **出现丢帧 (`wide/tele/umdDrops > 0`)** | `sudo python3 scripts/test_rapid_zoom_switch.py --duration 8 --trace-mask 0x05D4` + 查 `CAM0/1_Interval_us`、`PowerTransition_Active`、`UMD_FrameDrop` | 区分三类来源：(a) `CAM0/1_Interval_us > 25ms` 且处于 `PowerTransition_Active=1` -> Tegra VI 停流瞬停；(b) 反相 `sof_delta` 超窗 -> 核对 `half_period + 3.5ms` 与宽限期首帧对齐；(c) 线程被压测抢占 -> 确认 `CAM0/1` 独占 Core 2/3、其余线程全绑 `{0,1,4,5}`。 |
+| **总内存 >= 260 MB** | `umdLogMask |= 0x100000 (MEM)`、`traceMask = 0x81D4` + `/proc/<app>/smaps_rollup` + `tune_nvargus_mem.sh --check` | 拆分 `camera_preview_app`（目标 `<= 40 MB RSS`、`Private_Dirty <= 11 MB`，核查 `thread_local cv::Mat`、`FramePool_Hits`、`CAM_ENABLE_GST_BACKEND=OFF`）与 `nvargus-daemon`（核查 `EglStrmComm` 线程数是否仅 1 条、`lazyStillStream=1`、`VmSwap=0`）。 |
+| **CPU% / 功耗偏高** | `python3 scripts/cam_flamegraph.py --target camera_preview_app --duration 5` | 用硬件 PMU `instructions:u` / `cycles:u` SVG 火焰图 + `tegrastats` (`VDD_CPU_GPU_CV` mW) 锁定 Top-5 函数（优先查 `malloc/free`、热循环除法、`SceneAnalyzer` 频次、每帧拷贝）。 |
+| **某项业务功能 FAIL** | `scripts/cam_tiered_verify.py`（T2=3A/Scene、T3=Glare/Zoom、T4=Photo/HDR、LSC） | 单模块定向抓日志与 Trace，确认是否缺少 `ScopedDualLease`、参数边界越界或异步竞态。 |
+
+### Phase 3: 单变量根因修复与结构固化
+- 遵循 `attack-the-premise` -> `subtract-before-you-add` -> `fix-root-causes`：每次只改一个明确根因，优先在成熟 CamX/CHI 框架内外科手术式调整。
+- 遵循 `encode-lessons-in-structure`：每个修好的负载 Bug 必须补进 `tests/test_camera_core.cpp` 或 `scripts/cam_load_test.py` 门禁断言。
+
+### Phase 4: 交付门禁与周期磁盘清理
+1. 回归全通过：`ctest` + `cam_load_test.py --stress-cores 3 --compare` + `cam_flamegraph.py` + 原生 `1280x720` NV12 校验（绝不用 `640x360` `/snapshot` 判画质）。
+2. 验收通过后刷新 `logs/trace/load_baseline.json` 作为下一轮迭代基线，并清理历史日志/Trace/测试录像（仅保留活跃日志、最近 5 份 Trace/火焰图与 `load_baseline.json`）：
    ```bash
    ls -t /home/aa/Camera/logs/umd/cam_umd_*.log | tail -n +6 | xargs -r rm -f
    ls -t /home/aa/Camera/logs/trace/*.{pftrace,json,svg} 2>/dev/null | grep -v load_baseline.json | tail -n +6 | xargs -r rm -f
    ```
+3. 执行 Self-Diff Audit（确认 `config/cam_override_settings.txt` 无残留调试掩码、无 `/tmp` 垃圾）并提交原子 Conventional Commit。
 
 ---
 
