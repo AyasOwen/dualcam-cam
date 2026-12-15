@@ -68,7 +68,13 @@ All shared HTTP, Config-Guard, Perfetto, UMD log slicing, RSS/PSS, and `tegrasta
    ```bash
    python3 /home/aa/Camera/scripts/cam_flamegraph.py --target camera_preview_app --duration 5
    ```
-   Samples hardware PMU `instructions:u` & `cycles:u` alongside `tegrastats` (`VDD_IN`/`VDD_CPU_GPU_CV` mW) to generate a standalone interactive SVG FlameGraph (`logs/trace/flame_*_instructions_*.svg`) + Top-15 IPC/instruction power table. *(If `perf` is missing on `5.15.199-tegra`, installs via `linux-tools-common linux-tools-generic`, and gracefully falls back to `tegrastats` + per-thread CPU breakdown.)*
+   Samples hardware PMU `instructions:u` & `cycles:u` alongside `tegrastats` (`VDD_IN`/`VDD_CPU_GPU_CV` mW) to generate a standalone interactive SVG FlameGraph (`logs/trace/flame_*_instructions_*.svg`) + Top-15 IPC/instruction power table. *(Automatically prefers `/usr/lib/linux-tools*/perf` directly because Ubuntu's `/usr/bin/perf` wrapper fails on `5.15.199-tegra`; falls back to `tegrastats` + per-thread CPU if `perf` is absent.)*
+3. **Periodic Log, Trace & Test-Capture Cleanup**:
+   Keep only the latest 5 traces/flamegraphs/logs + `load_baseline.json`, and prune temporary `captures/video/*.nv12` after load tests:
+   ```bash
+   ls -t /home/aa/Camera/logs/umd/cam_umd_*.log | tail -n +6 | xargs -r rm -f
+   ls -t /home/aa/Camera/logs/trace/*.{pftrace,json,svg} 2>/dev/null | grep -v load_baseline.json | tail -n +6 | xargs -r rm -f
+   ```
 
 ---
 

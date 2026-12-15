@@ -79,6 +79,7 @@
 - **严格分目录落盘（默认不刷终端）**：KMD -> `logs/kmd/`（`cam_diag.sh grab-kmd`），UMD -> `logs/umd/cam_umd_*.log`（10MB 轮转，仅 `--console-log` 回显），Trace -> `logs/trace/`。
 - **Perfetto 双模抓取**：关键函数/异步 Span 使用 `CAM_TRACE_SCOPE` / `CAM_TRACE_ASYNC_*` / `CAM_TRACE_COUNTER`，传感器出帧统一发射 `0 -> frame_seq -> 0` 竖针脉冲。优先 `cam_diag.sh systrace [sec] [mask]`（官方 `tools/tracebox` + `config/perfetto_camera.pbtx` -> `.pftrace`）；无 `trace_marker` 权限时自动降级 `.json`。
 - **严禁一次性全开 `umdVerboseMask` + `traceMask`**：公共 Trace/Log/配置热重载/进程占用采样统一封装在 `scripts/cam_debug_lib.py`（禁止重复造轮子）。日常按 `scripts/cam_tiered_verify.py`（4 层正交掩码）排查，负载压测用 `scripts/cam_load_test.py --stress-cores 3`，CPU 指令数/功耗热点用 `scripts/cam_flamegraph.py`（`perf` 硬件 `instructions`/`cycles` 火焰图 + `tegrastats` mW），画质验收统一通过 `scripts/verify_native_iq.py` 读取 `/capture-yuv` 原生 `1280×720` NV12。
+- **定期清理策略**：定期清理 `logs/{kmd,umd,trace}/` 历史文件（仅保留当前活跃日志、最近 5 份 `.pftrace`/`.json`/火焰图及 `load_baseline.json`）与压测残留的 `captures/video/*.nv12`，避免 Jetson 磁盘膨胀影响 60fps 落盘。
 
 ---
 
