@@ -88,11 +88,13 @@ int main(int argc, char** argv) {
     std::signal(SIGINT, SignalHandler);
     std::signal(SIGTERM, SignalHandler);
 
-    // Embedded 4GB RAM allocator hygiene: cap per-thread glibc arenas & mmap/munmap large
-    // OpenCV frames (>128KB) directly back to Linux so HDR/SAT bursts leave 0 permanent RSS bloat!
-    (void)::mallopt(M_ARENA_MAX, 2);
-    (void)::mallopt(M_TRIM_THRESHOLD, 128 * 1024);
-    (void)::mallopt(M_MMAP_THRESHOLD, 128 * 1024);
+    // Embedded 4GB RAM allocator & CUDA lazy-loading hygiene: single glibc arena + 64KB mmap/trim
+    // + lazy CUDA module loading so HDR/SAT bursts & Argus client libs leave minimal RSS bloat!
+    (void)::mallopt(M_ARENA_MAX, 1);
+    (void)::mallopt(M_TRIM_THRESHOLD, 64 * 1024);
+    (void)::mallopt(M_MMAP_THRESHOLD, 64 * 1024);
+    (void)::setenv("CUDA_MODULE_LOADING", "LAZY", 1);
+    (void)::setenv("CUDA_ENABLE_MODULE_LAZY_LOADING", "1", 1);
 
     // Prevent SSH X11 forwarding (e.g. DISPLAY=localhost:10.0) from breaking headless Tegra
     // EGLStream::FrameConsumer::create() with BadParameter!

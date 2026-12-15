@@ -866,6 +866,13 @@ CamResult DualCameraService::SetPowerMode(domain::SensorPowerMode mode) {
     if (scene_analyzer_ && prev_mode != mode) {
         scene_analyzer_->ResetGlareTracks();
     }
+    if (prev_mode == domain::SensorPowerMode::DUAL_SYNC &&
+        (mode == domain::SensorPowerMode::SINGLE_WIDE ||
+         mode == domain::SensorPowerMode::SINGLE_TELE)) {
+        std::lock_guard<std::mutex> lock(jpeg_cache_mtx_);
+        cached_jpeg_.clear();
+        cached_jpeg_.shrink_to_fit();
+    }
     degraded_.store(CAM_IS_DEGRADED(res), std::memory_order_relaxed);
     return res;
 }

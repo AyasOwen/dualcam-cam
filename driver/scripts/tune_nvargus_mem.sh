@@ -75,10 +75,13 @@ fi
 
 # Install drop-in (idempotent, with .orig.bak backup if pre-existing)
 CONTENT="[Service]
-Environment=\"MALLOC_ARENA_MAX=2\"
+Environment=\"MALLOC_ARENA_MAX=1\"
 Environment=\"MALLOC_MMAP_THRESHOLD_=65536\"
 Environment=\"MALLOC_TRIM_THRESHOLD_=65536\"
 Environment=\"MALLOC_TOP_PAD_=65536\"
+Environment=\"CUDA_MODULE_LOADING=LAZY\"
+Environment=\"CUDA_ENABLE_MODULE_LAZY_LOADING=1\"
+Environment=\"CUDA_CACHE_DISABLE=1\"
 "
 
 if [[ "${DRY_RUN}" -eq 1 ]]; then
