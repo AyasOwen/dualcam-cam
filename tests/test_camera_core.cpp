@@ -1599,6 +1599,135 @@ int main() {
         REQUIRE(CAM_SUCCEEDED(svc_p.Stop()));
     }
 
+    // 21. CamX DRQ 2.0: Priority Shared Pool, PropertyBus CheckDependenciesMet, Early-Fence Split,
+    //     Detached BACKGROUND Side-Branch (0 HAL3 stalls) & Single-Cam Topology Pruning
+    {
+        cam::core::DeferredRequestQueue drq2("CamX_DRQ2_Test", 4, 1);
+        REQUIRE(CAM_SUCCEEDED(drq2.Start()));
+        cam::core::PropertyBus pbus;
+        pbus.RegisterPublishListener([&](cam::core::PropertyId id) {
+            drq2.NotifyPropertyPublished(id);
+        });
+
+        // 21a. PropertyBus + CheckDependenciesMet + TFE-style Early-Fence Split
+        auto f_early = std::make_shared<cam::core::CamFence>(201, "TFE_EarlyFence");
+        auto f_prod_done = std::make_shared<cam::core::CamFence>(201, "TFE_DoneFence");
+        auto f_cons_done = std::make_shared<cam::core::CamFence>(201, "Consumer_DoneFence");
+        std::atomic<uint64_t> cons_start_us{0};
+        std::atomic<uint64_t> prod_tail_end_us{0};
+        std::atomic<int> read_prop_val{0};
+
+        // Consumer waits ONLY on f_early + kPropSceneOverlay (must run BEFORE producer tail finishes!)
+        cam::core::DrqWorkItem cons{};
+        cons.request_id = 201;
+        cons.node_name = "EarlyConsumer";
+        cons.priority = cam::core::NodePriority::CRITICAL;
+        cons.wait_fences = {f_early};
+        cons.required_properties = {cam::core::PropertyId::kPropSceneOverlay};
+        cons.prop_bus = &pbus;
+        cons.signal_fence = f_cons_done;
+        cons.work_fn = [&]() -> CamResult {
+            cons_start_us.store(cam::core::DeferredRequestQueue::SteadyNowUs());
+            int v = 0;
+            if (pbus.Get(cam::core::PropertyId::kPropSceneOverlay, v)) {
+                read_prop_val.store(v);
+            }
+            return CAM_RESULT_SUCCESS;
+        };
+        REQUIRE(CAM_SUCCEEDED(drq2.Submit(std::move(cons))));
+
+        // Producer publishes kPropSceneOverlay & signals f_early, then sleeps 25ms in deferred tail
+        cam::core::DrqWorkItem prod{};
+        prod.request_id = 201;
+        prod.node_name = "TfeProducer";
+        prod.priority = cam::core::NodePriority::CRITICAL;
+        prod.early_fence = f_early;
+        prod.signal_fence = f_prod_done;
+        prod.work_fn = [&]() -> CamResult {
+            pbus.Publish(cam::core::PropertyId::kPropSceneOverlay, 42);
+            (void)f_early->Signal(CAM_RESULT_SUCCESS);
+            std::this_thread::sleep_for(std::chrono::milliseconds(25));
+            prod_tail_end_us.store(cam::core::DeferredRequestQueue::SteadyNowUs());
+            return CAM_RESULT_SUCCESS;
+        };
+        REQUIRE(CAM_SUCCEEDED(drq2.Submit(std::move(prod))));
+
+        REQUIRE(CAM_SUCCEEDED(f_cons_done->Wait(500)));
+        REQUIRE(read_prop_val.load() == 42);
+        REQUIRE(CAM_SUCCEEDED(f_prod_done->Wait(500)));
+        REQUIRE(cons_start_us.load() < prod_tail_end_us.load());
+
+        // 21b. Detached BACKGROUND 25ms Side-Branch never blocks CRITICAL node or triggers DRQ stalls
+        auto f_bg1 = std::make_shared<cam::core::CamFence>(202, "Bg1_Done");
+        auto f_bg2 = std::make_shared<cam::core::CamFence>(202, "Bg2_Done");
+        auto f_crit = std::make_shared<cam::core::CamFence>(202, "Crit_Done");
+        std::atomic<int> max_bg_seen{0};
+        std::atomic<int> cur_bg{0};
+
+        auto make_bg = [&](std::shared_ptr<cam::core::CamFence> f) {
+            cam::core::DrqWorkItem it{};
+            it.request_id = 202;
+            it.node_name = "HeavyBgAlign";
+            it.priority = cam::core::NodePriority::BACKGROUND;
+            it.detached = true;
+            it.signal_fence = std::move(f);
+            it.work_fn = [&]() -> CamResult {
+                int c = cur_bg.fetch_add(1) + 1;
+                if (c > max_bg_seen.load()) max_bg_seen.store(c);
+                std::this_thread::sleep_for(std::chrono::milliseconds(25));
+                cur_bg.fetch_sub(1);
+                return CAM_RESULT_SUCCESS;
+            };
+            return it;
+        };
+        REQUIRE(CAM_SUCCEEDED(drq2.Submit(make_bg(f_bg1))));
+        REQUIRE(CAM_SUCCEEDED(drq2.Submit(make_bg(f_bg2))));
+
+        const uint64_t t_c0 = cam::core::DeferredRequestQueue::SteadyNowUs();
+        cam::core::DrqWorkItem crit{};
+        crit.request_id = 202;
+        crit.node_name = "FastCritDispatch";
+        crit.priority = cam::core::NodePriority::CRITICAL;
+        crit.signal_fence = f_crit;
+        crit.work_fn = []() -> CamResult { return CAM_RESULT_SUCCESS; };
+        REQUIRE(CAM_SUCCEEDED(drq2.Submit(std::move(crit))));
+
+        REQUIRE(CAM_SUCCEEDED(f_crit->Wait(500)));
+        const uint64_t crit_ms = (cam::core::DeferredRequestQueue::SteadyNowUs() - t_c0) / 1000ULL;
+        REQUIRE(crit_ms < 10ULL);  // Unblocked despite 2x 25ms BACKGROUND tasks!
+        REQUIRE(drq2.DumpPendingStalls(5000ULL, false).empty());
+        REQUIRE(CAM_SUCCEEDED(f_bg1->Wait(500)));
+        REQUIRE(CAM_SUCCEEDED(f_bg2->Wait(500)));
+        REQUIRE(max_bg_seen.load() == 1);  // Enforced max_concurrent_background = 1!
+        REQUIRE(CAM_SUCCEEDED(drq2.Stop()));
+
+        // 21c. Single-Cam Topology Pruning: AeSync / AwbSync / ZoomSatAlign are NOT scheduled in SINGLE_WIDE
+        auto w_ok = std::make_shared<MockCameraSource>(true);
+        auto t_ok = std::make_shared<MockCameraSource>(true);
+        auto cfg_s = std::make_shared<cam::adapters::outbound::TxtConfigProvider>(
+            "/home/aa/Camera/config/cam_override_settings.txt");
+        auto kmd_s = std::make_shared<MockKmdControl>();
+        auto comp_s = std::make_shared<MockComposer>();
+        cam::application::DualCameraService svc_s(w_ok, t_ok, cfg_s, kmd_s, comp_s,
+                                                  "/tmp/cam_test_single_topo", 4);
+        REQUIRE(CAM_SUCCEEDED(svc_s.Initialize(wp, tp)));
+        REQUIRE(CAM_SUCCEEDED(svc_s.Start()));
+        std::this_thread::sleep_for(std::chrono::milliseconds(60));
+        auto snap_s = svc_s.GetDrqStats();
+        bool saw_dual_node = false;
+        bool saw_dispatch = false;
+        for (const auto& n : snap_s.nodes) {
+            if (n.node_name == "AeSync" || n.node_name == "AwbSync" || n.node_name == "ZoomSatAlign") {
+                saw_dual_node = true;
+            }
+            if (n.node_name == "StreamDispatch") saw_dispatch = true;
+        }
+        REQUIRE(saw_dispatch);
+        REQUIRE(!saw_dual_node);  // Zero dual-cam 3A/Align DRQ overhead in SINGLE_WIDE!
+        REQUIRE(snap_s.total_stalls == 0U);
+        REQUIRE(CAM_SUCCEEDED(svc_s.Stop()));
+    }
+
     std::cout << "[test_camera_core] ALL TESTS PASSED!\n";
     return 0;
 }

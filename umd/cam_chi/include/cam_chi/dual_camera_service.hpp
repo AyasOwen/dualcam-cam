@@ -10,6 +10,7 @@
 #include <thread>
 #include <vector>
 
+#include "cam_chi/chi_nodes.hpp"
 #include "cam_chi/color_shading_corrector.hpp"
 #include "cam_chi/photo_capture_service.hpp"
 #include "cam_chi/scene_analyzer.hpp"
@@ -176,7 +177,9 @@ private:
     std::string capture_root_dir_;
     size_t pipeline_depth_;
 
-    core::DeferredRequestQueue drq_{"CamX_DRQ", 4};
+    core::DeferredRequestQueue drq_{"CamX_DRQ", 4, 1};
+    core::PropertyBus sticky_props_;
+    std::atomic<uint64_t> master_frame_seq_{1};
     core::CamPipeline pipeline_{"DualCamNv12Pipeline"};
     adapters::outbound::Nv12VideoRecorder video_recorder_;
     core::BufferQueue<std::shared_ptr<domain::SyncedDualFrame>> video_queue_{4, "VideoRecBufQ"};

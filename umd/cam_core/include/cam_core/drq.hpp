@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
@@ -13,6 +14,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "cam_core/cam_node.hpp"
 #include "cam_core/sync_primitives.hpp"
 #include "cam_result.h"
 
@@ -90,16 +92,24 @@ struct DrqSnapshotStats {
 };
 
 /**
- * @brief Work descriptor submitted to DeferredRequestQueue (CamX DRQ).
+ * @brief Work descriptor submitted to DeferredRequestQueue (CamX DRQ 2.0).
+ * Supports priority scheduling, TFE-style two-stage early_fence, PropertyBus dependency
+ * gating (CheckDependenciesMet), and detached asynchronous side-branches.
  */
 struct DrqWorkItem {
     uint64_t request_id{0};
     std::string node_name;
     std::vector<std::shared_ptr<CamFence>> wait_fences;
-    std::shared_ptr<CamFence> signal_fence;
+    std::shared_ptr<CamFence> signal_fence;  // Terminal completion fence
     std::function<CamResult()> work_fn;
     std::function<void(const DrqNodeProfile&)> on_complete;
     bool run_on_dep_error{false};
+    // CamX DRQ 2.0 extensions (trailing defaults preserve positional aggregate compatibility)
+    NodePriority priority{NodePriority::NORMAL};
+    std::vector<PropertyId> required_properties;
+    const PropertyBus* prop_bus{nullptr};
+    std::shared_ptr<CamFence> early_fence;   // Optional TFE-style early callback fence
+    bool detached{false};  // True for async side-branches (excluded from HAL3 stall alarms)
 };
 
 /**
@@ -112,7 +122,9 @@ struct DrqWorkItem {
  */
 class DeferredRequestQueue {
 public:
-    explicit DeferredRequestQueue(std::string name = "CamX_DRQ", size_t num_workers = 2);
+    explicit DeferredRequestQueue(std::string name = "CamX_DRQ",
+                                  size_t num_workers = 4,
+                                  size_t max_concurrent_background = 1);
     ~DeferredRequestQueue();
 
     CamResult Start();
@@ -120,18 +132,26 @@ public:
 
     CamResult Submit(DrqWorkItem item);
 
+    // Re-evaluate pending items waiting on a PropertyBus key (called when a property is published)
+    void NotifyPropertyPublished(PropertyId id);
+
     // Record a finalized HAL3 request profile (emits HAL3 KPI log + Perfetto counters)
     void RecordHal3Profile(const Hal3RequestProfile& profile, uint64_t log_every_n = 60);
 
-    // Qualcomm DRQ::DumpPendingDependencies() equivalent: lists every node stuck > threshold_us
+    // Qualcomm DRQ::DumpPendingDependencies() equivalent: lists every non-detached node stuck > threshold_us
     std::vector<DrqStallInfo> DumpPendingStalls(uint64_t threshold_us = 10000ULL, bool emit_log = true);
 
     DrqSnapshotStats GetSnapshotStats() const;
+    size_t ActiveBackgroundCount() const noexcept {
+        return active_bg_count_.load(std::memory_order_relaxed);
+    }
 
     static uint64_t SteadyNowUs();
 
 private:
     struct PendingEntry;
+    bool CheckDependenciesMetLocked(const PendingEntry& entry, std::string* out_missing_prop = nullptr) const;
+    void TryDispatchEntry(const std::shared_ptr<PendingEntry>& entry);
     void OnDependencySignaled(const std::shared_ptr<PendingEntry>& entry,
                               const std::string& fence_tag,
                               uint64_t signal_ts_us,
@@ -142,18 +162,20 @@ private:
 
     std::string name_;
     size_t num_workers_;
+    size_t max_concurrent_background_{1};
     std::atomic<bool> running_{false};
     std::atomic<uint64_t> next_entry_id_{1};
     std::atomic<uint64_t> total_submitted_{0};
     std::atomic<uint64_t> total_completed_{0};
     std::atomic<uint64_t> total_stalls_{0};
+    std::atomic<size_t> active_bg_count_{0};
 
     mutable std::mutex pending_mtx_;
     std::unordered_map<uint64_t, std::shared_ptr<PendingEntry>> pending_map_;
 
     mutable std::mutex ready_mtx_;
     std::condition_variable ready_cv_;
-    std::deque<std::shared_ptr<PendingEntry>> ready_q_;
+    std::array<std::deque<std::shared_ptr<PendingEntry>>, 3> ready_q_;  // CRITICAL, NORMAL, BACKGROUND
 
     mutable std::mutex stats_mtx_;
     struct RollingNodeAcc {
