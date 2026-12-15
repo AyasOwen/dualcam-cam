@@ -232,11 +232,20 @@ domain::SensorPowerMode ZoomSatController::ComputeDesiredPowerMode(
     } else if (current_mode == domain::SensorPowerMode::SINGLE_TELE) {
         if (z <= deep_tele_off) raw_desired = domain::SensorPowerMode::DUAL_SYNC;
         else raw_desired = domain::SensorPowerMode::SINGLE_TELE;
+    } else if (current_mode == domain::SensorPowerMode::WARMUP_TELE) {
+        // Never abort Tele warmup when user drags further up to 12x; only cancel if zooming back down!
+        raw_desired = (z <= warmup_tele_off) ? domain::SensorPowerMode::SINGLE_WIDE
+                                             : domain::SensorPowerMode::DUAL_SYNC;
+    } else if (current_mode == domain::SensorPowerMode::WARMUP_WIDE) {
+        // Never abort Wide warmup when user drags further down to 1x; only cancel if zooming back up!
+        raw_desired = (z >= deep_tele_on) ? domain::SensorPowerMode::SINGLE_TELE
+                                          : domain::SensorPowerMode::DUAL_SYNC;
     } else {
-        // Currently DUAL_SYNC / WARMUP_*
+        // Currently DUAL_SYNC: allow clean downgrade to SINGLE_TELE at >= deep_tele_on even if
+        // ORB hasn't locked yet (at z >= deep_tele_on > h_end, alpha=1.0 is already 100% pure Tele!).
         if (z <= warmup_tele_off) {
             raw_desired = domain::SensorPowerMode::SINGLE_WIDE;
-        } else if (z >= deep_tele_on && al.valid) {
+        } else if (z >= deep_tele_on) {
             raw_desired = domain::SensorPowerMode::SINGLE_TELE;
         } else {
             raw_desired = domain::SensorPowerMode::DUAL_SYNC;
@@ -244,12 +253,16 @@ domain::SensorPowerMode ZoomSatController::ComputeDesiredPowerMode(
     }
 
     // Upgrades (SINGLE -> DUAL) fire immediately; downgrades (DUAL -> SINGLE) wait for cooldown_ms_
+    // (use faster ~800ms cooldown when far into pure Wide <=1.25x or pure Tele >=h_end+1.2x
+    // so rapid 1x<->12x drags stream off the unused sensor promptly without ping-pong).
     const bool is_downgrade =
         (current_mode == domain::SensorPowerMode::DUAL_SYNC) &&
         (raw_desired == domain::SensorPowerMode::SINGLE_WIDE ||
          raw_desired == domain::SensorPowerMode::SINGLE_TELE);
-    const uint64_t cooldown_us =
-        static_cast<uint64_t>(cooldown_ms_.load(std::memory_order_relaxed)) * 1000ULL;
+    const uint32_t base_cd_ms = cooldown_ms_.load(std::memory_order_relaxed);
+    const bool far_extreme = (z <= 1.25f) || (z >= h_end + 1.20f);
+    const uint32_t eff_cd_ms = (far_extreme && base_cd_ms > 800U) ? 800U : base_cd_ms;
+    const uint64_t cooldown_us = static_cast<uint64_t>(eff_cd_ms) * 1000ULL;
 
     std::lock_guard<std::mutex> lock(state_mtx_);
     if (!is_downgrade || cooldown_us == 0ULL) {
