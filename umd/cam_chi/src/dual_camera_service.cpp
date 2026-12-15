@@ -495,6 +495,31 @@ void DualCameraService::ProcessResult(const InFlightRequest& inflight,
     dispatch_item.work_fn = [this, ctx]() -> CamResult {
         if (CAM_FAILED(ctx->sync_status) || !ctx->frame) return ctx->sync_status;
         CAM_TRACE_FRAME_PULSE(TRACE_MASK_FRAME_PIPE, "UMD_FrameOut", ctx->inflight.req.request_id);
+
+        // Emit Master Camera (Logical SAT Main Camera) frame-out needle pulse & active source
+        // alongside CAM0_Wide_Frame and CAM1_Tele_Frame so Perfetto shows seamless handoff!
+        const auto pmode = GetPowerMode();
+        const auto zstats = zoom_sat_ ? zoom_sat_->GetStats(pmode) : domain::ZoomSatStats{};
+        const bool has_w = ctx->frame->wide.HasValidPixels();
+        const bool has_t = ctx->frame->tele.HasValidPixels();
+        int64_t master_src = 0;  // 0=WIDE, 1=FUSION, 2=TELE
+        uint64_t master_seq = 0;
+        if (has_w && has_t && zstats.blend_alpha > 0.001f && zstats.blend_alpha < 0.999f) {
+            master_src = 1;
+            master_seq = (zstats.blend_alpha >= 0.5f) ? ctx->frame->tele.seq : ctx->frame->wide.seq;
+        } else if (has_t && (!has_w || zstats.active_camera == domain::CameraId::TELE)) {
+            master_src = 2;
+            master_seq = ctx->frame->tele.seq;
+        } else if (has_w) {
+            master_src = 0;
+            master_seq = ctx->frame->wide.seq;
+        }
+        if (master_seq > 0) {
+            CAM_TRACE_FRAME_PULSE(TRACE_MASK_FRAME_PIPE, "MasterCam_Frame", master_seq);
+        }
+        CAM_TRACE_COUNTER(TRACE_MASK_FRAME_PIPE, "MasterCam_Source", master_src);
+        CAM_TRACE_COUNTER(TRACE_MASK_SYNC, "SensorPowerMode", static_cast<int64_t>(pmode));
+
         return pipeline_.Dispatch(ctx->frame);
     };
     dispatch_item.on_complete = [ctx](const core::DrqNodeProfile& p) {
@@ -832,10 +857,16 @@ std::shared_ptr<core::CamFence> DualCameraService::RequestPowerModeAsync(
         if (pending_standby_fence_ && !pending_standby_fence_->IsSignaled()) {
             (void)pending_standby_fence_->Signal(CAM_RESULT_E_NOT_READY);
         }
-        // If canceling an active warmup back to single-cam, interrupt warmup wait immediately
-        if (sync_engine_ &&
-            (mode == domain::SensorPowerMode::SINGLE_WIDE ||
-             mode == domain::SensorPowerMode::SINGLE_TELE)) {
+        // Only cancel an in-flight warmup when the new target NO LONGER needs the waking sensor!
+        // (e.g. if WARMUP_TELE is running and user drags to 12x -> SINGLE_TELE, do NOT cancel Tele!)
+        const auto cur_now = GetPowerMode();
+        const bool cancel_tele_warmup =
+            (cur_now == domain::SensorPowerMode::WARMUP_TELE &&
+             mode == domain::SensorPowerMode::SINGLE_WIDE);
+        const bool cancel_wide_warmup =
+            (cur_now == domain::SensorPowerMode::WARMUP_WIDE &&
+             mode == domain::SensorPowerMode::SINGLE_TELE);
+        if (sync_engine_ && (cancel_tele_warmup || cancel_wide_warmup)) {
             sync_engine_->CancelWarmup();
         }
         pending_power_target_ = mode;
@@ -883,7 +914,7 @@ void DualCameraService::PowerTransitionLoop() {
 
         {
             std::unique_lock<std::mutex> lock(power_mtx_);
-            power_cv_.wait_for(lock, std::chrono::milliseconds(250), [this]() {
+            power_cv_.wait_for(lock, std::chrono::milliseconds(150), [this]() {
                 return has_pending_power_req_ || !running_.load(std::memory_order_relaxed);
             });
             if (!running_.load(std::memory_order_relaxed)) break;
@@ -900,10 +931,10 @@ void DualCameraService::PowerTransitionLoop() {
             if (fence && !fence->IsSignaled()) {
                 (void)fence->Signal(res);
             }
-            continue;
+            // Fall through to immediately evaluate next SAT desired state (e.g. DUAL_SYNC -> SINGLE_TELE)
         }
 
-        // Periodic 4Hz cooldown evaluation when no explicit transition is pending
+        // Periodic ~6Hz cooldown & state-machine evaluation when no explicit transition is pending
         if (zoom_sat_ && zoom_sat_->IsPowerSaveEnabled() &&
             dual_lease_count_.load(std::memory_order_relaxed) <= 0) {
             const auto cur = GetPowerMode();

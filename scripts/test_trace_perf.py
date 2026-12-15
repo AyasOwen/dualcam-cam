@@ -250,7 +250,7 @@ def analyze_counters(counters, slices_raw, target_fps: float = 60.0):
     all_pass = True
     counts = {}
 
-    for track in ("CAM0_Wide_Frame", "CAM1_Tele_Frame", "UMD_FrameOut"):
+    for track in ("CAM0_Wide_Frame", "CAM1_Tele_Frame", "MasterCam_Frame", "UMD_FrameOut"):
         pts = pulse_starts[track]
         n = len(pts)
         counts[track] = n

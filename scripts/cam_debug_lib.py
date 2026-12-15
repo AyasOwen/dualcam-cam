@@ -346,14 +346,23 @@ def capture_perfetto_summary(duration_sec: int = 4, trace_mask: str = "0x01D4") 
         return {"ok": False, "error": "trace file not produced", "rc": res.returncode}
 
     if trace_file.endswith(".pftrace"):
-        parsed = ttp.parse_pftrace(trace_file)
+        raw_counters, raw_slices = ttp.parse_pftrace_atrace(trace_file)
     else:
-        parsed = ttp.parse_json_trace(trace_file)
+        raw_counters, raw_slices = ttp.parse_json_atrace(trace_file)
 
-    counters = parsed.get("counters", {})
-    slices = parsed.get("slices", {})
+    counters = {}
+    for ts_us, name, val in raw_counters:
+        counters.setdefault(name, []).append((ts_us, val))
+    slices = {}
+    open_s = {}
+    for ts_us, tid, ph, name in raw_slices:
+        if ph == "B":
+            open_s.setdefault(tid, []).append((name, ts_us))
+        elif ph == "E" and open_s.get(tid):
+            sname, t0 = open_s[tid].pop()
+            slices.setdefault(sname, []).append(ts_us - t0)
     fps_summary = {}
-    for name in ("CAM0_Wide_Frame", "CAM1_Tele_Frame", "UMD_FrameOut"):
+    for name in ("CAM0_Wide_Frame", "CAM1_Tele_Frame", "MasterCam_Frame", "UMD_FrameOut"):
         pts = counters.get(name, [])
         # Count rising needle pulses (val > 0)
         pulses = [ts for ts, val in pts if val > 0]

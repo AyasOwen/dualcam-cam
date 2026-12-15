@@ -1545,6 +1545,14 @@ int main() {
         REQUIRE(CAM_SUCCEEDED(zc.SetZoomRatio(4.2f)));
         REQUIRE(zc.ComputeDesiredPowerMode(cam::domain::SensorPowerMode::SINGLE_WIDE) ==
                 cam::domain::SensorPowerMode::DUAL_SYNC);
+        // Rapid drag to 12x DURING WARMUP_TELE must keep DUAL_SYNC (never cancel Tele warmup!)
+        REQUIRE(CAM_SUCCEEDED(zc.SetZoomRatio(12.0f)));
+        REQUIRE(zc.ComputeDesiredPowerMode(cam::domain::SensorPowerMode::WARMUP_TELE) ==
+                cam::domain::SensorPowerMode::DUAL_SYNC);
+        // Rapid drag to 1x DURING WARMUP_WIDE must keep DUAL_SYNC (never cancel Wide warmup!)
+        REQUIRE(CAM_SUCCEEDED(zc.SetZoomRatio(1.0f)));
+        REQUIRE(zc.ComputeDesiredPowerMode(cam::domain::SensorPowerMode::WARMUP_WIDE) ==
+                cam::domain::SensorPowerMode::DUAL_SYNC);
         // Dropping back to 1.0x holds DUAL_SYNC during cooldown, then downgrades to SINGLE_WIDE
         REQUIRE(CAM_SUCCEEDED(zc.SetZoomRatio(1.0f)));
         REQUIRE(zc.ComputeDesiredPowerMode(cam::domain::SensorPowerMode::DUAL_SYNC) ==

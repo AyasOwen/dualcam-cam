@@ -143,7 +143,7 @@ capture_systrace() {
     trap cleanup_systrace EXIT
 
     # Allow non-root camera_preview_app to write Android atrace markers into trace_marker
-    if [[ -n "${tracefs}" && -e "${tracefs}/trace_marker" ]]; then
+    if [[ "${EUID}" -eq 0 && -n "${tracefs}" && -e "${tracefs}/trace_marker" ]]; then
         chmod 0755 "${tracefs}" 2>/dev/null || true
         chmod 0666 "${tracefs}/trace_marker"
     fi
