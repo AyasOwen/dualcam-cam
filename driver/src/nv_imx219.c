@@ -32,6 +32,39 @@ static unsigned int trace_mask = TRACE_MASK_DEFAULT;
 module_param(trace_mask, uint, 0644);
 MODULE_PARM_DESC(trace_mask, "One-hot KMD trace bitmask (see cam_logmask.h)");
 
+/* Qualcomm CRM-style UMD -> KMD frame-drop notification handshake via sysfs */
+static unsigned long long last_umd_drop_req;
+static atomic_t kmd_drop_ack_count = ATOMIC_INIT(0);
+
+static int imx219_set_umd_drop_notify(const char *val, const struct kernel_param *kp)
+{
+	unsigned long long req_id = 0;
+	int ret = kstrtoull(val, 0, &req_id);
+	int total;
+
+	if (ret)
+		return ret;
+
+	last_umd_drop_req = req_id;
+	total = atomic_inc_return(&kmd_drop_ack_count);
+	if (CAM_MASK_ENABLED(kmd_log_mask, KMD_LOG_SYNC))
+		pr_info("[KMD][SYNC] UMD drop_ack req=#%llu frame=-1 (total=%d)\n",
+			req_id, total);
+	if (CAM_MASK_ENABLED(trace_mask, TRACE_MASK_SYNC)) {
+		trace_printk("C|0|KMD_DropAck|%llu\n", req_id);
+		trace_printk("C|0|KMD_DropAck|0\n");
+	}
+	return 0;
+}
+
+static const struct kernel_param_ops imx219_drop_param_ops = {
+	.set = imx219_set_umd_drop_notify,
+	.get = param_get_ullong,
+};
+
+module_param_cb(umd_drop_notify, &imx219_drop_param_ops, &last_umd_drop_req, 0644);
+MODULE_PARM_DESC(umd_drop_notify, "UMD CRM frame-drop notification req_id (writes trigger KMD drop_ack)");
+
 #define KMD_LOG(dev, bit, fmt, ...) \
 	do { \
 		if (CAM_MASK_ENABLED(kmd_log_mask, (bit))) \

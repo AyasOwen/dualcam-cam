@@ -63,6 +63,10 @@ class IKmdControl {
 public:
     virtual ~IKmdControl() = default;
     virtual CamResult ApplyMasks(uint32_t kmd_log_mask, uint32_t trace_mask) = 0;
+    virtual CamResult NotifyFrameDrop(uint64_t /*req_id*/, int64_t /*frame_id*/,
+                                      const char* /*reason*/) {
+        return CAM_RESULT_E_NOT_SUPPORTED;
+    }
 };
 
 class IFrameComposer {

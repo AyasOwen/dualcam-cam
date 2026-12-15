@@ -57,9 +57,13 @@ public:
     // Non-blocking event-driven entry point: evaluates SOF/EOF sync in <20us
     void OnSensorFrame(bool is_wide, std::shared_ptr<domain::FrameBuffer> frame);
 
-    // Pop an already-matched frame from ready queue (sleeps cleanly with NO FrameSync trace bar)
+    // Pop an already-matched frame from ready queue (sleeps cleanly with NO FrameSync trace bar;
+    // flushes stale burst backlog when ready_q_.size() > 1 so only the freshest frame is returned)
     CamResult PopReadySyncedFrame(uint32_t timeout_ms,
                                   std::shared_ptr<domain::SyncedDualFrame>& out_frame);
+
+    // Qualcomm CRM UMD -> KMD-Sync drop signal: flushes stale queued frames to prevent post-gap burst
+    uint64_t NotifyUmdFrameDrop(uint64_t req_id, const char* reason);
 
     // Backward-compatible wrapper for unit tests
     CamResult AcquireSyncedFrame(uint32_t timeout_ms, domain::SyncedDualFrame& out_frame);
