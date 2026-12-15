@@ -552,10 +552,59 @@ CamResult FrameSyncEngine::PopReadySyncedFrame(
         ++stats_.sync_timeouts;
         return CAM_RESULT_E_TIMEOUT;
     }
+    // Burst suppression: if >1 frames accumulated during a kernel VI/ISP stall, discard stale
+    // backlog frames and deliver ONLY the freshest frame (prevents post-gap burst avalanche!)
+    size_t flushed = 0;
+    while (ready_q_.size() > 1) {
+        ready_q_.pop_front();
+        ++flushed;
+    }
     auto item = std::move(ready_q_.front());
     ready_q_.pop_front();
+    lock.unlock();
+
+    if (flushed > 0) {
+        {
+            std::lock_guard<std::mutex> sl(sync_mtx_);
+            stats_.burst_flushed_frames += flushed;
+        }
+        CAM_TRACE_COUNTER(TRACE_MASK_SYNC, "Burst_Flushed", flushed);
+        UMD_LOG(UMD_LOG_SYNC, "burst suppress: flushed %zu stale queued frame(s), keeping freshest",
+                flushed);
+    }
     out_frame = std::move(item.second);
     return item.first;
+}
+
+uint64_t FrameSyncEngine::NotifyUmdFrameDrop(uint64_t req_id, const char* reason) {
+    uint64_t flushed = 0;
+    {
+        std::lock_guard<std::mutex> sl(sync_mtx_);
+        flushed += wide_q_.size() + tele_q_.size();
+        wide_q_.clear();
+        tele_q_.clear();
+        ++stats_.umd_frame_drops;
+        stats_.burst_flushed_frames += flushed;
+    }
+    {
+        std::lock_guard<std::mutex> rl(ready_mtx_);
+        if (!ready_q_.empty()) {
+            const size_t r_flushed = ready_q_.size();
+            ready_q_.clear();
+            flushed += r_flushed;
+            std::lock_guard<std::mutex> sl(sync_mtx_);
+            stats_.burst_flushed_frames += r_flushed;
+        }
+    }
+    if (flushed > 0) {
+        CAM_TRACE_COUNTER(TRACE_MASK_SYNC, "Burst_Flushed", flushed);
+    }
+    UMD_LOG(UMD_LOG_SYNC,
+            "KMD-Sync drop_ack req=#%llu frame=-1 reason=%s flushed_stale=%llu",
+            static_cast<unsigned long long>(req_id),
+            reason ? reason : "UNKNOWN",
+            static_cast<unsigned long long>(flushed));
+    return flushed;
 }
 
 CamResult FrameSyncEngine::AcquireSyncedFrame(uint32_t timeout_ms,

@@ -439,6 +439,7 @@ void HttpMjpegServer::ServeStats(int client_fd) {
         body, sizeof(body),
         "{\"mode\":\"%s\",\"wideFps\":%.1f,\"teleFps\":%.1f,\"deltaMs\":%.3f,"
         "\"syncLocked\":%s,\"matchedPairs\":%llu,\"wideDrops\":%llu,\"teleDrops\":%llu,"
+        "\"umdDrops\":%llu,\"burstFlushed\":%llu,"
         "\"wideExpMs\":%.2f,\"teleExpMs\":%.2f,\"wideGain\":%.2f,\"teleGain\":%.2f,"
         "\"readoutMs\":%.2f,\"wideLux\":%.1f,"
         "\"threeASync\":\"%s\",\"threeAConverged\":%s,\"threeAUpdates\":%llu,"
@@ -450,6 +451,8 @@ void HttpMjpegServer::ServeStats(int client_fd) {
         static_cast<unsigned long long>(st.matched_pairs),
         static_cast<unsigned long long>(st.wide_queue_drops),
         static_cast<unsigned long long>(st.tele_queue_drops),
+        static_cast<unsigned long long>(st.umd_frame_drops),
+        static_cast<unsigned long long>(st.burst_flushed_frames),
         static_cast<double>(st.wide_meta.exposure_ns) / 1e6,
         static_cast<double>(st.tele_meta.exposure_ns) / 1e6,
         static_cast<double>(st.wide_meta.analog_gain),

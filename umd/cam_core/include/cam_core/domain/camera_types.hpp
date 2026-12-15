@@ -469,6 +469,8 @@ struct SyncStats {
     uint64_t tele_queue_drops{0};
     uint64_t sync_timeouts{0};
     uint64_t crm_bubbles{0};         // Hardware frames dropped when InFlightQueue was empty
+    uint64_t umd_frame_drops{0};     // UMD deadline-exceeded frame drops signaled to KMD (frame=-1)
+    uint64_t burst_flushed_frames{0};// Stale post-gap burst frames flushed to prevent avalanche
     double wide_fps{0.0};
     double tele_fps{0.0};
     FrameMetadata wide_meta{};

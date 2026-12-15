@@ -26,6 +26,7 @@ typedef enum CamResult {
     CAM_RESULT_E_IO              = -6,
     CAM_RESULT_E_NO_MEMORY       = -7,
     CAM_RESULT_E_BUSY            = -8,
+    CAM_RESULT_E_FRAME_DROP      = -9,
 
     /* Controlled non-fatal status codes (> 0) */
     CAM_RESULT_E_DEGRADED        =  1, /* Partial fallback active (e.g. single cam) */
@@ -49,6 +50,7 @@ static inline const char *CamResultToStr(CamResult res)
     case CAM_RESULT_E_IO:              return "E_IO";
     case CAM_RESULT_E_NO_MEMORY:       return "E_NO_MEMORY";
     case CAM_RESULT_E_BUSY:            return "E_BUSY";
+    case CAM_RESULT_E_FRAME_DROP:      return "E_FRAME_DROP";
     case CAM_RESULT_E_DEGRADED:        return "E_DEGRADED";
     case CAM_RESULT_SCENE_NOT_MATCHED: return "SCENE_NOT_MATCHED";
     default:                           return "UNKNOWN_RESULT";

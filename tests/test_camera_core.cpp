@@ -95,9 +95,18 @@ class MockKmdControl final : public cam::ports::IKmdControl {
 public:
     uint32_t last_kmd{0};
     uint32_t last_trace{0};
+    std::atomic<uint64_t> drop_notify_count{0};
+    std::atomic<uint64_t> last_drop_req{0};
+    std::atomic<int64_t> last_drop_frame{0};
     CamResult ApplyMasks(uint32_t kmd, uint32_t trace) override {
         last_kmd = kmd;
         last_trace = trace;
+        return CAM_RESULT_SUCCESS;
+    }
+    CamResult NotifyFrameDrop(uint64_t req_id, int64_t frame_id, const char*) override {
+        last_drop_req.store(req_id);
+        last_drop_frame.store(frame_id);
+        drop_notify_count.fetch_add(1);
         return CAM_RESULT_SUCCESS;
     }
 };
@@ -1726,6 +1735,68 @@ int main() {
         REQUIRE(!saw_dual_node);  // Zero dual-cam 3A/Align DRQ overhead in SINGLE_WIDE!
         REQUIRE(snap_s.total_stalls == 0U);
         REQUIRE(CAM_SUCCEEDED(svc_s.Stop()));
+    }
+
+    // 22. Qualcomm CRM Frame-Drop Protocol (UMD->KMD drop signal, frame=-1, DRQ skip) & Burst Suppression
+    {
+        // 22a. Burst suppression: 4 frames accumulated in ready_q_ -> flushes 3 stale, returns freshest #4!
+        auto w_burst = std::make_shared<MockCameraSource>(true);
+        auto t_burst = std::make_shared<MockCameraSource>(true);
+        cam::kmd_sync::FrameSyncEngine burst_eng(w_burst, t_burst);
+        REQUIRE(CAM_SUCCEEDED(burst_eng.Configure(wp, tp)));
+        REQUIRE(CAM_SUCCEEDED(burst_eng.SetPowerMode(cam::domain::SensorPowerMode::SINGLE_WIDE)));
+        for (uint64_t seq = 1; seq <= 4; ++seq) {
+            auto fb = std::make_shared<cam::domain::FrameBuffer>();
+            fb->valid = true;
+            fb->seq = seq;
+            fb->width = 320;
+            fb->height = 180;
+            fb->format = cam::domain::PixelFormat::NV12;
+            fb->data.resize(320U * 180U * 3U / 2U, 100);
+            burst_eng.OnSensorFrame(true, fb);
+        }
+        std::shared_ptr<cam::domain::SyncedDualFrame> freshest;
+        REQUIRE(CAM_SUCCEEDED(burst_eng.PopReadySyncedFrame(50, freshest)));
+        REQUIRE(freshest != nullptr);
+        REQUIRE(freshest->wide.seq == 4U);  // Flushed stale 1,2,3 and delivered freshest 4!
+        REQUIRE(burst_eng.GetStats().burst_flushed_frames == 3U);
+
+        // 22b. Deadline frame drop skips DRQ, notifies KMD with frame=-1, and signals E_FRAME_DROP
+        class StallingCameraSource final : public cam::ports::ICameraSource {
+        public:
+            CamResult Open(const cam::domain::CameraProfile&) override { open_ = true; return CAM_RESULT_SUCCESS; }
+            CamResult ReadFrame(cam::domain::FrameBuffer&) override {
+                std::this_thread::sleep_for(std::chrono::milliseconds(40));
+                return CAM_RESULT_E_TIMEOUT;
+            }
+            CamResult Close() override { open_ = false; return CAM_RESULT_SUCCESS; }
+            bool IsOpen() const override { return open_; }
+            bool open_{false};
+        };
+
+        auto w_stall = std::make_shared<StallingCameraSource>();
+        auto t_stall = std::make_shared<StallingCameraSource>();
+        auto cfg_d = std::make_shared<cam::adapters::outbound::TxtConfigProvider>(
+            "/home/aa/Camera/config/cam_override_settings.txt");
+        auto kmd_d = std::make_shared<MockKmdControl>();
+        auto comp_d = std::make_shared<MockComposer>();
+        cam::application::DualCameraService svc_d(w_stall, t_stall, cfg_d, kmd_d, comp_d,
+                                                  "/tmp/cam_test_drop", 4);
+        cam::domain::CameraProfile wp60 = wp;
+        wp60.fps = 60;
+        REQUIRE(CAM_SUCCEEDED(svc_d.Initialize(wp60, tp)));
+        std::atomic<int> drop_cb_cnt{0};
+        svc_d.SetResultCallback([&](const cam::domain::CaptureResult& r) {
+            if (r.status == CAM_RESULT_E_FRAME_DROP) drop_cb_cnt.fetch_add(1);
+        });
+        REQUIRE(CAM_SUCCEEDED(svc_d.Start()));
+        std::this_thread::sleep_for(std::chrono::milliseconds(90));
+        REQUIRE(drop_cb_cnt.load() >= 1);
+        REQUIRE(kmd_d->drop_notify_count.load() >= 1U);
+        REQUIRE(kmd_d->last_drop_frame.load() == -1);
+        REQUIRE(svc_d.GetDrqStats().total_submitted == 0U);  // ZERO DRQ nodes run on dropped frames!
+        REQUIRE(svc_d.GetSyncStats().umd_frame_drops >= 1U);
+        REQUIRE(CAM_SUCCEEDED(svc_d.Stop()));
     }
 
     std::cout << "[test_camera_core] ALL TESTS PASSED!\n";

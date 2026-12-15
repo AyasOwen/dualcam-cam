@@ -353,7 +353,15 @@ void DualCameraService::SubmitFeederLoop() {
         domain::CaptureRequest req{};
         req.request_id = next_request_id_.fetch_add(1, std::memory_order_relaxed);
         req.desired_mode = GetPowerMode();
-        req.timeout_ms = 110;  // Clears 50ms 3-frame AEB StillStream burst with zero FrameSync timeout bubble
+        // Adaptive CRM frame-drop deadline: 1.5x frame period (~25ms @ 60fps, ~50ms @ 30fps);
+        // relaxed to 110ms only while a 3-frame StillStream AEB burst is active.
+        if (aeb_active_.load(std::memory_order_relaxed)) {
+            req.timeout_ms = 110;
+        } else {
+            const int fps = (wide_profile_.fps > 0) ? wide_profile_.fps : 60;
+            const uint32_t deadline = static_cast<uint32_t>((1500 + fps - 1) / fps);
+            req.timeout_ms = std::max<uint32_t>(25U, deadline);
+        }
 
         (void)ProcessRequest(req);
     }
@@ -597,8 +605,50 @@ void DualCameraService::ResultDispatchLoop() {
         inflight_has_slot_cv_.notify_one();
         CAM_TRACE_COUNTER(TRACE_MASK_PIPELINE, "InFlight_Req_Depth", depth_after);
 
-        // 4. Fire non-blocking DRQ DAG submission (<40us)
-        ProcessResult(inflight, sync_res, CAM_FAILED(sync_res) ? nullptr : std::move(frame_ptr));
+        // 4. Qualcomm CRM Frame-Drop Short-Circuit:
+        //    When a frame exceeds the 1.5x-period deadline, do NOT submit wasted DRQ nodes!
+        //    Instead: notify KMD-Sync & KMD driver, log frame=-1, emit UMD_FrameDrop pulse,
+        //    signal fences with E_FRAME_DROP, and advance cleanly to next req_id!
+        if (CAM_FAILED(sync_res) || !frame_ptr) {
+            const uint64_t req_id = inflight.req.request_id;
+            const CamResult drop_res = (sync_res == CAM_RESULT_E_TIMEOUT)
+                                           ? CAM_RESULT_E_FRAME_DROP
+                                           : sync_res;
+            if (sync_engine_) {
+                (void)sync_engine_->NotifyUmdFrameDrop(req_id, "UMD_DEADLINE_EXCEEDED");
+            }
+            if (kmd_control_) {
+                (void)kmd_control_->NotifyFrameDrop(req_id, -1, "UMD_DEADLINE_EXCEEDED");
+            }
+            CAM_TRACE_FRAME_PULSE(TRACE_MASK_FRAME_PIPE, "UMD_FrameDrop", req_id);
+            UMD_LOG(UMD_LOG_HAL3,
+                    "req#%llu frame=-1 [DROP] reason=DEADLINE_EXCEEDED(%ums) -> skip DRQ, next_req=#%llu",
+                    static_cast<unsigned long long>(req_id),
+                    inflight.req.timeout_ms,
+                    static_cast<unsigned long long>(req_id + 1));
+            if (inflight.acquire_fence && !inflight.acquire_fence->IsSignaled()) {
+                (void)inflight.acquire_fence->Signal(drop_res);
+            }
+            if (inflight.complete_fence && !inflight.complete_fence->IsSignaled()) {
+                (void)inflight.complete_fence->Signal(drop_res);
+            }
+            ResultCallback cb;
+            {
+                std::lock_guard<std::mutex> lock(cb_mtx_);
+                cb = result_cb_;
+            }
+            if (cb) {
+                domain::CaptureResult res{};
+                res.request_id = req_id;
+                res.status = drop_res;
+                res.process_latency_us = NowUs() - inflight.submit_ts_us;
+                cb(res);
+            }
+            continue;
+        }
+
+        // Normal path: fire non-blocking DRQ 2.0 DAG submission (<40us)
+        ProcessResult(inflight, sync_res, std::move(frame_ptr));
 
         // 5. Periodic DRQ stall watchdog (~1 Hz): dump any node stuck > 15ms on a fence
         if ((++loop_cnt % 60ULL) == 0ULL) {
