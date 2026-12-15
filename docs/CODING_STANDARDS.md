@@ -53,7 +53,13 @@
 1. **预览关键路径隔离**：`StreamDispatch` 只允许等待纯 CPU 节点（当前 `SceneAnalysis_Fence`，未来 `EisWarp_Fence`），**严禁**依赖 HW IPC（`3ASyncSlave`）、重特征匹配（`ZoomSatAlign`）或传感器异步唤醒（`StandbyReady_Fence`）。
 2. **Submit-Before-Signal & 全路径必 Signal**：同一 `request_id` 的所有 DRQ 节点必须全部 `Submit()` 后再 `Signal(SyncFrame_Fence)`；无论节点成功、跳过还是失败，输出 Fence 必须被 Signal，且汇聚节点（`StreamDispatch` / `3ASyncSlave` / `Hal3ResultJoin`）必须设置 `run_on_dep_error = true`，防止 `HAL3_ResultDone_Fence` 泄漏或 `inflight_q_` 死锁。
 3. **跨请求生命周期 Fence 非阻塞观测**：传感器冷启/热切换等跨多帧操作使用独立 `StandbyReady_Fence` 在 `CHI_PowerCtrl` 后台线程执行，由 `FrameSyncEngine` 非阻塞感知；切入 `DUAL_SYNC` 时不清空活跃路队列，取消唤醒时立即 Signal 防止悬空。
-4. **低频卡死可观测（Stall Watchdog）**：`CHI_ResultPipe` 以低频（~1Hz）调用 `DRQ::DumpPendingStalls(15000us)`，仅在真实超时卡死时通过 `UMD_LOG_FENCE`/`UMD_LOG_DRQ` 输出 `blocker_dep_name` 与未就绪依赖列表，平时零日志刷屏。
+4. **低频卡死可观测（Stall Watchdog）**：`CHI_ResultPipe` 以低频（~1Hz）调用 `DRQ::DumpPendingStalls(15000us)`，仅在真实超时卡死时通过 `UMD_LOG_FENCE`/`UMD_LOG_DRQ` 输出 `blocker_dep_name` 与未就绪依赖列表（包含未 Signal Fence 与未发布的 `PropertyId`），平时零日志刷屏。
+
+### 3.3 CamX `ICamNode` 拆分与 `DRQ 2.0` 调度规范（3A / EIS / OIS / AI 统一契约）
+- **万物皆 Node（强制拆分习惯）**：所有算法与管线功能必须实现 `cam::core::ICamNode`（`umd/cam_core/include/cam_core/cam_node.hpp`），严禁在 `DualCameraService` 中堆砌匿名 lambda。3A 已拆分为 `SceneAnalysisNode`、`AeSyncNode`、`AwbSyncNode`、`Slave3AIpcNode`；后续新增 **`EisNode`**、**`OisNode`**、AI 节点等一律按独立 `ICamNode` 接入。
+- **`PropertyBus`（`GetId`/`GetProperty`）与 `CheckDependenciesMet()`**：Node 间通过强类型 `PropertyId` 读写数据（支持单帧瞬态与跨帧 Sticky 属性）；DRQ 2.0 通过 `CheckDependenciesMet()` 同时校验 `wait_fences` 与 `required_properties`。
+- **共享优先级线程池 + 两段式 Early-Fence**：DRQ 2.0 采用 4 线程共享优先级队列（`CRITICAL > NORMAL > BACKGROUND`，绑定 `{0,1,4,5}`，任何就绪 Node 自动落到最空闲 Worker，与高通 CamX 一致），并限制 `max_concurrent_background = 1`。支持 TFE 式 `early_fence`（如 `SceneAnalysisNode` 填完 Overlay 即刻 Signal `Scene_EarlyFence` 放行 `StreamDispatchNode`，尾部非关键逻辑延后完成）。
+- **动态 `UsecaseTopology` 裁剪与 Detached 侧枝**：单摄态绝不提交双摄 Node（`AeSync`/`AwbSync`/`ZoomSatAlign`），消除无效调度与 Trace 噪音；低频重算力节点（`>3ms`，如 20ms `ZoomSatAlignNode`）必须标记 `BACKGROUND` + `detached = true`，将结果写入 Sticky `PropertyBus`，绝不阻塞 60Hz `Hal3ResultJoin`。
 
 ---
 
