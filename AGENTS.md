@@ -17,11 +17,12 @@ Authoritative contracts live in `docs/CODING_STANDARDS.md`; task playbooks, hard
 ## 2. Hexagonal `.so` & CamX/CHI Layering
 - Build split: `driver/` (minimal `nv_imx219.ko` + DTBO, Make) -> `driver/sync/` (`libcam_kmd_sync.so`) -> `umd/cam_core/` (`libcam_core.so`, Domain/Ports/Adapters) -> `umd/cam_chi/` (`libcam_chi.so`, all camera/3A/glare/HDR/SAT/LSC/EIS/AI algorithms) -> `apps/` (thin executable shell only).
 - Strict inward dependency: `umd/cam_core/domain/` and `umd/cam_chi/` must NEVER `#include` OS, socket, GStreamer, Argus, or sysfs headers.
+- Implement all 3A/SAT and future **EIS / OIS / AI** features as `cam::core::ICamNode` (`cam_node.hpp`) on `DRQ 2.0` + `PropertyBus` (never pile anonymous lambdas into `DualCameraService`).
 - Return `CamResult` (`common/include/cam_result.h`) from all non-trivial functions; return `CAM_RESULT_SCENE_NOT_MATCHED` for zero-cost skip, `CAM_RESULT_E_DEGRADED` for graceful fallback, and `CAM_RESULT_E_BUSY` for backpressure.
 
 ## 3. Real-Time 60fps Pipeline & Zero-Copy
 - Keep KMD capture threads free-running at sensor cadence (60fps); `FrameSyncEngine` stays an instant non-blocking SOF/EOF check.
-- Keep `ProcessRequest < 0.1ms` and `StreamDispatch < 1ms` via the parallel DRQ DAG (`StreamDispatch` waits ONLY on pure-CPU `SceneAnalysis_Fence`; HW IPC stays in `3ASyncSlave`).
+- Keep `ProcessRequest < 0.1ms` and `StreamDispatch < 1ms` via `DRQ 2.0` (`StreamDispatchNode` waits ONLY on pure-CPU `Scene_EarlyFence`; HW IPC stays in `Slave3AIpcNode`; heavy >3ms nodes like `ZoomSatAlignNode` run as `BACKGROUND` detached side-branches; single-cam `UsecaseTopology` prunes dual-cam nodes).
 - Pass images zero-copy via read-only `NvBufSurface` ring pointers (`YPlane()`, `UvPlane()`, `dmabuf_fd`); never mutate ring buffers in place or read Tegra Block-Linear `EGLStream` memory directly.
 - Pre-seed 3A (`SetInitial3ASeed`) and wait for Warm-Up AE convergence before mode switches; keep algorithms cross-sensor/cross-lens compatible (CAM0 120° Wide + CAM1 12mm M12 Tele).
 
@@ -34,6 +35,7 @@ Authoritative contracts live in `docs/CODING_STANDARDS.md`; task playbooks, hard
 ## 5. Orthogonal Logging & Perfetto Trace
 - Define all one-hot `kmdLogMask`, `umdLogMask` (L1), `umdVerboseMask` (L2), and `traceMask` bits in `common/include/cam_logmask.h` with `/reload-config` hot-reload; keep logs separated in `logs/{kmd,umd,trace}/` and emit sensor frames as vertical needle pulses (`0 -> seq -> 0`).
 - **NEVER enable all verbose/trace bits simultaneously** (disk I/O breaks 60fps). Profile hot paths with targeted masks or `scripts/cam_tiered_verify.py`, and always restore `config/cam_override_settings.txt` afterward.
+- **Periodic Disk Hygiene**: Prune `logs/{kmd,umd,trace}/` and temporary test `captures/video/*.nv12` periodically (keep only active logs, latest 5 traces/flamegraphs, and `load_baseline.json`) so Jetson storage never fills up.
 
 ## 6. Evidence-First Verification, Diff Audit & Git Discipline
 - Build/test sandboxed: `cmake --build /home/aa/Camera/build` && `ctest --test-dir /home/aa/Camera/build --output-on-failure`.
