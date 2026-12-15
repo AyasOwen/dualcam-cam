@@ -271,13 +271,18 @@ def main():
 
     s1_ram = s1["footprint"]["total_camera_rss_mb"]
     s10_ram = s10["footprint"]["total_camera_rss_mb"]
+    s1_pss = s1["footprint"]["total_camera_pss_est_mb"]
+    s10_pss = s10["footprint"]["total_camera_pss_est_mb"]
     peak_ram = max(st["footprint"]["total_camera_rss_mb"] for st in report["stages"].values())
+    peak_pss = max(st["footprint"]["total_camera_pss_est_mb"] for st in report["stages"].values())
     report["peak_camera_rss_mb"] = peak_ram
+    report["peak_camera_pss_mb"] = peak_pss
 
     checks = {
         "single_wide_boot_and_cooldown": (s1["mode"] == "SINGLE_WIDE" and s10["mode"] == "SINGLE_WIDE"),
         "zoom_http_non_blocking_lt_30ms": s3["zoom_http_max_ms"] < 30.0,
-        "ram_under_budget": (s1_ram < args.ram_budget_mb and s10_ram < args.ram_budget_mb),
+        "ram_rss_under_budget": (s1_ram < args.ram_budget_mb and s10_ram < args.ram_budget_mb),
+        "ram_pss_under_budget": (s1_pss < args.ram_budget_mb and s10_pss < args.ram_budget_mb),
         "wide_fps_near_60": (s1["wide_fps"] >= 58.0 and s10["wide_fps"] >= 58.0),
         "zero_new_wide_drops": report["delta_wide_drops"] == 0,
         "zero_new_tele_drops": report["delta_tele_drops"] == 0,
@@ -303,18 +308,19 @@ def main():
     print(f"\n=== 10-Stage Full-Feature Camera Load Test ({args.stress_cores}-Core Stress, Budget<{args.ram_budget_mb:.0f}MB) ===")
     print(f"Saved: {out_path}")
     print(f"Power (tegrastats): {report['power_mw']}")
-    print(f"\n{'Stage':<24} {'Mode':<12} {'W_FPS':>5} {'T_FPS':>5} {'CPU%':>5} {'AppMB':>5} {'ArgMB':>5} {'TotMB':>5} {'Drops(W/T/U)':>13}")
-    print("-" * 92)
+    print(f"\n{'Stage':<24} {'Mode':<12} {'W_FPS':>5} {'T_FPS':>5} {'CPU%':>5} {'AppMB':>5} {'ArgMB':>5} {'TotRSS':>6} {'TotPSS':>6} {'Drops(W/T/U)':>13}")
+    print("-" * 99)
     for name, st in report["stages"].items():
         fp = st["footprint"]
         drops_s = f"{st['wide_drops']}/{st['tele_drops']}/{st['umd_drops']}"
         print(
             f"{name:<24} {str(st['mode']):<12} {st['wide_fps']:>5.1f} {st['tele_fps']:>5.1f} "
             f"{fp['total_camera_cpu_pct']:>5.1f} {fp['camera_preview_app']['rss_mb']:>5.1f} "
-            f"{fp['nvargus_daemon']['rss_mb']:>5.1f} {fp['total_camera_rss_mb']:>5.1f} {drops_s:>13}"
+            f"{fp['nvargus_daemon']['rss_mb']:>5.1f} {fp['total_camera_rss_mb']:>6.1f} "
+            f"{fp['total_camera_pss_est_mb']:>6.1f} {drops_s:>13}"
         )
     print(
-        f"\nPeak RAM={peak_ram:.1f} MB | MJPEG frames={report['mjpeg_frames']} | "
+        f"\nPeak RSS={peak_ram:.1f} MB (PSS={peak_pss:.1f} MB) | MJPEG frames={report['mjpeg_frames']} | "
         f"Zoom max={s3['zoom_http_max_ms']} ms | "
         f"DeltaDrops(W/T/U)={report['delta_wide_drops']}/{report['delta_tele_drops']}/{report['delta_umd_drops']} | "
         f"Stalls={report['delta_drq_stalls']} | UmdErr={report['umd_errors']}"

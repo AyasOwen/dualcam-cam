@@ -266,12 +266,14 @@ def sample_process_footprint(sample_sec: float = 0.5) -> dict:
 
     app_smaps = _read_smaps_rollup_kb(app_pid) if app_pid else {}
     app_stat = _read_proc_status_kb(app_pid) if app_pid else {}
+    argus_smaps = _read_smaps_rollup_kb(argus_pid) if argus_pid else {}
     argus_stat = _read_proc_status_kb(argus_pid) if argus_pid else {}
 
     app_rss_mb = round(app_smaps.get("Rss", app_stat.get("VmRSS", 0)) / 1024.0, 1)
     app_pss_mb = round(app_smaps.get("Pss", 0) / 1024.0, 1)
     app_priv_mb = round(app_smaps.get("Private_Dirty", 0) / 1024.0, 1)
-    argus_rss_mb = round(argus_stat.get("VmRSS", 0) / 1024.0, 1)
+    argus_rss_mb = round(argus_smaps.get("Rss", argus_stat.get("VmRSS", 0)) / 1024.0, 1)
+    argus_pss_mb = round(argus_smaps.get("Pss", 0) / 1024.0, 1)
 
     return {
         "camera_preview_app": {
@@ -286,6 +288,7 @@ def sample_process_footprint(sample_sec: float = 0.5) -> dict:
             "pid": argus_pid,
             "cpu_pct": round(argus_cpu, 1),
             "rss_mb": argus_rss_mb,
+            "pss_mb": argus_pss_mb,
             "rss_anon_mb": round(argus_stat.get("RssAnon", 0) / 1024.0, 1),
             "vm_data_mb": round(argus_stat.get("VmData", 0) / 1024.0, 1),
             "swap_mb": round(argus_stat.get("VmSwap", 0) / 1024.0, 1),
@@ -293,7 +296,7 @@ def sample_process_footprint(sample_sec: float = 0.5) -> dict:
         },
         "total_camera_cpu_pct": round(app_cpu + argus_cpu, 1),
         "total_camera_rss_mb": round(app_rss_mb + argus_rss_mb, 1),
-        "total_camera_pss_est_mb": round((app_pss_mb or app_rss_mb) + argus_rss_mb, 1),
+        "total_camera_pss_est_mb": round((app_pss_mb or app_rss_mb) + (argus_pss_mb or argus_rss_mb), 1),
     }
 
 
