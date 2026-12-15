@@ -92,8 +92,12 @@ uint64_t DeferredRequestQueue::SteadyNowUs() {
             .count());
 }
 
-DeferredRequestQueue::DeferredRequestQueue(std::string name, size_t num_workers)
-    : name_(std::move(name)), num_workers_(num_workers > 0 ? num_workers : 2) {}
+DeferredRequestQueue::DeferredRequestQueue(std::string name,
+                                           size_t num_workers,
+                                           size_t max_concurrent_background)
+    : name_(std::move(name)),
+      num_workers_(num_workers > 0 ? num_workers : 2),
+      max_concurrent_background_(max_concurrent_background > 0 ? max_concurrent_background : 1) {}
 
 DeferredRequestQueue::~DeferredRequestQueue() {
     (void)Stop();
@@ -132,13 +136,19 @@ CamResult DeferredRequestQueue::Stop() {
     }
     {
         std::lock_guard<std::mutex> lock(ready_mtx_);
-        while (!ready_q_.empty()) {
-            leftovers.push_back(std::move(ready_q_.front()));
-            ready_q_.pop_front();
+        for (auto& q : ready_q_) {
+            while (!q.empty()) {
+                leftovers.push_back(std::move(q.front()));
+                q.pop_front();
+            }
         }
     }
     for (auto& e : leftovers) {
-        if (e && e->item.signal_fence) {
+        if (!e) continue;
+        if (e->item.early_fence && !e->item.early_fence->IsSignaled()) {
+            (void)e->item.early_fence->Signal(CAM_RESULT_E_NOT_READY);
+        }
+        if (e->item.signal_fence && !e->item.signal_fence->IsSignaled()) {
             (void)e->item.signal_fence->Signal(CAM_RESULT_E_NOT_READY);
         }
     }
@@ -149,8 +159,75 @@ CamResult DeferredRequestQueue::Stop() {
     return CAM_RESULT_SUCCESS;
 }
 
+bool DeferredRequestQueue::CheckDependenciesMetLocked(const PendingEntry& entry,
+                                                      std::string* out_missing_prop) const {
+    if (entry.remaining_deps > 0) {
+        return false;
+    }
+    if (!entry.item.required_properties.empty() && entry.item.prop_bus) {
+        for (PropertyId pid : entry.item.required_properties) {
+            if (!entry.item.prop_bus->Has(pid)) {
+                if (out_missing_prop) *out_missing_prop = PropertyIdToStr(pid);
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+void DeferredRequestQueue::TryDispatchEntry(const std::shared_ptr<PendingEntry>& entry) {
+    bool should_dispatch = false;
+    bool close_wait_trace = false;
+    {
+        std::lock_guard<std::mutex> lock(entry->dep_mtx);
+        if (entry->dispatched) return;
+        std::string missing_prop;
+        if (CheckDependenciesMetLocked(*entry, &missing_prop)) {
+            entry->deps_ready_ts_us = SteadyNowUs();
+            entry->dispatched = true;
+            should_dispatch = true;
+            close_wait_trace = entry->wait_trace_active;
+            entry->wait_trace_active = false;
+        } else if (!missing_prop.empty()) {
+            entry->last_blocker = missing_prop;
+        }
+    }
+    if (!should_dispatch) return;
+
+    if (close_wait_trace) {
+        CAM_TRACE_ASYNC_END(TRACE_MASK_DRQ, entry->wait_track_name.c_str(), entry->entry_id);
+    }
+    size_t pending_depth = 0;
+    {
+        std::lock_guard<std::mutex> lock(pending_mtx_);
+        pending_map_.erase(entry->entry_id);
+        pending_depth = pending_map_.size();
+    }
+    CAM_TRACE_COUNTER(TRACE_MASK_DRQ, "DRQ_PendingDepth", pending_depth);
+    EnqueueReady(entry);
+}
+
+void DeferredRequestQueue::NotifyPropertyPublished(PropertyId /*id*/) {
+    std::vector<std::shared_ptr<PendingEntry>> candidates;
+    {
+        std::lock_guard<std::mutex> lock(pending_mtx_);
+        candidates.reserve(pending_map_.size());
+        for (const auto& kv : pending_map_) {
+            if (kv.second && !kv.second->item.required_properties.empty()) {
+                candidates.push_back(kv.second);
+            }
+        }
+    }
+    for (const auto& e : candidates) {
+        TryDispatchEntry(e);
+    }
+}
+
 CamResult DeferredRequestQueue::Submit(DrqWorkItem item) {
     if (!running_.load(std::memory_order_relaxed)) {
+        if (item.early_fence && !item.early_fence->IsSignaled()) {
+            (void)item.early_fence->Signal(CAM_RESULT_E_NOT_READY);
+        }
         if (item.signal_fence) {
             (void)item.signal_fence->Signal(CAM_RESULT_E_NOT_READY);
         }
@@ -170,7 +247,8 @@ CamResult DeferredRequestQueue::Submit(DrqWorkItem item) {
         if (f) valid_fences.push_back(f);
     }
 
-    if (valid_fences.empty()) {
+    entry->remaining_deps = valid_fences.size();
+    if (valid_fences.empty() && CheckDependenciesMetLocked(*entry)) {
         entry->deps_ready_ts_us = entry->enqueue_ts_us;
         entry->last_blocker = "NONE";
         entry->dispatched = true;
@@ -178,7 +256,6 @@ CamResult DeferredRequestQueue::Submit(DrqWorkItem item) {
         return CAM_RESULT_SUCCESS;
     }
 
-    entry->remaining_deps = valid_fences.size();
     size_t pending_depth = 0;
     {
         std::lock_guard<std::mutex> lock(pending_mtx_);
@@ -194,13 +271,15 @@ CamResult DeferredRequestQueue::Submit(DrqWorkItem item) {
     }
 
     // Register event-driven callbacks on all wait fences.
-    // Already-signaled fences fire synchronously inside RegisterCallback; the LAST
-    // fence to signal transitions remaining_deps -> 0 and records blocker_dep_name!
     for (const auto& fence : valid_fences) {
         fence->RegisterCallback(
             [this, entry](const std::string& tag, uint64_t ts_us, CamResult st) {
                 OnDependencySignaled(entry, tag, ts_us, st);
             });
+    }
+    // If no fences were needed (property-only wait), re-check once after inserting into pending_map_
+    if (valid_fences.empty()) {
+        TryDispatchEntry(entry);
     }
     return CAM_RESULT_SUCCESS;
 }
@@ -209,8 +288,6 @@ void DeferredRequestQueue::OnDependencySignaled(const std::shared_ptr<PendingEnt
                                                 const std::string& fence_tag,
                                                 uint64_t /*signal_ts_us*/,
                                                 CamResult dep_status) {
-    bool should_dispatch = false;
-    bool close_wait_trace = false;
     {
         std::lock_guard<std::mutex> lock(entry->dep_mtx);
         if (entry->dispatched) return;
@@ -221,36 +298,15 @@ void DeferredRequestQueue::OnDependencySignaled(const std::shared_ptr<PendingEnt
         if (entry->remaining_deps > 0) {
             --entry->remaining_deps;
         }
-        if (entry->remaining_deps == 0) {
-            entry->deps_ready_ts_us = SteadyNowUs();
-            entry->dispatched = true;
-            should_dispatch = true;
-            close_wait_trace = entry->wait_trace_active;
-            entry->wait_trace_active = false;
-        }
     }
-
-    if (!should_dispatch) return;
-
-    if (close_wait_trace) {
-        CAM_TRACE_ASYNC_END(TRACE_MASK_DRQ, entry->wait_track_name.c_str(), entry->entry_id);
-    }
-
-    size_t pending_depth = 0;
-    {
-        std::lock_guard<std::mutex> lock(pending_mtx_);
-        pending_map_.erase(entry->entry_id);
-        pending_depth = pending_map_.size();
-    }
-    CAM_TRACE_COUNTER(TRACE_MASK_DRQ, "DRQ_PendingDepth", pending_depth);
-
-    EnqueueReady(entry);
+    TryDispatchEntry(entry);
 }
 
 void DeferredRequestQueue::EnqueueReady(const std::shared_ptr<PendingEntry>& entry) {
+    const size_t prio = std::min<size_t>(static_cast<size_t>(entry->item.priority), 2U);
     {
         std::lock_guard<std::mutex> lock(ready_mtx_);
-        ready_q_.push_back(entry);
+        ready_q_[prio].push_back(entry);
     }
     ready_cv_.notify_one();
 }
@@ -273,15 +329,33 @@ void DeferredRequestQueue::WorkerLoop(size_t worker_idx) {
 
     while (running_.load(std::memory_order_relaxed)) {
         std::shared_ptr<PendingEntry> entry;
+        bool is_bg = false;
         {
             std::unique_lock<std::mutex> lock(ready_mtx_);
-            ready_cv_.wait(lock, [this]() {
-                return !ready_q_.empty() || !running_.load();
+            auto has_runnable = [this]() {
+                if (!ready_q_[0].empty() || !ready_q_[1].empty()) return true;
+                return !ready_q_[2].empty() &&
+                       (active_bg_count_.load(std::memory_order_relaxed) < max_concurrent_background_);
+            };
+            ready_cv_.wait(lock, [this, &has_runnable]() {
+                return has_runnable() || !running_.load();
             });
-            if (!running_.load() && ready_q_.empty()) break;
-            if (ready_q_.empty()) continue;
-            entry = std::move(ready_q_.front());
-            ready_q_.pop_front();
+            if (!running_.load() && !has_runnable()) break;
+            if (!ready_q_[0].empty()) {
+                entry = std::move(ready_q_[0].front());
+                ready_q_[0].pop_front();
+            } else if (!ready_q_[1].empty()) {
+                entry = std::move(ready_q_[1].front());
+                ready_q_[1].pop_front();
+            } else if (!ready_q_[2].empty() &&
+                       active_bg_count_.load(std::memory_order_relaxed) < max_concurrent_background_) {
+                entry = std::move(ready_q_[2].front());
+                ready_q_[2].pop_front();
+                active_bg_count_.fetch_add(1, std::memory_order_relaxed);
+                is_bg = true;
+            } else {
+                continue;
+            }
         }
         if (!entry) continue;
 
@@ -348,11 +422,18 @@ void DeferredRequestQueue::WorkerLoop(size_t worker_idx) {
                     CamResultToStr(prof.status));
         }
 
+        if (entry->item.early_fence && !entry->item.early_fence->IsSignaled()) {
+            (void)entry->item.early_fence->Signal(res);
+        }
         if (entry->item.on_complete) {
             entry->item.on_complete(prof);
         }
-        if (entry->item.signal_fence) {
+        if (entry->item.signal_fence && !entry->item.signal_fence->IsSignaled()) {
             (void)entry->item.signal_fence->Signal(res);
+        }
+        if (is_bg) {
+            active_bg_count_.fetch_sub(1, std::memory_order_relaxed);
+            ready_cv_.notify_one();
         }
     }
 }
@@ -403,7 +484,7 @@ std::vector<DrqStallInfo> DeferredRequestQueue::DumpPendingStalls(uint64_t thres
     std::lock_guard<std::mutex> lock(pending_mtx_);
     for (const auto& kv : pending_map_) {
         const auto& e = kv.second;
-        if (!e || now < e->enqueue_ts_us) continue;
+        if (!e || e->item.detached || now < e->enqueue_ts_us) continue;
         const uint64_t waited = now - e->enqueue_ts_us;
         if (waited < threshold_us) continue;
 
@@ -414,6 +495,13 @@ std::vector<DrqStallInfo> DeferredRequestQueue::DumpPendingStalls(uint64_t thres
         for (const auto& f : e->item.wait_fences) {
             if (f && !f->IsSignaled()) {
                 info.unsignaled_deps.push_back(f->Tag());
+            }
+        }
+        if (!e->item.required_properties.empty() && e->item.prop_bus) {
+            for (PropertyId pid : e->item.required_properties) {
+                if (!e->item.prop_bus->Has(pid)) {
+                    info.unsignaled_deps.push_back(PropertyIdToStr(pid));
+                }
             }
         }
         if (emit_log) {
