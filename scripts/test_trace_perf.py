@@ -213,7 +213,7 @@ def analyze_counters(counters, slices_raw, target_fps: float = 60.0):
             node = name[len("DRQ_Exec_"):-len("_us")]
             drq_exec_counters[node].append(val / 1000.0)
             continue
-        if name in ("CAM0_Wide_Frame", "CAM1_Tele_Frame", "UMD_FrameOut"):
+        if name in ("CAM0_Wide_Frame", "CAM1_Tele_Frame", "MasterCam_Frame", "UMD_FrameOut"):
             if val > 0:
                 rising_ts[name] = ts_us
                 pulse_starts[name].append((ts_us, val))

@@ -34,7 +34,8 @@ public:
     CamResult SetAeRegion(float norm_x, float norm_y, float box_size, float weight) override;
     CamResult ResetAeRegion() override;
     CamResult SetIspTuning(float denoise_strength, float edge_enhance_strength) override;
-    bool SupportsStillStream() const override { return true; }
+    bool SupportsStillStream() const override;
+    void SetLazyStillStream(bool enable) override;
     CamResult CaptureAebBurst(const std::vector<float>& ev_offsets,
                               std::vector<domain::FrameBuffer>& out_frames,
                               uint32_t timeout_ms = 1500) override;

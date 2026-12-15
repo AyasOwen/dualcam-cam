@@ -15,8 +15,10 @@ set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib")
 set(CMAKE_BUILD_RPATH "$ORIGIN/../lib")
 set(CMAKE_INSTALL_RPATH "$ORIGIN/../lib")
 
-find_package(OpenCV REQUIRED COMPONENTS core imgproc imgcodecs videoio features2d calib3d photo)
+find_package(OpenCV REQUIRED COMPONENTS core imgproc imgcodecs features2d calib3d photo)
 find_package(Threads REQUIRED)
+
+option(CAM_ENABLE_GST_BACKEND "Build legacy GStreamer appsink backend (adds ~3-4MB GLib/Gst RSS)" OFF)
 
 # 1. UMD Core + KMD-domain Sync (.so) + CHI Orchestration (.so)
 add_subdirectory(umd/cam_core)

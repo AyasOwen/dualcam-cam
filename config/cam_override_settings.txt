@@ -18,7 +18,7 @@
 #   0x00200 (bit9) = BUFQ     | 0x00400 (bit10)= FENCE    | 0x00800 (bit11)= POWER
 #   0x01000 (bit12)= PIPELINE | 0x02000 (bit13)= DRQ      | 0x04000 (bit14)= HAL3
 #   0x08000 (bit15)= 3A_SYNC  | 0x10000 (bit16)= SCENE    | 0x20000 (bit17)= GLARE
-#   0x40000 (bit18)= CAPTURE  | 0x80000 (bit19)= LSC
+#   0x40000 (bit18)= CAPTURE  | 0x80000 (bit19)= LSC      | 0x100000 (bit20)= MEM
 #
 # traceMask (Perfetto Function / Pipeline Tracing):
 #   0x0001 (bit0) = KMD_ENTRY | 0x0002 (bit1) = UMD_ENTRY
@@ -27,7 +27,7 @@
 #   0x0040 (bit6) = PIPELINE  | 0x0080 (bit7) = DRQ
 #   0x0100 (bit8) = HAL3      | 0x0200 (bit9) = 3A        | 0x0400 (bit10)= ZOOM
 #   0x0800 (bit11)= SCENE     | 0x1000 (bit12)= GLARE     | 0x2000 (bit13)= CAPTURE
-#   0x4000 (bit14)= LSC
+#   0x4000 (bit14)= LSC       | 0x8000 (bit15)= MEM
 #
 # Runtime Feature & Tuning Overrides (hot-reload via /reload-config):
 #   hal3SummaryEveryN=60      (1 = 1 line/frame, 60 = 1 line/sec when UMD_LOG_HAL3 enabled)
@@ -47,6 +47,7 @@
 #   teleStandaloneEvComp=0.50 (-2.0..2.0: Auto-AE EV boost on Tele when 3A Sync is OFF)
 #   satPowerSave=1            (0/1: single-cam on-demand streaming; async pre-warm standby sensor on zoom)
 #   satCooldownMs=2500        (0..30000: cooldown ms before powering off unused sensor after leaving handoff zone)
+#   lazyStillStream=1         (0/1: create Wide StillStream lazily during AEB HDR & tear down after to save ~40MB RAM)
 # ==============================================================================
 
 traceMask=0x0000;
@@ -56,7 +57,7 @@ umdVerboseMask=0x00000;
 hal3SummaryEveryN=60;
 sceneEnable=1;
 sceneHighlightAeEnable=1;
-sceneEvalHz=15;
+sceneEvalHz=10;
 threeASlewEvPerStep=0.20;
 glareMode=auto;
 glareOverlay=0;
@@ -70,3 +71,4 @@ satDefaultScale=7.75;
 teleStandaloneEvComp=0.50;
 satPowerSave=1;
 satCooldownMs=2500;
+lazyStillStream=1;

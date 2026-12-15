@@ -10,7 +10,9 @@
 #include <thread>
 
 #include "http_mjpeg_server.hpp"
+#ifdef CAM_HAS_GST_BACKEND
 #include "cam_core/adapters/gst_appsink_source.hpp"
+#endif
 #include "cam_core/adapters/kmd_sysfs_adapter.hpp"
 #include "cam_core/adapters/libargus_source.hpp"
 #include "cam_core/adapters/opencv_frame_composer.hpp"
@@ -102,8 +104,14 @@ int main(int argc, char** argv) {
     std::shared_ptr<cam::ports::ICameraSource> wide_src;
     std::shared_ptr<cam::ports::ICameraSource> tele_src;
     if (backend == "gst") {
+#ifdef CAM_HAS_GST_BACKEND
         wide_src = std::make_shared<cam::adapters::outbound::GstAppsinkSource>();
         tele_src = std::make_shared<cam::adapters::outbound::GstAppsinkSource>();
+#else
+        std::cerr << "[WARN] GStreamer backend disabled at build time (-DCAM_ENABLE_GST_BACKEND=OFF); using argus.\n";
+        wide_src = std::make_shared<cam::adapters::outbound::LibArgusSource>();
+        tele_src = std::make_shared<cam::adapters::outbound::LibArgusSource>();
+#endif
     } else {
         wide_src = std::make_shared<cam::adapters::outbound::LibArgusSource>();
         tele_src = std::make_shared<cam::adapters::outbound::LibArgusSource>();

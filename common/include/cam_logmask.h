@@ -53,7 +53,8 @@ extern "C" {
 #define UMD_LOG_GLARE     (1U << 17) /* 0x20000: Specular glare ROI detection & removal */
 #define UMD_LOG_CAPTURE   (1U << 18) /* 0x40000: ZSL still capture & AEB Mertens HDR */
 #define UMD_LOG_LSC       (1U << 19) /* 0x80000: Flat-field color shading / inverse LSC */
-#define UMD_LOG_ALL       (0xFFFFFU)
+#define UMD_LOG_MEM       (1U << 20) /* 0x100000: Memory RSS/PSS, buffer/object pool & lazy StillStream */
+#define UMD_LOG_ALL       (0x1FFFFFU)
 #define UMD_LOG_DEFAULT   (UMD_LOG_STATUS | UMD_LOG_STREAM | UMD_LOG_CONFIG | \
                            UMD_LOG_ZOOM | UMD_LOG_SYNC | UMD_LOG_POWER | \
                            UMD_LOG_PIPELINE | UMD_LOG_HAL3 | UMD_LOG_3A_SYNC | \
@@ -79,7 +80,8 @@ extern "C" {
 #define TRACE_MASK_GLARE      (1U << 12) /* 0x1000: ROI Glare detection & removal */
 #define TRACE_MASK_CAPTURE    (1U << 13) /* 0x2000: ZSL / AEB Mertens HDR capture */
 #define TRACE_MASK_LSC        (1U << 14) /* 0x4000: Flat-field color shading / inverse LSC */
-#define TRACE_MASK_ALL        (0x7FFFU)
+#define TRACE_MASK_MEM        (1U << 15) /* 0x8000: Low-freq RSS, NvBufRing, Pool & StillStream counters */
+#define TRACE_MASK_ALL        (0xFFFFU)
 #define TRACE_MASK_DEFAULT    (TRACE_MASK_NONE)
 
 /* Shared mask check helpers */
@@ -108,6 +110,7 @@ static inline const char *UmdLogGroupName(uint32_t bit)
     case UMD_LOG_GLARE:    return "GLARE";
     case UMD_LOG_CAPTURE:  return "CAPTURE";
     case UMD_LOG_LSC:      return "LSC";
+    case UMD_LOG_MEM:      return "MEM";
     default:               return "OTHER";
     }
 }
@@ -130,6 +133,7 @@ static inline const char *TraceGroupName(uint32_t bit)
     case TRACE_MASK_GLARE:      return "GLARE";
     case TRACE_MASK_CAPTURE:    return "CAPTURE";
     case TRACE_MASK_LSC:        return "LSC";
+    case TRACE_MASK_MEM:        return "MEM";
     default:                    return "TRACE";
     }
 }

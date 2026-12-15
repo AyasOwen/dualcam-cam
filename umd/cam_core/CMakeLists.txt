@@ -1,19 +1,25 @@
 # libcam_core.so (CamX-style UMD Core: Domain, Ports, HW/Config/KMD Adapters)
-find_package(PkgConfig REQUIRED)
-pkg_check_modules(GST REQUIRED gstreamer-1.0 gstreamer-app-1.0)
+if(CAM_ENABLE_GST_BACKEND)
+    find_package(PkgConfig REQUIRED)
+    pkg_check_modules(GST REQUIRED gstreamer-1.0 gstreamer-app-1.0)
+endif()
 
 set(JETSON_MMAPI_INC "/usr/src/jetson_multimedia_api/include")
 set(JETSON_NV_LIB_DIR "/usr/lib/aarch64-linux-gnu/nvidia")
 
-add_library(cam_core SHARED
+set(CAM_CORE_SOURCES
     src/txt_config_provider.cpp
     src/kmd_sysfs_adapter.cpp
-    src/gst_appsink_source.cpp
     src/libargus_source.cpp
     src/opencv_frame_composer.cpp
     src/yuv_file_storage.cpp
     src/drq.cpp
 )
+if(CAM_ENABLE_GST_BACKEND)
+    list(APPEND CAM_CORE_SOURCES src/gst_appsink_source.cpp)
+endif()
+
+add_library(cam_core SHARED ${CAM_CORE_SOURCES})
 
 set_target_properties(cam_core PROPERTIES
     VERSION ${PROJECT_VERSION}
@@ -26,9 +32,13 @@ target_include_directories(cam_core
         $<BUILD_INTERFACE:${CMAKE_SOURCE_DIR}/common/include>
         ${OpenCV_INCLUDE_DIRS}
     PRIVATE
-        ${GST_INCLUDE_DIRS}
         ${JETSON_MMAPI_INC}
 )
+
+if(CAM_ENABLE_GST_BACKEND)
+    target_compile_definitions(cam_core PUBLIC CAM_HAS_GST_BACKEND=1)
+    target_include_directories(cam_core PRIVATE ${GST_INCLUDE_DIRS})
+endif()
 
 target_compile_options(cam_core PRIVATE -Wall -Wextra -Wpedantic)
 target_link_libraries(cam_core
@@ -43,7 +53,9 @@ target_link_libraries(cam_core
         opencv_imgcodecs
         opencv_imgproc
         opencv_core
-        ${GST_LIBRARIES}
         ${JETSON_NV_LIB_DIR}/libnvargus_socketclient.so
         ${JETSON_NV_LIB_DIR}/libnvbufsurface.so
 )
+if(CAM_ENABLE_GST_BACKEND)
+    target_link_libraries(cam_core PRIVATE ${GST_LIBRARIES})
+endif()

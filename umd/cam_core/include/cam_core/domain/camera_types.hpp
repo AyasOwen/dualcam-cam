@@ -55,6 +55,7 @@ struct CameraProfile {
     int still_width{0};   // Optional dedicated StillStream width (0 = sensor mode native)
     int still_height{0};  // Optional dedicated StillStream height (0 = sensor mode native)
     bool enable_still_stream{true};  // Set false on Tele to save idle EGL/ISP StillStream RAM
+    bool lazy_still_stream{true};    // Create StillStream on-demand during AEB HDR & tear down after
 };
 
 enum class SceneDecision : int {
@@ -194,7 +195,7 @@ struct OverrideSettings {
     uint32_t hal3_summary_every_n{60};
     bool scene_enable{true};
     bool scene_highlight_ae_enable{true};
-    uint32_t scene_eval_hz{15};
+    uint32_t scene_eval_hz{10};
     float three_a_slew_ev_per_step{0.20f};
     GlareMode glare_mode{GlareMode::AUTO};
     bool glare_overlay{false};
@@ -208,6 +209,7 @@ struct OverrideSettings {
     float tele_standalone_ev_comp{0.50f};
     bool sat_power_save{true};
     uint32_t sat_cooldown_ms{2500};
+    bool lazy_still_stream{true};
 };
 
 struct LscStatus {

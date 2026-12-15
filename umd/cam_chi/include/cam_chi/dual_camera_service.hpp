@@ -216,6 +216,7 @@ private:
     mutable std::atomic<uint64_t> jpeg_cache_hits_{0};
 
     std::atomic<uint64_t> next_request_id_{1};
+    std::atomic<bool> first_frame_seen_{false};
     std::atomic<bool> aeb_active_{false};
     std::atomic<uint64_t> aeb_preview_hold_until_us_{0};
     std::atomic<bool> running_{false};
