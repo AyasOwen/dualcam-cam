@@ -655,11 +655,19 @@ CamResult SceneAnalyzer::Evaluate(const domain::FrameBuffer& frame,
     const int uvs = frame.UvStride();
 
     // 1. Single-pass zero-copy 160x90 grid sample directly from DMA-BUF Y & UV planes
+    //    Precompute sx lookup table once to eliminate 14,400 integer divisions per eval.
     uint32_t hist[256] = {};
     uint64_t sum_y = 0;
     uint32_t hi_cnt = 0;
     uint32_t lo_cnt = 0;
     constexpr uint32_t kTotalSamples = static_cast<uint32_t>(kGridW * kGridH);
+    int sx_lut[kGridW];
+    int uvx_lut[kGridW];
+    for (int gx = 0; gx < kGridW; ++gx) {
+        const int sx = (gx * W) / kGridW;
+        sx_lut[gx] = sx;
+        uvx_lut[gx] = sx & ~1;
+    }
 
     for (int gy = 0; gy < kGridH; ++gy) {
         const int sy = (gy * H) / kGridH;
@@ -668,9 +676,8 @@ CamResult SceneAnalyzer::Evaluate(const domain::FrameBuffer& frame,
         const int row_off = gy * kGridW;
 
         for (int gx = 0; gx < kGridW; ++gx) {
-            const int sx = (gx * W) / kGridW;
-            const uint8_t yv = y_row[sx];
-            const int uv_x = sx & ~1;
+            const uint8_t yv = y_row[sx_lut[gx]];
+            const int uv_x = uvx_lut[gx];
             const int cb = static_cast<int>(uv_row[uv_x]) - 128;
             const int cr = static_cast<int>(uv_row[uv_x + 1]) - 128;
             const int chroma = std::abs(cb) + std::abs(cr);

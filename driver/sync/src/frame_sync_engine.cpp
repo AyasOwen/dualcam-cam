@@ -19,7 +19,8 @@ FrameSyncEngine::FrameSyncEngine(
     : wide_source_(std::move(wide_source)),
       tele_source_(std::move(tele_source)),
       cfg_(cfg),
-      buf_pool_(std::make_shared<core::ByteBufferPool>(24)) {}
+      buf_pool_(std::make_shared<core::ByteBufferPool>(24)),
+      obj_pool_(std::make_shared<ObjectPool>()) {}
 
 FrameSyncEngine::~FrameSyncEngine() {
     (void)Stop();
@@ -52,41 +53,125 @@ CamResult FrameSyncEngine::Configure(const domain::CameraProfile& wide_profile,
 
 FrameSyncEngine::FramePtr FrameSyncEngine::AcquirePooledFrameBuffer(bool use_cpu_pool) {
     auto pool = buf_pool_;
+    auto opool = obj_pool_;
     const size_t expected = (use_cpu_pool && wide_profile_.width > 0 && wide_profile_.height > 0)
                                 ? (static_cast<size_t>(wide_profile_.width) *
                                    static_cast<size_t>(wide_profile_.height) * 3U / 2U)
                                 : 0U;
-    auto* raw = new domain::FrameBuffer();
+    domain::FrameBuffer* raw = nullptr;
+    if (opool) {
+        std::lock_guard<std::mutex> lock(opool->mtx);
+        if (!opool->fb_free.empty()) {
+            raw = opool->fb_free.back();
+            opool->fb_free.pop_back();
+            ++opool->hits;
+        } else {
+            ++opool->misses;
+        }
+    }
+    if (!raw) {
+        raw = new domain::FrameBuffer();
+    } else {
+        raw->valid = false;
+        raw->ext_y_ptr = nullptr;
+        raw->ext_uv_ptr = nullptr;
+        raw->dmabuf_fd = -1;
+        raw->native_owner.reset();
+        raw->data.clear();
+    }
     if (pool && expected > 0) {
         raw->data = pool->Acquire(expected);
     }
     return std::shared_ptr<domain::FrameBuffer>(
-        raw, [pool](domain::FrameBuffer* fb) {
-            if (fb) {
-                if (pool && fb->data.capacity() > 0) {
-                    pool->Release(std::move(fb->data));
-                }
-                delete fb;
+        raw, [pool, opool](domain::FrameBuffer* fb) {
+            if (!fb) return;
+            fb->native_owner.reset();  // NEVER retain DMA-BUF ring slot inside object pool!
+            fb->ext_y_ptr = nullptr;
+            fb->ext_uv_ptr = nullptr;
+            fb->dmabuf_fd = -1;
+            fb->valid = false;
+            if (pool && fb->data.capacity() > 0) {
+                pool->Release(std::move(fb->data));
             }
+            if (opool) {
+                std::lock_guard<std::mutex> lock(opool->mtx);
+                if (opool->fb_free.size() < ObjectPool::kMaxPooled) {
+                    opool->fb_free.push_back(fb);
+                    ++opool->returns;
+                    return;
+                }
+            }
+            delete fb;
         });
 }
 
 std::shared_ptr<domain::SyncedDualFrame> FrameSyncEngine::AllocatePooledSyncedFrame() {
     auto pool = buf_pool_;
+    auto opool = obj_pool_;
+    domain::SyncedDualFrame* raw = nullptr;
+    if (opool) {
+        std::lock_guard<std::mutex> lock(opool->mtx);
+        if (!opool->sf_free.empty()) {
+            raw = opool->sf_free.back();
+            opool->sf_free.pop_back();
+            ++opool->hits;
+        } else {
+            ++opool->misses;
+        }
+    }
+    if (!raw) {
+        raw = new domain::SyncedDualFrame();
+    } else {
+        raw->request_id = 0;
+        raw->wide = domain::FrameBuffer{};
+        raw->tele = domain::FrameBuffer{};
+        raw->phase_delta_us = 0;
+        raw->degraded = false;
+        raw->scene_decision = domain::SceneDecision::NORMAL;
+        raw->glare_overlay = false;
+        raw->glare_rois.clear();
+        raw->light_rois.clear();
+    }
     return std::shared_ptr<domain::SyncedDualFrame>(
-        new domain::SyncedDualFrame(), [pool](domain::SyncedDualFrame* sf) {
-            if (sf) {
-                if (pool) {
-                    if (sf->wide.data.capacity() > 0) pool->Release(std::move(sf->wide.data));
-                    if (sf->tele.data.capacity() > 0) pool->Release(std::move(sf->tele.data));
-                }
-                delete sf;
+        raw, [pool, opool](domain::SyncedDualFrame* sf) {
+            if (!sf) return;
+            sf->wide.native_owner.reset();
+            sf->tele.native_owner.reset();
+            sf->wide.ext_y_ptr = nullptr;
+            sf->wide.ext_uv_ptr = nullptr;
+            sf->tele.ext_y_ptr = nullptr;
+            sf->tele.ext_uv_ptr = nullptr;
+            sf->wide.valid = false;
+            sf->tele.valid = false;
+            sf->glare_rois.clear();
+            sf->light_rois.clear();
+            if (pool) {
+                if (sf->wide.data.capacity() > 0) pool->Release(std::move(sf->wide.data));
+                if (sf->tele.data.capacity() > 0) pool->Release(std::move(sf->tele.data));
             }
+            if (opool) {
+                std::lock_guard<std::mutex> lock(opool->mtx);
+                if (opool->sf_free.size() < ObjectPool::kMaxPooled) {
+                    opool->sf_free.push_back(sf);
+                    ++opool->returns;
+                    return;
+                }
+            }
+            delete sf;
         });
 }
 
 core::ByteBufferPool::Stats FrameSyncEngine::GetBufferPoolStats() const {
-    return buf_pool_ ? buf_pool_->GetStats() : core::ByteBufferPool::Stats{};
+    auto st = buf_pool_ ? buf_pool_->GetStats() : core::ByteBufferPool::Stats{};
+    if (obj_pool_) {
+        std::lock_guard<std::mutex> lock(obj_pool_->mtx);
+        st.pooled_now += obj_pool_->fb_free.size() + obj_pool_->sf_free.size();
+        st.max_buffers += ObjectPool::kMaxPooled * 2U;
+        st.hits += obj_pool_->hits;
+        st.misses += obj_pool_->misses;
+        st.returns += obj_pool_->returns;
+    }
+    return st;
 }
 
 void FrameSyncEngine::StartSensorThread(bool is_wide, bool wait_warmup) {
@@ -145,11 +230,11 @@ void FrameSyncEngine::StopSensorThread(bool is_wide) {
     if (!running.exchange(false)) {
         return;
     }
-    warmed.store(false, std::memory_order_relaxed);
     warmup_cv_.notify_all();
     if (th.joinable()) {
         th.join();
     }
+    warmed.store(false, std::memory_order_relaxed);
     (void)src->Close();
     {
         std::lock_guard<std::mutex> lock(sync_mtx_);
@@ -169,6 +254,14 @@ void FrameSyncEngine::CancelWarmup() noexcept {
     warmup_cv_.notify_all();
 }
 
+bool FrameSyncEngine::IsPowerTransitionActive() const noexcept {
+    if (power_transition_active_.load(std::memory_order_relaxed)) {
+        return true;
+    }
+    const uint64_t until = power_transition_until_us_.load(std::memory_order_relaxed);
+    return (until > 0ULL) && (SteadyNowUs() < until);
+}
+
 CamResult FrameSyncEngine::SetPowerMode(domain::SensorPowerMode mode) {
     CAM_TRACE_SCOPE(TRACE_MASK_SYNC, "FrameSyncEngine::SetPowerMode");
     std::lock_guard<std::mutex> lock(lifecycle_mtx_);
@@ -184,6 +277,21 @@ CamResult FrameSyncEngine::SetPowerMode(domain::SensorPowerMode mode) {
         power_mode_.store(mode);
         return CAM_RESULT_SUCCESS;
     }
+
+    struct PowerTransitionGuard {
+        std::atomic<bool>& active;
+        std::atomic<uint64_t>& until_us;
+        PowerTransitionGuard(std::atomic<bool>& a, std::atomic<uint64_t>& u)
+            : active(a), until_us(u) {
+            active.store(true, std::memory_order_relaxed);
+            CAM_TRACE_COUNTER(TRACE_MASK_SYNC, "PowerTransition_Active", 1);
+        }
+        ~PowerTransitionGuard() {
+            until_us.store(SteadyNowUs() + 100000ULL, std::memory_order_relaxed);
+            active.store(false, std::memory_order_relaxed);
+            CAM_TRACE_COUNTER(TRACE_MASK_SYNC, "PowerTransition_Active", 0);
+        }
+    } trans_guard(power_transition_active_, power_transition_until_us_);
 
     const bool need_wide = (mode != domain::SensorPowerMode::SINGLE_TELE);
     const bool need_tele = (mode != domain::SensorPowerMode::SINGLE_WIDE);
@@ -213,12 +321,35 @@ CamResult FrameSyncEngine::SetPowerMode(domain::SensorPowerMode mode) {
         return CAM_RESULT_E_NOT_READY;
     }
 
-    // 2. Atomically switch active power_mode_ WITHOUT flushing the currently active sensor's
-    //    queue (eliminates switch-boundary frame drops!). Set a brief 150ms dual grace window
-    //    so primary frames pass through smoothly while the newly woken sensor phase-locks.
+    // 2. Atomically switch active power_mode_ WITHOUT dropping active frames!
+    //    When upgrading SINGLE -> DUAL_SYNC, flush any pre-warmup active frame straight to ready_q_
+    //    so a 16ms-older pre-warmup Wide/Tele frame never collides with the newly woken partner.
+    std::vector<std::pair<CamResult, std::shared_ptr<domain::SyncedDualFrame>>> pre_handoff;
     {
         std::lock_guard<std::mutex> ql(sync_mtx_);
         if (mode == domain::SensorPowerMode::DUAL_SYNC && (waking_wide || waking_tele)) {
+            if (waking_tele) {
+                while (!wide_q_.empty()) {
+                    auto out = AllocatePooledSyncedFrame();
+                    out->power_mode = domain::SensorPowerMode::WARMUP_TELE;
+                    out->wide = std::move(*wide_q_.front());
+                    wide_q_.pop_front();
+                    stats_.wide_meta = out->wide.meta;
+                    out->stats = stats_;
+                    pre_handoff.emplace_back(CAM_RESULT_SUCCESS, std::move(out));
+                }
+            }
+            if (waking_wide) {
+                while (!tele_q_.empty()) {
+                    auto out = AllocatePooledSyncedFrame();
+                    out->power_mode = domain::SensorPowerMode::WARMUP_WIDE;
+                    out->tele = std::move(*tele_q_.front());
+                    tele_q_.pop_front();
+                    stats_.tele_meta = out->tele.meta;
+                    out->stats = stats_;
+                    pre_handoff.emplace_back(CAM_RESULT_SUCCESS, std::move(out));
+                }
+            }
             dual_grace_until_us_.store(SteadyNowUs() + 150000ULL, std::memory_order_relaxed);
         } else {
             dual_grace_until_us_.store(0ULL, std::memory_order_relaxed);
@@ -226,6 +357,14 @@ CamResult FrameSyncEngine::SetPowerMode(domain::SensorPowerMode mode) {
         if (!need_wide) wide_q_.clear();
         if (!need_tele) tele_q_.clear();
         power_mode_.store(mode);
+    }
+    if (!pre_handoff.empty()) {
+        std::lock_guard<std::mutex> rl(ready_mtx_);
+        for (auto& item : pre_handoff) {
+            if (ready_q_.size() >= cfg_.queue_depth) ready_q_.pop_front();
+            ready_q_.push_back(std::move(item));
+        }
+        ready_cv_.notify_one();
     }
 
     // 3. Stop unneeded sensor(s) AFTER mode switched so preview never hits NO SIGNAL!
@@ -258,6 +397,13 @@ CamResult FrameSyncEngine::Start() {
 
     if (need_wide) StartSensorThread(true);
     if (need_tele) StartSensorThread(false);
+
+    // Hardware cold-boot grace window (~350ms for Argus first frame delivery) so boot-up
+    // never triggers false CRM frame-drop alerts before Frame #1 arrives.
+    if ((need_wide && wide_source_ && wide_source_->SupportsZeroCopy()) ||
+        (need_tele && tele_source_ && tele_source_->SupportsZeroCopy())) {
+        power_transition_until_us_.store(SteadyNowUs() + 450000ULL, std::memory_order_relaxed);
+    }
 
     if (need_wide && !wide_running_.load() && need_tele && !tele_running_.load()) {
         started_.store(false);
@@ -396,14 +542,14 @@ void FrameSyncEngine::OnSensorFrame(bool is_wide, std::shared_ptr<domain::FrameB
 void FrameSyncEngine::EvaluateSyncInstant() {
     CAM_TRACE_SCOPE(TRACE_MASK_SYNC, "FrameSync::Evaluate");
     const auto mode = power_mode_.load(std::memory_order_relaxed);
-    // Cap pairing window to half frame period (+0.5ms hysteresis) so two free-running
-    // sensors always lock onto the nearest physical neighbor (<= 8.33ms @ 60fps)
-    // instead of an off-by-one neighbor (e.g. +11.6ms when -5.1ms is available).
+    // Cap pairing window to half frame period (+3.5ms hysteresis, <= sync_window_ms=12ms) so two
+    // free-running 60fps sensors lock onto the nearest neighbor without anti-phase (+/-8.33ms
+    // + MIPI/3-core jitter) ping-pong drops while still strictly rejecting 16.67ms off-by-one pairs.
     const int64_t half_period_us =
         (wide_profile_.fps > 0) ? (500000LL / static_cast<int64_t>(wide_profile_.fps)) : 8333LL;
     const int64_t window_us = std::min<int64_t>(
         static_cast<int64_t>(cfg_.sync_window_ms) * 1000LL,
-        half_period_us + 500LL);
+        half_period_us + 3500LL);
 
     std::vector<std::pair<CamResult, std::shared_ptr<domain::SyncedDualFrame>>> emitted;
 
@@ -454,11 +600,16 @@ void FrameSyncEngine::EvaluateSyncInstant() {
         } else {
             // 2. Dual-sensor instant SOF/EOF evaluation (ZERO blocking!)
             // During the brief 150ms post-warmup grace window, if the newly woken sensor has not
-            // pushed a matching frame yet and the active queue is building up, pass through the
-            // active frame cleanly instead of overflowing/dropping!
+            // pushed a matching frame yet, pass through the active frame promptly as soon as its
+            // age exceeds half_period+2ms (~10ms) OR queue reaches 2 (never wait 33ms & blow CRM!).
             const uint64_t grace_until = dual_grace_until_us_.load(std::memory_order_relaxed);
-            if (grace_until > 0 && SteadyNowUs() < grace_until) {
-                if (tele_q_.empty() && wide_q_.size() >= 2) {
+            const uint64_t now_us = SteadyNowUs();
+            const uint64_t grace_wait_us = static_cast<uint64_t>(half_period_us + 2000LL);
+            if (grace_until > 0 && now_us < grace_until) {
+                if (tele_q_.empty() && !wide_q_.empty() &&
+                    (wide_q_.size() >= 2 ||
+                     (now_us >= wide_q_.front()->eof_ts_us &&
+                      (now_us - wide_q_.front()->eof_ts_us) >= grace_wait_us))) {
                     auto out = AllocatePooledSyncedFrame();
                     out->power_mode = mode;
                     out->degraded = true;
@@ -467,7 +618,10 @@ void FrameSyncEngine::EvaluateSyncInstant() {
                     stats_.wide_meta = out->wide.meta;
                     out->stats = stats_;
                     emitted.emplace_back(CAM_RESULT_E_DEGRADED, std::move(out));
-                } else if (wide_q_.empty() && tele_q_.size() >= 2) {
+                } else if (wide_q_.empty() && !tele_q_.empty() &&
+                           (tele_q_.size() >= 2 ||
+                            (now_us >= tele_q_.front()->eof_ts_us &&
+                             (now_us - tele_q_.front()->eof_ts_us) >= grace_wait_us))) {
                     auto out = AllocatePooledSyncedFrame();
                     out->power_mode = mode;
                     out->degraded = true;
@@ -500,22 +654,27 @@ void FrameSyncEngine::EvaluateSyncInstant() {
                     out->stats = stats_;
                     emitted.emplace_back(CAM_RESULT_SUCCESS, std::move(out));
                 } else if (w_sof < t_sof) {
-                    // Stale WIDE frame -> drop immediately & realign on next
+                    // Stale WIDE frame -> discard & realign on next; during initial 150ms post-warmup
+                    // phase-lock window this is expected 1-frame phase alignment, not a consumer drop!
                     const uint64_t seq = wide_q_.front()->seq;
                     wide_q_.pop_front();
-                    ++stats_.wide_queue_drops;
+                    const bool in_grace = (grace_until > 0 && now_us < grace_until);
+                    if (!in_grace) ++stats_.wide_queue_drops;
                     UMD_LOG(UMD_LOG_SYNC,
-                            "drop stale WIDE #%llu (sof_delta=+%.2fms > %.2fms)",
+                            "%s WIDE #%llu (sof_delta=+%.2fms > %.2fms)",
+                            in_grace ? "phase-align discard" : "drop stale",
                             static_cast<unsigned long long>(seq),
                             static_cast<double>(delta_us) / 1000.0,
                             static_cast<double>(window_us) / 1000.0);
                 } else {
-                    // Stale TELE frame -> drop immediately & realign on next
+                    // Stale TELE frame -> discard & realign on next
                     const uint64_t seq = tele_q_.front()->seq;
                     tele_q_.pop_front();
-                    ++stats_.tele_queue_drops;
+                    const bool in_grace = (grace_until > 0 && now_us < grace_until);
+                    if (!in_grace) ++stats_.tele_queue_drops;
                     UMD_LOG(UMD_LOG_SYNC,
-                            "drop stale TELE #%llu (sof_delta=%.2fms < -%.2fms)",
+                            "%s TELE #%llu (sof_delta=%.2fms < -%.2fms)",
+                            in_grace ? "phase-align discard" : "drop stale",
                             static_cast<unsigned long long>(seq),
                             static_cast<double>(delta_us) / 1000.0,
                             static_cast<double>(window_us) / 1000.0);
@@ -577,20 +736,41 @@ CamResult FrameSyncEngine::PopReadySyncedFrame(
 }
 
 uint64_t FrameSyncEngine::NotifyUmdFrameDrop(uint64_t req_id, const char* reason) {
+    const uint64_t now_us = SteadyNowUs();
+    const uint64_t stale_age_us =
+        (wide_profile_.fps > 0) ? (1000000ULL / static_cast<uint64_t>(wide_profile_.fps)) : 16667ULL;
+    auto is_stale_fb = [&](const FramePtr& fb) {
+        return !fb || (fb->eof_ts_us > 0 && now_us > fb->eof_ts_us &&
+                       (now_us - fb->eof_ts_us) > stale_age_us);
+    };
+
     uint64_t flushed = 0;
     {
         std::lock_guard<std::mutex> sl(sync_mtx_);
-        flushed += wide_q_.size() + tele_q_.size();
-        wide_q_.clear();
-        tele_q_.clear();
+        while (!wide_q_.empty() && is_stale_fb(wide_q_.front())) {
+            wide_q_.pop_front();
+            ++flushed;
+        }
+        while (!tele_q_.empty() && is_stale_fb(tele_q_.front())) {
+            tele_q_.pop_front();
+            ++flushed;
+        }
         ++stats_.umd_frame_drops;
         stats_.burst_flushed_frames += flushed;
     }
     {
         std::lock_guard<std::mutex> rl(ready_mtx_);
-        if (!ready_q_.empty()) {
-            const size_t r_flushed = ready_q_.size();
-            ready_q_.clear();
+        size_t r_flushed = 0;
+        // Flush ONLY truly stale queued frames; preserve a brand-new frame that arrived right at timeout!
+        while (!ready_q_.empty()) {
+            const auto& sf = ready_q_.front().second;
+            const uint64_t f_eof = sf ? std::max(sf->wide.eof_ts_us, sf->tele.eof_ts_us) : 0ULL;
+            const bool stale = !sf || (f_eof > 0 && now_us > f_eof && (now_us - f_eof) > stale_age_us);
+            if (!stale) break;
+            ready_q_.pop_front();
+            ++r_flushed;
+        }
+        if (r_flushed > 0) {
             flushed += r_flushed;
             std::lock_guard<std::mutex> sl(sync_mtx_);
             stats_.burst_flushed_frames += r_flushed;

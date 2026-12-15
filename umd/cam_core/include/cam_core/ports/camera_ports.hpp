@@ -45,6 +45,7 @@ public:
 
     // Optional dedicated Qualcomm-style StillStream AEB burst capture (never stops preview repeat())
     virtual bool SupportsStillStream() const { return false; }
+    virtual void SetLazyStillStream(bool /*enable*/) {}
     virtual CamResult CaptureAebBurst(const std::vector<float>& /*ev_offsets*/,
                                       std::vector<domain::FrameBuffer>& /*out_frames*/,
                                       uint32_t /*timeout_ms*/ = 1500) {

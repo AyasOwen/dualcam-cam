@@ -317,8 +317,9 @@ CamResult ZoomSatController::BlendTransitionAntiGhost(const cv::Mat& wide_view,
     const int sw = std::max(32, W / 4);
     const int sh = std::max(18, H / 4);
 
-    // 1. Quarter-res color + Sobel structure discrepancy map (<0.4ms, thread_local scratch buffers)
-    thread_local cv::Mat w_small, t_small, w_gray, t_gray;
+    // 1. Quarter-res color + Sobel structure discrepancy map (<0.4ms; local Mats avoid
+    //    permanent per-thread Private_Dirty RSS retention across HTTP/worker threads)
+    cv::Mat w_small, t_small, w_gray, t_gray;
     cv::resize(wide_view, w_small, cv::Size(sw, sh), 0, 0, cv::INTER_AREA);
     cv::resize(tele_view, t_small, cv::Size(sw, sh), 0, 0, cv::INTER_AREA);
     cv::cvtColor(w_small, w_gray, cv::COLOR_BGR2GRAY);
@@ -327,19 +328,19 @@ CamResult ZoomSatController::BlendTransitionAntiGhost(const cv::Mat& wide_view,
     // Mean-shift equalize global exposure/tint so only local parallax & occlusion trigger
     const cv::Scalar mean_wb = cv::mean(w_small);
     const cv::Scalar mean_tb = cv::mean(t_small);
-    thread_local cv::Mat w_bgr_f, t_bgr_f, bgr_abs, color_diff;
+    cv::Mat w_bgr_f, t_bgr_f, bgr_abs, color_diff;
     w_small.convertTo(w_bgr_f, CV_32FC3, 1.0 / 255.0);
     t_small.convertTo(t_bgr_f, CV_32FC3, 1.0 / 255.0);
     t_bgr_f += cv::Scalar((mean_wb[0] - mean_tb[0]) / 255.0,
                           (mean_wb[1] - mean_tb[1]) / 255.0,
                           (mean_wb[2] - mean_tb[2]) / 255.0);
     cv::absdiff(w_bgr_f, t_bgr_f, bgr_abs);
-    thread_local std::vector<cv::Mat> chs(3);
+    std::vector<cv::Mat> chs(3);
     cv::split(bgr_abs, chs);
     cv::max(chs[0], chs[1], color_diff);
     cv::max(color_diff, chs[2], color_diff);
 
-    thread_local cv::Mat w_f, t_f, wgx, wgy, tgx, tgy, w_mag, t_mag, grad_diff, disc;
+    cv::Mat w_f, t_f, wgx, wgy, tgx, tgy, w_mag, t_mag, grad_diff, disc;
     w_gray.convertTo(w_f, CV_32F, 1.0 / 255.0);
     t_gray.convertTo(t_f, CV_32F, 1.0 / 255.0);
 
@@ -354,7 +355,7 @@ CamResult ZoomSatController::BlendTransitionAntiGhost(const cv::Mat& wide_view,
     cv::addWeighted(color_diff, 0.70, grad_diff, 0.30, 0.0, disc);
     cv::GaussianBlur(disc, disc, cv::Size(5, 5), 1.2);
 
-    thread_local cv::Mat eroded_valid, valid_f;
+    cv::Mat eroded_valid, valid_f;
     const bool has_valid_mask = (!tele_valid_small.empty() && tele_valid_small.size() == cv::Size(sw, sh));
     if (has_valid_mask) {
         // Erode inward before feathering AND hard-zero outside raw Tele FOV so warp boundary
@@ -376,9 +377,8 @@ CamResult ZoomSatController::BlendTransitionAntiGhost(const cv::Mat& wide_view,
     }
 
     // 2. Center-priority radial feather + parallax ghost suppression snap toward dominant lens
-    thread_local cv::Mat alpha_small_u8;
+    cv::Mat alpha_small_u8(sh, sw, CV_8UC1);
     cv::Mat alpha_full_u8;
-    alpha_small_u8.create(sh, sw, CV_8UC1);
     const float cx = (sw - 1) * 0.5f;
     const float cy = (sh - 1) * 0.5f;
     const float inv_cx = 1.0f / std::max(1.0f, cx);

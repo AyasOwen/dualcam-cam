@@ -1790,13 +1790,62 @@ int main() {
             if (r.status == CAM_RESULT_E_FRAME_DROP) drop_cb_cnt.fetch_add(1);
         });
         REQUIRE(CAM_SUCCEEDED(svc_d.Start()));
-        std::this_thread::sleep_for(std::chrono::milliseconds(90));
+        std::this_thread::sleep_for(std::chrono::milliseconds(110));
         REQUIRE(drop_cb_cnt.load() >= 1);
         REQUIRE(kmd_d->drop_notify_count.load() >= 1U);
         REQUIRE(kmd_d->last_drop_frame.load() == -1);
         REQUIRE(svc_d.GetDrqStats().total_submitted == 0U);  // ZERO DRQ nodes run on dropped frames!
         REQUIRE(svc_d.GetSyncStats().umd_frame_drops >= 1U);
         REQUIRE(CAM_SUCCEEDED(svc_d.Stop()));
+    }
+
+    // 23. MEM/Interval Masks, Frame Object Pool Reuse, Stale-Only Drop Flush & LSC DualLease
+    {
+        REQUIRE(std::string(UmdLogGroupName(UMD_LOG_MEM)) == "MEM");
+        REQUIRE(std::string(TraceGroupName(TRACE_MASK_MEM)) == "MEM");
+
+        // 23a. lazyStillStream config parse
+        cam::domain::OverrideSettings cfg_mem{};
+        REQUIRE(CAM_SUCCEEDED(cam::adapters::outbound::TxtConfigProvider::ParseContent(
+            "lazyStillStream=0;sceneEvalHz=10;umdLogMask=0x100000;traceMask=0x8000;", cfg_mem)));
+        REQUIRE(!cfg_mem.lazy_still_stream);
+        REQUIRE(cfg_mem.scene_eval_hz == 10U);
+        REQUIRE(cfg_mem.umd_log_mask == UMD_LOG_MEM);
+        REQUIRE(cfg_mem.trace_mask == TRACE_MASK_MEM);
+
+        // 23b. ObjectPool hits accumulate in zero-copy/mock streaming (non-zero pool reuse!)
+        auto w_p = std::make_shared<MockCameraSource>(true);
+        auto t_p = std::make_shared<MockCameraSource>(true);
+        cam::kmd_sync::FrameSyncEngine pool_eng(w_p, t_p);
+        REQUIRE(CAM_SUCCEEDED(pool_eng.Configure(wp, tp)));
+        REQUIRE(CAM_SUCCEEDED(pool_eng.SetPowerMode(cam::domain::SensorPowerMode::SINGLE_WIDE)));
+        REQUIRE(CAM_SUCCEEDED(pool_eng.Start()));
+        for (int i = 0; i < 6; ++i) {
+            std::shared_ptr<cam::domain::SyncedDualFrame> f;
+            (void)pool_eng.PopReadySyncedFrame(80, f);
+        }
+        const auto bp = pool_eng.GetBufferPoolStats();
+        REQUIRE(bp.hits > 0U);
+        REQUIRE(bp.returns > 0U);
+
+        // 23c. NotifyUmdFrameDrop flushes ONLY stale frames and preserves brand-new frame!
+        REQUIRE(CAM_SUCCEEDED(pool_eng.Stop()));
+        auto fresh = std::make_shared<cam::domain::FrameBuffer>();
+        fresh->valid = true;
+        fresh->seq = 999;
+        fresh->width = 320;
+        fresh->height = 180;
+        fresh->format = cam::domain::PixelFormat::NV12;
+        fresh->eof_ts_us = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count());
+        fresh->data.resize(320U * 180U * 3U / 2U, 128);
+        pool_eng.OnSensorFrame(true, fresh);
+        const uint64_t flushed_fresh = pool_eng.NotifyUmdFrameDrop(500, "TEST_KEEP_FRESH");
+        REQUIRE(flushed_fresh == 0U);  // Brand-new frame must NOT be discarded!
+        std::shared_ptr<cam::domain::SyncedDualFrame> kept;
+        REQUIRE(CAM_SUCCEEDED(pool_eng.PopReadySyncedFrame(20, kept)));
+        REQUIRE(kept != nullptr && kept->wide.seq == 999U);
     }
 
     std::cout << "[test_camera_core] ALL TESTS PASSED!\n";

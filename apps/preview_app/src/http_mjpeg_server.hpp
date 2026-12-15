@@ -46,6 +46,7 @@ private:
     uint16_t port_;
     int listen_fd_{-1};
     std::atomic<bool> running_{false};
+    std::atomic<int> active_mjpeg_clients_{0};
     std::thread accept_thread_;
 };
 

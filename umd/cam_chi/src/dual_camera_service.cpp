@@ -105,9 +105,11 @@ CamResult DualCameraService::ReloadConfig(domain::OverrideSettings* out_applied)
         tele_lsc_->SetEnabled(loaded.tele_lsc_enable);
     }
     if (wide_source_) {
+        wide_source_->SetLazyStillStream(loaded.lazy_still_stream);
         (void)wide_source_->SetIspTuning(loaded.isp_denoise_strength, loaded.isp_edge_enhance_strength);
     }
     if (tele_source_) {
+        tele_source_->SetLazyStillStream(loaded.lazy_still_stream);
         (void)tele_source_->SetIspTuning(loaded.isp_denoise_strength, loaded.isp_edge_enhance_strength);
     }
 
@@ -277,6 +279,7 @@ CamResult DualCameraService::Start() {
     if (running_.exchange(true)) {
         return CAM_RESULT_SUCCESS;
     }
+    first_frame_seen_.store(false, std::memory_order_relaxed);
     (void)drq_.Start();
     if (photo_capture_) {
         (void)photo_capture_->Start();
@@ -340,6 +343,16 @@ CamResult DualCameraService::Stop() {
 
 void DualCameraService::SubmitFeederLoop() {
     (void)::pthread_setname_np(::pthread_self(), "CHI_ReqSubmit");
+    // Pin off dedicated 60fps sensor cores (Core 2=CAM0, Core 3=CAM1)
+    {
+        cpu_set_t cpuset;
+        CPU_ZERO(&cpuset);
+        CPU_SET(0, &cpuset);
+        CPU_SET(1, &cpuset);
+        CPU_SET(4, &cpuset);
+        CPU_SET(5, &cpuset);
+        (void)::pthread_setaffinity_np(::pthread_self(), sizeof(cpuset), &cpuset);
+    }
 
     while (running_.load(std::memory_order_relaxed)) {
         {
@@ -353,14 +366,23 @@ void DualCameraService::SubmitFeederLoop() {
         domain::CaptureRequest req{};
         req.request_id = next_request_id_.fetch_add(1, std::memory_order_relaxed);
         req.desired_mode = GetPowerMode();
-        // Adaptive CRM frame-drop deadline: 1.5x frame period (~25ms @ 60fps, ~50ms @ 30fps);
-        // relaxed to 110ms only while a 3-frame StillStream AEB burst is active.
-        if (aeb_active_.load(std::memory_order_relaxed)) {
+        // Adaptive CRM frame-drop deadline:
+        //  - Steady-state: 2.5x frame period (42ms @ 60fps, 84ms @ 30fps) -> catches genuine >=3-frame
+        //    stalls cleanly without false-dropping on 2-frame OS/Argus jitter under 3-core CPU storm.
+        //  - Transition-aware: relaxed to 110ms during StillStream AEB bursts or sensor Open/Close
+        //    power transitions (Tegra VI capture-control kernel teardown).
+        const bool in_transition =
+            aeb_active_.load(std::memory_order_relaxed) ||
+            (sync_engine_ && sync_engine_->IsPowerTransitionActive());
+        if (!first_frame_seen_.load(std::memory_order_relaxed) && in_transition) {
+            // Allow cold hardware sensor startup (~200-350ms on Argus) before enforcing steady CRM deadline
+            req.timeout_ms = 450;
+        } else if (in_transition) {
             req.timeout_ms = 110;
         } else {
             const int fps = (wide_profile_.fps > 0) ? wide_profile_.fps : 60;
-            const uint32_t deadline = static_cast<uint32_t>((1500 + fps - 1) / fps);
-            req.timeout_ms = std::max<uint32_t>(25U, deadline);
+            const uint32_t deadline = static_cast<uint32_t>((2500 + fps - 1) / fps);
+            req.timeout_ms = std::max<uint32_t>(42U, deadline);
         }
 
         (void)ProcessRequest(req);
@@ -574,7 +596,18 @@ void DualCameraService::ProcessResult(const InFlightRequest& inflight,
 
 void DualCameraService::ResultDispatchLoop() {
     (void)::pthread_setname_np(::pthread_self(), "CHI_ResultPipe");
+    // Pin off dedicated 60fps sensor cores (Core 2=CAM0, Core 3=CAM1)
+    {
+        cpu_set_t cpuset;
+        CPU_ZERO(&cpuset);
+        CPU_SET(0, &cpuset);
+        CPU_SET(1, &cpuset);
+        CPU_SET(4, &cpuset);
+        CPU_SET(5, &cpuset);
+        (void)::pthread_setaffinity_np(::pthread_self(), sizeof(cpuset), &cpuset);
+    }
     uint64_t loop_cnt = 0;
+    uint64_t last_valid_frame_us = NowUs();
 
     while (running_.load(std::memory_order_relaxed)) {
         // 1. Wait until at least one InFlightRequest exists
@@ -620,11 +653,16 @@ void DualCameraService::ResultDispatchLoop() {
             if (kmd_control_) {
                 (void)kmd_control_->NotifyFrameDrop(req_id, -1, "UMD_DEADLINE_EXCEEDED");
             }
+            const double last_age_ms =
+                static_cast<double>(NowUs() - last_valid_frame_us) / 1000.0;
+            const int ptrans = (sync_engine_ && sync_engine_->IsPowerTransitionActive()) ? 1 : 0;
             CAM_TRACE_FRAME_PULSE(TRACE_MASK_FRAME_PIPE, "UMD_FrameDrop", req_id);
             UMD_LOG(UMD_LOG_HAL3,
-                    "req#%llu frame=-1 [DROP] reason=DEADLINE_EXCEEDED(%ums) -> skip DRQ, next_req=#%llu",
+                    "req#%llu frame=-1 [DROP] reason=DEADLINE_EXCEEDED(%ums, last_frame_age=%.1fms, ptrans=%d) -> skip DRQ, next_req=#%llu",
                     static_cast<unsigned long long>(req_id),
                     inflight.req.timeout_ms,
+                    last_age_ms,
+                    ptrans,
                     static_cast<unsigned long long>(req_id + 1));
             if (inflight.acquire_fence && !inflight.acquire_fence->IsSignaled()) {
                 (void)inflight.acquire_fence->Signal(drop_res);
@@ -648,11 +686,18 @@ void DualCameraService::ResultDispatchLoop() {
         }
 
         // Normal path: fire non-blocking DRQ 2.0 DAG submission (<40us)
+        first_frame_seen_.store(true, std::memory_order_relaxed);
+        last_valid_frame_us = NowUs();
         ProcessResult(inflight, sync_res, std::move(frame_ptr));
 
         // 5. Periodic DRQ stall watchdog (~1 Hz): dump any node stuck > 15ms on a fence
         if ((++loop_cnt % 60ULL) == 0ULL) {
             (void)drq_.DumpPendingStalls(15000ULL, true);
+            if (cam::LogManager::Instance().IsTraceEnabled(TRACE_MASK_MEM)) {
+                const auto pstats = GetBufferPoolStats();
+                CAM_TRACE_COUNTER(TRACE_MASK_MEM, "FramePool_Hits", pstats.hits);
+                CAM_TRACE_COUNTER(TRACE_MASK_MEM, "FramePool_PooledNow", pstats.pooled_now);
+            }
         }
     }
 }
@@ -924,7 +969,9 @@ void DualCameraService::PowerTransitionLoop() {
         }
 
         // Periodic ~6Hz cooldown & state-machine evaluation when no explicit transition is pending
+        // (paused while AEB StillStream burst is active so active camera cannot power off mid-photo)
         if (zoom_sat_ && zoom_sat_->IsPowerSaveEnabled() &&
+            !aeb_active_.load(std::memory_order_relaxed) &&
             dual_lease_count_.load(std::memory_order_relaxed) <= 0) {
             const auto cur = GetPowerMode();
             const auto desired = zoom_sat_->ComputeDesiredPowerMode(cur);
@@ -1111,8 +1158,13 @@ CamResult DualCameraService::SetAeRegion(float norm_x, float norm_y, float box_s
                 return;
             }
         }
-        // Fallback centered optical scale mapping (~1.65x)
-        const float s = (al.scale >= 1.15f && al.scale <= 4.5f) ? al.scale : 1.65f;
+        // Fallback centered optical scale mapping (uses configured sat_default_scale, e.g. 7.75x)
+        float fallback_s = 7.75f;
+        {
+            std::lock_guard<std::mutex> slock(settings_mutex_);
+            fallback_s = settings_.sat_default_scale;
+        }
+        const float s = (al.scale >= 1.15f && al.scale <= 9.5f) ? al.scale : fallback_s;
         out_wx = clamp01(0.5f + (tx - 0.5f) / s);
         out_wy = clamp01(0.5f + (ty - 0.5f) / s);
     };
@@ -1240,6 +1292,26 @@ CamResult DualCameraService::CalibrateTeleLsc(domain::LscStatus& out_status,
                                               std::string* out_detail,
                                               bool radial_scene_fit) {
     if (!tele_lsc_) return CAM_RESULT_E_NOT_READY;
+
+    // Auto-wake Tele via DualLease if currently in SINGLE_WIDE power-save mode
+    struct ScopedDualLease {
+        DualCameraService* svc{nullptr};
+        ~ScopedDualLease() { if (svc) svc->ReleaseDualLease(); }
+    } lease{this};
+    auto ready_fence = AcquireDualLease();
+    if (ready_fence) {
+        (void)ready_fence->Wait(1600);
+        const uint64_t deadline = NowUs() + 350000ULL;
+        while (NowUs() < deadline) {
+            {
+                std::lock_guard<std::mutex> lock(frame_mutex_);
+                if (latest_frame_ && latest_frame_->tele.HasValidPixels()) {
+                    break;
+                }
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        }
+    }
 
     // Reset closed-loop 3A WB trims back to 1.0 BEFORE capturing raw calibration frames so
     // stale pre-LSC trims (e.g. wbTrimB=0.87) never contaminate the calibrated LUT!

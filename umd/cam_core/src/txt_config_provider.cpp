@@ -129,7 +129,8 @@ CamResult TxtConfigProvider::ParseContent(const std::string& content,
                 }
             } else if (key == "sceneenable" || key == "scenehighlightaeenable" ||
                        key == "glareoverlay" || key == "zoomantighost" ||
-                       key == "telelscenable" || key == "satpowersave") {
+                       key == "telelscenable" || key == "satpowersave" ||
+                       key == "lazystillstream") {
                 bool b = false;
                 if (!ParseBool(val_str, b)) {
                     return CAM_RESULT_E_INVALID_PARAM;
@@ -146,6 +147,8 @@ CamResult TxtConfigProvider::ParseContent(const std::string& content,
                     out_settings.tele_lsc_enable = b;
                 } else if (key == "satpowersave") {
                     out_settings.sat_power_save = b;
+                } else if (key == "lazystillstream") {
+                    out_settings.lazy_still_stream = b;
                 }
             } else if (key == "threeaslewevperstep" || key == "ispdenoisestrength" ||
                        key == "ispedgeenhancestrength" || key == "satdefaultscale" ||

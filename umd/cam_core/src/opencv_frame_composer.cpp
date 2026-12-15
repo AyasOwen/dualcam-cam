@@ -38,12 +38,9 @@ void BuildTileInto(const domain::FrameBuffer& frame,
             // Shrinks 1280x720 -> 640x360 BEFORE cvtColor (4x fewer pixels, zero full-frame copy).
             if ((target_width % 2 == 0) && (target_height % 2 == 0) &&
                 (target_width < frame.width || target_height < frame.height)) {
-                thread_local std::vector<uint8_t> small_nv12_buf;
                 const size_t sy_bytes = static_cast<size_t>(target_width) * static_cast<size_t>(target_height);
                 const size_t suv_bytes = sy_bytes / 2U;
-                if (small_nv12_buf.size() != sy_bytes + suv_bytes) {
-                    small_nv12_buf.resize(sy_bytes + suv_bytes);
-                }
+                std::vector<uint8_t> small_nv12_buf(sy_bytes + suv_bytes);
                 {
                     CAM_TRACE_SCOPE(TRACE_MASK_HTTP_IO, "Composer::Nv12Downscale");
                     cv::Mat src_y(frame.height, frame.width, CV_8UC1,
@@ -150,12 +147,9 @@ CamResult OpenCvFrameComposer::ComposeDualJpegWithHook(const domain::FrameBuffer
                                                        const BgrTileHook& wide_hook,
                                                        std::vector<uint8_t>& out_jpeg,
                                                        const BgrTileHook& tele_hook) {
-    // Write left/right tiles directly into a single combined canvas (eliminates hconcat copy)
-    thread_local cv::Mat combined;
-    if (combined.rows != target_height || combined.cols != target_width * 2 ||
-        combined.type() != CV_8UC3) {
-        combined.create(target_height, target_width * 2, CV_8UC3);
-    }
+    // Write left/right tiles directly into a single combined canvas (eliminates hconcat copy;
+    // local Mat releases immediately so detached HTTP threads never hoard Private_Dirty RSS)
+    cv::Mat combined(target_height, target_width * 2, CV_8UC3);
     cv::Mat left_roi = combined(cv::Rect(0, 0, target_width, target_height));
     cv::Mat right_roi = combined(cv::Rect(target_width, 0, target_width, target_height));
 
@@ -189,10 +183,7 @@ CamResult OpenCvFrameComposer::EncodeSingleJpegWithHook(const domain::FrameBuffe
                                                         int target_height,
                                                         const BgrTileHook& tile_hook,
                                                         std::vector<uint8_t>& out_jpeg) {
-    thread_local cv::Mat tile;
-    if (tile.rows != target_height || tile.cols != target_width || tile.type() != CV_8UC3) {
-        tile.create(target_height, target_width, CV_8UC3);
-    }
+    cv::Mat tile(target_height, target_width, CV_8UC3);
     BuildTileInto(frame, label, fps, tile, tile_hook);
     const std::vector<int> params = {cv::IMWRITE_JPEG_QUALITY, jpeg_quality_};
     {

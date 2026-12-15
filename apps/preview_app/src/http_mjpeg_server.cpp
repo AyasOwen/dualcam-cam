@@ -5,11 +5,13 @@
 #include <netinet/in.h>
 #include <pthread.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -17,6 +19,21 @@
 #include "cam_logger.hpp"
 
 namespace cam::adapters::inbound {
+
+namespace {
+
+constexpr int kMaxMjpegClients = 4;
+
+double ReadSelfRssMb() {
+    std::ifstream ifs("/proc/self/statm");
+    unsigned long size_pages = 0, rss_pages = 0;
+    if (!(ifs >> size_pages >> rss_pages)) return 0.0;
+    const long page_sz = ::sysconf(_SC_PAGESIZE);
+    return static_cast<double>(rss_pages) * static_cast<double>(page_sz > 0 ? page_sz : 4096L) /
+           (1024.0 * 1024.0);
+}
+
+}  // namespace
 
 HttpMjpegServer::HttpMjpegServer(
     std::shared_ptr<application::DualCameraService> service,
@@ -119,6 +136,13 @@ void HttpMjpegServer::AcceptLoop() {
 }
 
 void HttpMjpegServer::HandleClient(int client_fd) {
+    // Bound socket I/O so stalled clients never leak threads under load
+    timeval tv{};
+    tv.tv_sec = 3;
+    tv.tv_usec = 0;
+    (void)::setsockopt(client_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    (void)::setsockopt(client_fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
     char req_buf[1024];
     const ssize_t n = ::recv(client_fd, req_buf, sizeof(req_buf) - 1, 0);
     if (n <= 0) {
@@ -347,6 +371,19 @@ void HttpMjpegServer::ServeHtmlIndex(int client_fd) {
 }
 
 void HttpMjpegServer::ServeMjpegStream(int client_fd, domain::PreviewMode mode) {
+    const int cur_clients = active_mjpeg_clients_.fetch_add(1, std::memory_order_relaxed) + 1;
+    struct ClientCountGuard {
+        std::atomic<int>& cnt;
+        ~ClientCountGuard() { cnt.fetch_sub(1, std::memory_order_relaxed); }
+    } cnt_guard{active_mjpeg_clients_};
+
+    if (cur_clients > kMaxMjpegClients) {
+        const char* resp =
+            "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 21\r\nConnection: close\r\n\r\nTooManyMjpegClients\n";
+        (void)SendAll(client_fd, resp, std::strlen(resp));
+        return;
+    }
+
     const std::string header =
         "HTTP/1.1 200 OK\r\n"
         "Cache-Control: no-cache\r\n"
@@ -434,12 +471,18 @@ void HttpMjpegServer::ServeStats(int client_fd) {
     const auto st = service_->GetSyncStats();
     const auto mode = service_->GetPowerMode();
     const auto a3 = service_->GetThreeASyncStats();
-    char body[768];
+    const auto bp = service_->GetBufferPoolStats();
+    const double rss_mb = ReadSelfRssMb();
+    if (cam::LogManager::Instance().IsTraceEnabled(TRACE_MASK_MEM)) {
+        CAM_TRACE_COUNTER(TRACE_MASK_MEM, "App_RSS_KB", static_cast<int64_t>(rss_mb * 1024.0));
+    }
+    char body[1024];
     const int blen = std::snprintf(
         body, sizeof(body),
         "{\"mode\":\"%s\",\"wideFps\":%.1f,\"teleFps\":%.1f,\"deltaMs\":%.3f,"
         "\"syncLocked\":%s,\"matchedPairs\":%llu,\"wideDrops\":%llu,\"teleDrops\":%llu,"
         "\"umdDrops\":%llu,\"burstFlushed\":%llu,"
+        "\"appRssMb\":%.1f,\"framePoolHits\":%llu,\"framePoolMisses\":%llu,"
         "\"wideExpMs\":%.2f,\"teleExpMs\":%.2f,\"wideGain\":%.2f,\"teleGain\":%.2f,"
         "\"readoutMs\":%.2f,\"wideLux\":%.1f,"
         "\"threeASync\":\"%s\",\"threeAConverged\":%s,\"threeAUpdates\":%llu,"
@@ -453,6 +496,9 @@ void HttpMjpegServer::ServeStats(int client_fd) {
         static_cast<unsigned long long>(st.tele_queue_drops),
         static_cast<unsigned long long>(st.umd_frame_drops),
         static_cast<unsigned long long>(st.burst_flushed_frames),
+        rss_mb,
+        static_cast<unsigned long long>(bp.hits),
+        static_cast<unsigned long long>(bp.misses),
         static_cast<double>(st.wide_meta.exposure_ns) / 1e6,
         static_cast<double>(st.tele_meta.exposure_ns) / 1e6,
         static_cast<double>(st.wide_meta.analog_gain),

@@ -76,8 +76,9 @@ fi
 # Install drop-in (idempotent, with .orig.bak backup if pre-existing)
 CONTENT="[Service]
 Environment=\"MALLOC_ARENA_MAX=2\"
-Environment=\"MALLOC_MMAP_THRESHOLD_=131072\"
-Environment=\"MALLOC_TRIM_THRESHOLD_=131072\"
+Environment=\"MALLOC_MMAP_THRESHOLD_=65536\"
+Environment=\"MALLOC_TRIM_THRESHOLD_=65536\"
+Environment=\"MALLOC_TOP_PAD_=65536\"
 "
 
 if [[ "${DRY_RUN}" -eq 1 ]]; then

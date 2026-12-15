@@ -85,6 +85,64 @@ class CamHttpClient:
     def video(self, action: str) -> tuple:
         return self.get_json(f"/video?action={action}", timeout=8.0)
 
+    def main_cam(self, src: str) -> tuple:
+        return self.get_json(f"/main-cam?src={src}")
+
+    def three_a_sync(self, mode: str = "") -> tuple:
+        q = f"?mode={mode}" if mode else ""
+        return self.get_json(f"/3a-sync{q}")
+
+    def ae_roi(self, params: dict = None) -> tuple:
+        q = ("?" + urllib.parse.urlencode(params)) if params else ""
+        return self.get_json(f"/ae-roi{q}")
+
+    def lsc(self, params: dict = None) -> tuple:
+        q = ("?" + urllib.parse.urlencode(params)) if params else ""
+        return self.get_json(f"/lsc{q}")
+
+    def capture_yuv(self) -> tuple:
+        return self.get_json("/capture-yuv", timeout=10.0)
+
+    def streams(self) -> dict:
+        data, _ = self.get_json("/streams")
+        return data
+
+
+class MjpegStreamClient:
+    """Background MJPEG stream reader to simulate live UI preview during load tests."""
+
+    def __init__(self, url: str = "http://127.0.0.1:8080/stream/main"):
+        self.url = url
+        self._stop = threading.Event()
+        self._thread = None
+        self.frames = 0
+        self.bytes_rx = 0
+        self.error = ""
+
+    def __enter__(self):
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+        return self
+
+    def _run(self):
+        try:
+            req = urllib.request.Request(self.url, method="GET")
+            with urllib.request.urlopen(req, timeout=5.0) as resp:
+                while not self._stop.is_set():
+                    chunk = resp.read(8192)
+                    if not chunk:
+                        break
+                    self.bytes_rx += len(chunk)
+                    self.frames += chunk.count(b"--frame")
+        except Exception as e:
+            if not self._stop.is_set():
+                self.error = str(e)
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self._stop.set()
+        if self._thread:
+            self._thread.join(timeout=2.0)
+
 
 class OverrideConfigGuard:
     """Context manager to patch config/cam_override_settings.txt and ALWAYS restore it."""
@@ -325,12 +383,20 @@ class UmdLogWindow:
     def stalls(self) -> list:
         return [ln for ln in self.lines if "STALL" in ln or "unsignaled_deps" in ln]
 
+    def drops(self) -> list:
+        return [ln for ln in self.lines if "frame=-1 [DROP]" in ln]
+
 
 def capture_perfetto_summary(duration_sec: int = 4, trace_mask: str = "0x01D4") -> dict:
     """Run cam_diag.sh systrace and parse FPS & slice stats via test_trace_perf.py."""
     sys.path.insert(0, SCRIPT_DIR)
     import test_trace_perf as ttp  # noqa: E402
 
+    if os.geteuid() != 0:
+        return {
+            "ok": False,
+            "note": "Kernel ftrace .pftrace requires root; run with sudo for full Perfetto capture",
+        }
     res = subprocess.run(
         ["bash", DIAG_SH, "systrace", str(duration_sec), trace_mask],
         capture_output=True,
