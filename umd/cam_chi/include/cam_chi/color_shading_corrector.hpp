@@ -54,6 +54,12 @@ public:
 
     void SetEnabled(bool enable) noexcept;
     bool IsEnabled() const noexcept { return enabled_.load(std::memory_order_relaxed); }
+    void SetChromaSmoothEnabled(bool enable) noexcept {
+        chroma_smooth_.store(enable, std::memory_order_relaxed);
+    }
+    bool IsChromaSmoothEnabled() const noexcept {
+        return chroma_smooth_.load(std::memory_order_relaxed);
+    }
     bool IsCalibrated() const noexcept { return calibrated_.load(std::memory_order_relaxed); }
     bool IsActive() const noexcept {
         return enabled_.load(std::memory_order_relaxed) &&
@@ -102,6 +108,7 @@ private:
 
     std::string lut_path_;
     std::atomic<bool> enabled_{true};
+    std::atomic<bool> chroma_smooth_{true};
     std::atomic<bool> calibrated_{false};
     mutable std::atomic<uint64_t> last_exec_us_{0};
 

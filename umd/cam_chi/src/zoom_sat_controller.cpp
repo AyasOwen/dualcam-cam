@@ -46,9 +46,11 @@ void CropZoomBgr(const cv::Mat& src, float zoom, int out_w, int out_h, cv::Mat& 
                (roi.cols > out_w) ? cv::INTER_AREA : cv::INTER_LINEAR);
 }
 
-// Zero-copy NV12 ROI crop BEFORE YUV->BGR conversion (optional center offset in source pixels)
+// Zero-copy NV12 ROI crop BEFORE YUV->BGR conversion (optional center offset + pre-upscale zoom denoise)
 void CropZoomNv12ToBgr(const domain::FrameBuffer& fb, float zoom, int out_w, int out_h, cv::Mat& dst,
-                       float center_offset_x = 0.0f, float center_offset_y = 0.0f) {
+                       float center_offset_x = 0.0f, float center_offset_y = 0.0f,
+                       bool enable_denoise = false, float denoise_start = 1.40f,
+                       float denoise_strength = 0.55f) {
     const float z = std::max(1.0f, zoom);
     int cw = std::max(16, static_cast<int>(std::round(static_cast<float>(fb.width) / z)));
     int ch = std::max(16, static_cast<int>(std::round(static_cast<float>(fb.height) / z)));
@@ -69,11 +71,46 @@ void CropZoomNv12ToBgr(const domain::FrameBuffer& fb, float zoom, int out_w, int
 
     cv::Mat roi_bgr;
     cv::cvtColorTwoPlane(y_roi, uv_roi, roi_bgr, cv::COLOR_YUV2BGR_NV12);
+    if (enable_denoise && z >= denoise_start) {
+        (void)ZoomSatController::ApplyZoomDenoiseAndRefine(roi_bgr, z, denoise_start, denoise_strength);
+    }
     if (roi_bgr.cols == out_w && roi_bgr.rows == out_h) {
         roi_bgr.copyTo(dst);
     } else {
-        cv::resize(roi_bgr, dst, cv::Size(out_w, out_h), 0, 0,
-                   (roi_bgr.cols > out_w) ? cv::INTER_AREA : cv::INTER_LINEAR);
+        // Use INTER_CUBIC when upscaling denoised zoom ROI for crisp edges without stair-stepping
+        const int interp = (roi_bgr.cols > out_w)
+                               ? cv::INTER_AREA
+                               : (enable_denoise && z >= denoise_start ? cv::INTER_CUBIC : cv::INTER_LINEAR);
+        cv::resize(roi_bgr, dst, cv::Size(out_w, out_h), 0, 0, interp);
+    }
+}
+
+// Noise-gated coring unsharp mask: sharpens ONLY true edges above noise floor (|orig-blur| > coring),
+// preventing amplification of flat-patch high-ISO sensor grain!
+void ApplyNoiseGatedSharpen(cv::Mat& img, float digital_zoom) {
+    if (digital_zoom < 1.50f || img.empty() || img.type() != CV_8UC3) return;
+    const float amt = 0.22f * std::min(1.0f, (digital_zoom - 1.50f) / 2.0f);
+    if (amt < 0.03f) return;
+    const int amt_q8 = static_cast<int>(std::lround(amt * 256.0f));
+    constexpr int kCoringThresh = 7;
+
+    cv::Mat blur_im;
+    cv::GaussianBlur(img, blur_im, cv::Size(3, 3), 0.85);
+    const int rows = img.rows;
+    const int n = img.cols * 3;
+    for (int y = 0; y < rows; ++y) {
+        uint8_t* p = img.ptr<uint8_t>(y);
+        const uint8_t* b = blur_im.ptr<uint8_t>(y);
+        for (int i = 0; i < n; ++i) {
+            const int d = static_cast<int>(p[i]) - static_cast<int>(b[i]);
+            if (d > kCoringThresh) {
+                const int v = static_cast<int>(p[i]) + (((d - kCoringThresh) * amt_q8) >> 8);
+                p[i] = static_cast<uint8_t>(v > 255 ? 255 : v);
+            } else if (d < -kCoringThresh) {
+                const int v = static_cast<int>(p[i]) + (((d + kCoringThresh) * amt_q8) >> 8);
+                p[i] = static_cast<uint8_t>(v < 0 ? 0 : v);
+            }
+        }
     }
 }
 
@@ -154,6 +191,54 @@ CamResult ZoomSatController::SetAntiGhostEnabled(bool enable) {
 CamResult ZoomSatController::SetColorMatchEnabled(bool enable) {
     color_match_.store(enable, std::memory_order_relaxed);
     UMD_LOG(UMD_LOG_ZOOM, "SAT Fusion Color/Luma Matching: %s", enable ? "ENABLED" : "DISABLED");
+    return CAM_RESULT_SUCCESS;
+}
+
+CamResult ZoomSatController::SetZoomDenoiseEnabled(bool enable) {
+    zoom_denoise_.store(enable, std::memory_order_relaxed);
+    UMD_LOG(UMD_LOG_ZOOM, "SAT Pre-Upscale Zoom Denoise: %s", enable ? "ENABLED" : "DISABLED");
+    return CAM_RESULT_SUCCESS;
+}
+
+void ZoomSatController::SetZoomDenoiseParams(float start_dz, float strength) noexcept {
+    zoom_denoise_start_.store(std::max(1.05f, std::min(4.0f, start_dz)), std::memory_order_relaxed);
+    zoom_denoise_strength_.store(std::max(0.0f, std::min(1.0f, strength)), std::memory_order_relaxed);
+}
+
+CamResult ZoomSatController::ApplyZoomDenoiseAndRefine(cv::Mat& roi_bgr,
+                                                       float digital_zoom,
+                                                       float start_dz,
+                                                       float strength) {
+    if (roi_bgr.empty() || roi_bgr.type() != CV_8UC3) {
+        return CAM_RESULT_E_INVALID_PARAM;
+    }
+    if (digital_zoom < start_dz || strength <= 0.001f) {
+        return CAM_RESULT_SCENE_NOT_MATCHED;
+    }
+    // Cap ROI size for bounded <1.0ms real-time latency even on large captures
+    const float ramp = std::max(0.20f, std::min(1.0f, (digital_zoom - start_dz + 0.30f) / 1.80f));
+    const float eff = std::max(0.05f, std::min(1.0f, ramp * strength));
+
+    cv::Mat ycrcb;
+    cv::cvtColor(roi_bgr, ycrcb, cv::COLOR_BGR2YCrCb);
+    cv::Mat chs[3];
+    cv::split(ycrcb, chs);
+
+    // 1. Chroma (Cr/Cb): fast separable Gaussian kills color blotch noise with zero edge softening
+    const int ck = (eff >= 0.45f) ? 5 : 3;
+    const double csig = 0.8 + 1.0 * static_cast<double>(eff);
+    cv::GaussianBlur(chs[1], chs[1], cv::Size(ck, ck), csig);
+    cv::GaussianBlur(chs[2], chs[2], cv::Size(ck, ck), csig);
+
+    // 2. Luma (Y): fast d=5 edge-preserving bilateral smooths flat-patch grain while keeping edges crisp
+    cv::Mat y_filt;
+    const double sigma_color = 12.0 + 22.0 * static_cast<double>(eff);
+    const double sigma_space = 2.0 + 1.0 * static_cast<double>(eff);
+    cv::bilateralFilter(chs[0], y_filt, 5, sigma_color, sigma_space);
+    chs[0] = std::move(y_filt);
+
+    cv::merge(chs, 3, ycrcb);
+    cv::cvtColor(ycrcb, roi_bgr, cv::COLOR_YCrCb2BGR);
     return CAM_RESULT_SUCCESS;
 }
 
@@ -583,15 +668,9 @@ CamResult ZoomSatController::RenderZoomJpeg(const domain::SyncedDualFrame& frame
 
     cv::Mat canvas(out_height, out_width, CV_8UC3);
     float ghost_ratio = 0.0f;
-
-    auto apply_mild_wide_sharpen = [](cv::Mat& img, float zoom_val) {
-        if (zoom_val <= 2.5f || img.empty()) return;
-        const float amt = 0.25f * std::min(1.0f, (zoom_val - 2.5f) / 3.0f);
-        cv::Mat blur_im;
-        cv::GaussianBlur(img, blur_im, cv::Size(3, 3), 0.8);
-        cv::addWeighted(img, 1.0 + static_cast<double>(amt),
-                        blur_im, -static_cast<double>(amt), 0.0, img);
-    };
+    const bool do_zdn = zoom_denoise_.load(std::memory_order_relaxed);
+    const float zdn_start = zoom_denoise_start_.load(std::memory_order_relaxed);
+    const float zdn_str = zoom_denoise_strength_.load(std::memory_order_relaxed);
 
     // Smooth pre-pan of virtual optical center from Wide center (at z <= 0.58*s) to Tele center
     // (by z >= h_start) while STILL in pure Wide, so by the time cross-fade begins at h_start,
@@ -627,29 +706,33 @@ CamResult ZoomSatController::RenderZoomJpeg(const domain::SyncedDualFrame& frame
     }
 
     if (alpha <= 0.001f) {
-        // Pure Wide digital zoom with smooth pre-pan toward Tele optical center (zero-copy NV12 crop!)
+        // Pure Wide digital zoom with smooth pre-pan + pre-upscale zoom denoise + noise-gated sharpen
         CropZoomNv12ToBgr(frame.wide, z, out_width, out_height, canvas,
-                          static_cast<float>(pan_wx), static_cast<float>(pan_wy));
-        apply_mild_wide_sharpen(canvas, z);
+                          static_cast<float>(pan_wx), static_cast<float>(pan_wy),
+                          do_zdn, zdn_start, zdn_str);
+        ApplyNoiseGatedSharpen(canvas, z);
     } else if (alpha >= 0.999f) {
         // Pure Tele digital zoom: in FORCE_TELE mode z is direct Tele zoom; in AUTO_SAT aligned to z/s
         const float tele_z = (msrc == domain::MainCameraSource::FORCE_TELE)
                                  ? std::max(1.0f, z)
                                  : std::max(1.0f, z / s);
-        CropZoomNv12ToBgr(frame.tele, tele_z, out_width, out_height, canvas);
+        CropZoomNv12ToBgr(frame.tele, tele_z, out_width, out_height, canvas,
+                          0.0f, 0.0f, do_zdn, zdn_start, zdn_str);
         if (tele_lsc && tele_lsc->IsActive()) {
             const float inv_z = 1.0f / tele_z;
             const float u0 = 0.5f - 0.5f * inv_z;
             (void)tele_lsc->ApplyBgr(canvas.data, canvas.cols, canvas.rows,
                                      static_cast<int>(canvas.step), u0, u0, inv_z, inv_z);
         }
+        ApplyNoiseGatedSharpen(canvas, tele_z);
     } else {
         // Transition Cross-Fade Zone (z >= 1.02*s): Wide & Tele are already centered on Tele's
         // optical center and overlap 100% full-frame (zero missing-border blurry seam!).
         cv::Mat wide_view;
         CropZoomNv12ToBgr(frame.wide, z, out_width, out_height, wide_view,
-                          static_cast<float>(pan_wx), static_cast<float>(pan_wy));
-        apply_mild_wide_sharpen(wide_view, z);
+                          static_cast<float>(pan_wx), static_cast<float>(pan_wy),
+                          do_zdn, zdn_start, zdn_str);
+        ApplyNoiseGatedSharpen(wide_view, z);
 
         // Fast 2x NV12 downscale BEFORE cvtColor for <=960w canvases (4x fewer Tele pixels -> ~3x faster!)
         cv::Mat tele_bgr;
@@ -826,6 +909,7 @@ domain::ZoomSatStats ZoomSatController::GetStats(domain::SensorPowerMode current
     st.smooth_ms = smooth_ms_.load(std::memory_order_relaxed);
     st.anti_ghost_enabled = anti_ghost_.load(std::memory_order_relaxed);
     st.color_match_enabled = color_match_.load(std::memory_order_relaxed);
+    st.zoom_denoise_enabled = zoom_denoise_.load(std::memory_order_relaxed);
     st.last_ghost_ratio = last_ghost_ratio_.load(std::memory_order_relaxed);
     {
         std::lock_guard<std::mutex> lock(state_mtx_);

@@ -1916,6 +1916,92 @@ int main() {
         REQUIRE(CAM_SUCCEEDED(fb_eng.Stop()));
     }
 
+    // 25. 3-Layer Noise Filtering: Config Parse, Post-LSC UV Smooth & Pre-Upscale Zoom Denoise
+    {
+        // 25a. Config parse for ispAutoDenoise, teleLscChromaSmooth, zoomDenoise*
+        cam::domain::OverrideSettings dn_cfg{};
+        REQUIRE(CAM_SUCCEEDED(cam::adapters::outbound::TxtConfigProvider::ParseContent(
+            "ispAutoDenoise=0;teleLscChromaSmooth=0;zoomDenoiseEnable=1;zoomDenoiseStart=1.60;zoomDenoiseStrength=0.72;",
+            dn_cfg)));
+        REQUIRE(!dn_cfg.isp_auto_denoise);
+        REQUIRE(!dn_cfg.tele_lsc_chroma_smooth);
+        REQUIRE(dn_cfg.zoom_denoise_enable);
+        REQUIRE(std::fabs(dn_cfg.zoom_denoise_start - 1.60f) < 0.01f);
+        REQUIRE(std::fabs(dn_cfg.zoom_denoise_strength - 0.72f) < 0.01f);
+
+        // 25b. Layer 2: Post-LSC half-res UV smoothing cuts chroma noise >40% with bit-exact Y plane
+        const int w = 320, h = 180;
+        cam::domain::FrameBuffer flat_white{};
+        flat_white.valid = true;
+        flat_white.width = w;
+        flat_white.height = h;
+        flat_white.stride = w;
+        flat_white.uv_stride = w;
+        flat_white.format = cam::domain::PixelFormat::NV12;
+        flat_white.data.assign(static_cast<size_t>(w * h * 3 / 2), 180);
+        std::fill(flat_white.data.begin() + w * h, flat_white.data.end(), static_cast<uint8_t>(128));
+
+        cam::application::ColorShadingCorrector lsc_dn("/tmp/test_lsc_uv_smooth.txt");
+        lsc_dn.SetToneParams(0.0f, 1.0f);
+        REQUIRE(CAM_SUCCEEDED(lsc_dn.CalibrateFromNv12Frames({flat_white})));
+
+        cam::domain::FrameBuffer noisy_uv = flat_white;
+        uint8_t* uv = noisy_uv.data.data() + w * h;
+        for (int hy = 0; hy < h / 2; ++hy) {
+            for (int hx = 0; hx < w / 2; ++hx) {
+                const int sign = ((hx + hy) & 1) ? 14 : -14;
+                uv[hy * w + hx * 2]     = static_cast<uint8_t>(128 + sign);
+                uv[hy * w + hx * 2 + 1] = static_cast<uint8_t>(128 - sign);
+            }
+        }
+        cam::domain::FrameBuffer out_raw{}, out_sm{};
+        lsc_dn.SetChromaSmoothEnabled(false);
+        REQUIRE(CAM_SUCCEEDED(lsc_dn.ApplyNv12ToCopy(noisy_uv, out_raw)));
+        lsc_dn.SetChromaSmoothEnabled(true);
+        REQUIRE(CAM_SUCCEEDED(lsc_dn.ApplyNv12ToCopy(noisy_uv, out_sm)));
+        // Y plane must remain 100% bit-identical (zero luma blur!)
+        REQUIRE(std::memcmp(out_raw.YPlane(), out_sm.YPlane(), static_cast<size_t>(w * h)) == 0);
+        auto uv_mad = [&](const cam::domain::FrameBuffer& fb) {
+            double sum = 0.0;
+            int cnt = 0;
+            for (int hy = 2; hy < h / 2 - 2; ++hy) {
+                for (int hx = 2; hx < w / 2 - 2; ++hx) {
+                    sum += std::fabs(static_cast<double>(fb.UvPlane()[hy * w + hx * 2 + 1]) - 128.0);
+                    ++cnt;
+                }
+            }
+            return sum / std::max(1, cnt);
+        };
+        REQUIRE(uv_mad(out_sm) < uv_mad(out_raw) * 0.55);
+        (void)std::remove("/tmp/test_lsc_uv_smooth.txt");
+
+        // 25c. Layer 3: Pre-upscale Zoom Denoise skips below threshold, cuts flat noise >35%, preserves step edge
+        cv::Mat test_img(96, 160, CV_8UC3);
+        for (int y = 0; y < test_img.rows; ++y) {
+            for (int x = 0; x < test_img.cols; ++x) {
+                const int base = (x < 80) ? 70 : 195;
+                const int n = (((x * 37 + y * 17) & 31) - 16);
+                const uint8_t v = static_cast<uint8_t>(std::max(0, std::min(255, base + n)));
+                test_img.at<cv::Vec3b>(y, x) = cv::Vec3b(v, v, v);
+            }
+        }
+        cv::Mat skipped = test_img.clone();
+        REQUIRE(cam::application::ZoomSatController::ApplyZoomDenoiseAndRefine(
+                    skipped, 1.20f, 1.40f, 0.70f) == CAM_RESULT_SCENE_NOT_MATCHED);
+
+        cv::Mat denoised = test_img.clone();
+        REQUIRE(CAM_SUCCEEDED(cam::application::ZoomSatController::ApplyZoomDenoiseAndRefine(
+            denoised, 2.80f, 1.40f, 0.70f)));
+        cv::Scalar m_before, sd_before, m_after, sd_after;
+        cv::meanStdDev(test_img(cv::Rect(10, 10, 55, 76)), m_before, sd_before);
+        cv::meanStdDev(denoised(cv::Rect(10, 10, 55, 76)), m_after, sd_after);
+        REQUIRE(sd_after[0] < sd_before[0] * 0.65);  // Flat-region noise reduced >35%
+        // Sharp step edge across x=79..81 must remain strong (>100 contrast!)
+        const double left_m = cv::mean(denoised(cv::Rect(68, 20, 8, 56)))[0];
+        const double right_m = cv::mean(denoised(cv::Rect(84, 20, 8, 56)))[0];
+        REQUIRE((right_m - left_m) > 100.0);
+    }
+
     std::cout << "[test_camera_core] ALL TESTS PASSED!\n";
     return 0;
 }

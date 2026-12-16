@@ -202,7 +202,12 @@ struct OverrideSettings {
     PhotoMode photo_mode{PhotoMode::AUTO};
     uint32_t zoom_smooth_ms{180};
     bool zoom_anti_ghost{true};
+    bool zoom_denoise_enable{true};
+    float zoom_denoise_start{1.40f};
+    float zoom_denoise_strength{0.55f};
     bool tele_lsc_enable{true};
+    bool tele_lsc_chroma_smooth{true};
+    bool isp_auto_denoise{true};
     float isp_denoise_strength{0.65f};
     float isp_edge_enhance_strength{0.20f};
     float sat_default_scale{2.45f};
@@ -401,6 +406,7 @@ struct ZoomSatStats {
     uint32_t smooth_ms{180};
     bool anti_ghost_enabled{true};
     bool color_match_enabled{true};
+    bool zoom_denoise_enabled{true};
     float last_ghost_ratio{0.0f};
     std::string lens_profile;
     MainCameraSource main_source{MainCameraSource::AUTO_SAT};

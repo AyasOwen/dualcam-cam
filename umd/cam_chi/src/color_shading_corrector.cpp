@@ -1198,6 +1198,35 @@ CamResult ColorShadingCorrector::ApplyNv12ToCopy(const domain::FrameBuffer& src,
         }
     }
 
+    // Layer 2: Post-LSC half-res UV separable [1,2,1]/4 3x3 chroma noise filter (<0.25ms, 0 luma blur)
+    // Suppresses R/B gain-amplified Cr/Cb blotch noise while preserving 100% native Y-plane sharpness.
+    if (chroma_smooth_.load(std::memory_order_relaxed) && hw >= 3 && hh >= 3) {
+        std::vector<uint8_t> uv_h(static_cast<size_t>(w) * static_cast<size_t>(hh));
+        for (int hy = 0; hy < hh; ++hy) {
+            const uint8_t* src_r = dst_uv + static_cast<size_t>(hy) * static_cast<size_t>(w);
+            uint8_t* tmp_r = uv_h.data() + static_cast<size_t>(hy) * static_cast<size_t>(w);
+            tmp_r[0] = src_r[0];
+            tmp_r[1] = src_r[1];
+            for (int hx = 1; hx < hw - 1; ++hx) {
+                const int px = hx * 2;
+                tmp_r[px]     = static_cast<uint8_t>((src_r[px - 2] + 2 * src_r[px] + src_r[px + 2] + 2) >> 2);
+                tmp_r[px + 1] = static_cast<uint8_t>((src_r[px - 1] + 2 * src_r[px + 1] + src_r[px + 3] + 2) >> 2);
+            }
+            const int last = (hw - 1) * 2;
+            tmp_r[last] = src_r[last];
+            tmp_r[last + 1] = src_r[last + 1];
+        }
+        for (int hy = 1; hy < hh - 1; ++hy) {
+            const uint8_t* r0 = uv_h.data() + static_cast<size_t>(hy - 1) * static_cast<size_t>(w);
+            const uint8_t* r1 = uv_h.data() + static_cast<size_t>(hy) * static_cast<size_t>(w);
+            const uint8_t* r2 = uv_h.data() + static_cast<size_t>(hy + 1) * static_cast<size_t>(w);
+            uint8_t* out_r = dst_uv + static_cast<size_t>(hy) * static_cast<size_t>(w);
+            for (int px = 0; px < w; ++px) {
+                out_r[px] = static_cast<uint8_t>((r0[px] + 2 * r1[px] + r2[px] + 2) >> 2);
+            }
+        }
+    }
+
     const uint64_t exec_us = SteadyNowUs() - t0;
     CAM_TRACE_COUNTER(TRACE_MASK_LSC, "LSC_ApplyNv12_us", static_cast<int64_t>(exec_us));
     UMD_LOG_VERBOSE(UMD_LOG_LSC, "ApplyNv12Copy %dx%d exec=%lluus",

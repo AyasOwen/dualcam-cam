@@ -654,12 +654,22 @@ void FrameSyncEngine::EvaluateSyncInstant() {
                     emitted.emplace_back(CAM_RESULT_E_DEGRADED, std::move(out));
                 }
             }
+            const bool in_grace = (grace_until > 0 && now_us < grace_until);
+            // Acquisition vs tracking hysteresis:
+            //  - During initial 150ms post-warmup acquisition (in_grace), lock tightly within
+            //    half_period+0.5ms (8.83ms @ 60fps) so we ALWAYS latch onto the true nearest
+            //    neighbor (|dt|<=8.33ms) instead of an unstable +11.8ms far neighbor.
+            //  - After lock, track with +4.5ms hysteresis (12.83ms @ 60fps) to absorb clock jitter.
+            const int64_t eff_window_us =
+                in_grace ? std::min<int64_t>(window_us, half_period_us + 500)
+                         : std::min<int64_t>(static_cast<int64_t>(cfg_.sync_window_ms) * 1000,
+                                             half_period_us + 4500);
             while (!wide_q_.empty() && !tele_q_.empty()) {
                 const int64_t w_sof = static_cast<int64_t>(wide_q_.front()->sof_ts_us);
                 const int64_t t_sof = static_cast<int64_t>(tele_q_.front()->sof_ts_us);
                 const int64_t delta_us = t_sof - w_sof;
 
-                if (std::llabs(delta_us) <= window_us) {
+                if (std::llabs(delta_us) <= eff_window_us) {
                     auto out = AllocatePooledSyncedFrame();
                     out->power_mode = mode;
                     out->wide = std::move(*wide_q_.front());
@@ -680,26 +690,24 @@ void FrameSyncEngine::EvaluateSyncInstant() {
                     // phase-lock window this is expected 1-frame phase alignment, not a consumer drop!
                     const uint64_t seq = wide_q_.front()->seq;
                     wide_q_.pop_front();
-                    const bool in_grace = (grace_until > 0 && now_us < grace_until);
                     if (!in_grace) ++stats_.wide_queue_drops;
                     UMD_LOG(UMD_LOG_SYNC,
                             "%s WIDE #%llu (sof_delta=+%.2fms > %.2fms)",
                             in_grace ? "phase-align discard" : "drop stale",
                             static_cast<unsigned long long>(seq),
                             static_cast<double>(delta_us) / 1000.0,
-                            static_cast<double>(window_us) / 1000.0);
+                            static_cast<double>(eff_window_us) / 1000.0);
                 } else {
                     // Stale TELE frame -> discard & realign on next
                     const uint64_t seq = tele_q_.front()->seq;
                     tele_q_.pop_front();
-                    const bool in_grace = (grace_until > 0 && now_us < grace_until);
                     if (!in_grace) ++stats_.tele_queue_drops;
                     UMD_LOG(UMD_LOG_SYNC,
                             "%s TELE #%llu (sof_delta=%.2fms < -%.2fms)",
                             in_grace ? "phase-align discard" : "drop stale",
                             static_cast<unsigned long long>(seq),
                             static_cast<double>(delta_us) / 1000.0,
-                            static_cast<double>(window_us) / 1000.0);
+                            static_cast<double>(eff_window_us) / 1000.0);
                 }
             }
         }
@@ -759,8 +767,11 @@ CamResult FrameSyncEngine::PopReadySyncedFrame(
 
 uint64_t FrameSyncEngine::NotifyUmdFrameDrop(uint64_t req_id, const char* reason) {
     const uint64_t now_us = SteadyNowUs();
-    const uint64_t stale_age_us =
+    const uint64_t period_us =
         (wide_profile_.fps > 0) ? (1000000ULL / static_cast<uint64_t>(wide_profile_.fps)) : 16667ULL;
+    // Flush ONLY frames older than 1.8x frame period (~30ms @ 60fps) so a single 2-frame
+    // Argus/VIC jitter never discards a fresh waiting partner frame and triggers a 3-frame ripple!
+    const uint64_t stale_age_us = (period_us * 9ULL) / 5ULL;
     auto is_stale_fb = [&](const FramePtr& fb) {
         return !fb || (fb->eof_ts_us > 0 && now_us > fb->eof_ts_us &&
                        (now_us - fb->eof_ts_us) > stale_age_us);

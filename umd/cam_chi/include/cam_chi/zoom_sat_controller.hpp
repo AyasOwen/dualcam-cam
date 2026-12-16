@@ -42,6 +42,17 @@ public:
     CamResult SetColorMatchEnabled(bool enable);
     bool IsColorMatchEnabled() const noexcept { return color_match_.load(std::memory_order_relaxed); }
 
+    CamResult SetZoomDenoiseEnabled(bool enable);
+    bool IsZoomDenoiseEnabled() const noexcept { return zoom_denoise_.load(std::memory_order_relaxed); }
+    void SetZoomDenoiseParams(float start_dz, float strength) noexcept;
+
+    // Layer 3: Pre-upscale small-ROI edge-preserving Y bilateral + UV chroma denoise (unit-testable).
+    // Returns CAM_RESULT_SCENE_NOT_MATCHED for zero-cost skip when digital_zoom < start_dz.
+    static CamResult ApplyZoomDenoiseAndRefine(cv::Mat& roi_bgr,
+                                               float digital_zoom,
+                                               float start_dz = 1.40f,
+                                               float strength = 0.55f);
+
     void SetMaxZoom(float max_zoom);
     float GetMaxZoom() const noexcept { return max_zoom_.load(std::memory_order_relaxed); }
 
@@ -111,6 +122,9 @@ private:
     std::atomic<uint32_t> smooth_ms_{180};
     std::atomic<bool> anti_ghost_{true};
     std::atomic<bool> color_match_{true};
+    std::atomic<bool> zoom_denoise_{true};
+    std::atomic<float> zoom_denoise_start_{1.40f};
+    std::atomic<float> zoom_denoise_strength_{0.55f};
     std::atomic<bool> power_save_{true};
     std::atomic<uint32_t> cooldown_ms_{2500};
     std::atomic<domain::MainCameraSource> main_source_{domain::MainCameraSource::AUTO_SAT};

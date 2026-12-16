@@ -33,6 +33,22 @@ double ReadSelfRssMb() {
            (1024.0 * 1024.0);
 }
 
+void ReadSelfSmapsMb(double& out_rss_mb, double& out_pss_mb) {
+    out_rss_mb = ReadSelfRssMb();
+    out_pss_mb = out_rss_mb;
+    std::ifstream ifs("/proc/self/smaps_rollup");
+    if (!ifs.is_open()) return;
+    std::string line;
+    while (std::getline(ifs, line)) {
+        unsigned long kb = 0;
+        if (line.rfind("Rss:", 0) == 0 && std::sscanf(line.c_str() + 4, "%lu", &kb) == 1) {
+            out_rss_mb = static_cast<double>(kb) / 1024.0;
+        } else if (line.rfind("Pss:", 0) == 0 && std::sscanf(line.c_str() + 4, "%lu", &kb) == 1) {
+            out_pss_mb = static_cast<double>(kb) / 1024.0;
+        }
+    }
+}
+
 }  // namespace
 
 HttpMjpegServer::HttpMjpegServer(
@@ -263,6 +279,8 @@ void HttpMjpegServer::ServeHtmlIndex(int client_fd) {
         "<button class='sec' onclick=\"fetch('/zoom?anti_ghost=0').then(r=>r.text()).then(t=>document.getElementById('action').innerText=t)\">Anti-Ghost OFF</button>"
         "<button class='sec' onclick=\"fetch('/zoom?color_match=1').then(r=>r.text()).then(t=>document.getElementById('action').innerText=t)\">ColorMatch ON</button>"
         "<button class='sec' onclick=\"fetch('/zoom?color_match=0').then(r=>r.text()).then(t=>document.getElementById('action').innerText=t)\">ColorMatch OFF</button>"
+        "<button class='sec' onclick=\"fetch('/zoom?zoom_denoise=1').then(r=>r.text()).then(t=>document.getElementById('action').innerText=t)\">ZoomDenoise ON</button>"
+        "<button class='sec' onclick=\"fetch('/zoom?zoom_denoise=0').then(r=>r.text()).then(t=>document.getElementById('action').innerText=t)\">ZoomDenoise OFF</button>"
         "<button class='sec' onclick=\"fetch('/zoom?power_save=1').then(r=>r.text()).then(t=>document.getElementById('action').innerText=t)\">SAT PowerSave ON</button>"
         "<button class='sec' onclick=\"fetch('/zoom?power_save=0').then(r=>r.text()).then(t=>document.getElementById('action').innerText=t)\">SAT PowerSave OFF</button>"
         "<button class='sec' onclick=\"fetch('/zoom?recal=1').then(r=>r.text()).then(t=>document.getElementById('action').innerText=t)\">Re-Align</button>"
@@ -476,17 +494,19 @@ void HttpMjpegServer::ServeStats(int client_fd) {
     const auto mode = service_->GetPowerMode();
     const auto a3 = service_->GetThreeASyncStats();
     const auto bp = service_->GetBufferPoolStats();
-    const double rss_mb = ReadSelfRssMb();
+    double rss_mb = 0.0, pss_mb = 0.0;
+    ReadSelfSmapsMb(rss_mb, pss_mb);
     if (cam::LogManager::Instance().IsTraceEnabled(TRACE_MASK_MEM)) {
         CAM_TRACE_COUNTER(TRACE_MASK_MEM, "App_RSS_KB", static_cast<int64_t>(rss_mb * 1024.0));
+        CAM_TRACE_COUNTER(TRACE_MASK_MEM, "App_PSS_KB", static_cast<int64_t>(pss_mb * 1024.0));
     }
-    char body[1024];
+    char body[1088];
     const int blen = std::snprintf(
         body, sizeof(body),
         "{\"mode\":\"%s\",\"wideFps\":%.1f,\"teleFps\":%.1f,\"deltaMs\":%.3f,"
         "\"syncLocked\":%s,\"matchedPairs\":%llu,\"wideDrops\":%llu,\"teleDrops\":%llu,"
         "\"umdDrops\":%llu,\"burstFlushed\":%llu,"
-        "\"appRssMb\":%.1f,\"framePoolHits\":%llu,\"framePoolMisses\":%llu,"
+        "\"appRssMb\":%.1f,\"appPssMb\":%.1f,\"framePoolHits\":%llu,\"framePoolMisses\":%llu,"
         "\"wideExpMs\":%.2f,\"teleExpMs\":%.2f,\"wideGain\":%.2f,\"teleGain\":%.2f,"
         "\"readoutMs\":%.2f,\"wideLux\":%.1f,"
         "\"threeASync\":\"%s\",\"threeAConverged\":%s,\"threeAUpdates\":%llu,"
@@ -500,7 +520,7 @@ void HttpMjpegServer::ServeStats(int client_fd) {
         static_cast<unsigned long long>(st.tele_queue_drops),
         static_cast<unsigned long long>(st.umd_frame_drops),
         static_cast<unsigned long long>(st.burst_flushed_frames),
-        rss_mb,
+        rss_mb, pss_mb,
         static_cast<unsigned long long>(bp.hits),
         static_cast<unsigned long long>(bp.misses),
         static_cast<double>(st.wide_meta.exposure_ns) / 1e6,
@@ -730,6 +750,11 @@ void HttpMjpegServer::ServeZoom(int client_fd, const std::string& path) {
     } else if (path.find("color_match=0") != std::string::npos) {
         (void)service_->SetZoomColorMatch(false);
     }
+    if (path.find("zoom_denoise=1") != std::string::npos) {
+        (void)service_->SetZoomDenoise(true);
+    } else if (path.find("zoom_denoise=0") != std::string::npos) {
+        (void)service_->SetZoomDenoise(false);
+    }
     const auto smpos = path.find("smooth_ms=");
     if (smpos != std::string::npos) {
         const long ms = std::strtol(path.c_str() + smpos + 10, nullptr, 10);
@@ -758,7 +783,7 @@ void HttpMjpegServer::ServeZoom(int client_fd, const std::string& path) {
     const int blen = std::snprintf(
         body, sizeof(body),
         "{\"zoomRatio\":%.2f,\"targetZoom\":%.2f,\"maxZoom\":%.1f,\"handoffZoom\":%.2f,\"blendAlpha\":%.2f,"
-        "\"smoothMs\":%u,\"antiGhost\":%s,\"colorMatch\":%s,\"ghostRatioPct\":%.1f,\"lensProfile\":\"%s\","
+        "\"smoothMs\":%u,\"antiGhost\":%s,\"colorMatch\":%s,\"zoomDenoise\":%s,\"ghostRatioPct\":%.1f,\"lensProfile\":\"%s\","
         "\"mainSource\":\"%s\",\"activeCamera\":\"%s\",\"powerMode\":\"%s\",\"satPowerSave\":%s,"
         "\"alignValid\":%s,\"alignLocked\":%s,\"scale\":%.3f,"
         "\"dx\":%.1f,\"dy\":%.1f,\"rotDeg\":%.2f,\"inliers\":%d,\"inlierRatio\":%.2f,"
@@ -769,6 +794,7 @@ void HttpMjpegServer::ServeZoom(int client_fd, const std::string& path) {
         static_cast<double>(z.blend_alpha),
         z.smooth_ms, z.anti_ghost_enabled ? "true" : "false",
         z.color_match_enabled ? "true" : "false",
+        z.zoom_denoise_enabled ? "true" : "false",
         static_cast<double>(z.last_ghost_ratio * 100.0f),
         z.lens_profile.c_str(),
         domain::MainCameraSourceToStr(z.main_source),
