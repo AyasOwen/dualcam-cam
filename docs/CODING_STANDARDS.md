@@ -32,7 +32,8 @@
 ### 2.2 精简代码与反 AI-Slop 约束
 1. **先减法后加法**：清理僵尸适配器、无用依赖与重复逻辑后再加新代码；禁止发明无实际需求支撑的兼容层与过度抽象。
 2. **只写解释“为什么”的注释**：不写复述代码字面意思的废话注释，保留硬件约束/物理公式/线程安全契约注释。
-3. **热路径零无谓开销**：场景未命中返回 `CAM_RESULT_SCENE_NOT_MATCHED`；热循环内禁止逐像素加锁、堆分配或重复拷贝大结构体。
+- **热路径零无谓开销**：场景未命中返回 `CAM_RESULT_SCENE_NOT_MATCHED`；热循环内禁止逐像素加锁、堆分配或重复拷贝大结构体。
+- **Orin Nano 4GB `nvargus-daemon` 内存铁律**：Tegra `DENOISE_MODE_HIGH_QUALITY` 会在 `nvargus-daemon` 内触发 GPU/CUDA 3D-TNR 常驻池（实测约 `+80 MB/sensor`，双摄 `+158 MB`，直接击穿 `<250 MB` 红线）；4GB 板卡默认必须保持 `ispDenoiseMode=fast`（纯硬件 ISP5 0MB 开销）并由 UMD 侧 `<0.7 MB` Motion-Adaptive TNR 兜底时域去抖。
 
 ---
 
