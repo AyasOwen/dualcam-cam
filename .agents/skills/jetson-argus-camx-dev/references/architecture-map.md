@@ -8,13 +8,13 @@ Compact lookup companion for `jetson-argus-camx-dev` (architectural contracts li
 
 ```text
 [KMD Kernel]  driver/src/nv_imx219.c (nv_imx219.ko + dual-cam DTBO)
-                  │  CSI-A (CAM0 Wide 120°) & CSI-C (CAM1 Tele 12mm M12)
+                  │  CSI-A (CAM0 Wide 120°) & CSI-C (CAM1 Tele 3.6mm M12, lens-agnostic)
                   ▼
-[UMD Core]    LibArgusSource (5-slot Pitch-Linear NvBufSurface Ring, MAILBOX EGLStream, zero-copy NV12)
-  libcam_core.so  │  CAM0 -> Core 2, CAM1 -> Core 3 (default SINGLE_WIDE; Tele StillStream disabled)
+[UMD Core]    LibArgusSource (6-slot Pitch-Linear NvBufSurface Ring, MAILBOX EGLStream, zero-copy NV12)
+  libcam_core.so  │  CAM0 -> Core 2, CAM1 -> Core 3 (opportunistic nice -5; default SINGLE_WIDE; Tele StillStream disabled)
                   │  Wide: PreviewStream + Lazy On-Demand StillStream (lazyStillStream=1); Tele: PreviewStream only
                   ▼
-[KMD-Sync]    FrameSyncEngine (libcam_kmd_sync.so: instant SOF match <= 11.83ms, ObjectPool, zero-drop WARMUP_* & CRM drop_ack)
+[KMD-Sync]    FrameSyncEngine (libcam_kmd_sync.so: 8.83ms grace lock + PLL relative-phase tracking, ObjectPool, zero-drop WARMUP_* & CRM drop_ack)
                   ▼
 [UMD CHI]     DualCameraService (libcam_chi.so, Depth=4 InFlight + DRQ 2.0 Priority Shared Pool + PropertyBus)
   Cores {0,1,4,5}  ├─ Async Power: CHI_PowerCtrl + StandbyReady_Fence (SINGLE_WIDE <-> WARMUP_* <-> DUAL_SYNC <-> SINGLE_TELE)
@@ -40,7 +40,7 @@ Compact lookup companion for `jetson-argus-camx-dev` (architectural contracts li
 | **UMD Core** (`libcam_core.so`) | `umd/cam_core/include/cam_core/{domain/camera_types.hpp,ports/camera_ports.hpp,cam_node.hpp,drq.hpp,pipeline.hpp,sync_primitives.hpp}`, `umd/cam_core/src/{libargus_source,txt_config_provider,kmd_sysfs_adapter,opencv_frame_composer,yuv_file_storage,drq}.cpp` *(optional `gst_appsink_source.cpp` via `-DCAM_ENABLE_GST_BACKEND=ON`)* |
 | **UMD CHI** (`libcam_chi.so`) | `umd/cam_chi/{include/cam_chi,src}/{chi_nodes,dual_camera_service,three_a_sync_node,scene_analyzer,specular_glare_remover,photo_capture_service,online_spatial_aligner,zoom_sat_controller,color_shading_corrector}.*` |
 | **App Shell** | `apps/preview_app/src/{main.cpp,http_mjpeg_server.hpp,http_mjpeg_server.cpp}` |
-| **Tests & Scripts** | `tests/test_camera_core.cpp`, `scripts/{cam_debug_lib.py,cam_load_test.py,cam_flamegraph.py,test_trace_perf.py,test_rapid_zoom_switch.py,cam_tiered_verify.py,verify_native_iq.py,test_zoom_sweep.py,cam_diag.sh,setup_perfetto.sh}`, `driver/scripts/tune_nvargus_mem.sh` |
+| **Tests & Scripts** | `tests/test_camera_core.cpp`, `scripts/{cam_debug_lib.py,cam_load_test.py,cam_flamegraph.py,test_trace_perf.py,test_rapid_zoom_switch.py,cam_tiered_verify.py,verify_native_iq.py,verify_zoom_continuity.py,test_zoom_sweep.py,cam_diag.sh,setup_perfetto.sh}`, `driver/scripts/tune_nvargus_mem.sh` |
 
 ---
 
@@ -48,7 +48,7 @@ Compact lookup companion for `jetson-argus-camx-dev` (architectural contracts li
 
 | Endpoint | Purpose |
 | :--- | :--- |
-| `GET /` | Lightweight HTML control dashboard (defaults to Main Camera `/stream/main` SAT 1x–12x + Scene/Glare/3A/LSC/Photo badges) |
+| `GET /` | Lightweight HTML control dashboard (defaults to Main Camera `/stream/main` SAT `1x–8x` + Scene/Glare/3A/LSC/Photo badges) |
 | `GET /stream/main`, `/stream`, `/stream/{wide,tele,zoom}` | Live MJPEG debug streams (strictly `640x360` Q72; `/stream/main` is the logical SAT Main Camera) |
 | `GET /snapshot/main`, `/snapshot`, `/snapshot/zoom` | Lightweight debug JPEG (`960x540` / `1280x360`; **never use for IQ verification**) |
 | `GET /main-cam?src=auto\|wide\|tele` | Pin logical Main Camera source (`AUTO_SAT` Wide↔Tele, `FORCE_WIDE`, or `FORCE_TELE`; Photo & Tap-AE follow) |
@@ -58,8 +58,8 @@ Compact lookup companion for `jetson-argus-camx-dev` (architectural contracts li
 | `GET /3a-sync?mode=all\|ae_only\|off` | Inspect or toggle Master-Slave 3A Sync (`sensRatio`, `wbTrimR/B`, `yDelta`/`cbDelta`/`crDelta`) |
 | `GET /scene?enable=0\|1&highlight_ae=0\|1&glare=auto\|force\|off&overlay=0\|1` | SceneAnalyzer (`EV_100`, state, Highlight AE) & ROI glare mode/overlay |
 | `GET /ae-roi?cam=wide\|tele&x=<f>&y=<f>&size=<f>&weight=<f>` / `?reset=1` | Per-camera Tap-to-AE ROI ($A_{w2t}^{-1}$ Tele->Wide projection when 3A Sync ON) or reset |
-| `GET /lsc?cal=1\|cal_radial=1\|enable=0\|1\|black=<f>&sat=<f>\|reset=1` | CAM1 12mm flat-field 2D / radial inverse LSC calibration, dehaze/sat tuning, toggle & status |
-| `GET /zoom?ratio=<f>&smooth_ms=<N>&anti_ghost=0\|1&power_save=0\|1&recal=1` | SAT S-curve zoom (`1.0x–12.0x`, `satDefaultScale=7.75`), anti-ghosting, power-save & re-alignment |
+| `GET /lsc?cal=1\|cal_radial=1\|enable=0\|1\|black=<f>&sat=<f>\|reset=1` | CAM1 Tele flat-field 2D / radial inverse LSC calibration, dehaze/sat tuning, toggle & status |
+| `GET /zoom?ratio=<f>&smooth_ms=<N>&anti_ghost=0\|1&power_save=0\|1&recal=1` | SAT S-curve zoom (lens-agnostic; current 3.6mm `1.0x–8.0x`, `satDefaultScale=2.45`), anti-ghosting, power-save & re-alignment |
 | `GET /mode?m=dual\|wide\|tele` | Zero-flicker `DUAL_SYNC` / `SINGLE_WIDE` / `SINGLE_TELE` switch |
-| `GET /video?action=start\|stop` | Start/stop native `1280x720@60fps` NV12 recording under `captures/video/` |
+| `GET /video?action=start\|stop` | Start/stop native `1280x720@60fps` NV12 recording (`video_queue_=2`, `SCHED_BATCH`) under `captures/video/` |
 | `GET /reload-config` | Hot-reload `config/cam_override_settings.txt` (UMD + KMD sysfs masks) |
