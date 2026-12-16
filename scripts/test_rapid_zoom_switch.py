@@ -22,6 +22,10 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.request
+
+import cv2
+import numpy as np
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, SCRIPT_DIR)
@@ -107,23 +111,74 @@ def summarize_trace(trace_file: str):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Rapid 1x<->12x Zoom Switch & MasterCam Trace Test")
-    ap.add_argument("--duration", type=int, default=8, help="Perfetto trace capture duration (s)")
+    ap = argparse.ArgumentParser(description="Rapid 1x<->maxZoom Switch, 3A Continuity & MasterCam Trace Test")
+    ap.add_argument("--duration", type=int, default=10, help="Perfetto trace capture duration (s)")
     ap.add_argument("--trace-mask", default="0x05D4", help="Perfetto traceMask (default: 0x05D4)")
+    ap.add_argument("--cycles", type=int, default=3, help="Rapid back-and-forth 1x<->maxZoom cycles")
+    ap.add_argument("--no-trace", action="store_true", help="Skip Perfetto trace capture (fast functional + tone check)")
     args = ap.parse_args()
 
     http = dbg.CamHttpClient()
+    z0_info, _ = http.zoom()
+    max_z = float(z0_info.get("maxZoom", 8.0))
+    handoff_z = float(z0_info.get("handoffZoom", 2.45))
+
+    def snap_tone(z_ratio: float, wait_s: float = 0.8):
+        http.zoom({"ratio": f"{z_ratio:.2f}"})
+        time.sleep(wait_s)
+        with urllib.request.urlopen(http.base_url + "/snapshot/main", timeout=10) as r:
+            img = cv2.imdecode(np.frombuffer(r.read(), dtype=np.uint8), cv2.IMREAD_COLOR)
+        body = img[36:, :, :]
+        ycrcb = cv2.cvtColor(body, cv2.COLOR_BGR2YCrCb).astype(np.float32)
+        zst, _ = http.zoom()
+        st = http.stats()
+        return {
+            "zoom": z_ratio,
+            "mode": st.get("mode"),
+            "activeCam": zst.get("activeCamera"),
+            "Y": round(float(ycrcb[:, :, 0].mean()), 1),
+            "Cr": round(float(ycrcb[:, :, 1].mean()), 1),
+            "Cb": round(float(ycrcb[:, :, 2].mean()), 1),
+            "p05": round(float(np.percentile(ycrcb[:, :, 0], 5)), 1),
+            "p95": round(float(np.percentile(ycrcb[:, :, 0], 95)), 1),
+        }
 
     # Ensure clean SINGLE_WIDE starting point at 1.0x
     http.zoom({"ratio": "1.0", "power_save": "1"})
-    ok0, t0_ms, st0 = wait_for_power_mode(http, "SINGLE_WIDE", timeout_s=4.0)
-    print(f"[PRE] Start mode={st0.get('mode')} (ok={ok0}, {t0_ms}ms) W={st0.get('wideFps')} T={st0.get('teleFps')}")
+    ok0, t0_ms, st0 = wait_for_power_mode(http, "SINGLE_WIDE", timeout_s=4.5)
+    d_w0, d_t0, d_u0 = st0.get("wideDrops", 0), st0.get("teleDrops", 0), st0.get("umdDrops", 0)
+    print(f"[PRE] Start mode={st0.get('mode')} (ok={ok0}, {t0_ms}ms) W={st0.get('wideFps')} T={st0.get('teleFps')} maxZ={max_z}x")
+
+    # A. 4-Stage 3A Tone & Contrast Continuity Check (2.3x WIDE -> 3.0x DUAL TELE -> 4.4x SINGLE_TELE -> 1.0x WIDE)
+    z_wide = max(1.5, round(handoff_z - 0.15, 2))
+    z_dual_t = min(max_z, round(handoff_z + 0.55, 2))
+    z_single_t = min(max_z, round(handoff_z + 2.0, 2))
+    t_w = snap_tone(z_wide, wait_s=1.4)
+    t_dt = snap_tone(z_dual_t, wait_s=1.0)
+    http.zoom({"ratio": f"{z_single_t:.2f}"})
+    ok_st_tone, _, _ = wait_for_power_mode(http, "SINGLE_TELE", timeout_s=4.0)
+    t_st = snap_tone(z_single_t, wait_s=0.8)
+    http.zoom({"ratio": "1.0"})
+    wait_for_power_mode(http, "SINGLE_WIDE", timeout_s=4.0)
+    t_back = snap_tone(1.0, wait_s=0.6)
+
+    print("\n=== 4-Stage 3A Tone Continuity (Wide -> Dual Tele -> Single Tele -> Back Wide) ===")
+    for row in (t_w, t_dt, t_st, t_back):
+        print(f"  z={row['zoom']:4.2f}x mode={str(row['mode']):11s} cam={str(row['activeCam']):4s} | "
+              f"Y={row['Y']:5.1f} Cr={row['Cr']:5.1f} Cb={row['Cb']:5.1f} | DR(p95-p05)={row['p95']-row['p05']:5.1f}")
+    dy_single_tele = abs(t_st["Y"] - t_dt["Y"])
+    dcr_single_tele = abs(t_st["Cr"] - t_dt["Cr"])
+    dcb_single_tele = abs(t_st["Cb"] - t_dt["Cb"])
+    tone_ok = (ok_st_tone and dy_single_tele <= 12.0 and dcr_single_tele <= 4.5 and dcb_single_tele <= 4.5)
+    print(f"  DUAL_TELE -> SINGLE_TELE delta: dY={dy_single_tele:.1f} dCr={dcr_single_tele:.1f} dCb={dcb_single_tele:.1f} -> {'PASS' if tone_ok else 'FAIL'}")
+
+    # B. Multi-Cycle Rapid Back-and-Forth Drag (reproduces Figure 4!)
+    up_steps = [round(1.0 + (max_z - 1.0) * f, 2) for f in (0.15, 0.35, 0.60, 0.85, 1.0)]
+    dn_steps = [round(max_z - (max_z - 1.0) * f, 2) for f in (0.20, 0.45, 0.70, 0.90, 1.0)]
 
     trace_box = {"file": "", "rc": -1, "stderr": ""}
 
     def run_trace():
-        # Prefer kernel systrace when running as root (tracebox needs root to read ftrace ring);
-        # otherwise use cam_diag.sh trace (JSON) when trace_marker is not intercepting events.
         subcmds = ("systrace", "trace") if os.geteuid() == 0 else ("trace",)
         t_start = time.time()
         for subcmd in subcmds:
@@ -141,57 +196,79 @@ def main():
                     trace_box["file"] = m.group(1)
                     return
 
-    with dbg.OverrideConfigGuard({"traceMask": args.trace_mask, "umdLogMask": "0xDD91D"}, http=http), dbg.UmdLogWindow() as log_win:
+    cfg_updates = {} if args.no_trace else {"traceMask": args.trace_mask, "umdLogMask": "0xDD91D"}
+    with dbg.OverrideConfigGuard(cfg_updates, http=http), dbg.UmdLogWindow() as log_win:
         drq0 = http.drq_stats()
-        t_th = threading.Thread(target=run_trace, daemon=True)
-        t_th.start()
-        time.sleep(0.8)  # Capture ~0.8s of clean SINGLE_WIDE baseline
+        t_th = None
+        if not args.no_trace:
+            t_th = threading.Thread(target=run_trace, daemon=True)
+            t_th.start()
+            time.sleep(0.8)
 
-        # 1. Rapid drag 1.0x -> 12.0x in ~150ms
-        up_lats = rapid_drag(http, [1.5, 3.8, 6.8, 9.8, 12.0], step_s=0.03)
-        ok_tele, t_tele_ms, st_tele = wait_for_power_mode(http, "SINGLE_TELE", timeout_s=3.2)
+        # Rapid frantic back-and-forth dragging (no pause between sweeps!)
+        all_lats = []
+        for cyc in range(max(1, args.cycles - 1)):
+            all_lats += rapid_drag(http, up_steps, step_s=0.025)
+            all_lats += rapid_drag(http, dn_steps, step_s=0.025)
+
+        # Final sweep UP -> verify clean settle on SINGLE_TELE
+        up_lats = rapid_drag(http, up_steps, step_s=0.03)
+        ok_tele, t_tele_ms, st_tele = wait_for_power_mode(http, "SINGLE_TELE", timeout_s=4.5)
         z_tele, _ = http.zoom()
-        print(f"[UP 1x->12x] ok={ok_tele} settle={t_tele_ms}ms mode={st_tele.get('mode')} "
+        print(f"\n[UP 1x->{max_z:.0f}x] ok={ok_tele} settle={t_tele_ms}ms mode={st_tele.get('mode')} "
               f"activeCam={z_tele.get('activeCamera')} W={st_tele.get('wideFps')} T={st_tele.get('teleFps')} "
               f"httpMax={max(up_lats)}ms")
-        time.sleep(0.8)  # Hold pure SINGLE_TELE in trace
+        time.sleep(0.5)
 
-        # 2. Rapid drag 12.0x -> 1.0x in ~150ms
-        dn_lats = rapid_drag(http, [9.2, 6.2, 3.2, 1.5, 1.0], step_s=0.03)
-        ok_wide, t_wide_ms, st_wide = wait_for_power_mode(http, "SINGLE_WIDE", timeout_s=3.2)
-        z_wide, _ = http.zoom()
-        print(f"[DN 12x->1x] ok={ok_wide} settle={t_wide_ms}ms mode={st_wide.get('mode')} "
-              f"activeCam={z_wide.get('activeCamera')} W={st_wide.get('wideFps')} T={st_wide.get('teleFps')} "
+        # Final sweep DOWN -> verify clean settle on SINGLE_WIDE (must NOT stay stuck on TELE!)
+        dn_lats = rapid_drag(http, dn_steps, step_s=0.03)
+        ok_wide, t_wide_ms, st_wide = wait_for_power_mode(http, "SINGLE_WIDE", timeout_s=4.5)
+        z_wide_end, _ = http.zoom()
+        print(f"[DN {max_z:.0f}x->1x] ok={ok_wide} settle={t_wide_ms}ms mode={st_wide.get('mode')} "
+              f"activeCam={z_wide_end.get('activeCamera')} W={st_wide.get('wideFps')} T={st_wide.get('teleFps')} "
               f"httpMax={max(dn_lats)}ms")
 
-        t_th.join(timeout=args.duration + 20)
+        if t_th is not None:
+            t_th.join(timeout=args.duration + 20)
         drq1 = http.drq_stats()
 
+    st_end = http.stats()
+    d_drops = (
+        st_end.get("wideDrops", 0) - d_w0,
+        st_end.get("teleDrops", 0) - d_t0,
+        st_end.get("umdDrops", 0) - d_u0,
+    )
     stalls_delta = int(drq1.get("stalls", 0)) - int(drq0.get("stalls", 0))
     umd_errs = log_win.errors()
 
-    if not trace_box["file"] or not os.path.exists(trace_box["file"]):
-        print(f"[FAIL] Trace file was not generated (rc={trace_box['rc']}): {trace_box['stderr']}", file=sys.stderr)
-        sys.exit(1)
-
-    track_stats, src_seq, mode_seq = summarize_trace(trace_box["file"])
+    trace_ok = True
+    if not args.no_trace:
+        if not trace_box["file"] or not os.path.exists(trace_box["file"]):
+            print(f"[FAIL] Trace file was not generated (rc={trace_box['rc']}): {trace_box['stderr']}", file=sys.stderr)
+            sys.exit(1)
+        track_stats, src_seq, mode_seq = summarize_trace(trace_box["file"])
+        trace_ok = (
+            track_stats["MasterCam_Frame"]["frames"] >= 200
+            and track_stats["MasterCam_Frame"]["fps"] >= 55.0
+            and track_stats["CAM0_Wide_Frame"]["frames"] >= 50
+            and track_stats["CAM1_Tele_Frame"]["frames"] >= 50
+            and (0 in src_seq and 2 in src_seq)
+            and (0 in mode_seq and 4 in mode_seq)
+        )
 
     passed = (
-        ok_tele
+        tone_ok
+        and ok_tele
         and ok_wide
         and z_tele.get("activeCamera") == "TELE"
-        and z_wide.get("activeCamera") == "WIDE"
-        and track_stats["MasterCam_Frame"]["frames"] >= 200
-        and track_stats["MasterCam_Frame"]["fps"] >= 55.0
-        and track_stats["CAM0_Wide_Frame"]["frames"] >= 50
-        and track_stats["CAM1_Tele_Frame"]["frames"] >= 50
-        and (0 in src_seq and 2 in src_seq)
-        and (0 in mode_seq and 4 in mode_seq)
+        and z_wide_end.get("activeCamera") == "WIDE"
+        and trace_ok
+        and d_drops == (0, 0, 0)
         and stalls_delta == 0
         and len(umd_errs) == 0
     )
-    print(f"\nDRQ stalls delta={stalls_delta} | UMD ERR={len(umd_errs)}")
-    print(f"RAPID 1x<->12x SWITCH TEST: {'PASS' if passed else 'FAIL'}")
+    print(f"\nDeltaDrops(W/T/U)={d_drops[0]}/{d_drops[1]}/{d_drops[2]} | DRQ stalls delta={stalls_delta} | UMD ERR={len(umd_errs)}")
+    print(f"RAPID 1x<->{max_z:.0f}x & 3A CONTINUITY TEST: {'PASS' if passed else 'FAIL'}")
     sys.exit(0 if passed else 1)
 
 

@@ -41,9 +41,28 @@ public:
     explicit ThreeASyncController(std::shared_ptr<ports::ICameraSource> slave_source,
                                   domain::ThreeASyncMode initial_mode = domain::ThreeASyncMode::MASTER_SLAVE_ALL);
 
+    // Attach Master (Wide) source to enable bidirectional TELE -> WIDE first-frame 3A seeding
+    void SetMasterSource(std::shared_ptr<ports::ICameraSource> master_source);
+
     CamResult SetMode(domain::ThreeASyncMode mode);
     domain::ThreeASyncMode GetMode() const noexcept;
     void SetMaxSlewEvPerStep(float max_ev);
+
+    // Frame(N-1)->Frame(N) temporal 3A state tracking (skipped automatically on cold-start Frame #0)
+    void RecordFrame3A(domain::CameraId cam,
+                       uint64_t seq,
+                       const domain::FrameMetadata& meta,
+                       float mean_y = -1.0f);
+    domain::Frame3ASnapshot GetLastValid3A() const;
+
+    // Build first-frame cross-camera 3A handoff seed (WIDE->TELE or TELE->WIDE; returns false on cold boot)
+    bool BuildCrossCameraSeed(domain::CameraId target_cam,
+                              domain::Sensor3AControl& out_seed) const;
+
+    // Continuous 3A relay in SINGLE_TELE: inherits previous synced AE+AWB+CCM (no dark-red raw unlock)
+    // and smoothly tracks lighting/WB changes on LSC-corrected pixels frame-by-frame.
+    CamResult UpdateStandaloneTele3A(const domain::FrameBuffer& tele_frame,
+                                     const ColorShadingCorrector* tele_lsc = nullptr);
 
     // Prepare 3A state & pre-seed waking sensor BEFORE power transition (zero flash!)
     void PreparePowerModeTransition(domain::SensorPowerMode target_mode);
@@ -72,12 +91,23 @@ public:
 
 private:
     static uint64_t SteadyNowUs();
+    void RecordFrame3ALocked(domain::CameraId cam,
+                             uint64_t seq,
+                             const domain::FrameMetadata& meta,
+                             float mean_y);
 
+    std::shared_ptr<ports::ICameraSource> master_source_;
     std::shared_ptr<ports::ICameraSource> slave_source_;
     std::atomic<domain::ThreeASyncMode> mode_;
 
     mutable std::mutex mtx_;
     bool hw_locked_{false};
+    bool master_seeded_locked_{false};
+    bool standalone_tele_relay_{false};
+    float standalone_target_y_{122.0f};
+    float standalone_base_awb_[4]{1.0f, 1.0f, 1.0f, 1.0f};
+    uint64_t last_standalone_ts_us_{0};
+    domain::Frame3ASnapshot last_valid_3a_{};
     bool ema_initialized_{false};
     uint64_t ema_exp_ns_{10000000ULL};
     float ema_gain_{1.0f};

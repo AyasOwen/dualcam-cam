@@ -81,6 +81,10 @@ public:
     }
     uint32_t GetCooldownMs() const noexcept { return cooldown_ms_.load(std::memory_order_relaxed); }
 
+    // True while user is actively dragging zoom (within hold_ms of last SetZoomRatio call).
+    // Prevents Open->Cancel->Close thrashing during rapid 1x<->8x slider sweeps.
+    bool IsZoomActivelyChanging(uint32_t hold_ms = 1200U) const noexcept;
+
     CamResult SetMainCameraSource(domain::MainCameraSource src);
     domain::MainCameraSource GetMainCameraSource() const noexcept {
         return main_source_.load(std::memory_order_relaxed);
@@ -127,6 +131,7 @@ private:
     std::atomic<float> zoom_denoise_strength_{0.55f};
     std::atomic<bool> power_save_{true};
     std::atomic<uint32_t> cooldown_ms_{2500};
+    std::atomic<uint64_t> last_zoom_change_us_{0};
     std::atomic<domain::MainCameraSource> main_source_{domain::MainCameraSource::AUTO_SAT};
     mutable std::atomic<float> last_ghost_ratio_{0.0f};
     mutable std::mutex state_mtx_;

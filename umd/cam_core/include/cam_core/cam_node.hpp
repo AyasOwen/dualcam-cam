@@ -29,6 +29,7 @@ enum class PropertyId : uint32_t {
     kPropSpatialAlignment  = 5,  // Sticky 4-DoF Wide->Tele alignment from detached ZoomSatAlignNode
     kPropEisWarpMatrix     = 6,  // Reserved for future EisNode (pure-CPU warp before StreamDispatch)
     kPropOisOffset         = 7,  // Reserved for future OisNode (gyro/VCM hall feedback)
+    kPropLastValid3A       = 8,  // Sticky previous-frame 3A snapshot for temporal & cross-cam handoff
 };
 
 inline const char* PropertyIdToStr(PropertyId id) noexcept {
@@ -40,6 +41,7 @@ inline const char* PropertyIdToStr(PropertyId id) noexcept {
     case PropertyId::kPropSpatialAlignment: return "PropSpatialAlignment";
     case PropertyId::kPropEisWarpMatrix:    return "PropEisWarpMatrix";
     case PropertyId::kPropOisOffset:        return "PropOisOffset";
+    case PropertyId::kPropLastValid3A:      return "PropLastValid3A";
     default:                                return "PropNone";
     }
 }

@@ -211,6 +211,9 @@ private:
     std::atomic<uint64_t> last_isp_adapt_us_{0};
     float last_wide_isp_dn_{-1.0f};
     float last_tele_isp_dn_{-1.0f};
+    float tele_base_black_floor_{5.0f};
+    float tele_base_sat_gain_{1.14f};
+    float last_applied_tele_bf_{-1.0f};
 
     mutable std::mutex frame_mutex_;
     std::shared_ptr<domain::SyncedDualFrame> latest_frame_;

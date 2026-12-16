@@ -87,12 +87,12 @@ void CropZoomNv12ToBgr(const domain::FrameBuffer& fb, float zoom, int out_w, int
 
 // Noise-gated coring unsharp mask: sharpens ONLY true edges above noise floor (|orig-blur| > coring),
 // preventing amplification of flat-patch high-ISO sensor grain!
-void ApplyNoiseGatedSharpen(cv::Mat& img, float digital_zoom) {
-    if (digital_zoom < 1.50f || img.empty() || img.type() != CV_8UC3) return;
-    const float amt = 0.22f * std::min(1.0f, (digital_zoom - 1.50f) / 2.0f);
+void ApplyNoiseGatedSharpen(cv::Mat& img, float digital_zoom, float min_start_zoom = 1.50f,
+                            float max_amount = 0.22f, int coring_thresh = 7) {
+    if (digital_zoom < min_start_zoom || img.empty() || img.type() != CV_8UC3) return;
+    const float amt = max_amount * std::min(1.0f, (digital_zoom - min_start_zoom + 0.35f) / 1.8f);
     if (amt < 0.03f) return;
     const int amt_q8 = static_cast<int>(std::lround(amt * 256.0f));
-    constexpr int kCoringThresh = 7;
 
     cv::Mat blur_im;
     cv::GaussianBlur(img, blur_im, cv::Size(3, 3), 0.85);
@@ -103,11 +103,11 @@ void ApplyNoiseGatedSharpen(cv::Mat& img, float digital_zoom) {
         const uint8_t* b = blur_im.ptr<uint8_t>(y);
         for (int i = 0; i < n; ++i) {
             const int d = static_cast<int>(p[i]) - static_cast<int>(b[i]);
-            if (d > kCoringThresh) {
-                const int v = static_cast<int>(p[i]) + (((d - kCoringThresh) * amt_q8) >> 8);
+            if (d > coring_thresh) {
+                const int v = static_cast<int>(p[i]) + (((d - coring_thresh) * amt_q8) >> 8);
                 p[i] = static_cast<uint8_t>(v > 255 ? 255 : v);
-            } else if (d < -kCoringThresh) {
-                const int v = static_cast<int>(p[i]) + (((d + kCoringThresh) * amt_q8) >> 8);
+            } else if (d < -coring_thresh) {
+                const int v = static_cast<int>(p[i]) + (((d + coring_thresh) * amt_q8) >> 8);
                 p[i] = static_cast<uint8_t>(v < 0 ? 0 : v);
             }
         }
@@ -160,19 +160,32 @@ float ZoomSatController::GetZoomRatio() const noexcept {
 CamResult ZoomSatController::SetZoomRatio(float ratio) {
     const float clamped = ClampZoom(ratio);
     const float cur = GetZoomRatio();
+    const uint64_t now_us = SteadyNowUs();
     {
         std::lock_guard<std::mutex> lock(state_mtx_);
         ramp_start_zoom_ = cur;
-        ramp_start_us_ = SteadyNowUs();
+        ramp_start_us_ = now_us;
     }
     const float prev_tgt = target_zoom_.exchange(clamped, std::memory_order_relaxed);
     if (std::fabs(clamped - prev_tgt) >= 0.01f) {
+        last_zoom_change_us_.store(now_us, std::memory_order_relaxed);
         UMD_LOG(UMD_LOG_ZOOM, "Zoom target updated: %.2fx -> %.2fx (cur=%.2fx smooth=%ums)",
                 static_cast<double>(prev_tgt), static_cast<double>(clamped),
                 static_cast<double>(cur), smooth_ms_.load(std::memory_order_relaxed));
     }
     CAM_TRACE_COUNTER(TRACE_MASK_ZOOM, "SAT_Zoom_x100", static_cast<int64_t>(clamped * 100.0f));
     return CAM_RESULT_SUCCESS;
+}
+
+bool ZoomSatController::IsZoomActivelyChanging(uint32_t hold_ms) const noexcept {
+    const uint32_t base_cd = cooldown_ms_.load(std::memory_order_relaxed);
+    if (base_cd == 0U || hold_ms == 0U) return false;
+    const uint64_t last_us = last_zoom_change_us_.load(std::memory_order_relaxed);
+    if (last_us == 0ULL) return false;
+    const uint64_t now_us = SteadyNowUs();
+    const uint64_t eff_hold_us =
+        static_cast<uint64_t>(std::min(hold_ms, base_cd)) * 1000ULL;
+    return (now_us >= last_us) && ((now_us - last_us) < eff_hold_us);
 }
 
 CamResult ZoomSatController::SetSmoothDurationMs(uint32_t smooth_ms) {
@@ -334,6 +347,8 @@ domain::SensorPowerMode ZoomSatController::ComputeDesiredPowerMode(
     const float deep_tele_on = std::min(max_z - 0.15f, h_end + 0.45f);
     const float deep_tele_off = std::max(h_end + 0.15f, deep_tele_on - 0.25f);
 
+    const bool active_drag = IsZoomActivelyChanging(1200U);
+
     domain::SensorPowerMode raw_desired = current_mode;
     if (src == domain::MainCameraSource::FORCE_WIDE) {
         raw_desired = domain::SensorPowerMode::SINGLE_WIDE;
@@ -346,16 +361,16 @@ domain::SensorPowerMode ZoomSatController::ComputeDesiredPowerMode(
         if (z <= deep_tele_off) raw_desired = domain::SensorPowerMode::DUAL_SYNC;
         else raw_desired = domain::SensorPowerMode::SINGLE_TELE;
     } else if (current_mode == domain::SensorPowerMode::WARMUP_TELE) {
-        // Never abort Tele warmup when user drags further up to 12x; only cancel if zooming back down!
-        raw_desired = (z <= warmup_tele_off) ? domain::SensorPowerMode::SINGLE_WIDE
-                                             : domain::SensorPowerMode::DUAL_SYNC;
+        // Never cancel an in-flight warmup while actively dragging zoom; finish into DUAL_SYNC!
+        raw_desired = (!active_drag && z <= warmup_tele_off) ? domain::SensorPowerMode::SINGLE_WIDE
+                                                             : domain::SensorPowerMode::DUAL_SYNC;
     } else if (current_mode == domain::SensorPowerMode::WARMUP_WIDE) {
-        // Never abort Wide warmup when user drags further down to 1x; only cancel if zooming back up!
-        raw_desired = (z >= deep_tele_on) ? domain::SensorPowerMode::SINGLE_TELE
-                                          : domain::SensorPowerMode::DUAL_SYNC;
+        raw_desired = (!active_drag && z >= deep_tele_on) ? domain::SensorPowerMode::SINGLE_TELE
+                                                          : domain::SensorPowerMode::DUAL_SYNC;
     } else {
-        // Currently DUAL_SYNC: allow clean downgrade to SINGLE_TELE at >= deep_tele_on even if
-        // ORB hasn't locked yet (at z >= deep_tele_on > h_end, alpha=1.0 is already 100% pure Tele!).
+        // Currently DUAL_SYNC: determine target single-cam state; both the hysteresis cooldown
+        // and the Zoom-Activity Drag Hold (1200ms from last SetZoomRatio) run in parallel below
+        // so total settle time is max(cooldown, drag_hold) instead of stacking sequentially.
         if (z <= warmup_tele_off) {
             raw_desired = domain::SensorPowerMode::SINGLE_WIDE;
         } else if (z >= deep_tele_on) {
@@ -365,9 +380,10 @@ domain::SensorPowerMode ZoomSatController::ComputeDesiredPowerMode(
         }
     }
 
-    // Upgrades (SINGLE -> DUAL) fire immediately; downgrades (DUAL -> SINGLE) wait for cooldown_ms_
-    // (use faster ~800ms cooldown when far into pure Wide <=1.25x or pure Tele >=h_end+1.2x
-    // so rapid 1x<->12x drags stream off the unused sensor promptly without ping-pong).
+    // Upgrades (SINGLE -> DUAL) fire immediately; downgrades (DUAL -> SINGLE) wait for
+    // BOTH cooldown_ms_ AND !active_drag (1200ms Zoom-Activity Hold from last SetZoomRatio)
+    // so rapid 1x<->8x swings stay DUAL_SYNC without Open->Cancel->Close thrashing, then
+    // power off the unused sensor promptly once dragging stops.
     const bool is_downgrade =
         (current_mode == domain::SensorPowerMode::DUAL_SYNC) &&
         (raw_desired == domain::SensorPowerMode::SINGLE_WIDE ||
@@ -390,7 +406,7 @@ domain::SensorPowerMode ZoomSatController::ComputeDesiredPowerMode(
         pending_downgrade_since_us_ = now_us;
         return current_mode;
     }
-    if ((now_us - pending_downgrade_since_us_) >= cooldown_us) {
+    if (!active_drag && (now_us - pending_downgrade_since_us_) >= cooldown_us) {
         pending_downgrade_since_us_ = 0ULL;
         pending_downgrade_mode_ = raw_desired;
         return raw_desired;
@@ -724,7 +740,8 @@ CamResult ZoomSatController::RenderZoomJpeg(const domain::SyncedDualFrame& frame
             (void)tele_lsc->ApplyBgr(canvas.data, canvas.cols, canvas.rows,
                                      static_cast<int>(canvas.step), u0, u0, inv_z, inv_z);
         }
-        ApplyNoiseGatedSharpen(canvas, tele_z);
+        // Enable mild noise-gated sharpening from 1.05x on Pure Tele (keeps 3.0x M12 lens crisp!)
+        ApplyNoiseGatedSharpen(canvas, tele_z, 1.05f, 0.24f, 6);
     } else {
         // Transition Cross-Fade Zone (z >= 1.02*s): Wide & Tele are already centered on Tele's
         // optical center and overlap 100% full-frame (zero missing-border blurry seam!).
@@ -881,6 +898,11 @@ CamResult ZoomSatController::RenderZoomJpeg(const domain::SyncedDualFrame& frame
     cv::rectangle(canvas, cv::Point(0, 0), cv::Point(out_width, 32),
                   cv::Scalar(16, 18, 22), cv::FILLED);
     const char* active_str = (alpha <= 0.001f) ? "WIDE" : ((alpha >= 0.999f) ? "TELE" : "FUSION");
+    if (!has_wide && has_tele && z < h_start && msrc == domain::MainCameraSource::AUTO_SAT) {
+        active_str = "WARMUP_WIDE";
+    } else if (has_wide && !has_tele && z >= h_end && msrc == domain::MainCameraSource::AUTO_SAT) {
+        active_str = "WARMUP_TELE";
+    }
     char hud[240];
     std::snprintf(hud, sizeof(hud),
                   "MAIN[%s] %.2fx [%s a=%.2f AG=%s] | Align:%s (s=%.2fx in=%d)",
