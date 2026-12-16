@@ -363,20 +363,12 @@ bool ThreeASyncController::BuildCrossCameraSeed(domain::CameraId target_cam,
         b_scale = 1.0f / std::max(0.5f, wb_trim_b_);
     }
 
-    uint64_t tgt_exp = ClampVal(last_valid_3a_.exposure_ns, cap.min_exp_ns, cap.max_exp_ns);
-    double rem_gain = tgt_et / static_cast<double>(std::max<uint64_t>(1ULL, tgt_exp));
-    if (rem_gain < static_cast<double>(cap.min_gain)) {
-        tgt_exp = ClampVal(static_cast<uint64_t>(tgt_et / static_cast<double>(cap.min_gain)),
-                           cap.min_exp_ns, cap.max_exp_ns);
-        rem_gain = tgt_et / static_cast<double>(std::max<uint64_t>(1ULL, tgt_exp));
-    } else if (rem_gain > static_cast<double>(cap.max_gain) * static_cast<double>(cap.max_isp_gain)) {
-        tgt_exp = ClampVal(static_cast<uint64_t>(tgt_et / static_cast<double>(cap.max_gain)),
-                           cap.min_exp_ns, cap.max_exp_ns);
-        rem_gain = tgt_et / static_cast<double>(std::max<uint64_t>(1ULL, tgt_exp));
-    }
-    const float tgt_gain = ClampVal(static_cast<float>(rem_gain), cap.min_gain, cap.max_gain);
-    const float tgt_isp = ClampVal(static_cast<float>(rem_gain / static_cast<double>(std::max(0.01f, tgt_gain))),
-                                   cap.min_isp_gain, cap.max_isp_gain);
+    uint64_t tgt_exp = 10000000ULL;
+    float tgt_gain = 1.0f;
+    float tgt_isp = 1.0f;
+    AllocateExposureAndGain(tgt_et, last_valid_3a_.exposure_ns, cap,
+                            prefer_exp_over_isp_gain_.load(std::memory_order_relaxed),
+                            tgt_exp, tgt_gain, tgt_isp);
 
     out_seed = domain::Sensor3AControl{};
     out_seed.manual_ae = true;
@@ -456,18 +448,15 @@ CamResult ThreeASyncController::UpdateStandaloneTele3A(const domain::FrameBuffer
             const double step_ratio = ClampVal(1.0 + 0.35 * (desired_ratio - 1.0),
                                                1.0 / max_step, max_step);
             const double tgt_et = cur_et * step_ratio;
-            uint64_t tgt_exp = ClampVal(next_ctrl.exposure_ns, cap.min_exp_ns, cap.max_exp_ns);
-            double rem = tgt_et / static_cast<double>(std::max<uint64_t>(1ULL, tgt_exp));
-            if (rem < static_cast<double>(cap.min_gain)) {
-                tgt_exp = ClampVal(static_cast<uint64_t>(tgt_et / static_cast<double>(cap.min_gain)),
-                                   cap.min_exp_ns, cap.max_exp_ns);
-                rem = tgt_et / static_cast<double>(std::max<uint64_t>(1ULL, tgt_exp));
-            }
+            uint64_t tgt_exp = 10000000ULL;
+            float tgt_gain = 1.0f;
+            float tgt_isp = 1.0f;
+            AllocateExposureAndGain(tgt_et, next_ctrl.exposure_ns, cap,
+                                    prefer_exp_over_isp_gain_.load(std::memory_order_relaxed),
+                                    tgt_exp, tgt_gain, tgt_isp);
             next_ctrl.exposure_ns = tgt_exp;
-            next_ctrl.analog_gain = ClampVal(static_cast<float>(rem), cap.min_gain, cap.max_gain);
-            next_ctrl.isp_digital_gain = ClampVal(
-                static_cast<float>(rem / static_cast<double>(std::max(0.01f, next_ctrl.analog_gain))),
-                cap.min_isp_gain, cap.max_isp_gain);
+            next_ctrl.analog_gain = tgt_gain;
+            next_ctrl.isp_digital_gain = tgt_isp;
             should_apply = true;
         }
 
@@ -561,6 +550,54 @@ void ThreeASyncController::SetMaxSlewEvPerStep(float max_ev) {
     stats_.max_slew_ev_per_step = max_slew_ev_per_step_;
     UMD_LOG(UMD_LOG_3A_SYNC, "3A Sync slew-rate damping set to %.2f EV/step",
             static_cast<double>(max_slew_ev_per_step_));
+}
+
+void ThreeASyncController::SetPreferExposureOverIspGain(bool enable) {
+    const bool prev = prefer_exp_over_isp_gain_.exchange(enable, std::memory_order_relaxed);
+    if (prev != enable) {
+        UMD_LOG(UMD_LOG_3A_SYNC, "3A Sync photon-first exposure over ISP digital gain: %s",
+                enable ? "ENABLED" : "DISABLED");
+    }
+}
+
+void ThreeASyncController::AllocateExposureAndGain(double target_et,
+                                                   uint64_t preferred_exp_ns,
+                                                   const domain::Sensor3ACapability& cap,
+                                                   bool prefer_exp_over_isp,
+                                                   uint64_t& out_exp_ns,
+                                                   float& out_gain,
+                                                   float& out_isp_gain) noexcept {
+    const float safe_min_g = std::max(0.01f, cap.min_gain);
+    const float safe_max_g = std::max(safe_min_g, cap.max_gain);
+    const float safe_min_isp = std::max(1.0f, cap.min_isp_gain);
+    const float safe_max_isp = std::max(safe_min_isp, cap.max_isp_gain);
+    const uint64_t safe_min_exp = std::max<uint64_t>(1ULL, cap.min_exp_ns);
+    const uint64_t safe_max_exp = std::max(safe_min_exp, cap.max_exp_ns);
+
+    uint64_t tgt_exp = ClampVal(preferred_exp_ns, safe_min_exp, safe_max_exp);
+    double rem_gain = target_et / static_cast<double>(tgt_exp);
+    if (rem_gain < static_cast<double>(safe_min_g)) {
+        // Sensor/lens brighter than preferred exposure: shorten exposure first
+        tgt_exp = ClampVal(static_cast<uint64_t>(target_et / static_cast<double>(safe_min_g)),
+                           safe_min_exp, safe_max_exp);
+        rem_gain = target_et / static_cast<double>(tgt_exp);
+    } else if (prefer_exp_over_isp && rem_gain > static_cast<double>(safe_max_g)) {
+        // Photon-first allocation (cross-sensor compatible): once analog gain reaches this
+        // sensor's own cap.max_gain, consume available FPS frame-duration exposure headroom
+        // BEFORE spilling into noisy RAW/ISP digital gain!
+        tgt_exp = ClampVal(static_cast<uint64_t>(target_et / static_cast<double>(safe_max_g)),
+                           safe_min_exp, safe_max_exp);
+        rem_gain = target_et / static_cast<double>(tgt_exp);
+    } else if (rem_gain > static_cast<double>(safe_max_g) * static_cast<double>(safe_max_isp)) {
+        tgt_exp = ClampVal(static_cast<uint64_t>(target_et / static_cast<double>(safe_max_g)),
+                           safe_min_exp, safe_max_exp);
+        rem_gain = target_et / static_cast<double>(tgt_exp);
+    }
+
+    out_exp_ns = tgt_exp;
+    out_gain = ClampVal(static_cast<float>(rem_gain), safe_min_g, safe_max_g);
+    out_isp_gain = ClampVal(static_cast<float>(rem_gain / static_cast<double>(std::max(0.01f, out_gain))),
+                            safe_min_isp, safe_max_isp);
 }
 
 void ThreeASyncController::SetAebSuspended(bool suspended) {
@@ -955,23 +992,13 @@ CamResult ThreeASyncController::ComputeMasterDecision(const domain::SyncedDualFr
     stats_.max_slew_ev_per_step = max_slew_ev_per_step_;
     CAM_TRACE_COUNTER(TRACE_MASK_3A, "3A_SlewClamped", slew_clamped ? 1 : 0);
 
-    // Prefer keeping Slave exposure aligned with Master exposure to match motion blur,
-    // absorbing sensitivity difference (or slew clamp) in analog/ISP gain first, then exposure if needed.
-    uint64_t tgt_exp = ClampVal(ema_exp_ns_, cap.min_exp_ns, cap.max_exp_ns);
-    double rem_gain = target_et / static_cast<double>(std::max<uint64_t>(1ULL, tgt_exp));
-    if (rem_gain < static_cast<double>(cap.min_gain)) {
-        // Slave lens/sensor is brighter than Master (e.g. F1.4) or slew-clamped downward: shorten Slave exposure
-        tgt_exp = ClampVal(static_cast<uint64_t>(target_et / static_cast<double>(cap.min_gain)),
-                           cap.min_exp_ns, cap.max_exp_ns);
-        rem_gain = target_et / static_cast<double>(std::max<uint64_t>(1ULL, tgt_exp));
-    } else if (rem_gain > static_cast<double>(cap.max_gain) * static_cast<double>(cap.max_isp_gain)) {
-        tgt_exp = ClampVal(static_cast<uint64_t>(target_et / static_cast<double>(cap.max_gain)),
-                           cap.min_exp_ns, cap.max_exp_ns);
-        rem_gain = target_et / static_cast<double>(std::max<uint64_t>(1ULL, tgt_exp));
-    }
-    float tgt_gain = ClampVal(static_cast<float>(rem_gain), cap.min_gain, cap.max_gain);
-    float tgt_isp = ClampVal(static_cast<float>(rem_gain / static_cast<double>(std::max(0.01f, tgt_gain))),
-                             cap.min_isp_gain, cap.max_isp_gain);
+    // Map Target Total Exposure onto Slave's own Sensor3ACapability (photon-first & cross-sensor!).
+    uint64_t tgt_exp = 10000000ULL;
+    float tgt_gain = 1.0f;
+    float tgt_isp = 1.0f;
+    AllocateExposureAndGain(target_et, ema_exp_ns_, cap,
+                            prefer_exp_over_isp_gain_.load(std::memory_order_relaxed),
+                            tgt_exp, tgt_gain, tgt_isp);
 
     UMD_LOG_VERBOSE(UMD_LOG_3A_SYNC,
                     "masterEt=%.0f rawTgtEt=%.0f dampedEt=%.0f slewClamped=%d sensFrozen=%d tgt=(exp=%.2fms g=%.2fx isp=%.2fx) yDt=%.1f cbDt=%.1f crDt=%.1f",

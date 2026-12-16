@@ -153,6 +153,11 @@ public:
     domain::SyncStats GetSyncStats() const;
     bool IsDegraded() const noexcept { return degraded_.load(std::memory_order_relaxed); }
 
+    // Sensor-agnostic normalized noise stress in [0.0, 1.0] computed from each sensor's
+    // OWN runtime-discovered analog & ISP digital gain capabilities (unit-testable).
+    static float ComputeNormalizedNoiseStress(const domain::FrameMetadata& meta,
+                                              const domain::Sensor3ACapability& cap) noexcept;
+
 private:
     void SubmitFeederLoop();
     void ResultDispatchLoop();
@@ -206,12 +211,20 @@ private:
     domain::OverrideSettings settings_;
     std::atomic<uint32_t> hal3_summary_every_n_{60};
     std::atomic<bool> isp_auto_denoise_{true};
+    std::atomic<domain::IspDenoiseMode> isp_denoise_mode_{domain::IspDenoiseMode::AUTO};
     std::atomic<float> isp_base_denoise_{0.65f};
     std::atomic<float> isp_base_edge_enhance_{0.20f};
+    std::atomic<bool> isp_raw_ob_auto_{true};
+    std::atomic<float> isp_raw_ob_max_delta_{0.015f};
+    std::atomic<float> isp_defog_amount_{0.0f};
     std::atomic<uint64_t> last_isp_adapt_us_{0};
-    float last_wide_isp_dn_{-1.0f};
-    float last_tele_isp_dn_{-1.0f};
-    float tele_base_black_floor_{5.0f};
+    domain::SensorIspTuning last_wide_isp_tuning_{};
+    domain::SensorIspTuning last_tele_isp_tuning_{};
+    bool has_wide_isp_tuning_{false};
+    bool has_tele_isp_tuning_{false};
+    bool hq_fps_degraded_{false};
+    int hq_low_fps_streak_{0};
+    float tele_base_black_floor_{4.5f};
     float tele_base_sat_gain_{1.14f};
     float last_applied_tele_bf_{-1.0f};
 

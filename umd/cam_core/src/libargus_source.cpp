@@ -1,6 +1,7 @@
 #include "cam_core/adapters/libargus_source.hpp"
 
 #include <Argus/Argus.h>
+#include <Argus/Ext/DeFog.h>
 #include <EGLStream/ArgusCaptureMetadata.h>
 #include <EGLStream/EGLStream.h>
 #include <EGLStream/NV/ImageNativeBuffer.h>
@@ -95,6 +96,12 @@ struct LibArgusSource::Impl {
     float last_ev_comp{0.0f};
     float denoise_strength{0.65f};
     float edge_enhance_strength{0.20f};
+    domain::SensorIspTuning isp_tuning{};
+    bool has_isp_tuning{false};
+    bool supports_hw_defog{false};
+    bool has_native_optical_black{false};
+    float native_optical_black[4]{0.0f, 0.0f, 0.0f, 0.0f};
+    uint32_t raw_bit_depth{10};
     bool has_initial_seed{false};
     domain::Sensor3AControl initial_seed{};
     domain::FrameMetadata last_meta{};
@@ -328,37 +335,88 @@ CamResult LibArgusSource::Open(const domain::CameraProfile& profile) {
         impl_->exp_range = iMode->getExposureTimeRange();
         impl_->gain_range = iMode->getAnalogGainRange();
         impl_->isp_gain_range = iCamProps->getIspDigitalGainRange();
+        impl_->raw_bit_depth = iMode->getInputBitDepth() > 0 ? iMode->getInputBitDepth() : 10U;
+        impl_->supports_hw_defog = iProvider->supportsExtension(Argus::EXT_DE_FOG);
+        {
+            const auto ob = iSrcSettings->getOpticalBlack();
+            impl_->native_optical_black[0] = ob.r();
+            impl_->native_optical_black[1] = ob.gEven();
+            impl_->native_optical_black[2] = ob.gOdd();
+            impl_->native_optical_black[3] = ob.b();
+            // Valid native OB reported by Argus driver lies strictly inside (0.001, 0.25)
+            const float ob_avg = 0.25f * (ob.r() + ob.gEven() + ob.gOdd() + ob.b());
+            impl_->has_native_optical_black = (ob_avg > 0.001f && ob_avg < 0.25f);
+        }
         iSrcSettings->setFrameDurationRange(Argus::Range<uint64_t>(clamped_dur, clamped_dur));
         UMD_LOG(UMD_LOG_STREAM,
-                "LibArgus sensor-id=%d selected mode %ux%u (preview=%dx%d still=%ux%u), frame_dur=%llu ns (%.2f fps), exp=[%llu..%llu]ns gain=[%.2f..%.2f]",
+                "LibArgus sensor-id=%d selected mode %ux%u (preview=%dx%d still=%ux%u, RAW%u), frame_dur=%llu ns (%.2f fps), exp=[%llu..%llu]ns gain=[%.2f..%.2f] ispGain=[%.2f..%.2f] defog=%d nativeOB=(%.4f,%.4f,%.4f,%.4f valid=%d)",
                 profile.sensor_id, iMode->getResolution().width(), iMode->getResolution().height(),
                 profile.width, profile.height, impl_->still_w, impl_->still_h,
+                impl_->raw_bit_depth,
                 static_cast<unsigned long long>(clamped_dur),
                 1e9 / static_cast<double>(clamped_dur),
                 static_cast<unsigned long long>(impl_->exp_range.min()),
                 static_cast<unsigned long long>(impl_->exp_range.max()),
-                impl_->gain_range.min(), impl_->gain_range.max());
+                impl_->gain_range.min(), impl_->gain_range.max(),
+                impl_->isp_gain_range.min(), impl_->isp_gain_range.max(),
+                impl_->supports_hw_defog ? 1 : 0,
+                static_cast<double>(impl_->native_optical_black[0]),
+                static_cast<double>(impl_->native_optical_black[1]),
+                static_cast<double>(impl_->native_optical_black[2]),
+                static_cast<double>(impl_->native_optical_black[3]),
+                impl_->has_native_optical_black ? 1 : 0);
     }
 
-    // Configure zero-overhead hardware ISP FAST Denoise + FAST Edge Enhancement
-    // (pure hardware registers on Orin ISP: 0% CPU/GPU, 0 MB RAM, no FPS impact).
+    // Configure zero-overhead hardware ISP Denoise (FAST or HIGH_QUALITY RAW BNR+3D TNR),
+    // Edge-Enhance, and optional RAW Optical Black / DeFog (0% CPU/GPU, 0 MB RAM).
     {
-        float dn = 0.65f;
-        float ee = 0.20f;
+        domain::SensorIspTuning init_t{};
         {
             std::lock_guard<std::mutex> lock(impl_->ctrl_mtx);
-            dn = impl_->denoise_strength;
-            ee = impl_->edge_enhance_strength;
+            if (impl_->has_isp_tuning) {
+                init_t = impl_->isp_tuning;
+            } else {
+                init_t.denoise_mode = domain::IspDenoiseMode::FAST;
+                init_t.denoise_strength = impl_->denoise_strength;
+                init_t.edge_enhance_strength = impl_->edge_enhance_strength;
+            }
         }
         auto* iDenoise = Argus::interface_cast<Argus::IDenoiseSettings>(impl_->request);
         if (iDenoise) {
-            (void)iDenoise->setDenoiseMode(dn > 0.001f ? Argus::DENOISE_MODE_FAST : Argus::DENOISE_MODE_OFF);
-            (void)iDenoise->setDenoiseStrength(dn);
+            Argus::DenoiseMode dm = Argus::DENOISE_MODE_OFF;
+            if (init_t.denoise_strength > 0.001f && init_t.denoise_mode != domain::IspDenoiseMode::OFF) {
+                dm = (init_t.denoise_mode == domain::IspDenoiseMode::HIGH_QUALITY ||
+                      init_t.denoise_mode == domain::IspDenoiseMode::AUTO)
+                         ? Argus::DENOISE_MODE_HIGH_QUALITY
+                         : Argus::DENOISE_MODE_FAST;
+            }
+            (void)iDenoise->setDenoiseMode(dm);
+            (void)iDenoise->setDenoiseStrength(init_t.denoise_strength);
         }
         auto* iEdge = Argus::interface_cast<Argus::IEdgeEnhanceSettings>(impl_->request);
         if (iEdge) {
-            (void)iEdge->setEdgeEnhanceMode(ee > 0.001f ? Argus::EDGE_ENHANCE_MODE_FAST : Argus::EDGE_ENHANCE_MODE_OFF);
-            (void)iEdge->setEdgeEnhanceStrength(ee);
+            (void)iEdge->setEdgeEnhanceMode(
+                init_t.edge_enhance_strength > 0.001f ? Argus::EDGE_ENHANCE_MODE_FAST
+                                                      : Argus::EDGE_ENHANCE_MODE_OFF);
+            (void)iEdge->setEdgeEnhanceStrength(init_t.edge_enhance_strength);
+        }
+        if (iSrcSettings && init_t.optical_black_enable &&
+            impl_->has_native_optical_black && init_t.optical_black_delta > 1e-4f) {
+            auto clamp_ob = [](float v) { return (v < 0.0f) ? 0.0f : ((v > 0.25f) ? 0.25f : v); };
+            (void)iSrcSettings->setOpticalBlack(Argus::BayerTuple<float>(
+                clamp_ob(impl_->native_optical_black[0] + init_t.optical_black_delta),
+                clamp_ob(impl_->native_optical_black[1] + init_t.optical_black_delta),
+                clamp_ob(impl_->native_optical_black[2] + init_t.optical_black_delta),
+                clamp_ob(impl_->native_optical_black[3] + init_t.optical_black_delta)));
+            (void)iSrcSettings->setOpticalBlackEnable(true);
+        }
+        if (impl_->supports_hw_defog && init_t.defog_enable && init_t.defog_amount > 0.005f) {
+            auto* iDefog = Argus::interface_cast<Argus::Ext::IDeFogSettings>(impl_->request);
+            if (iDefog) {
+                iDefog->setDeFogEnable(true);
+                (void)iDefog->setDeFogAmount(init_t.defog_amount);
+                (void)iDefog->setDeFogQuality(0.5f);
+            }
         }
     }
 
@@ -698,6 +756,14 @@ domain::Sensor3ACapability LibArgusSource::Get3ACapability() const {
     cap.supports_hw_ae = true;
     cap.supports_hw_awb = true;
     cap.supports_hw_ccm = true;
+    cap.supports_hw_hq_denoise = true;
+    cap.supports_hw_optical_black = impl_->has_native_optical_black;
+    cap.supports_hw_defog = impl_->supports_hw_defog;
+    cap.has_native_optical_black = impl_->has_native_optical_black;
+    for (int i = 0; i < 4; ++i) {
+        cap.native_optical_black[i] = impl_->native_optical_black[i];
+    }
+    cap.raw_bit_depth = impl_->raw_bit_depth;
     cap.min_exp_ns = impl_->exp_range.min();
     uint64_t max_e = impl_->exp_range.max();
     if (impl_->frame_dur_ns > 500000ULL && max_e > impl_->frame_dur_ns - 500000ULL) {
@@ -832,41 +898,132 @@ CamResult LibArgusSource::SetExposureCompensation(float ev) {
 }
 
 CamResult LibArgusSource::SetIspTuning(float denoise_strength, float edge_enhance_strength) {
+    domain::SensorIspTuning t{};
+    {
+        std::lock_guard<std::mutex> lock(impl_->ctrl_mtx);
+        t = impl_->has_isp_tuning ? impl_->isp_tuning : domain::SensorIspTuning{};
+    }
+    t.denoise_strength = denoise_strength;
+    t.edge_enhance_strength = edge_enhance_strength;
+    return SetIspTuning(t);
+}
+
+CamResult LibArgusSource::SetIspTuning(const domain::SensorIspTuning& tuning) {
     CAM_TRACE_SCOPE(TRACE_MASK_UMD_ENTRY, "LibArgusSource::SetIspTuning");
-    auto clamp01 = [](float v) { return (v < 0.0f) ? 0.0f : ((v > 1.0f) ? 1.0f : v); };
-    const float dn = clamp01(denoise_strength);
-    const float ee = clamp01(edge_enhance_strength);
+    auto clamp_f = [](float v, float lo, float hi) {
+        return (v < lo) ? lo : ((v > hi) ? hi : v);
+    };
+    domain::SensorIspTuning clamped = tuning;
+    clamped.denoise_strength = clamp_f(tuning.denoise_strength, 0.0f, 1.0f);
+    clamped.edge_enhance_strength = clamp_f(tuning.edge_enhance_strength, 0.0f, 1.0f);
+    clamped.optical_black_delta = clamp_f(tuning.optical_black_delta, 0.0f, 0.04f);
+    clamped.defog_amount = clamp_f(tuning.defog_amount, 0.0f, 0.50f);
+    if (clamped.denoise_mode == domain::IspDenoiseMode::AUTO) {
+        clamped.denoise_mode = domain::IspDenoiseMode::HIGH_QUALITY;
+    }
 
     std::lock_guard<std::mutex> lock(impl_->ctrl_mtx);
-    const bool changed = (std::fabs(dn - impl_->denoise_strength) >= 0.005f) ||
-                         (std::fabs(ee - impl_->edge_enhance_strength) >= 0.005f);
-    impl_->denoise_strength = dn;
-    impl_->edge_enhance_strength = ee;
+    const bool changed = !impl_->has_isp_tuning ||
+                         (clamped.denoise_mode != impl_->isp_tuning.denoise_mode) ||
+                         (std::fabs(clamped.denoise_strength - impl_->isp_tuning.denoise_strength) >= 0.005f) ||
+                         (std::fabs(clamped.edge_enhance_strength - impl_->isp_tuning.edge_enhance_strength) >= 0.005f) ||
+                         (clamped.optical_black_enable != impl_->isp_tuning.optical_black_enable) ||
+                         (std::fabs(clamped.optical_black_delta - impl_->isp_tuning.optical_black_delta) >= 0.0005f) ||
+                         (clamped.defog_enable != impl_->isp_tuning.defog_enable) ||
+                         (std::fabs(clamped.defog_amount - impl_->isp_tuning.defog_amount) >= 0.01f);
+    impl_->isp_tuning = clamped;
+    impl_->has_isp_tuning = true;
+    impl_->denoise_strength = clamped.denoise_strength;
+    impl_->edge_enhance_strength = clamped.edge_enhance_strength;
     if (!impl_->is_open || !impl_->capture_session || !impl_->request || !changed) {
         return CAM_RESULT_SUCCESS;
     }
 
     auto* iSession = Argus::interface_cast<Argus::ICaptureSession>(impl_->capture_session);
-    if (!iSession) return CAM_RESULT_E_FAILED;
+    auto* iRequest = Argus::interface_cast<Argus::IRequest>(impl_->request);
+    if (!iSession || !iRequest) return CAM_RESULT_E_FAILED;
+
+    bool degraded = false;
     auto* iDenoise = Argus::interface_cast<Argus::IDenoiseSettings>(impl_->request);
     if (iDenoise) {
-        (void)iDenoise->setDenoiseMode(dn > 0.001f ? Argus::DENOISE_MODE_FAST : Argus::DENOISE_MODE_OFF);
-        (void)iDenoise->setDenoiseStrength(dn);
+        Argus::DenoiseMode dm = Argus::DENOISE_MODE_OFF;
+        if (clamped.denoise_strength > 0.001f && clamped.denoise_mode != domain::IspDenoiseMode::OFF) {
+            dm = (clamped.denoise_mode == domain::IspDenoiseMode::HIGH_QUALITY)
+                     ? Argus::DENOISE_MODE_HIGH_QUALITY
+                     : Argus::DENOISE_MODE_FAST;
+        }
+        if (iDenoise->setDenoiseMode(dm) != Argus::STATUS_OK) {
+            // Graceful fallback to FAST if sensor/pipeline rejects HIGH_QUALITY
+            (void)iDenoise->setDenoiseMode(Argus::DENOISE_MODE_FAST);
+            degraded = true;
+        }
+        (void)iDenoise->setDenoiseStrength(clamped.denoise_strength);
     }
+
     auto* iEdge = Argus::interface_cast<Argus::IEdgeEnhanceSettings>(impl_->request);
     if (iEdge) {
-        (void)iEdge->setEdgeEnhanceMode(ee > 0.001f ? Argus::EDGE_ENHANCE_MODE_FAST : Argus::EDGE_ENHANCE_MODE_OFF);
-        (void)iEdge->setEdgeEnhanceStrength(ee);
+        (void)iEdge->setEdgeEnhanceMode(
+            clamped.edge_enhance_strength > 0.001f ? Argus::EDGE_ENHANCE_MODE_FAST
+                                                   : Argus::EDGE_ENHANCE_MODE_OFF);
+        (void)iEdge->setEdgeEnhanceStrength(clamped.edge_enhance_strength);
     }
+
+    // RAW-domain Optical Black subtraction BEFORE isp_digital_gain & Gamma.
+    // Strictly guarded by runtime-discovered native_optical_black so unknown sensors are never crushed!
+    auto* iSrc = Argus::interface_cast<Argus::ISourceSettings>(iRequest->getSourceSettings());
+    if (iSrc) {
+        if (clamped.optical_black_enable && impl_->has_native_optical_black &&
+            clamped.optical_black_delta > 1e-4f) {
+            auto clamp_ob = [](float v) { return (v < 0.0f) ? 0.0f : ((v > 0.25f) ? 0.25f : v); };
+            if (iSrc->setOpticalBlack(Argus::BayerTuple<float>(
+                    clamp_ob(impl_->native_optical_black[0] + clamped.optical_black_delta),
+                    clamp_ob(impl_->native_optical_black[1] + clamped.optical_black_delta),
+                    clamp_ob(impl_->native_optical_black[2] + clamped.optical_black_delta),
+                    clamp_ob(impl_->native_optical_black[3] + clamped.optical_black_delta))) == Argus::STATUS_OK) {
+                (void)iSrc->setOpticalBlackEnable(true);
+            } else {
+                (void)iSrc->setOpticalBlackEnable(false);
+                degraded = true;
+            }
+        } else {
+            (void)iSrc->setOpticalBlackEnable(false);
+        }
+    }
+
+    if (impl_->supports_hw_defog) {
+        auto* iDefog = Argus::interface_cast<Argus::Ext::IDeFogSettings>(impl_->request);
+        if (iDefog) {
+            if (clamped.defog_enable && clamped.defog_amount > 0.005f) {
+                iDefog->setDeFogEnable(true);
+                (void)iDefog->setDeFogAmount(clamped.defog_amount);
+                (void)iDefog->setDeFogQuality(0.5f);
+            } else {
+                iDefog->setDeFogEnable(false);
+            }
+        }
+    }
+
     if (iSession->repeat(impl_->request.get()) != Argus::STATUS_OK) {
         UMD_LOG_ERR(UMD_LOG_CONFIG, CAM_RESULT_E_IO,
-                    "LibArgus repeat() failed applying ISP tuning (dn=%.2f ee=%.2f) on sensor-id=%d",
-                    static_cast<double>(dn), static_cast<double>(ee), impl_->profile.sensor_id);
+                    "LibArgus repeat() failed applying ISP tuning (mode=%s dn=%.2f ee=%.2f ob=+%.4f defog=%.2f) on sensor-id=%d",
+                    domain::IspDenoiseModeToStr(clamped.denoise_mode),
+                    static_cast<double>(clamped.denoise_strength),
+                    static_cast<double>(clamped.edge_enhance_strength),
+                    static_cast<double>(clamped.optical_black_enable ? clamped.optical_black_delta : 0.0f),
+                    static_cast<double>(clamped.defog_enable ? clamped.defog_amount : 0.0f),
+                    impl_->profile.sensor_id);
         return CAM_RESULT_E_IO;
     }
-    UMD_LOG(UMD_LOG_CONFIG, "LibArgus sensor-id=%d ISP FAST tuning updated: denoise=%.2f edgeEnhance=%.2f",
-            impl_->profile.sensor_id, static_cast<double>(dn), static_cast<double>(ee));
-    return CAM_RESULT_SUCCESS;
+    UMD_LOG(UMD_LOG_CONFIG,
+            "LibArgus sensor-id=%d ISP %s tuning updated: denoise=%.2f edgeEnhance=%.2f rawOb=+%.4f(en=%d) defog=%.2f",
+            impl_->profile.sensor_id,
+            domain::IspDenoiseModeToStr(clamped.denoise_mode),
+            static_cast<double>(clamped.denoise_strength),
+            static_cast<double>(clamped.edge_enhance_strength),
+            static_cast<double>(clamped.optical_black_delta),
+            (clamped.optical_black_enable && impl_->has_native_optical_black) ? 1 : 0,
+            static_cast<double>(clamped.defog_enable ? clamped.defog_amount : 0.0f));
+    return degraded ? CAM_RESULT_E_DEGRADED : CAM_RESULT_SUCCESS;
 }
 
 CamResult LibArgusSource::SetAeRegion(float norm_x, float norm_y, float box_size, float weight) {

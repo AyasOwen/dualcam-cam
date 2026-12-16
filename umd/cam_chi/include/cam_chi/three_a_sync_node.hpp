@@ -47,6 +47,21 @@ public:
     CamResult SetMode(domain::ThreeASyncMode mode);
     domain::ThreeASyncMode GetMode() const noexcept;
     void SetMaxSlewEvPerStep(float max_ev);
+    void SetPreferExposureOverIspGain(bool enable);
+    bool IsPreferExposureOverIspGain() const noexcept {
+        return prefer_exp_over_isp_gain_.load(std::memory_order_relaxed);
+    }
+
+    // Sensor-agnostic photon-first exposure/gain allocation (unit-testable across arbitrary sensors):
+    // When analog gain hits cap.max_gain, extends exposure up to cap.max_exp_ns (within FPS budget)
+    // BEFORE spilling into noisy isp_digital_gain (if prefer_exp_over_isp == true).
+    static void AllocateExposureAndGain(double target_et,
+                                        uint64_t preferred_exp_ns,
+                                        const domain::Sensor3ACapability& cap,
+                                        bool prefer_exp_over_isp,
+                                        uint64_t& out_exp_ns,
+                                        float& out_gain,
+                                        float& out_isp_gain) noexcept;
 
     // Frame(N-1)->Frame(N) temporal 3A state tracking (skipped automatically on cold-start Frame #0)
     void RecordFrame3A(domain::CameraId cam,
@@ -99,6 +114,7 @@ private:
     std::shared_ptr<ports::ICameraSource> master_source_;
     std::shared_ptr<ports::ICameraSource> slave_source_;
     std::atomic<domain::ThreeASyncMode> mode_;
+    std::atomic<bool> prefer_exp_over_isp_gain_{true};
 
     mutable std::mutex mtx_;
     bool hw_locked_{false};

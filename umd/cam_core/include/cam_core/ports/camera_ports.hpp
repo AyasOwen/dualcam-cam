@@ -38,9 +38,13 @@ public:
         return CAM_RESULT_E_NOT_SUPPORTED;
     }
 
-    // Optional hardware ISP Denoise & Edge-Enhance tuning (0% CPU/GPU on Orin ISP FAST mode)
+    // Optional hardware ISP Denoise (FAST / HIGH_QUALITY RAW BNR+3D TNR), Edge-Enhance,
+    // RAW Optical Black & DeFog tuning (0% CPU/GPU on Orin ISP5; sensor-agnostic port).
     virtual CamResult SetIspTuning(float /*denoise_strength*/, float /*edge_enhance_strength*/) {
         return CAM_RESULT_E_NOT_SUPPORTED;
+    }
+    virtual CamResult SetIspTuning(const domain::SensorIspTuning& tuning) {
+        return SetIspTuning(tuning.denoise_strength, tuning.edge_enhance_strength);
     }
 
     // Optional dedicated Qualcomm-style StillStream AEB burst capture (never stops preview repeat())

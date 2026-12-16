@@ -94,6 +94,7 @@ CamResult DualCameraService::ReloadConfig(domain::OverrideSettings* out_applied)
     }
     if (three_a_sync_) {
         three_a_sync_->SetMaxSlewEvPerStep(loaded.three_a_slew_ev_per_step);
+        three_a_sync_->SetPreferExposureOverIspGain(loaded.three_a_prefer_exp_over_isp_gain);
     }
     if (photo_capture_) {
         photo_capture_->SetDefaultMode(loaded.photo_mode);
@@ -124,22 +125,41 @@ CamResult DualCameraService::ReloadConfig(domain::OverrideSettings* out_applied)
         }
     }
     isp_auto_denoise_.store(loaded.isp_auto_denoise, std::memory_order_relaxed);
+    isp_denoise_mode_.store(loaded.isp_denoise_mode, std::memory_order_relaxed);
     isp_base_denoise_.store(loaded.isp_denoise_strength, std::memory_order_relaxed);
     isp_base_edge_enhance_.store(loaded.isp_edge_enhance_strength, std::memory_order_relaxed);
+    isp_raw_ob_auto_.store(loaded.isp_raw_ob_auto, std::memory_order_relaxed);
+    isp_raw_ob_max_delta_.store(loaded.isp_raw_ob_max_delta, std::memory_order_relaxed);
+    isp_defog_amount_.store(loaded.isp_defog_amount, std::memory_order_relaxed);
     last_isp_adapt_us_.store(0, std::memory_order_relaxed);
-    last_wide_isp_dn_ = loaded.isp_denoise_strength;
-    last_tele_isp_dn_ = loaded.isp_denoise_strength;
+    has_wide_isp_tuning_ = false;
+    has_tele_isp_tuning_ = false;
+    hq_fps_degraded_ = false;
+    hq_low_fps_streak_ = 0;
+
+    domain::SensorIspTuning init_isp{};
+    init_isp.denoise_mode = (loaded.isp_denoise_mode == domain::IspDenoiseMode::AUTO)
+                                ? domain::IspDenoiseMode::HIGH_QUALITY
+                                : loaded.isp_denoise_mode;
+    init_isp.denoise_strength = loaded.isp_denoise_strength;
+    init_isp.edge_enhance_strength = loaded.isp_edge_enhance_strength;
+    init_isp.defog_enable = (loaded.isp_defog_amount > 0.005f);
+    init_isp.defog_amount = loaded.isp_defog_amount;
     if (wide_source_) {
         wide_source_->SetLazyStillStream(loaded.lazy_still_stream);
-        (void)wide_source_->SetIspTuning(loaded.isp_denoise_strength, loaded.isp_edge_enhance_strength);
+        (void)wide_source_->SetIspTuning(init_isp);
+        last_wide_isp_tuning_ = init_isp;
+        has_wide_isp_tuning_ = true;
     }
     if (tele_source_) {
         tele_source_->SetLazyStillStream(loaded.lazy_still_stream);
-        (void)tele_source_->SetIspTuning(loaded.isp_denoise_strength, loaded.isp_edge_enhance_strength);
+        (void)tele_source_->SetIspTuning(init_isp);
+        last_tele_isp_tuning_ = init_isp;
+        has_tele_isp_tuning_ = true;
     }
 
     UMD_LOG(UMD_LOG_CONFIG,
-            "applied overrides: kmd=0x%04x umd=0x%05x verb=0x%05x trace=0x%04x hal3EveryN=%u scene=%d hiAE=%d evalHz=%u slewEV=%.2f | lens=%s scale=%.2fx maxZ=%.1fx colorMatch=%d",
+            "applied overrides: kmd=0x%04x umd=0x%05x verb=0x%05x trace=0x%04x hal3EveryN=%u scene=%d hiAE=%d evalHz=%u slewEV=%.2f | lens=%s scale=%.2fx maxZ=%.1fx colorMatch=%d ispMode=%s expFirst=%d rawObAuto=%d defog=%.2f",
             loaded.kmd_log_mask, loaded.umd_log_mask, loaded.umd_verbose_mask,
             loaded.trace_mask, loaded.hal3_summary_every_n,
             loaded.scene_enable ? 1 : 0, loaded.scene_highlight_ae_enable ? 1 : 0,
@@ -147,7 +167,11 @@ CamResult DualCameraService::ReloadConfig(domain::OverrideSettings* out_applied)
             loaded.tele_lens_profile.empty() ? "custom" : loaded.tele_lens_profile.c_str(),
             static_cast<double>(loaded.sat_default_scale),
             static_cast<double>(loaded.sat_max_zoom),
-            loaded.sat_color_match ? 1 : 0);
+            loaded.sat_color_match ? 1 : 0,
+            domain::IspDenoiseModeToStr(loaded.isp_denoise_mode),
+            loaded.three_a_prefer_exp_over_isp_gain ? 1 : 0,
+            loaded.isp_raw_ob_auto ? 1 : 0,
+            static_cast<double>(loaded.isp_defog_amount));
 
     if (kmd_control_) {
         CamResult kmd_res = kmd_control_->ApplyMasks(loaded.kmd_log_mask, loaded.trace_mask);
@@ -1122,6 +1146,22 @@ CamResult DualCameraService::SetZoomDenoise(bool enable) {
     return zoom_sat_->SetZoomDenoiseEnabled(enable);
 }
 
+float DualCameraService::ComputeNormalizedNoiseStress(
+    const domain::FrameMetadata& meta,
+    const domain::Sensor3ACapability& cap) noexcept {
+    const float min_g = std::max(0.1f, cap.min_gain);
+    const float max_g = std::max(min_g * 1.1f, cap.max_gain);
+    const float cur_g = std::max(min_g, meta.analog_gain);
+    const float log_a = std::log2(cur_g / min_g);
+    const float log_a_max = std::max(0.5f, std::log2(max_g / min_g));
+    const float analog_norm = std::max(0.0f, std::min(1.0f, log_a / log_a_max));
+
+    const float isp_g = std::max(1.0f, meta.isp_digital_gain);
+    const float digital_ev = std::max(0.0f, std::log2(isp_g));
+    const float digital_norm = std::max(0.0f, std::min(1.0f, digital_ev / 1.5f));
+    return std::max(0.0f, std::min(1.0f, 0.65f * analog_norm + 0.35f * digital_norm));
+}
+
 void DualCameraService::MaybeAdaptIspDenoise(const domain::SyncedDualFrame& frame) {
     if (!isp_auto_denoise_.load(std::memory_order_relaxed)) return;
     if (aeb_active_.load(std::memory_order_relaxed)) return;
@@ -1134,55 +1174,163 @@ void DualCameraService::MaybeAdaptIspDenoise(const domain::SyncedDualFrame& fram
         return;
     }
 
+    const domain::IspDenoiseMode cfg_mode = isp_denoise_mode_.load(std::memory_order_relaxed);
     const float base_dn = isp_base_denoise_.load(std::memory_order_relaxed);
     const float base_ee = isp_base_edge_enhance_.load(std::memory_order_relaxed);
-    auto compute_band = [base_dn, base_ee](float eff_gain, bool is_tele, float& out_dn, float& out_ee) {
-        if (eff_gain >= 6.0f) {
-            // Keep Tele M12 lens sharper (dn=0.78, ee=0.18) than Wide (dn=0.88, ee=0.08) so 3x
-            // Tele stays crisp instead of looking soft/over-smoothed at high indoor ISO!
-            out_dn = std::max(base_dn, is_tele ? 0.78f : 0.88f);
-            out_ee = is_tele ? std::max(0.16f, std::min(base_ee, 0.22f))
-                             : std::min(base_ee, 0.08f);
-        } else if (eff_gain >= 2.5f) {
-            out_dn = std::max(base_dn, is_tele ? 0.72f : 0.76f);
-            out_ee = is_tele ? std::max(0.18f, base_ee) : std::min(base_ee, 0.14f);
-        } else {
-            out_dn = base_dn;
-            out_ee = base_ee;
+    const bool raw_ob_auto = isp_raw_ob_auto_.load(std::memory_order_relaxed);
+    const float raw_ob_max = isp_raw_ob_max_delta_.load(std::memory_order_relaxed);
+    const float defog_amt = isp_defog_amount_.load(std::memory_order_relaxed);
+
+    // 60fps safety guard for AUTO mode: if a future higher-res sensor cannot sustain >=92% target FPS
+    // under HIGH_QUALITY RAW BNR+3D TNR, gracefully downgrade to FAST (zero hardcoded sensor logic!).
+    if (cfg_mode == domain::IspDenoiseMode::AUTO && !hq_fps_degraded_ &&
+        frame.power_mode != domain::SensorPowerMode::WARMUP_WIDE &&
+        frame.power_mode != domain::SensorPowerMode::WARMUP_TELE) {
+        const double target_fps = static_cast<double>(std::max(15, wide_profile_.fps));
+        const double min_ok_fps = target_fps * 0.92;
+        bool fps_low = false;
+        if (frame.wide.valid && frame.stats.wide_fps > 5.0 && frame.stats.wide_fps < min_ok_fps) {
+            fps_low = true;
         }
+        if (frame.tele.valid && frame.stats.tele_fps > 5.0 && frame.stats.tele_fps < min_ok_fps) {
+            fps_low = true;
+        }
+        if (fps_low) {
+            if (++hq_low_fps_streak_ >= 3) {
+                hq_fps_degraded_ = true;
+                UMD_LOG(UMD_LOG_CONFIG,
+                        "ISP AUTO denoise FPS guard triggered (W=%.1f T=%.1f < %.1f fps) -> degrading HIGH_QUALITY to FAST",
+                        frame.stats.wide_fps, frame.stats.tele_fps, min_ok_fps);
+            }
+        } else {
+            hq_low_fps_streak_ = 0;
+        }
+    }
+
+    const float scene_p05_y = scene_analyzer_ ? scene_analyzer_->GetState().metrics.p05_y : 0.0f;
+
+    auto build_tuning = [&](const domain::FrameMetadata& meta,
+                            const domain::Sensor3ACapability& cap,
+                            bool is_tele,
+                            float& out_stress) -> domain::SensorIspTuning {
+        const float stress = ComputeNormalizedNoiseStress(meta, cap);
+        out_stress = stress;
+
+        domain::SensorIspTuning t{};
+        if (cfg_mode == domain::IspDenoiseMode::OFF) {
+            t.denoise_mode = domain::IspDenoiseMode::OFF;
+        } else if (cfg_mode == domain::IspDenoiseMode::FAST) {
+            t.denoise_mode = domain::IspDenoiseMode::FAST;
+        } else if (cfg_mode == domain::IspDenoiseMode::HIGH_QUALITY) {
+            t.denoise_mode = cap.supports_hw_hq_denoise ? domain::IspDenoiseMode::HIGH_QUALITY
+                                                        : domain::IspDenoiseMode::FAST;
+        } else {
+            t.denoise_mode = (cap.supports_hw_hq_denoise && !hq_fps_degraded_)
+                                 ? domain::IspDenoiseMode::HIGH_QUALITY
+                                 : domain::IspDenoiseMode::FAST;
+        }
+
+        if (t.denoise_mode == domain::IspDenoiseMode::HIGH_QUALITY) {
+            // Silicon RAW BNR + 3D TNR achieves cleaner, smear-free denoising at moderate strength
+            // (verified in Stage 0 probe: 16.17ms + HQ dn~0.52 gives sig_y~0.90 with crisp detail!).
+            t.denoise_strength = std::max(0.18f, std::min(0.62f, 0.18f + 0.42f * stress));
+            t.edge_enhance_strength =
+                std::max(0.10f, std::min(0.24f, base_ee * (1.05f - 0.45f * stress)));
+        } else if (t.denoise_mode == domain::IspDenoiseMode::FAST) {
+            t.denoise_strength = std::max(base_dn, std::min(0.88f, base_dn + 0.25f * stress));
+            t.edge_enhance_strength =
+                std::max(0.05f, std::min(0.22f, base_ee * (1.0f - 0.65f * stress)));
+        } else {
+            t.denoise_strength = 0.0f;
+            t.edge_enhance_strength = base_ee;
+        }
+
+        // Closed-loop RAW-domain Optical Black subtraction when high digital gain lifts dark pedestal
+        // (100% sensor-agnostic: strictly requires runtime-discovered native OB & lifted p05_y!).
+        const float isp_g = std::max(1.0f, meta.isp_digital_gain);
+        if (raw_ob_auto && cap.supports_hw_optical_black && isp_g > 1.20f && scene_p05_y > 24.0f) {
+            const float haze_excess = std::max(0.0f, std::min(1.0f, (scene_p05_y - 22.0f) / 38.0f));
+            const float gain_factor = std::max(0.0f, std::min(1.0f, (isp_g - 1.15f) / 1.40f));
+            t.optical_black_delta = raw_ob_max * haze_excess * gain_factor;
+            t.optical_black_enable = (t.optical_black_delta > 0.0005f);
+        }
+
+        if (cap.supports_hw_defog && defog_amt > 0.005f && (is_tele || isp_g > 1.30f)) {
+            t.defog_enable = true;
+            t.defog_amount = defog_amt;
+        }
+        return t;
     };
 
+    auto tuning_changed = [](bool has_prev,
+                             const domain::SensorIspTuning& prev,
+                             const domain::SensorIspTuning& cur) -> bool {
+        if (!has_prev) return true;
+        return (prev.denoise_mode != cur.denoise_mode) ||
+               (std::fabs(prev.denoise_strength - cur.denoise_strength) >= 0.05f) ||
+               (std::fabs(prev.edge_enhance_strength - cur.edge_enhance_strength) >= 0.03f) ||
+               (prev.optical_black_enable != cur.optical_black_enable) ||
+               (std::fabs(prev.optical_black_delta - cur.optical_black_delta) >= 0.0015f) ||
+               (prev.defog_enable != cur.defog_enable) ||
+               (std::fabs(prev.defog_amount - cur.defog_amount) >= 0.02f);
+    };
+
+    float wide_stress = -1.0f;
+    float tele_stress = -1.0f;
+
     if (wide_source_ && wide_source_->IsOpen() && frame.wide.valid && frame.wide.meta.analog_gain > 0.5f) {
-        const float eff_g = frame.wide.meta.analog_gain * std::max(1.0f, frame.wide.meta.isp_digital_gain);
-        float dn = base_dn, ee = base_ee;
-        compute_band(eff_g, false, dn, ee);
-        if (std::fabs(dn - last_wide_isp_dn_) >= 0.06f) {
-            if (CAM_SUCCEEDED(wide_source_->SetIspTuning(dn, ee))) {
-                last_wide_isp_dn_ = dn;
+        const auto cap = wide_source_->Get3ACapability();
+        const auto next_t = build_tuning(frame.wide.meta, cap, false, wide_stress);
+        if (tuning_changed(has_wide_isp_tuning_, last_wide_isp_tuning_, next_t)) {
+            if (CAM_SUCCEEDED(wide_source_->SetIspTuning(next_t))) {
+                last_wide_isp_tuning_ = next_t;
+                has_wide_isp_tuning_ = true;
             }
         }
     }
     if (tele_source_ && tele_source_->IsOpen() && frame.tele.valid && frame.tele.meta.analog_gain > 0.5f) {
-        const float isp_g = std::max(1.0f, frame.tele.meta.isp_digital_gain);
-        const float eff_g = frame.tele.meta.analog_gain * isp_g;
-        float dn = base_dn, ee = base_ee;
-        compute_band(eff_g, true, dn, ee);
-        if (std::fabs(dn - last_tele_isp_dn_) >= 0.06f) {
-            if (CAM_SUCCEEDED(tele_source_->SetIspTuning(dn, ee))) {
-                last_tele_isp_dn_ = dn;
+        const auto cap = tele_source_->Get3ACapability();
+        const auto next_t = build_tuning(frame.tele.meta, cap, true, tele_stress);
+        if (tuning_changed(has_tele_isp_tuning_, last_tele_isp_tuning_, next_t)) {
+            if (CAM_SUCCEEDED(tele_source_->SetIspTuning(next_t))) {
+                last_tele_isp_tuning_ = next_t;
+                has_tele_isp_tuning_ = true;
             }
         }
-        // Gain-aware black-floor dehaze: when high Tele isp_digital_gain (>1.40x) amplifies sensor
-        // pedestal & M12 lens veiling glare (causing milky shadows at 3.0x), dynamically offset
-        // black_floor up to +4.5 (max 9.0) to match Wide's crisp shadow contrast without noise lift!
+        // Closed-loop residual LSC black-floor dehaze: when RAW OB is unavailable (or residual haze
+        // remains under high isp_digital_gain), smoothly offset blackFloor without crushing true blacks.
         if (tele_lsc_ && tele_lsc_->IsActive()) {
-            const float extra_bf = std::max(0.0f, std::min(4.5f, (isp_g - 1.40f) * 3.0f));
-            const float dyn_bf = std::max(0.0f, std::min(9.0f, tele_base_black_floor_ + extra_bf));
+            const float isp_g = std::max(1.0f, frame.tele.meta.isp_digital_gain);
+            const float p05_factor = (scene_p05_y > 1.0f)
+                                         ? std::max(0.0f, std::min(1.0f, (scene_p05_y - 20.0f) / 32.0f))
+                                         : 1.0f;
+            const float max_extra = next_t.optical_black_enable ? 2.0f : 4.0f;
+            const float extra_bf =
+                std::max(0.0f, std::min(max_extra, (isp_g - 1.25f) * 3.0f)) * p05_factor;
+            const float dyn_bf = std::max(0.0f, std::min(10.5f, tele_base_black_floor_ + extra_bf));
             if (last_applied_tele_bf_ < 0.0f || std::fabs(dyn_bf - last_applied_tele_bf_) >= 0.8f) {
                 tele_lsc_->SetToneParams(dyn_bf, tele_base_sat_gain_, false);
                 last_applied_tele_bf_ = dyn_bf;
             }
         }
+    }
+
+    // Feed active sensor's normalized noise stress into ZoomSatController so clean sensors / daylight
+    // automatically back off software zoom filtering to zero!
+    if (zoom_sat_) {
+        float active_stress = 0.5f;
+        if (frame.power_mode == domain::SensorPowerMode::SINGLE_TELE && tele_stress >= 0.0f) {
+            active_stress = tele_stress;
+        } else if (frame.power_mode == domain::SensorPowerMode::SINGLE_WIDE && wide_stress >= 0.0f) {
+            active_stress = wide_stress;
+        } else if (tele_stress >= 0.0f && wide_stress >= 0.0f) {
+            active_stress = std::max(wide_stress, tele_stress);
+        } else if (tele_stress >= 0.0f) {
+            active_stress = tele_stress;
+        } else if (wide_stress >= 0.0f) {
+            active_stress = wide_stress;
+        }
+        zoom_sat_->SetNoiseStress(active_stress);
     }
 }
 

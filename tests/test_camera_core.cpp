@@ -2093,6 +2093,90 @@ int main() {
                 cam::domain::SensorPowerMode::DUAL_SYNC);
     }
 
+    // 27. Cross-Sensor Compatible Photon-First Exposure, Normalized Noise Stress & Watercolor-Free Zoom
+    {
+        // 27a. Photon-first exposure allocation across 3 different sensor capability profiles
+        cam::domain::Sensor3ACapability imx219{};
+        imx219.min_exp_ns = 100000ULL;
+        imx219.max_exp_ns = 16100000ULL;  // 60fps budget
+        imx219.min_gain = 1.0f;
+        imx219.max_gain = 10.625f;
+        imx219.min_isp_gain = 1.0f;
+        imx219.max_isp_gain = 8.0f;
+
+        // Target ET equivalent to 10ms * 10.625 * 2.80 (old indoor Tele!)
+        const double indoor_et = 10000000.0 * 10.625 * 2.80;
+        uint64_t exp_pf = 0, exp_old = 0;
+        float g_pf = 0, g_old = 0, isp_pf = 0, isp_old = 0;
+        cam::application::ThreeASyncController::AllocateExposureAndGain(
+            indoor_et, 10000000ULL, imx219, true, exp_pf, g_pf, isp_pf);
+        cam::application::ThreeASyncController::AllocateExposureAndGain(
+            indoor_et, 10000000ULL, imx219, false, exp_old, g_old, isp_old);
+        REQUIRE(exp_pf == 16100000ULL);              // Consumes 60fps photon budget FIRST!
+        REQUIRE(isp_pf < 1.85f && isp_pf > 1.65f);   // Digital gain slashed from 2.80x -> ~1.74x!
+        REQUIRE(exp_old == 10000000ULL);             // Legacy mode keeps 10ms strict grid
+        REQUIRE(isp_old > 2.75f);
+
+        // High-analog-gain sensor (e.g. IMX477 max_gain=22.25x): handles moderate dark without digital gain
+        cam::domain::Sensor3ACapability imx477 = imx219;
+        imx477.max_gain = 22.25f;
+        uint64_t exp_477 = 0;
+        float g_477 = 0, isp_477 = 0;
+        cam::application::ThreeASyncController::AllocateExposureAndGain(
+            10000000.0 * 18.0, 10000000ULL, imx477, true, exp_477, g_477, isp_477);
+        REQUIRE(exp_477 == 10000000ULL);
+        REQUIRE(std::fabs(g_477 - 18.0f) < 0.05f);
+        REQUIRE(std::fabs(isp_477 - 1.0f) < 0.01f);
+
+        // High-FPS sensor (max_exp=8ms): strictly respects its own cap.max_exp_ns!
+        cam::domain::Sensor3ACapability hi_fps = imx219;
+        hi_fps.max_exp_ns = 8000000ULL;
+        uint64_t exp_hi = 0;
+        float g_hi = 0, isp_hi = 0;
+        cam::application::ThreeASyncController::AllocateExposureAndGain(
+            indoor_et, 10000000ULL, hi_fps, true, exp_hi, g_hi, isp_hi);
+        REQUIRE(exp_hi == 8000000ULL);
+        REQUIRE(isp_hi > 3.0f);
+
+        // 27b. Normalized noise stress is sensor-agnostic (same gain=8.0x means high stress on IMX219,
+        //      moderate stress on IMX477, and 0.0 at min_gain on any sensor)
+        cam::domain::FrameMetadata m_low{}, m_mid{}, m_hi{};
+        m_low.analog_gain = 1.0f; m_low.isp_digital_gain = 1.0f;
+        m_mid.analog_gain = 8.0f; m_mid.isp_digital_gain = 1.0f;
+        m_hi.analog_gain = 10.625f; m_hi.isp_digital_gain = 2.80f;
+        REQUIRE(cam::application::DualCameraService::ComputeNormalizedNoiseStress(m_low, imx219) < 0.01f);
+        const float s219 = cam::application::DualCameraService::ComputeNormalizedNoiseStress(m_mid, imx219);
+        const float s477 = cam::application::DualCameraService::ComputeNormalizedNoiseStress(m_mid, imx477);
+        const float shi = cam::application::DualCameraService::ComputeNormalizedNoiseStress(m_hi, imx219);
+        REQUIRE(s219 > s477 + 0.12f);
+        REQUIRE(shi > 0.90f);
+
+        // 27c. OverrideSettings parsing for new RAW ISP & photon-first keys
+        cam::domain::OverrideSettings parsed_isp{};
+        REQUIRE(CAM_SUCCEEDED(cam::adapters::outbound::TxtConfigProvider::ParseContent(
+            "ispDenoiseMode=hq;threeASyncPreferExpOverIspGain=1;ispRawObAuto=1;ispRawObMaxDelta=0.02;ispDefogAmount=0.15;",
+            parsed_isp)));
+        REQUIRE(parsed_isp.isp_denoise_mode == cam::domain::IspDenoiseMode::HIGH_QUALITY);
+        REQUIRE(parsed_isp.three_a_prefer_exp_over_isp_gain == true);
+        REQUIRE(parsed_isp.isp_raw_ob_auto == true);
+        REQUIRE(std::fabs(parsed_isp.isp_raw_ob_max_delta - 0.02f) < 0.001f);
+        REQUIRE(std::fabs(parsed_isp.isp_defog_amount - 0.15f) < 0.001f);
+
+        // 27d. Watercolor-free zoom refine skips luma smoothing when noise_stress <= 0.20 (clean sensor)
+        cv::Mat tex_img(64, 96, CV_8UC3);
+        for (int y = 0; y < tex_img.rows; ++y) {
+            for (int x = 0; x < tex_img.cols; ++x) {
+                const uint8_t v = static_cast<uint8_t>(100 + ((x + y) & 1) * 18);
+                tex_img.at<cv::Vec3b>(y, x) = cv::Vec3b(v, v, v);
+            }
+        }
+        cv::Mat clean_out = tex_img.clone();
+        REQUIRE(CAM_SUCCEEDED(cam::application::ZoomSatController::ApplyZoomDenoiseAndRefine(
+            clean_out, 3.0f, 1.40f, 0.50f, 0.10f)));
+        cv::Scalar mean_diff = cv::mean(cv::abs(clean_out - tex_img));
+        REQUIRE((mean_diff[0] + mean_diff[1] + mean_diff[2]) / 3.0 < 1.0);  // Micro-texture 100% preserved!
+    }
+
     std::cout << "[test_camera_core] ALL TESTS PASSED!\n";
     return 0;
 }

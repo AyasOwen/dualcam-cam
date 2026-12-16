@@ -187,6 +187,33 @@ struct SceneState {
     uint64_t transition_count{0};
 };
 
+enum class IspDenoiseMode : int {
+    OFF          = 0,  // Hardware ISP denoise disabled
+    FAST         = 1,  // Lightweight 2D spatial denoise (lowest ISP latency)
+    HIGH_QUALITY = 2,  // Silicon RAW Bayer NR (BNR) + multi-frame 3D TNR
+    AUTO         = 3,  // Prefer HIGH_QUALITY when supported, auto-fallback to FAST on FPS drop
+};
+
+static inline const char* IspDenoiseModeToStr(IspDenoiseMode m) {
+    switch (m) {
+    case IspDenoiseMode::OFF:          return "OFF";
+    case IspDenoiseMode::FAST:         return "FAST";
+    case IspDenoiseMode::HIGH_QUALITY: return "HIGH_QUALITY";
+    case IspDenoiseMode::AUTO:         return "AUTO";
+    default:                           return "FAST";
+    }
+}
+
+struct SensorIspTuning {
+    IspDenoiseMode denoise_mode{IspDenoiseMode::FAST};
+    float denoise_strength{0.65f};
+    float edge_enhance_strength{0.20f};
+    bool optical_black_enable{false};
+    float optical_black_delta{0.0f};  // Additive normalized RAW OB offset [0.0..0.04] above native OB
+    bool defog_enable{false};
+    float defog_amount{0.0f};         // Optional HW DeFog strength [0.0..0.5]
+};
+
 struct OverrideSettings {
     uint32_t kmd_log_mask{KMD_LOG_DEFAULT};
     uint32_t umd_log_mask{UMD_LOG_DEFAULT};
@@ -208,8 +235,13 @@ struct OverrideSettings {
     bool tele_lsc_enable{true};
     bool tele_lsc_chroma_smooth{true};
     bool isp_auto_denoise{true};
+    IspDenoiseMode isp_denoise_mode{IspDenoiseMode::AUTO};
     float isp_denoise_strength{0.65f};
     float isp_edge_enhance_strength{0.20f};
+    bool three_a_prefer_exp_over_isp_gain{true};
+    bool isp_raw_ob_auto{true};
+    float isp_raw_ob_max_delta{0.015f};
+    float isp_defog_amount{0.0f};
     float sat_default_scale{2.45f};
     float sat_max_zoom{12.0f};
     bool sat_color_match{true};
@@ -304,6 +336,12 @@ struct Sensor3ACapability {
     bool supports_hw_ae{false};
     bool supports_hw_awb{false};
     bool supports_hw_ccm{false};
+    bool supports_hw_hq_denoise{false};
+    bool supports_hw_optical_black{false};
+    bool supports_hw_defog{false};
+    bool has_native_optical_black{false};
+    float native_optical_black[4]{0.0f, 0.0f, 0.0f, 0.0f};
+    uint32_t raw_bit_depth{10};
     uint64_t min_exp_ns{100000ULL};
     uint64_t max_exp_ns{16000000ULL};
     float min_gain{1.0f};
