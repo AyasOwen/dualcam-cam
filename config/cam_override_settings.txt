@@ -43,7 +43,7 @@
 #   teleLensProfile=3.6mm     (3.6mm | 6mm | 12mm | custom: loads config/lenses/tele_<profile>.cfg first)
 #   satColorMatch=1           (0/1: real-time bi-directional luma/chroma alignment across SAT handoff zone)
 #   ispAutoDenoise=1          (0/1: sensor-agnostic noise-stress adaptive HW ISP denoise/EE, 0% CPU)
-#   ispDenoiseMode=fast       (off | fast | hq | auto: Orin 4GB default=fast; hq allocates +80MB/sensor CUDA TNR in nvargus-daemon)
+#   ispDenoiseMode=auto       (off | fast | hq | auto: Orin HW RAW BNR+3D TNR with 60fps auto-fallback)
 #   threeASyncPreferExpOverIspGain=1 (0/1: use FPS exposure headroom before noisy ISP digital gain)
 #   ispRawObAuto=1            (0/1: closed-loop RAW-domain Optical Black subtraction when high digital gain lifts shadows)
 #   ispRawObMaxDelta=0.015    (0.0..0.04: max additive normalized RAW OB offset above driver native OB)
@@ -85,7 +85,7 @@ zoomSmoothMs=180;
 zoomAntiGhost=1;
 satColorMatch=1;
 ispAutoDenoise=1;
-ispDenoiseMode=fast;
+ispDenoiseMode=auto;
 threeASyncPreferExpOverIspGain=1;
 ispRawObAuto=1;
 ispRawObMaxDelta=0.015;

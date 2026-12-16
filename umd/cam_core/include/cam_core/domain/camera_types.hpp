@@ -241,7 +241,7 @@ struct OverrideSettings {
     bool tele_lsc_enable{true};
     bool tele_lsc_chroma_smooth{true};
     bool isp_auto_denoise{true};
-    IspDenoiseMode isp_denoise_mode{IspDenoiseMode::FAST};
+    IspDenoiseMode isp_denoise_mode{IspDenoiseMode::AUTO};
     float isp_denoise_strength{0.65f};
     float isp_edge_enhance_strength{0.20f};
     bool three_a_prefer_exp_over_isp_gain{true};
