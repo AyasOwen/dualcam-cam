@@ -386,7 +386,13 @@ bool ThreeASyncController::BuildCrossCameraSeed(domain::CameraId target_cam,
         out_seed.awb_gains[2] = last_valid_3a_.awb_gains[2];
         out_seed.awb_gains[3] = ClampVal(last_valid_3a_.awb_gains[3] * b_scale, 0.5f, 8.0f);
         out_seed.apply_ccm = last_valid_3a_.ccm_valid;
-        for (int i = 0; i < 9; ++i) out_seed.ccm[i] = last_valid_3a_.ccm[i];
+        if (target_cam == domain::CameraId::TELE) {
+            ApplySaturationToCcm(last_valid_3a_.ccm,
+                                 slave_sat_gain_.load(std::memory_order_relaxed),
+                                 out_seed.ccm);
+        } else {
+            for (int i = 0; i < 9; ++i) out_seed.ccm[i] = last_valid_3a_.ccm[i];
+        }
     }
     return true;
 }
@@ -558,6 +564,44 @@ void ThreeASyncController::SetPreferExposureOverIspGain(bool enable) {
         UMD_LOG(UMD_LOG_3A_SYNC, "3A Sync photon-first exposure over ISP digital gain: %s",
                 enable ? "ENABLED" : "DISABLED");
     }
+}
+
+void ThreeASyncController::SetSlaveSaturationGain(float sat_gain) {
+    const float clamped = ClampVal(sat_gain, 0.70f, 1.50f);
+    const float prev = slave_sat_gain_.exchange(clamped, std::memory_order_relaxed);
+    if (std::fabs(prev - clamped) >= 0.01f) {
+        UMD_LOG(UMD_LOG_3A_SYNC, "3A Sync Slave HW CCM saturation gain set to %.2f (0%% CPU)",
+                static_cast<double>(clamped));
+    }
+}
+
+void ThreeASyncController::ApplySaturationToCcm(const float in_ccm[9],
+                                                float sat_gain,
+                                                float out_ccm[9]) noexcept {
+    if (std::fabs(sat_gain - 1.0f) < 0.005f) {
+        for (int i = 0; i < 9; ++i) out_ccm[i] = in_ccm[i];
+        return;
+    }
+    // Neutral-gray-preserving Rec.601 RGB saturation matrix S(s), composed as out = S(s) * in_ccm
+    const float s = ClampVal(sat_gain, 0.70f, 1.50f);
+    const float oms = 1.0f - s;
+    const float lr = 0.299f * oms;
+    const float lg = 0.587f * oms;
+    const float lb = 0.114f * oms;
+    const float S[9] = {
+        lr + s, lg,     lb,
+        lr,     lg + s, lb,
+        lr,     lg,     lb + s
+    };
+    float tmp[9];
+    for (int r = 0; r < 3; ++r) {
+        for (int c = 0; c < 3; ++c) {
+            tmp[r * 3 + c] = S[r * 3 + 0] * in_ccm[0 * 3 + c] +
+                             S[r * 3 + 1] * in_ccm[1 * 3 + c] +
+                             S[r * 3 + 2] * in_ccm[2 * 3 + c];
+        }
+    }
+    for (int i = 0; i < 9; ++i) out_ccm[i] = tmp[i];
 }
 
 void ThreeASyncController::AllocateExposureAndGain(double target_et,
@@ -1074,7 +1118,8 @@ CamResult ThreeASyncController::ComputeMasterDecision(const domain::SyncedDualFr
     out_decision.target_ctrl.analog_gain = tgt_gain;
     out_decision.target_ctrl.isp_digital_gain = tgt_isp;
     for (int i = 0; i < 4; ++i) out_decision.target_ctrl.awb_gains[i] = tgt_awb[i];
-    for (int i = 0; i < 9; ++i) out_decision.target_ctrl.ccm[i] = ema_ccm_[i];
+    ApplySaturationToCcm(ema_ccm_, slave_sat_gain_.load(std::memory_order_relaxed),
+                         out_decision.target_ctrl.ccm);
     out_decision.target_ctrl.seq_id = ++ctrl_seq_;
     return CAM_RESULT_SUCCESS;
 }

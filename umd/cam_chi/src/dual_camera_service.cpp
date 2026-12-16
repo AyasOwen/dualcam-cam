@@ -95,16 +95,23 @@ CamResult DualCameraService::ReloadConfig(domain::OverrideSettings* out_applied)
     if (three_a_sync_) {
         three_a_sync_->SetMaxSlewEvPerStep(loaded.three_a_slew_ev_per_step);
         three_a_sync_->SetPreferExposureOverIspGain(loaded.three_a_prefer_exp_over_isp_gain);
+        three_a_sync_->SetSlaveSaturationGain(loaded.tele_hw_ccm_sat_gain);
     }
     if (photo_capture_) {
         photo_capture_->SetDefaultMode(loaded.photo_mode);
     }
+    shadow_toe_enable_.store(loaded.shadow_toe_enable, std::memory_order_relaxed);
+    shadow_toe_strength_.store(loaded.shadow_toe_strength, std::memory_order_relaxed);
     if (zoom_sat_) {
         (void)zoom_sat_->SetSmoothDurationMs(loaded.zoom_smooth_ms);
         (void)zoom_sat_->SetAntiGhostEnabled(loaded.zoom_anti_ghost);
         (void)zoom_sat_->SetColorMatchEnabled(loaded.sat_color_match);
         (void)zoom_sat_->SetZoomDenoiseEnabled(loaded.zoom_denoise_enable);
         zoom_sat_->SetZoomDenoiseParams(loaded.zoom_denoise_start, loaded.zoom_denoise_strength);
+        zoom_sat_->SetCenterFusionEnabled(loaded.sat_center_fusion);
+        zoom_sat_->SetZoomTnrEnabled(loaded.zoom_tnr_enable);
+        zoom_sat_->SetZoomTnrStrength(loaded.zoom_tnr_strength);
+        zoom_sat_->SetShadowToeParams(loaded.shadow_toe_enable, loaded.shadow_toe_strength * 0.6f);
         zoom_sat_->SetMaxZoom(loaded.sat_max_zoom);
         zoom_sat_->SetDefaultOpticalScale(loaded.sat_default_scale);
         zoom_sat_->SetLensProfileName(loaded.tele_lens_profile);
@@ -1297,14 +1304,15 @@ void DualCameraService::MaybeAdaptIspDenoise(const domain::SyncedDualFrame& fram
                 has_tele_isp_tuning_ = true;
             }
         }
-        // Closed-loop residual LSC black-floor dehaze: when RAW OB is unavailable (or residual haze
-        // remains under high isp_digital_gain), smoothly offset blackFloor without crushing true blacks.
+        // Closed-loop residual LSC black-floor dehaze: skipped when Midtone-Preserving Shadow-Toe
+        // LUT is active (prevents double-crushing shadows & linear midtone drift on dark scenes).
         if (tele_lsc_ && tele_lsc_->IsActive()) {
             const float isp_g = std::max(1.0f, frame.tele.meta.isp_digital_gain);
             const float p05_factor = (scene_p05_y > 1.0f)
                                          ? std::max(0.0f, std::min(1.0f, (scene_p05_y - 20.0f) / 32.0f))
                                          : 1.0f;
-            const float max_extra = next_t.optical_black_enable ? 2.0f : 4.0f;
+            const bool toe_active = shadow_toe_enable_.load(std::memory_order_relaxed);
+            const float max_extra = toe_active ? 0.0f : (next_t.optical_black_enable ? 2.0f : 4.0f);
             const float extra_bf =
                 std::max(0.0f, std::min(max_extra, (isp_g - 1.25f) * 3.0f)) * p05_factor;
             const float dyn_bf = std::max(0.0f, std::min(10.5f, tele_base_black_floor_ + extra_bf));
@@ -1331,6 +1339,14 @@ void DualCameraService::MaybeAdaptIspDenoise(const domain::SyncedDualFrame& fram
             active_stress = wide_stress;
         }
         zoom_sat_->SetNoiseStress(active_stress);
+        // Closed-loop midtone-preserving shadow-toe LUT gated by live SceneAnalyzer p05_y:
+        // auto-zeros on naturally deep-black sensors (p05 <= 26), deepens milky shadows otherwise!
+        const bool toe_en = shadow_toe_enable_.load(std::memory_order_relaxed);
+        const float toe_max = shadow_toe_strength_.load(std::memory_order_relaxed);
+        const float p05_haze = (scene_p05_y > 1.0f)
+                                   ? std::max(0.0f, std::min(1.0f, (scene_p05_y - 26.0f) / 30.0f))
+                                   : 0.60f;
+        zoom_sat_->SetShadowToeParams(toe_en, toe_max * p05_haze);
     }
 }
 

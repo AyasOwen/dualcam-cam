@@ -231,7 +231,13 @@ struct OverrideSettings {
     bool zoom_anti_ghost{true};
     bool zoom_denoise_enable{true};
     float zoom_denoise_start{1.40f};
-    float zoom_denoise_strength{0.55f};
+    float zoom_denoise_strength{0.40f};
+    bool sat_center_fusion{true};
+    bool zoom_tnr_enable{true};
+    float zoom_tnr_strength{0.65f};
+    bool shadow_toe_enable{true};
+    float shadow_toe_strength{0.55f};
+    float tele_hw_ccm_sat_gain{1.00f};
     bool tele_lsc_enable{true};
     bool tele_lsc_chroma_smooth{true};
     bool isp_auto_denoise{true};

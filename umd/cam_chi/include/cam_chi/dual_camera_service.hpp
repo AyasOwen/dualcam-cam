@@ -217,6 +217,8 @@ private:
     std::atomic<bool> isp_raw_ob_auto_{true};
     std::atomic<float> isp_raw_ob_max_delta_{0.015f};
     std::atomic<float> isp_defog_amount_{0.0f};
+    std::atomic<bool> shadow_toe_enable_{true};
+    std::atomic<float> shadow_toe_strength_{0.55f};
     std::atomic<uint64_t> last_isp_adapt_us_{0};
     domain::SensorIspTuning last_wide_isp_tuning_{};
     domain::SensorIspTuning last_tele_isp_tuning_{};

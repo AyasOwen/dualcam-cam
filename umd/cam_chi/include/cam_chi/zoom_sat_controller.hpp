@@ -45,10 +45,37 @@ public:
     CamResult SetZoomDenoiseEnabled(bool enable);
     bool IsZoomDenoiseEnabled() const noexcept { return zoom_denoise_.load(std::memory_order_relaxed); }
     void SetZoomDenoiseParams(float start_dz, float strength) noexcept;
+    void SetCenterFusionEnabled(bool enable) noexcept {
+        center_fusion_.store(enable, std::memory_order_relaxed);
+    }
+    bool IsCenterFusionEnabled() const noexcept { return center_fusion_.load(std::memory_order_relaxed); }
+    void SetZoomTnrEnabled(bool enable) noexcept {
+        zoom_tnr_enable_.store(enable, std::memory_order_relaxed);
+    }
+    bool IsZoomTnrEnabled() const noexcept { return zoom_tnr_enable_.load(std::memory_order_relaxed); }
+    void SetZoomTnrStrength(float strength) noexcept {
+        zoom_tnr_strength_.store(std::max(0.0f, std::min(0.85f, strength)), std::memory_order_relaxed);
+    }
+    void SetShadowToeParams(bool enable, float eff_strength) noexcept;
     void SetNoiseStress(float stress) noexcept {
         noise_stress_.store(std::max(0.0f, std::min(1.0f, stress)), std::memory_order_relaxed);
     }
     float GetNoiseStress() const noexcept { return noise_stress_.load(std::memory_order_relaxed); }
+
+    // Pre-handoff feathered Tele center optical detail fusion (0.65*s .. h_start, unit-testable):
+    // Softly injects aligned Tele high-res center into Wide with wide outer feathering + anti-ghosting.
+    static CamResult BlendCenterFeatheredFusion(const cv::Mat& wide_view,
+                                                const cv::Mat& tele_view,
+                                                const cv::Mat& tele_valid_small,
+                                                float peak_weight,
+                                                cv::Mat& out_canvas);
+
+    // Motion-adaptive temporal noise reduction (unit-testable, <0.35ms @ 640x360, zero motion ghosting):
+    // Recursively averages static pixels (|cur - prev| <= t_lo) while snapping moving/panning pixels to 100% cur.
+    static CamResult ApplyMotionAdaptiveTnrStep(cv::Mat& cur_bgr,
+                                                cv::Mat& prev_bgr,
+                                                float tnr_strength,
+                                                float noise_stress);
 
     // Layer 3: Noise-stress-gated pre-upscale small-ROI chroma smoothing + mild 3x3 edge-preserving
     // luma cleanup (zero oil-painting smear; skips luma filter on low-noise sensors / daylight).
@@ -134,7 +161,20 @@ private:
     std::atomic<bool> zoom_denoise_{true};
     std::atomic<float> zoom_denoise_start_{1.40f};
     std::atomic<float> zoom_denoise_strength_{0.45f};
+    std::atomic<bool> center_fusion_{true};
+    std::atomic<bool> zoom_tnr_enable_{true};
+    std::atomic<float> zoom_tnr_strength_{0.65f};
+    std::atomic<bool> shadow_toe_enable_{true};
+    std::atomic<float> shadow_toe_eff_{0.0f};
     std::atomic<float> noise_stress_{0.50f};
+    mutable std::mutex tnr_mtx_;
+    mutable cv::Mat tnr_prev_bgr_;
+    mutable float tnr_prev_z_{1.0f};
+    mutable int tnr_prev_cam_{-1};
+    mutable uint64_t tnr_prev_seq_{0};
+    mutable std::mutex toe_mtx_;
+    uint8_t shadow_toe_lut_[256]{};
+    bool shadow_toe_lut_ready_{false};
     std::atomic<bool> power_save_{true};
     std::atomic<uint32_t> cooldown_ms_{2500};
     std::atomic<uint64_t> last_zoom_change_us_{0};

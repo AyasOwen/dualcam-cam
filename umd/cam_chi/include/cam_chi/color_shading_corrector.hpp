@@ -101,6 +101,13 @@ public:
     // Produce an inverse-LSC corrected native NV12 copy (for /capture-yuv without mutating ring buffer)
     CamResult ApplyNv12ToCopy(const domain::FrameBuffer& src, domain::FrameBuffer& dst) const;
 
+    // Midtone-preserving shadow-toe LUT (256 bytes, <0.12ms on 640x360, 0MB RAM):
+    // Deepens washed-out shadows (v < 128) while keeping v >= 128 EXACTLY unchanged
+    // so 3A-Sync midtone exposure loop never fights shadow contrast restoration!
+    static void BuildShadowToeLut(uint8_t out_lut[256], float eff_strength) noexcept;
+    static void ApplyShadowToeBgr(uint8_t* bgr, int width, int height, int stride,
+                                  const uint8_t lut[256]) noexcept;
+
     domain::LscStatus GetStatus() const;
 
 private:

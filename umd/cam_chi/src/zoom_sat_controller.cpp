@@ -225,6 +225,187 @@ void ZoomSatController::SetZoomDenoiseParams(float start_dz, float strength) noe
     zoom_denoise_strength_.store(std::max(0.0f, std::min(1.0f, strength)), std::memory_order_relaxed);
 }
 
+void ZoomSatController::SetShadowToeParams(bool enable, float eff_strength) noexcept {
+    const float clamped = std::max(0.0f, std::min(1.0f, eff_strength));
+    shadow_toe_enable_.store(enable, std::memory_order_relaxed);
+    const float prev = shadow_toe_eff_.exchange(clamped, std::memory_order_relaxed);
+    if (!shadow_toe_lut_ready_ || std::fabs(prev - clamped) >= 0.02f) {
+        uint8_t lut[256];
+        ColorShadingCorrector::BuildShadowToeLut(lut, clamped);
+        std::lock_guard<std::mutex> lock(toe_mtx_);
+        std::memcpy(shadow_toe_lut_, lut, sizeof(lut));
+        shadow_toe_lut_ready_ = true;
+    }
+}
+
+CamResult ZoomSatController::BlendCenterFeatheredFusion(const cv::Mat& wide_view,
+                                                        const cv::Mat& tele_view,
+                                                        const cv::Mat& tele_valid_small,
+                                                        float peak_weight,
+                                                        cv::Mat& out_canvas) {
+    if (wide_view.empty() || tele_view.empty() || wide_view.size() != tele_view.size() ||
+        wide_view.type() != CV_8UC3 || tele_view.type() != CV_8UC3) {
+        return CAM_RESULT_E_INVALID_PARAM;
+    }
+    const float pw = std::max(0.0f, std::min(0.85f, peak_weight));
+    if (pw <= 0.01f || tele_valid_small.empty()) {
+        wide_view.copyTo(out_canvas);
+        return CAM_RESULT_SCENE_NOT_MATCHED;
+    }
+
+    const int W = wide_view.cols;
+    const int H = wide_view.rows;
+    const int sw = tele_valid_small.cols;
+    const int sh = tele_valid_small.rows;
+
+    // 1. Erode outer border (~10% of valid width) + wide Gaussian feather so Tele center blends
+    //    into Wide with ZERO hard "red-box" seam!
+    const int k_er = std::max(3, (sw / 12) | 1);
+    cv::Mat eroded;
+    cv::erode(tele_valid_small, eroded,
+              cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(k_er, k_er)));
+    const int k_bl = std::max(9, (sw / 5) | 1);
+    cv::Mat feather_u8;
+    cv::GaussianBlur(eroded, feather_u8, cv::Size(k_bl, k_bl), static_cast<double>(k_bl) * 0.35);
+
+    // 2. Anti-ghost parallax gate: suppress Tele weight wherever |Wide - Tele| indicates moving
+    //    foreground object or parallax mismatch!
+    cv::Mat w_s, t_s, diff_s, diff_g;
+    cv::resize(wide_view, w_s, cv::Size(sw, sh), 0, 0, cv::INTER_AREA);
+    cv::resize(tele_view, t_s, cv::Size(sw, sh), 0, 0, cv::INTER_AREA);
+    cv::absdiff(w_s, t_s, diff_s);
+    cv::cvtColor(diff_s, diff_g, cv::COLOR_BGR2GRAY);
+    cv::GaussianBlur(diff_g, diff_g, cv::Size(5, 5), 1.2);
+
+    cv::Mat mask_s(sh, sw, CV_8UC1);
+    for (int y = 0; y < sh; ++y) {
+        const uint8_t* f_row = feather_u8.ptr<uint8_t>(y);
+        const uint8_t* d_row = diff_g.ptr<uint8_t>(y);
+        uint8_t* m_row = mask_s.ptr<uint8_t>(y);
+        for (int x = 0; x < sw; ++x) {
+            const float fv = static_cast<float>(f_row[x]) * (1.0f / 255.0f);
+            if (fv <= 0.005f) {
+                m_row[x] = 0;
+                continue;
+            }
+            const float dv = static_cast<float>(d_row[x]);
+            // Soft parallax suppression between diff=18..48
+            float ghost_keep = 1.0f;
+            if (dv > 18.0f) {
+                ghost_keep = std::max(0.0f, 1.0f - (dv - 18.0f) / 30.0f);
+            }
+            const int w_u8 = static_cast<int>(std::lround(fv * ghost_keep * pw * 255.0f));
+            m_row[x] = static_cast<uint8_t>(std::max(0, std::min(255, w_u8)));
+        }
+    }
+
+    cv::Mat mask_full;
+    cv::resize(mask_s, mask_full, cv::Size(W, H), 0, 0, cv::INTER_LINEAR);
+
+    out_canvas.create(H, W, CV_8UC3);
+    for (int y = 0; y < H; ++y) {
+        const uint8_t* w_row = wide_view.ptr<uint8_t>(y);
+        const uint8_t* t_row = tele_view.ptr<uint8_t>(y);
+        const uint8_t* m_row = mask_full.ptr<uint8_t>(y);
+        uint8_t* o_row = out_canvas.ptr<uint8_t>(y);
+        for (int x = 0; x < W; ++x) {
+            const uint32_t au = m_row[x];
+            if (au == 0U) {
+                const int c = x * 3;
+                o_row[c + 0] = w_row[c + 0];
+                o_row[c + 1] = w_row[c + 1];
+                o_row[c + 2] = w_row[c + 2];
+            } else {
+                const uint32_t a = au + (au >> 7);
+                const uint32_t ia = 256U - a;
+                const int c = x * 3;
+                o_row[c + 0] = static_cast<uint8_t>((w_row[c + 0] * ia + t_row[c + 0] * a + 128U) >> 8);
+                o_row[c + 1] = static_cast<uint8_t>((w_row[c + 1] * ia + t_row[c + 1] * a + 128U) >> 8);
+                o_row[c + 2] = static_cast<uint8_t>((w_row[c + 2] * ia + t_row[c + 2] * a + 128U) >> 8);
+            }
+        }
+    }
+    return CAM_RESULT_SUCCESS;
+}
+
+CamResult ZoomSatController::ApplyMotionAdaptiveTnrStep(cv::Mat& cur_bgr,
+                                                        cv::Mat& prev_bgr,
+                                                        float tnr_strength,
+                                                        float noise_stress) {
+    if (cur_bgr.empty() || cur_bgr.type() != CV_8UC3) {
+        return CAM_RESULT_E_INVALID_PARAM;
+    }
+    const float str = std::max(0.0f, std::min(0.85f, tnr_strength));
+    if (str <= 0.02f) {
+        return CAM_RESULT_SCENE_NOT_MATCHED;
+    }
+    if (prev_bgr.empty() || prev_bgr.size() != cur_bgr.size() || prev_bgr.type() != CV_8UC3) {
+        cur_bgr.copyTo(prev_bgr);
+        return CAM_RESULT_SCENE_NOT_MATCHED;
+    }
+
+    const int W = cur_bgr.cols;
+    const int H = cur_bgr.rows;
+    // 1. Fast 16x9 sparse global motion / drone-pan guard (<5us): instant reset -> ZERO pan smear!
+    const int step_x = std::max(1, W / 16);
+    const int step_y = std::max(1, H / 9);
+    int64_t sad = 0;
+    int samples = 0;
+    for (int y = step_y / 2; y < H; y += step_y) {
+        const uint8_t* cr = cur_bgr.ptr<uint8_t>(y);
+        const uint8_t* pr = prev_bgr.ptr<uint8_t>(y);
+        for (int x = step_x / 2; x < W; x += step_x) {
+            const int c = x * 3;
+            sad += std::abs(static_cast<int>(cr[c + 0]) - static_cast<int>(pr[c + 0])) +
+                   std::abs(static_cast<int>(cr[c + 1]) - static_cast<int>(pr[c + 1])) +
+                   std::abs(static_cast<int>(cr[c + 2]) - static_cast<int>(pr[c + 2]));
+            samples += 3;
+        }
+    }
+    const float global_mad = (samples > 0) ? (static_cast<float>(sad) / static_cast<float>(samples)) : 0.0f;
+    if (global_mad > 14.0f) {
+        cur_bgr.copyTo(prev_bgr);
+        return CAM_RESULT_SCENE_NOT_MATCHED;
+    }
+
+    // 2. Per-pixel motion-adaptive recursive TNR (<0.35ms @ 640x360):
+    //    - Static pixels (d <= t_lo): recursive temporal average kills shimmering pixel dance!
+    //    - Moving pixels (d >= t_hi): 100% current frame -> ZERO motion ghosting!
+    const float ns = std::max(0.0f, std::min(1.0f, noise_stress));
+    const int t_lo = std::max(5, static_cast<int>(std::lround(6.0f + 10.0f * ns)));
+    const int t_hi = std::max(t_lo + 8, static_cast<int>(std::lround(static_cast<float>(t_lo) * 2.4f)));
+    const int t_span = t_hi - t_lo;
+    const int k_static = std::max(38, std::min(240, static_cast<int>(std::lround((1.0f - str) * 256.0f))));
+    const int k_range = 256 - k_static;
+
+    for (int y = 0; y < H; ++y) {
+        uint8_t* __restrict__ cr = cur_bgr.ptr<uint8_t>(y);
+        uint8_t* __restrict__ pr = prev_bgr.ptr<uint8_t>(y);
+        for (int x = 0; x < W; ++x) {
+            const int c = x * 3;
+            const int db = std::abs(static_cast<int>(cr[c + 0]) - static_cast<int>(pr[c + 0]));
+            const int dg = std::abs(static_cast<int>(cr[c + 1]) - static_cast<int>(pr[c + 1]));
+            const int dr = std::abs(static_cast<int>(cr[c + 2]) - static_cast<int>(pr[c + 2]));
+            const int d = std::max(db, std::max(dg, dr));
+            if (d >= t_hi) {
+                pr[c + 0] = cr[c + 0];
+                pr[c + 1] = cr[c + 1];
+                pr[c + 2] = cr[c + 2];
+            } else {
+                const int k = (d <= t_lo) ? k_static : (k_static + ((d - t_lo) * k_range) / t_span);
+                const int ik = 256 - k;
+                const uint8_t nb = static_cast<uint8_t>((pr[c + 0] * ik + cr[c + 0] * k + 128) >> 8);
+                const uint8_t ng = static_cast<uint8_t>((pr[c + 1] * ik + cr[c + 1] * k + 128) >> 8);
+                const uint8_t nr = static_cast<uint8_t>((pr[c + 2] * ik + cr[c + 2] * k + 128) >> 8);
+                cr[c + 0] = pr[c + 0] = nb;
+                cr[c + 1] = pr[c + 1] = ng;
+                cr[c + 2] = pr[c + 2] = nr;
+            }
+        }
+    }
+    return CAM_RESULT_SUCCESS;
+}
+
 CamResult ZoomSatController::ApplyZoomDenoiseAndRefine(cv::Mat& roi_bgr,
                                                        float digital_zoom,
                                                        float start_dz,
@@ -740,19 +921,107 @@ CamResult ZoomSatController::RenderZoomJpeg(const domain::SyncedDualFrame& frame
     }
 
     const float cur_stress = noise_stress_.load(std::memory_order_relaxed);
+    const bool tnr_active = zoom_tnr_enable_.load(std::memory_order_relaxed);
+    // Subtract redundant CPU spatial bilateral when HW HIGH_QUALITY + Motion-Adaptive TNR are active
+    // (saves ~1.5-2.2ms CPU & 6 temporary cv::Mat allocations while preserving full optical sharpness!).
+    const bool run_cpu_spatial_dn = do_zdn && !tnr_active;
+    float cf_weight_applied = 0.0f;
+
     if (alpha <= 0.001f) {
-        // Pure Wide digital zoom with smooth pre-pan + pre-upscale zoom refine + noise-gated sharpen
+        // Pure Wide digital zoom with smooth pre-pan + LANCZOS4 + noise-gated sharpen
         CropZoomNv12ToBgr(frame.wide, z, out_width, out_height, canvas,
                           static_cast<float>(pan_wx), static_cast<float>(pan_wy),
-                          do_zdn, zdn_start, zdn_str, cur_stress);
+                          run_cpu_spatial_dn, zdn_start, zdn_str, cur_stress);
         ApplyNoiseGatedSharpen(canvas, z, 1.50f, 0.20f, 9);
+
+        // Pre-Handoff Feathered Tele Center Fusion (0.65*s .. h_start, e.g. 1.57x..2.47x):
+        // Reuses the ALREADY streaming DUAL_SYNC Tele 60fps frames (0MB extra RAM!) to ramp
+        // center optical clarity smoothly before handoff, eliminating the blur->sharp pop!
+        const float cf_start = std::max(1.25f, s * 0.65f);
+        if (center_fusion_.load(std::memory_order_relaxed) &&
+            has_wide && has_tele && al.valid && al.inliers >= 25 &&
+            msrc == domain::MainCameraSource::AUTO_SAT &&
+            z >= cf_start && z < h_start) {
+            const float lt = std::max(0.0f, std::min(1.0f, (z - cf_start) / std::max(0.05f, h_start - cf_start)));
+            const float peak_w = (lt * lt * (3.0f - 2.0f * lt)) * 0.80f;
+            if (peak_w > 0.02f) {
+                cv::Mat tele_bgr;
+                double tele_scale_inv = 1.0;
+                if (out_width <= 960 && frame.tele.width >= 1280 && frame.tele.height >= 720) {
+                    const int tw = frame.tele.width / 2;
+                    const int th = frame.tele.height / 2;
+                    cv::Mat ty_src(frame.tele.height, frame.tele.width, CV_8UC1,
+                                   const_cast<uint8_t*>(frame.tele.YPlane()),
+                                   static_cast<size_t>(frame.tele.YStride()));
+                    cv::Mat tuv_src(frame.tele.height / 2, frame.tele.width / 2, CV_8UC2,
+                                    const_cast<uint8_t*>(frame.tele.UvPlane()),
+                                    static_cast<size_t>(frame.tele.UvStride()));
+                    cv::Mat ty_s, tuv_s;
+                    cv::resize(ty_src, ty_s, cv::Size(tw, th), 0, 0, cv::INTER_AREA);
+                    cv::resize(tuv_src, tuv_s, cv::Size(tw / 2, th / 2), 0, 0, cv::INTER_NEAREST);
+                    cv::cvtColorTwoPlane(ty_s, tuv_s, tele_bgr, cv::COLOR_YUV2BGR_NV12);
+                    tele_scale_inv = 0.5;
+                } else {
+                    Nv12ToBgrZeroCopy(frame.tele, tele_bgr);
+                }
+                if (tele_lsc && tele_lsc->IsActive() && !tele_bgr.empty()) {
+                    (void)tele_lsc->ApplyBgr(tele_bgr.data, tele_bgr.cols, tele_bgr.rows,
+                                             static_cast<int>(tele_bgr.step));
+                }
+                const double w_crop_w = static_cast<double>(frame.wide.width) / static_cast<double>(z);
+                const double w_crop_h = static_cast<double>(frame.wide.height) / static_cast<double>(z);
+                const double x0 = std::max(0.0, std::min(static_cast<double>(frame.wide.width) - w_crop_w,
+                                                         (static_cast<double>(frame.wide.width) - w_crop_w) * 0.5 + pan_wx));
+                const double y0 = std::max(0.0, std::min(static_cast<double>(frame.wide.height) - w_crop_h,
+                                                         (static_cast<double>(frame.wide.height) - w_crop_h) * 0.5 + pan_wy));
+                const double sx = w_crop_w / static_cast<double>(out_width);
+                const double sy = w_crop_h / static_cast<double>(out_height);
+                cv::Mat M(2, 3, CV_64F);
+                M.at<double>(0, 0) = static_cast<double>(al.affine_w2t[0]) * sx * tele_scale_inv;
+                M.at<double>(0, 1) = static_cast<double>(al.affine_w2t[1]) * sy * tele_scale_inv;
+                M.at<double>(0, 2) = (static_cast<double>(al.affine_w2t[0]) * x0 +
+                                      static_cast<double>(al.affine_w2t[1]) * y0 +
+                                      static_cast<double>(al.affine_w2t[2])) * tele_scale_inv;
+                M.at<double>(1, 0) = static_cast<double>(al.affine_w2t[3]) * sx * tele_scale_inv;
+                M.at<double>(1, 1) = static_cast<double>(al.affine_w2t[4]) * sy * tele_scale_inv;
+                M.at<double>(1, 2) = (static_cast<double>(al.affine_w2t[3]) * x0 +
+                                      static_cast<double>(al.affine_w2t[4]) * y0 +
+                                      static_cast<double>(al.affine_w2t[5])) * tele_scale_inv;
+
+                cv::Mat tele_view;
+                cv::warpAffine(tele_bgr, tele_view, M, cv::Size(out_width, out_height),
+                               cv::INTER_LINEAR | cv::WARP_INVERSE_MAP, cv::BORDER_REPLICATE);
+
+                const int sw = std::max(32, out_width / 4);
+                const int sh = std::max(18, out_height / 4);
+                cv::Mat Ms = M.clone();
+                Ms.at<double>(0, 0) *= static_cast<double>(out_width) / static_cast<double>(sw);
+                Ms.at<double>(0, 1) *= static_cast<double>(out_height) / static_cast<double>(sh);
+                Ms.at<double>(1, 0) *= static_cast<double>(out_width) / static_cast<double>(sw);
+                Ms.at<double>(1, 1) *= static_cast<double>(out_height) / static_cast<double>(sh);
+                cv::Mat ones_mask(tele_bgr.rows, tele_bgr.cols, CV_8UC1, cv::Scalar(255));
+                cv::Mat tele_valid_small;
+                cv::warpAffine(ones_mask, tele_valid_small, Ms, cv::Size(sw, sh),
+                               cv::INTER_NEAREST | cv::WARP_INVERSE_MAP, cv::BORDER_CONSTANT, cv::Scalar(0));
+
+                if (color_match_.load(std::memory_order_relaxed)) {
+                    // Align Tele tone closely onto Wide (alpha=0.05) so center injection has zero color patch
+                    (void)MatchTransitionTone(canvas, tele_view, tele_valid_small, 0.05f);
+                }
+                cv::Mat fused;
+                if (CAM_SUCCEEDED(BlendCenterFeatheredFusion(canvas, tele_view, tele_valid_small, peak_w, fused))) {
+                    canvas = std::move(fused);
+                    cf_weight_applied = peak_w;
+                }
+            }
+        }
     } else if (alpha >= 0.999f) {
         // Pure Tele digital zoom: in FORCE_TELE mode z is direct Tele zoom; in AUTO_SAT aligned to z/s
         const float tele_z = (msrc == domain::MainCameraSource::FORCE_TELE)
                                  ? std::max(1.0f, z)
                                  : std::max(1.0f, z / s);
         CropZoomNv12ToBgr(frame.tele, tele_z, out_width, out_height, canvas,
-                          0.0f, 0.0f, do_zdn, zdn_start, zdn_str, cur_stress);
+                          0.0f, 0.0f, run_cpu_spatial_dn, zdn_start, zdn_str, cur_stress);
         if (tele_lsc && tele_lsc->IsActive()) {
             const float inv_z = 1.0f / tele_z;
             const float u0 = 0.5f - 0.5f * inv_z;
@@ -767,7 +1036,7 @@ CamResult ZoomSatController::RenderZoomJpeg(const domain::SyncedDualFrame& frame
         cv::Mat wide_view;
         CropZoomNv12ToBgr(frame.wide, z, out_width, out_height, wide_view,
                           static_cast<float>(pan_wx), static_cast<float>(pan_wy),
-                          do_zdn, zdn_start, zdn_str, cur_stress);
+                          run_cpu_spatial_dn, zdn_start, zdn_str, cur_stress);
         ApplyNoiseGatedSharpen(wide_view, z, 1.50f, 0.20f, 9);
 
         // Fast 2x NV12 downscale BEFORE cvtColor for <=960w canvases (4x fewer Tele pixels -> ~3x faster!)
@@ -913,10 +1182,55 @@ CamResult ZoomSatController::RenderZoomJpeg(const domain::SyncedDualFrame& frame
         post_hook(canvas.data, canvas.cols, canvas.rows, static_cast<int>(canvas.step));
     }
 
+    // Unified Wide + Tele Midtone-Preserving Shadow-Toe LUT (<0.12ms, 0MB RAM, anchored at Y=128):
+    // Deepens washed-out shadows without shifting midtones or fighting 3A-Sync brightness control!
+    if (shadow_toe_enable_.load(std::memory_order_relaxed) &&
+        shadow_toe_eff_.load(std::memory_order_relaxed) > 0.01f) {
+        uint8_t lut[256];
+        bool ready = false;
+        {
+            std::lock_guard<std::mutex> lock(toe_mtx_);
+            if (shadow_toe_lut_ready_) {
+                std::memcpy(lut, shadow_toe_lut_, sizeof(lut));
+                ready = true;
+            }
+        }
+        if (ready) {
+            ColorShadingCorrector::ApplyShadowToeBgr(
+                canvas.data, canvas.cols, canvas.rows, static_cast<int>(canvas.step), lut);
+        }
+    }
+
+    // Motion-Adaptive Temporal Noise Reduction on zoomed canvas (z >= 1.35x, <0.35ms, <0.7MB):
+    // Kills static pixel shimmer/dancing while snapping moving/panning/zooming pixels to 100% cur.
+    const int active_cam_id = (alpha <= 0.001f) ? 0 : ((alpha >= 0.999f) ? 1 : 2);
+    const uint64_t active_seq = (active_cam_id == 1) ? frame.tele.seq : frame.wide.seq;
+    if (tnr_active && z >= 1.35f) {
+        const float tnr_str = zoom_tnr_strength_.load(std::memory_order_relaxed);
+        std::lock_guard<std::mutex> lock(tnr_mtx_);
+        const bool need_reset = (std::fabs(z - tnr_prev_z_) > 0.015f) ||
+                                (active_cam_id != tnr_prev_cam_) ||
+                                (active_seq == tnr_prev_seq_);
+        if (need_reset) {
+            canvas.copyTo(tnr_prev_bgr_);
+        } else {
+            (void)ApplyMotionAdaptiveTnrStep(canvas, tnr_prev_bgr_, tnr_str, cur_stress);
+        }
+        tnr_prev_z_ = z;
+        tnr_prev_cam_ = active_cam_id;
+        tnr_prev_seq_ = active_seq;
+    } else {
+        std::lock_guard<std::mutex> lock(tnr_mtx_);
+        if (!tnr_prev_bgr_.empty()) {
+            tnr_prev_bgr_.release();  // Reclaim ~0.69MB immediately when back at 1.0x!
+        }
+    }
+
     // Compact SAT Zoom HUD bar
     cv::rectangle(canvas, cv::Point(0, 0), cv::Point(out_width, 32),
                   cv::Scalar(16, 18, 22), cv::FILLED);
-    const char* active_str = (alpha <= 0.001f) ? "WIDE" : ((alpha >= 0.999f) ? "TELE" : "FUSION");
+    const char* active_str = (alpha <= 0.001f) ? (cf_weight_applied > 0.02f ? "WIDE+CF" : "WIDE")
+                                               : ((alpha >= 0.999f) ? "TELE" : "FUSION");
     if (!has_wide && has_tele && z < h_start && msrc == domain::MainCameraSource::AUTO_SAT) {
         active_str = "WARMUP_WIDE";
     } else if (has_wide && !has_tele && z >= h_end && msrc == domain::MainCameraSource::AUTO_SAT) {

@@ -455,6 +455,7 @@ CamResult LibArgusSource::Open(const domain::CameraProfile& profile) {
                 float isp_g = seed.isp_digital_gain;
                 if (isp_g < impl_->isp_gain_range.min()) isp_g = impl_->isp_gain_range.min();
                 if (isp_g > impl_->isp_gain_range.max()) isp_g = impl_->isp_gain_range.max();
+                (void)iAuto->setAeAntibandingMode(Argus::AE_ANTIBANDING_MODE_OFF);
                 (void)iSrcSettings->setExposureTimeRange(Argus::Range<uint64_t>(exp, exp));
                 (void)iSrcSettings->setGainRange(Argus::Range<float>(gain, gain));
                 (void)iAuto->setIspDigitalGainRange(Argus::Range<float>(isp_g, isp_g));
@@ -809,12 +810,14 @@ CamResult LibArgusSource::Apply3AControl(const domain::Sensor3AControl& ctrl) {
         if (isp_gain < impl_->isp_gain_range.min()) isp_gain = impl_->isp_gain_range.min();
         if (isp_gain > impl_->isp_gain_range.max()) isp_gain = impl_->isp_gain_range.max();
 
+        (void)iAuto->setAeAntibandingMode(Argus::AE_ANTIBANDING_MODE_OFF);
         (void)iSrc->setExposureTimeRange(Argus::Range<uint64_t>(exp, exp));
         (void)iSrc->setGainRange(Argus::Range<float>(gain, gain));
         (void)iAuto->setIspDigitalGainRange(Argus::Range<float>(isp_gain, isp_gain));
         // Official Argus manual-exposure pattern: AeLock=false so tight Range(x,x) takes effect immediately
         (void)iAuto->setAeLock(false);
     } else {
+        (void)iAuto->setAeAntibandingMode(Argus::AE_ANTIBANDING_MODE_50HZ);
         (void)iSrc->setExposureTimeRange(impl_->exp_range);
         (void)iSrc->setGainRange(impl_->gain_range);
         (void)iAuto->setIspDigitalGainRange(impl_->isp_gain_range);
