@@ -51,6 +51,12 @@ public:
     bool IsPreferExposureOverIspGain() const noexcept {
         return prefer_exp_over_isp_gain_.load(std::memory_order_relaxed);
     }
+    // Bake Tele saturation boost directly into 14-bit HW ISP 3x3 CCM (0% CPU, 0MB RAM, neutral-gray invariant)
+    void SetSlaveSaturationGain(float sat_gain);
+    float GetSlaveSaturationGain() const noexcept {
+        return slave_sat_gain_.load(std::memory_order_relaxed);
+    }
+    static void ApplySaturationToCcm(const float in_ccm[9], float sat_gain, float out_ccm[9]) noexcept;
 
     // Sensor-agnostic photon-first exposure/gain allocation (unit-testable across arbitrary sensors):
     // When analog gain hits cap.max_gain, extends exposure up to cap.max_exp_ns (within FPS budget)
@@ -115,6 +121,7 @@ private:
     std::shared_ptr<ports::ICameraSource> slave_source_;
     std::atomic<domain::ThreeASyncMode> mode_;
     std::atomic<bool> prefer_exp_over_isp_gain_{true};
+    std::atomic<float> slave_sat_gain_{1.00f};
 
     mutable std::mutex mtx_;
     bool hw_locked_{false};

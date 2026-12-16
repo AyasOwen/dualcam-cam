@@ -160,7 +160,8 @@ CamResult TxtConfigProvider::ParseContent(const std::string& content,
                        key == "lazystillstream" || key == "satcolormatch" ||
                        key == "ispautodenoise" || key == "telelscchromasmooth" ||
                        key == "zoomdenoiseenable" || key == "threeasyncpreferexpoverispgain" ||
-                       key == "isprawobauto") {
+                       key == "isprawobauto" || key == "satcenterfusion" ||
+                       key == "zoomtnrenable" || key == "shadowtoeenable") {
                 bool b = false;
                 if (!ParseBool(val_str, b)) {
                     return CAM_RESULT_E_INVALID_PARAM;
@@ -191,13 +192,21 @@ CamResult TxtConfigProvider::ParseContent(const std::string& content,
                     out_settings.three_a_prefer_exp_over_isp_gain = b;
                 } else if (key == "isprawobauto") {
                     out_settings.isp_raw_ob_auto = b;
+                } else if (key == "satcenterfusion") {
+                    out_settings.sat_center_fusion = b;
+                } else if (key == "zoomtnrenable") {
+                    out_settings.zoom_tnr_enable = b;
+                } else if (key == "shadowtoeenable") {
+                    out_settings.shadow_toe_enable = b;
                 }
             } else if (key == "threeaslewevperstep" || key == "ispdenoisestrength" ||
                        key == "ispedgeenhancestrength" || key == "satdefaultscale" ||
                        key == "satmaxzoom" || key == "telestandaloneevcomp" ||
                        key == "telelscblackfloor" || key == "telelscsatgain" ||
                        key == "zoomdenoisestart" || key == "zoomdenoisestrength" ||
-                       key == "isprawobmaxdelta" || key == "ispdefogamount") {
+                       key == "isprawobmaxdelta" || key == "ispdefogamount" ||
+                       key == "zoomtnrstrength" || key == "shadowtoestrength" ||
+                       key == "telehwccmsatgain") {
                 float f = 0.0f;
                 if (!ParseFloat(val_str, f)) {
                     return CAM_RESULT_E_INVALID_PARAM;
@@ -226,6 +235,12 @@ CamResult TxtConfigProvider::ParseContent(const std::string& content,
                     out_settings.isp_raw_ob_max_delta = std::max(0.0f, std::min(0.04f, f));
                 } else if (key == "ispdefogamount") {
                     out_settings.isp_defog_amount = std::max(0.0f, std::min(0.50f, f));
+                } else if (key == "zoomtnrstrength") {
+                    out_settings.zoom_tnr_strength = std::max(0.0f, std::min(0.85f, f));
+                } else if (key == "shadowtoestrength") {
+                    out_settings.shadow_toe_strength = std::max(0.0f, std::min(1.0f, f));
+                } else if (key == "telehwccmsatgain") {
+                    out_settings.tele_hw_ccm_sat_gain = std::max(0.70f, std::min(1.50f, f));
                 }
             } else if (key == "ispdenoisemode") {
                 if (val_low == "off") {

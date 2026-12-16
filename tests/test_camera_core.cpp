@@ -2201,6 +2201,85 @@ int main() {
         REQUIRE(content.find("test_camera_core.cpp:") != std::string::npos);
     }
 
+    // 29. Midtone-Preserving Shadow-Toe LUT, Motion-Adaptive TNR, Center Feathered Fusion & HW CCM Saturation
+    {
+        // 29a. Shadow-Toe LUT preserves v>=128 exactly while deepening washed-out shadows (v=55)
+        uint8_t toe_lut[256];
+        cam::application::ColorShadingCorrector::BuildShadowToeLut(toe_lut, 0.55f);
+        REQUIRE(toe_lut[0] == 0);
+        REQUIRE(toe_lut[55] < 42);
+        REQUIRE(toe_lut[128] == 128);
+        REQUIRE(toe_lut[200] == 200);
+        REQUIRE(toe_lut[255] == 255);
+
+        // 29b. HW CCM saturation matrix preserves neutral gray [g,g,g] identically
+        const float id_ccm[9] = {1,0,0, 0,1,0, 0,0,1};
+        float sat_ccm[9]{};
+        cam::application::ThreeASyncController::ApplySaturationToCcm(id_ccm, 1.14f, sat_ccm);
+        for (int r = 0; r < 3; ++r) {
+            const float row_sum = sat_ccm[r * 3 + 0] + sat_ccm[r * 3 + 1] + sat_ccm[r * 3 + 2];
+            REQUIRE(std::fabs(row_sum - 1.0f) < 0.002f);
+        }
+
+        // 29c. Motion-Adaptive TNR kills static pixel shimmer (>55% variance drop) with ZERO motion ghosting
+        cv::Mat prev_tnr;
+        std::vector<double> raw_series, tnr_series;
+        for (int f = 0; f < 10; ++f) {
+            cv::Mat cur(64, 96, CV_8UC3, cv::Scalar(110, 110, 110));
+            const int jitter = ((f & 1) ? 5 : -5);
+            cur.setTo(cv::Scalar(110 + jitter, 110 + jitter, 110 + jitter));
+            raw_series.push_back(110.0 + jitter);
+            (void)cam::application::ZoomSatController::ApplyMotionAdaptiveTnrStep(cur, prev_tnr, 0.70f, 0.80f);
+            if (f >= 2) tnr_series.push_back(static_cast<double>(cur.at<cv::Vec3b>(32, 48)[0]));
+        }
+        auto calc_sd = [](const std::vector<double>& v) {
+            double m = 0; for (double x : v) m += x; m /= v.size();
+            double s = 0; for (double x : v) s += (x - m) * (x - m);
+            return std::sqrt(s / v.size());
+        };
+        REQUIRE(calc_sd(tnr_series) < calc_sd(raw_series) * 0.45);
+        // Moving bright square must snap instantaneously to 220 (zero motion ghost!)
+        cv::Mat mov(64, 96, CV_8UC3, cv::Scalar(110, 110, 110));
+        mov(cv::Rect(20, 20, 16, 16)).setTo(cv::Scalar(220, 220, 220));
+        REQUIRE(CAM_SUCCEEDED(cam::application::ZoomSatController::ApplyMotionAdaptiveTnrStep(
+            mov, prev_tnr, 0.70f, 0.80f)));
+        REQUIRE(std::abs(static_cast<int>(mov.at<cv::Vec3b>(28, 28)[0]) - 220) <= 2);
+
+        // 29d. Pre-Handoff Feathered Center Fusion boosts center sharpness smoothly without hard outer seam
+        cv::Mat wide_blur(120, 160, CV_8UC3, cv::Scalar(100, 100, 100));
+        cv::Mat tele_sharp(120, 160, CV_8UC3, cv::Scalar(100, 100, 100));
+        for (int y = 30; y < 90; ++y) {
+            for (int x = 40; x < 120; ++x) {
+                const uint8_t v = (((x / 3) + (y / 3)) & 1) ? 112 : 88;
+                tele_sharp.at<cv::Vec3b>(y, x) = cv::Vec3b(v, v, v);
+            }
+        }
+        cv::Mat valid_mask(30, 40, CV_8UC1, cv::Scalar(0));
+        valid_mask(cv::Rect(10, 7, 20, 16)).setTo(cv::Scalar(255));
+        cv::Mat fused;
+        REQUIRE(CAM_SUCCEEDED(cam::application::ZoomSatController::BlendCenterFeatheredFusion(
+            wide_blur, tele_sharp, valid_mask, 0.75f, fused)));
+        cv::Mat lap_w, lap_f;
+        cv::Laplacian(wide_blur(cv::Rect(60, 45, 40, 30)), lap_w, CV_32F);
+        cv::Laplacian(fused(cv::Rect(60, 45, 40, 30)), lap_f, CV_32F);
+        cv::Scalar mw, sw, mf, sf;
+        cv::meanStdDev(lap_w, mw, sw);
+        cv::meanStdDev(lap_f, mf, sf);
+        REQUIRE(sf[0] > sw[0] + 5.0);
+        // Outer corners remain 100% untouched Wide
+        REQUIRE(fused.at<cv::Vec3b>(2, 2)[0] == 100);
+
+        // 29e. Config parser accepts all 6 new keys
+        cam::domain::OverrideSettings parsed_tnr{};
+        REQUIRE(CAM_SUCCEEDED(cam::adapters::outbound::TxtConfigProvider::ParseContent(
+            "satCenterFusion=1;zoomTnrEnable=1;zoomTnrStrength=0.65;shadowToeEnable=1;shadowToeStrength=0.55;teleHwCcmSatGain=1.14;",
+            parsed_tnr)));
+        REQUIRE(parsed_tnr.sat_center_fusion && parsed_tnr.zoom_tnr_enable && parsed_tnr.shadow_toe_enable);
+        REQUIRE(std::fabs(parsed_tnr.zoom_tnr_strength - 0.65f) < 0.001f);
+        REQUIRE(std::fabs(parsed_tnr.shadow_toe_strength - 0.55f) < 0.001f);
+        REQUIRE(std::fabs(parsed_tnr.tele_hw_ccm_sat_gain - 1.14f) < 0.001f);
+    }
+
     std::cout << "[test_camera_core] ALL TESTS PASSED!\n";
     return 0;
 }

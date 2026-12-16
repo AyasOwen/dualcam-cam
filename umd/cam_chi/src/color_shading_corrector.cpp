@@ -1252,6 +1252,35 @@ CamResult ColorShadingCorrector::ApplyNv12ToCopy(const domain::FrameBuffer& src,
     return CAM_RESULT_SUCCESS;
 }
 
+void ColorShadingCorrector::BuildShadowToeLut(uint8_t out_lut[256], float eff_strength) noexcept {
+    const float s = ClampF(eff_strength, 0.0f, 1.0f);
+    if (s <= 0.005f) {
+        for (int v = 0; v < 256; ++v) out_lut[v] = static_cast<uint8_t>(v);
+        return;
+    }
+    const float gamma = 1.0f + 0.85f * s;
+    for (int v = 0; v < 128; ++v) {
+        const float u = static_cast<float>(v) / 128.0f;
+        const float mapped = 128.0f * std::pow(u, gamma);
+        out_lut[v] = static_cast<uint8_t>(ClampU8(static_cast<int>(std::lround(mapped))));
+    }
+    for (int v = 128; v < 256; ++v) {
+        out_lut[v] = static_cast<uint8_t>(v);
+    }
+}
+
+void ColorShadingCorrector::ApplyShadowToeBgr(uint8_t* bgr, int width, int height, int stride,
+                                              const uint8_t lut[256]) noexcept {
+    if (!bgr || width <= 0 || height <= 0 || stride < width * 3) return;
+    const int n_bytes = width * 3;
+    for (int y = 0; y < height; ++y) {
+        uint8_t* __restrict__ row = bgr + static_cast<size_t>(y) * static_cast<size_t>(stride);
+        for (int i = 0; i < n_bytes; ++i) {
+            row[i] = lut[row[i]];
+        }
+    }
+}
+
 domain::LscStatus ColorShadingCorrector::GetStatus() const {
     domain::LscStatus st{};
     st.enabled = enabled_.load(std::memory_order_relaxed);
