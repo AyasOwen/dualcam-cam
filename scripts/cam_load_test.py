@@ -312,6 +312,8 @@ def main():
             json.dump(report, f, indent=2)
 
     print(f"\n=== 10-Stage Full-Feature Camera Load Test ({args.stress_cores}-Core Stress, Budget<{args.ram_budget_mb:.0f}MB) ===")
+    if hasattr(os, "geteuid") and os.geteuid() != 0:
+        print("[WARN] Running without sudo: /proc/<nvargus_pid>/smaps_rollup is unreadable -> falling back to VmRSS (+90~140MB Tegra NvMap inflation). Run with 'sudo python3 ...' for exact RSS/PSS!")
     print(f"Saved: {out_path}")
     print(f"Power (tegrastats): {report['power_mw']}")
     print(f"\n{'Stage':<24} {'Mode':<12} {'W_FPS':>5} {'T_FPS':>5} {'CPU%':>5} {'AppMB':>5} {'ArgMB':>5} {'TotRSS':>6} {'TotPSS':>6} {'Drops(W/T/U)':>13}")
