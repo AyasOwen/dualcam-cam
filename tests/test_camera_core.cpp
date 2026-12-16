@@ -2,7 +2,9 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <iostream>
+#include <iterator>
 #include <memory>
 #include <string>
 #include <thread>
@@ -2175,6 +2177,28 @@ int main() {
             clean_out, 3.0f, 1.40f, 0.50f, 0.10f)));
         cv::Scalar mean_diff = cv::mean(cv::abs(clean_out - tex_img));
         REQUIRE((mean_diff[0] + mean_diff[1] + mean_diff[2]) / 3.0 < 1.0);  // Micro-texture 100% preserved!
+    }
+
+    // 28. UMD_LOG_WARN severity (mask-independent) + BOOTTIME/TID/file:line correlation anchors
+    {
+        auto& lm = cam::LogManager::Instance();
+        const uint32_t prev_mask = lm.GetUmdMask();
+        (void)lm.InitFileLogging("/tmp/cam_test_warn_log", false);
+        lm.SetUmdMask(0U);  // Disable all INFO mask bits; WARN must STILL be emitted!
+        UMD_LOG(UMD_LOG_SYNC, "should_be_filtered_info");
+        UMD_LOG_WARN(UMD_LOG_SYNC, "synthetic_warn_anchor_token");
+        const std::string log_path = lm.GetUmdLogPath();
+        lm.SetUmdMask(prev_mask);
+
+        std::ifstream ifs(log_path);
+        REQUIRE(ifs.is_open());
+        std::string content((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+        REQUIRE(content.find("should_be_filtered_info") == std::string::npos);
+        REQUIRE(content.find("synthetic_warn_anchor_token") != std::string::npos);
+        REQUIRE(content.find("[B:") != std::string::npos);
+        REQUIRE(content.find("[T:") != std::string::npos);
+        REQUIRE(content.find("[UMD][SYNC][WARN]") != std::string::npos);
+        REQUIRE(content.find("test_camera_core.cpp:") != std::string::npos);
     }
 
     std::cout << "[test_camera_core] ALL TESTS PASSED!\n";

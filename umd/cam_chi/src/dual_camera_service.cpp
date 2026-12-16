@@ -279,7 +279,7 @@ CamResult DualCameraService::Initialize(const domain::CameraProfile& wide_profil
 
     if (CAM_IS_DEGRADED(start_res)) {
         degraded_.store(true, std::memory_order_relaxed);
-        UMD_LOG(UMD_LOG_STATUS, "running in DEGRADED single-camera mode");
+        UMD_LOG_WARN(UMD_LOG_STATUS, "running in DEGRADED single-camera mode");
         return CAM_RESULT_E_DEGRADED;
     }
 
@@ -749,8 +749,8 @@ void DualCameraService::ResultDispatchLoop() {
                 static_cast<double>(NowUs() - last_valid_frame_us) / 1000.0;
             const int ptrans = (sync_engine_ && sync_engine_->IsPowerTransitionActive()) ? 1 : 0;
             CAM_TRACE_FRAME_PULSE(TRACE_MASK_FRAME_PIPE, "UMD_FrameDrop", req_id);
-            UMD_LOG(UMD_LOG_HAL3,
-                    "req#%llu frame=-1 [DROP] reason=DEADLINE_EXCEEDED(%ums, last_frame_age=%.1fms, ptrans=%d) -> skip DRQ, next_req=#%llu",
+            UMD_LOG_WARN(UMD_LOG_HAL3,
+                         "req#%llu frame=-1 [DROP] reason=DEADLINE_EXCEEDED(%ums, last_frame_age=%.1fms, ptrans=%d) -> skip DRQ, next_req=#%llu",
                     static_cast<unsigned long long>(req_id),
                     inflight.req.timeout_ms,
                     last_age_ms,
@@ -1198,8 +1198,8 @@ void DualCameraService::MaybeAdaptIspDenoise(const domain::SyncedDualFrame& fram
         if (fps_low) {
             if (++hq_low_fps_streak_ >= 3) {
                 hq_fps_degraded_ = true;
-                UMD_LOG(UMD_LOG_CONFIG,
-                        "ISP AUTO denoise FPS guard triggered (W=%.1f T=%.1f < %.1f fps) -> degrading HIGH_QUALITY to FAST",
+                UMD_LOG_WARN(UMD_LOG_CONFIG,
+                             "ISP AUTO denoise FPS guard triggered (W=%.1f T=%.1f < %.1f fps) -> degrading HIGH_QUALITY to FAST",
                         frame.stats.wide_fps, frame.stats.tele_fps, min_ok_fps);
             }
         } else {
