@@ -27,9 +27,9 @@ Read only in this order before planning or editing:
 4. **Prove & Audit**: Run `ctest`, native `1280x720` A/B + Visual QA, 5s Perfetto SLA, Self-Diff Audit, atomic commit.
 
 ### Playbook B: Performance / Memory Optimization
-1. **Measure Baseline**: Follow the 5-phase closed-loop workflow in [references/trace-log-debug-workflow.md](./references/trace-log-debug-workflow.md) (`sudo cam_load_test.py --stress-cores 3` for `TotRSS`/`TotPSS` + `cam_flamegraph.py` for PMU `instructions`/`cycles`).
+1. **Measure Baseline**: Follow the 5-phase closed-loop workflow in [references/trace-log-debug-workflow.md](./references/trace-log-debug-workflow.md) (`sudo cam_load_test.py --stress-cores 3` for `TotRSS`/`TotPSS` + `cam_flamegraph.py` for PMU `instructions`/`cycles`). For any `.pftrace`/`.json` deep dive (drops, tail gaps, `Runnable`/`D-state`, Core 2/3 affinity), **invoke the `cam-trace-analysis` skill**.
 2. **`subtract-before-you-add`**: Remove per-pixel locks/copies, hot-loop divisions, unused linked libraries, or `thread_local` full-frame buffers before introducing SIMD/caching.
-3. **Verify Under Load**: Re-run `cam_load_test.py --compare` + 5s Perfetto SLA; confirm `0/0/0` drops, `CAM0/CAM1/UMD ≈ 60.0 FPS`, `PulseMax < 0.5ms`, `StreamDispatch < 1ms`, and lower `TotRSS`/`TotPSS`/CPU.
+3. **Verify Under Load**: Re-run `cam_load_test.py --compare` + `cam_trace_analyzer.py --compare`; confirm `0/0/0` drops, `CAM0/CAM1/UMD ≈ 60.0 FPS`, `PulseMax < 0.5ms`, `StreamDispatch < 1ms`, and lower `TotRSS`/`TotPSS`/CPU.
 
 ### Playbook C: New CHI Feature / DRQ Node
 1. **Budget & Masks First**: Evaluate RAM/CPU/GPU headroom upfront; reserve one-hot `UMD_LOG_*` + `TRACE_MASK_*` in `common/include/cam_logmask.h` and hot-reload keys in `config/cam_override_settings.txt` & `txt_config_provider.cpp`.
@@ -67,12 +67,13 @@ Read only in this order before planning or editing:
    ```bash
    /home/aa/Camera/build/bin/camera_preview_app --port 8080 --fps 60 --backend argus
    ```
-3. **Trace, Load & FlameGraph Verification (Unsandboxed)** — details in [references/trace-log-debug-workflow.md](./references/trace-log-debug-workflow.md):
+3. **Trace, Load & FlameGraph Verification (Unsandboxed)** — invoke skill `cam-trace-analysis` for any `.pftrace`/`.json` root-cause triage; full workflow in [references/trace-log-debug-workflow.md](./references/trace-log-debug-workflow.md):
    ```bash
    python3 /home/aa/Camera/scripts/test_trace_perf.py --capture 5
+   python3 /home/aa/Camera/scripts/cam_trace_analyzer.py --latest --anomalies 5
    sudo python3 /home/aa/Camera/scripts/cam_load_test.py --stress-cores 3 --compare /home/aa/Camera/logs/trace/load_baseline.json
    python3 /home/aa/Camera/scripts/cam_flamegraph.py --target camera_preview_app --duration 5
-   sudo python3 /home/aa/Camera/scripts/test_rapid_zoom_switch.py --duration 8 --trace-mask 0x05D4
+   sudo python3 /home/aa/Camera/scripts/test_rapid_zoom_switch.py --cycles 3 --trace-mask 0x05D4
    ```
    *(If `/sys/kernel/tracing/trace_marker` lost write permissions after reboot, run `sudo /home/aa/Camera/scripts/setup_perfetto.sh`; periodically prune old `logs/{umd,trace}/` & test `captures/video/`.)*
 4. **Native `1280x720` NV12 IQ, Zoom Sweep & Visual QA (Unsandboxed)** — NEVER judge IQ on `640x360` HTTP `/snapshot`:
