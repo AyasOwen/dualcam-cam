@@ -43,9 +43,23 @@ struct OnlineSpatialAligner::Impl {
     int miss_streak{0};
     int displace_streak{0};
     int locked_crop_tier{-1};  // -1=search (0:22%, 1:38%, 2:75%), >=0 remembers locked tier
+    float expected_scale{2.45f};
     float pending_dx{0.0f};
     float pending_dy{0.0f};
-    float pending_scale{7.75f};
+    float pending_scale{2.45f};
+
+    void PreferredTierOrder(int order[3]) const noexcept {
+        if (expected_scale < 3.0f) {
+            // 3.6mm (~2.45x): 38% Wide ROI matches Tele 1:1 in pixel scale (~177 inliers!)
+            order[0] = 1; order[1] = 2; order[2] = 0;
+        } else if (expected_scale <= 5.5f) {
+            // 6mm (~3.8x): 38% first, then 22%, then 75%
+            order[0] = 1; order[1] = 0; order[2] = 2;
+        } else {
+            // 12mm (~7.75x): 22% first, then 38%, then 75%
+            order[0] = 0; order[1] = 1; order[2] = 2;
+        }
+    }
 
     Impl() {
         // Multi-scale ORB tuned for 120deg Wide -> 12mm M12 Tele (1.4x .. 9.5x)
@@ -65,6 +79,22 @@ struct OnlineSpatialAligner::Impl {
 
 OnlineSpatialAligner::OnlineSpatialAligner() : impl_(std::make_unique<Impl>()) {}
 OnlineSpatialAligner::~OnlineSpatialAligner() = default;
+
+void OnlineSpatialAligner::SetExpectedScale(float scale) {
+    const float clamped = std::max(1.15f, std::min(9.5f, scale));
+    std::lock_guard<std::mutex> lock(impl_->mtx);
+    const bool big_shift = (std::fabs(clamped - impl_->expected_scale) > 0.35f);
+    impl_->expected_scale = clamped;
+    impl_->pending_scale = clamped;
+    if (big_shift) {
+        impl_->state = domain::SpatialAlignment{};
+        impl_->state.scale = clamped;
+        impl_->last_run_ts_us = 0;
+        impl_->miss_streak = 0;
+        impl_->displace_streak = 0;
+        impl_->locked_crop_tier = -1;
+    }
+}
 
 void OnlineSpatialAligner::Reset() {
     std::lock_guard<std::mutex> lock(impl_->mtx);
@@ -93,6 +123,7 @@ CamResult OnlineSpatialAligner::Update(const domain::FrameBuffer& wide,
     const uint64_t now_us = SteadyNowUs();
     uint64_t attempt_idx = 0;
     int crop_tier = 0;
+    int pref_order[3] = {1, 2, 0};
     {
         std::lock_guard<std::mutex> lock(impl_->mtx);
         uint64_t interval = kUnlockedIntervalUs;
@@ -110,9 +141,10 @@ CamResult OnlineSpatialAligner::Update(const domain::FrameBuffer& wide,
         }
         impl_->last_run_ts_us = now_us;
         attempt_idx = static_cast<uint64_t>(impl_->miss_streak);
+        impl_->PreferredTierOrder(pref_order);
         crop_tier = (impl_->locked_crop_tier >= 0 && impl_->miss_streak < 3)
                         ? impl_->locked_crop_tier
-                        : static_cast<int>(attempt_idx % 3ULL);
+                        : pref_order[static_cast<size_t>(attempt_idx % 3ULL)];
     }
 
     CAM_TRACE_SCOPE(TRACE_MASK_ZOOM, "SAT::OnlineSpatialAlign");
@@ -126,11 +158,11 @@ CamResult OnlineSpatialAligner::Update(const domain::FrameBuffer& wide,
                         const_cast<uint8_t*>(tele.YPlane()),
                         static_cast<size_t>(tele.YStride()));
 
-    // 3-tier Wide ROI crop: 22% (12mm Tele 6x-9x), 38% (3x-5.5x), 75% (77deg Tele 1.4x-2.8x)
+    // 3-tier Wide ROI crop: 22% (12mm Tele 6x-9x), 38% (3.6mm/6mm Tele 2.2x-5.5x), 75% (1.4x-2.5x)
     static constexpr int kCropPcts[3] = {22, 38, 75};
     std::vector<int> tiers_to_try;
     if (force_now && impl_->locked_crop_tier < 0) {
-        tiers_to_try = {0, 2, 1};  // Try 12mm (22%) -> 77deg (75%) -> mid (38%) on explicit force/recal
+        tiers_to_try = {pref_order[0], pref_order[1], pref_order[2]};
     } else {
         tiers_to_try = {crop_tier};
     }

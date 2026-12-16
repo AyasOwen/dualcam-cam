@@ -74,6 +74,7 @@ public:
     // Optional lens stray-light black-floor dehaze [0..35] and shadow-tapered saturation [0.5..1.8]
     void SetToneParams(float black_floor, float sat_gain) noexcept;
 
+    CamResult SetLutPathAndReload(const std::string& path);
     CamResult LoadFromFile(const std::string& path = "");
     CamResult SaveToFile(const std::string& path = "") const;
     CamResult Reset();

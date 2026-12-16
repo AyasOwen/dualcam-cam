@@ -205,11 +205,18 @@ struct OverrideSettings {
     bool tele_lsc_enable{true};
     float isp_denoise_strength{0.65f};
     float isp_edge_enhance_strength{0.20f};
-    float sat_default_scale{7.75f};
-    float tele_standalone_ev_comp{0.50f};
+    float sat_default_scale{2.45f};
+    float sat_max_zoom{12.0f};
+    bool sat_color_match{true};
+    float tele_standalone_ev_comp{0.00f};
     bool sat_power_save{true};
     uint32_t sat_cooldown_ms{2500};
     bool lazy_still_stream{true};
+    std::string tele_lens_profile;
+    std::string tele_lsc_lut_path{"/home/aa/Camera/config/cam1_tele_lsc_lut.txt"};
+    float tele_lsc_black_floor{-1.0f};
+    float tele_lsc_sat_gain{-1.0f};
+    std::string tele_calib_path;
 };
 
 struct LscStatus {
@@ -388,11 +395,14 @@ inline const char* MainCameraSourceToStr(MainCameraSource src) noexcept {
 struct ZoomSatStats {
     float zoom_ratio{1.0f};
     float target_zoom{1.0f};
-    float handoff_zoom{3.80f};
+    float max_zoom{12.0f};
+    float handoff_zoom{2.45f};
     float blend_alpha{0.0f};  // 0.0 = pure Wide, 0..1 = cross-fade transition, 1.0 = pure Tele
     uint32_t smooth_ms{180};
     bool anti_ghost_enabled{true};
+    bool color_match_enabled{true};
     float last_ghost_ratio{0.0f};
+    std::string lens_profile;
     MainCameraSource main_source{MainCameraSource::AUTO_SAT};
     CameraId active_camera{CameraId::WIDE};
     SensorPowerMode power_mode{SensorPowerMode::SINGLE_WIDE};

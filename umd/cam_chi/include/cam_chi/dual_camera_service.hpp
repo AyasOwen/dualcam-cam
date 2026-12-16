@@ -107,6 +107,7 @@ public:
     CamResult SetZoomRatio(float ratio);
     CamResult SetZoomSmoothMs(uint32_t smooth_ms);
     CamResult SetZoomAntiGhost(bool enable);
+    CamResult SetZoomColorMatch(bool enable);
     CamResult SetSatPowerSave(bool enable);
     CamResult SetMainCameraSource(domain::MainCameraSource src);
     domain::MainCameraSource GetMainCameraSource() const;

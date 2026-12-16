@@ -39,6 +39,22 @@ public:
     CamResult SetAntiGhostEnabled(bool enable);
     bool IsAntiGhostEnabled() const noexcept { return anti_ghost_.load(std::memory_order_relaxed); }
 
+    CamResult SetColorMatchEnabled(bool enable);
+    bool IsColorMatchEnabled() const noexcept { return color_match_.load(std::memory_order_relaxed); }
+
+    void SetMaxZoom(float max_zoom);
+    float GetMaxZoom() const noexcept { return max_zoom_.load(std::memory_order_relaxed); }
+
+    void SetLensProfileName(std::string name);
+
+    // Bi-directional boundary-continuous luma/chroma alignment across transition (unit-testable):
+    // alpha=0 -> Wide untouched (exact raw Wide); alpha=1 -> Tele untouched (exact raw Tele);
+    // 0<alpha<1 -> both smoothly converge toward (1-alpha)*Wide + alpha*Tele mean (<0.25ms).
+    static CamResult MatchTransitionTone(cv::Mat& wide_view,
+                                         cv::Mat& tele_view,
+                                         const cv::Mat& tele_valid_small,
+                                         float alpha);
+
     // Pure algorithmic anti-ghosting transition blend (exposed for unit testing)
     static CamResult BlendTransitionAntiGhost(const cv::Mat& wide_view,
                                               const cv::Mat& tele_view,
@@ -83,7 +99,7 @@ public:
 
 private:
     static uint64_t SteadyNowUs();
-    static float ClampZoom(float z);
+    float ClampZoom(float z) const noexcept;
     void ComputeHandoffParams(const domain::SpatialAlignment& al,
                               float& out_start,
                               float& out_end,
@@ -91,17 +107,20 @@ private:
 
     OnlineSpatialAligner aligner_;
     std::atomic<float> target_zoom_{1.0f};
+    std::atomic<float> max_zoom_{12.0f};
     std::atomic<uint32_t> smooth_ms_{180};
     std::atomic<bool> anti_ghost_{true};
+    std::atomic<bool> color_match_{true};
     std::atomic<bool> power_save_{true};
     std::atomic<uint32_t> cooldown_ms_{2500};
     std::atomic<domain::MainCameraSource> main_source_{domain::MainCameraSource::AUTO_SAT};
     mutable std::atomic<float> last_ghost_ratio_{0.0f};
     mutable std::mutex state_mtx_;
+    std::string lens_profile_;
     float ramp_start_zoom_{1.0f};
     uint64_t ramp_start_us_{0};
-    float default_scale_{7.75f};
-    float learned_scale_{7.75f};
+    float default_scale_{2.45f};
+    float learned_scale_{2.45f};
     mutable domain::SensorPowerMode pending_downgrade_mode_{domain::SensorPowerMode::DUAL_SYNC};
     mutable uint64_t pending_downgrade_since_us_{0};
 };
