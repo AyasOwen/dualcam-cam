@@ -758,8 +758,8 @@ CamResult FrameSyncEngine::PopReadySyncedFrame(
             stats_.burst_flushed_frames += flushed;
         }
         CAM_TRACE_COUNTER(TRACE_MASK_SYNC, "Burst_Flushed", flushed);
-        UMD_LOG(UMD_LOG_SYNC, "burst suppress: flushed %zu stale queued frame(s), keeping freshest",
-                flushed);
+        UMD_LOG_WARN(UMD_LOG_SYNC, "burst suppress: flushed %zu stale queued frame(s), keeping freshest",
+                     flushed);
     }
     out_frame = std::move(item.second);
     return item.first;
@@ -812,8 +812,8 @@ uint64_t FrameSyncEngine::NotifyUmdFrameDrop(uint64_t req_id, const char* reason
     if (flushed > 0) {
         CAM_TRACE_COUNTER(TRACE_MASK_SYNC, "Burst_Flushed", flushed);
     }
-    UMD_LOG(UMD_LOG_SYNC,
-            "KMD-Sync drop_ack req=#%llu frame=-1 reason=%s flushed_stale=%llu",
+    UMD_LOG_WARN(UMD_LOG_SYNC,
+                 "KMD-Sync drop_ack req=#%llu frame=-1 reason=%s flushed_stale=%llu",
             static_cast<unsigned long long>(req_id),
             reason ? reason : "UNKNOWN",
             static_cast<unsigned long long>(flushed));

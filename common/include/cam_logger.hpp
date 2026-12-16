@@ -1,6 +1,7 @@
 #pragma once
 
 #include <fcntl.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -120,6 +121,32 @@ public:
         return trace_file_path_;
     }
 
+    static const char* FileBasename(const char* path) noexcept
+    {
+        if (!path) return "";
+        const char* last = path;
+        for (const char* p = path; *p != '\0'; ++p) {
+            if (*p == '/' || *p == '\\') last = p + 1;
+        }
+        return last;
+    }
+
+    static int CachedKernelTid() noexcept
+    {
+        thread_local int tl_tid = static_cast<int>(::syscall(SYS_gettid));
+        return tl_tid;
+    }
+
+    static double BootNowMs() noexcept
+    {
+        struct timespec ts {};
+        if (::clock_gettime(CLOCK_BOOTTIME, &ts) == 0) {
+            return static_cast<double>(ts.tv_sec) * 1000.0 +
+                   static_cast<double>(ts.tv_nsec) * 1e-6;
+        }
+        return 0.0;
+    }
+
     void Log(const char* domain, const char* group, const char* level,
              const char* func, int line, const char* fmt, ...) noexcept
     {
@@ -128,43 +155,18 @@ public:
         va_start(args, fmt);
         std::vsnprintf(msg_buf, sizeof(msg_buf), fmt, args);
         va_end(args);
+        EmitFormatted(domain, group, level, nullptr, func, line, msg_buf);
+    }
 
-        const auto now = std::chrono::system_clock::now();
-        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                            now.time_since_epoch()) % 1000;
-        const std::time_t tt = std::chrono::system_clock::to_time_t(now);
-        std::tm tm_now{};
-        localtime_r(&tt, &tm_now);
-
-        char line_buf[1280];
-        const int n = std::snprintf(
-            line_buf, sizeof(line_buf),
-            "%04d-%02d-%02d %02d:%02d:%02d.%03lld [%s][%s][%s] %s:%d - %s\n",
-            tm_now.tm_year + 1900, tm_now.tm_mon + 1, tm_now.tm_mday,
-            tm_now.tm_hour, tm_now.tm_min, tm_now.tm_sec,
-            static_cast<long long>(ms.count()),
-            domain, group, level, func, line, msg_buf);
-        if (n <= 0) return;
-
-        std::lock_guard<std::mutex> lock(io_mutex_);
-        if (umd_fp_) {
-            if (umd_bytes_written_ + static_cast<size_t>(n) > max_file_bytes_) {
-                (void)OpenUmdLogFileLocked();
-            }
-            if (umd_fp_) {
-                std::fwrite(line_buf, 1, static_cast<size_t>(n), umd_fp_);
-                umd_bytes_written_ += static_cast<size_t>(n);
-                ++umd_unflushed_lines_;
-                const bool is_err = (level && level[0] == 'E');
-                if (is_err || umd_unflushed_lines_ >= 16U) {
-                    std::fflush(umd_fp_);
-                    umd_unflushed_lines_ = 0;
-                }
-            }
-        }
-        if (echo_console_ || !umd_fp_) {
-            std::fwrite(line_buf, 1, static_cast<size_t>(n), stderr);
-        }
+    void LogWithFile(const char* domain, const char* group, const char* level,
+                     const char* file, const char* func, int line, const char* fmt, ...) noexcept
+    {
+        char msg_buf[1024];
+        va_list args;
+        va_start(args, fmt);
+        std::vsnprintf(msg_buf, sizeof(msg_buf), fmt, args);
+        va_end(args);
+        EmitFormatted(domain, group, level, file, func, line, msg_buf);
     }
 
     void LogErr(const char* domain, const char* group, CamResult res,
@@ -176,9 +178,80 @@ public:
         std::vsnprintf(msg_buf, sizeof(msg_buf), fmt, args);
         va_end(args);
 
-        Log(domain, group, "ERR", func, line, "[%s(%d)] %s",
-            CamResultToStr(res), static_cast<int>(res), msg_buf);
+        char full_buf[1152];
+        std::snprintf(full_buf, sizeof(full_buf), "[%s(%d)] %s",
+                      CamResultToStr(res), static_cast<int>(res), msg_buf);
+        EmitFormatted(domain, group, "ERR", nullptr, func, line, full_buf);
     }
+
+    void LogErrWithFile(const char* domain, const char* group, CamResult res,
+                        const char* file, const char* func, int line, const char* fmt, ...) noexcept
+    {
+        char msg_buf[1024];
+        va_list args;
+        va_start(args, fmt);
+        std::vsnprintf(msg_buf, sizeof(msg_buf), fmt, args);
+        va_end(args);
+
+        char full_buf[1152];
+        std::snprintf(full_buf, sizeof(full_buf), "[%s(%d)] %s",
+                      CamResultToStr(res), static_cast<int>(res), msg_buf);
+        EmitFormatted(domain, group, "ERR", file, func, line, full_buf);
+    }
+
+private:
+    void EmitFormatted(const char* domain, const char* group, const char* level,
+                       const char* file, const char* func, int line, const char* msg_buf) noexcept
+    {
+        const double boot_ms = BootNowMs();
+        const int tid = CachedKernelTid();
+        const auto now = std::chrono::system_clock::now();
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            now.time_since_epoch()) % 1000;
+        const std::time_t tt = std::chrono::system_clock::to_time_t(now);
+        std::tm tm_now{};
+        localtime_r(&tt, &tm_now);
+
+        const char* base = FileBasename(file);
+        char loc_buf[160];
+        if (base && base[0] != '\0') {
+            std::snprintf(loc_buf, sizeof(loc_buf), "%s:%d(%s)", base, line, func ? func : "?");
+        } else {
+            std::snprintf(loc_buf, sizeof(loc_buf), "%s:%d", func ? func : "?", line);
+        }
+
+        char line_buf[1408];
+        const int n = std::snprintf(
+            line_buf, sizeof(line_buf),
+            "%04d-%02d-%02d %02d:%02d:%02d.%03lld [B:%.3f] [T:%d] [%s][%s][%s] %s - %s\n",
+            tm_now.tm_year + 1900, tm_now.tm_mon + 1, tm_now.tm_mday,
+            tm_now.tm_hour, tm_now.tm_min, tm_now.tm_sec,
+            static_cast<long long>(ms.count()),
+            boot_ms, tid, domain, group, level, loc_buf, msg_buf);
+        if (n <= 0) return;
+
+        std::lock_guard<std::mutex> lock(io_mutex_);
+        if (umd_fp_) {
+            if (umd_bytes_written_ + static_cast<size_t>(n) > max_file_bytes_) {
+                (void)OpenUmdLogFileLocked();
+            }
+            if (umd_fp_) {
+                std::fwrite(line_buf, 1, static_cast<size_t>(n), umd_fp_);
+                umd_bytes_written_ += static_cast<size_t>(n);
+                ++umd_unflushed_lines_;
+                const bool is_urgent = (level && (level[0] == 'E' || level[0] == 'W'));
+                if (is_urgent || umd_unflushed_lines_ >= 16U) {
+                    std::fflush(umd_fp_);
+                    umd_unflushed_lines_ = 0;
+                }
+            }
+        }
+        if (echo_console_ || !umd_fp_) {
+            std::fwrite(line_buf, 1, static_cast<size_t>(n), stderr);
+        }
+    }
+
+public:
 
     void TraceBegin(uint32_t trace_bit, const char* name) noexcept
     {
@@ -508,34 +581,43 @@ private:
 #define UMD_LOG(group_bit, ...)                                                 \
     do {                                                                        \
         if (::cam::LogManager::Instance().IsUmdEnabled(group_bit)) {            \
-            ::cam::LogManager::Instance().Log(                                  \
+            ::cam::LogManager::Instance().LogWithFile(                          \
                 "UMD", UmdLogGroupName(group_bit), "INFO",                      \
-                __func__, __LINE__, __VA_ARGS__);                               \
+                __FILE__, __func__, __LINE__, __VA_ARGS__);                     \
         }                                                                       \
     } while (0)
 
 #define UMD_LOG_VERBOSE(group_bit, ...)                                         \
     do {                                                                        \
         if (::cam::LogManager::Instance().IsUmdVerboseEnabled(group_bit)) {     \
-            ::cam::LogManager::Instance().Log(                                  \
+            ::cam::LogManager::Instance().LogWithFile(                          \
                 "UMD", UmdLogGroupName(group_bit), "VERB",                      \
-                __func__, __LINE__, __VA_ARGS__);                               \
+                __FILE__, __func__, __LINE__, __VA_ARGS__);                     \
         }                                                                       \
+    } while (0)
+
+// Severity-level warning (orthogonal to umdLogMask, like Qualcomm CAM_WARN):
+// always emitted & flushed immediately for drops, stalls, degradations & timeouts.
+#define UMD_LOG_WARN(group_bit, ...)                                            \
+    do {                                                                        \
+        ::cam::LogManager::Instance().LogWithFile(                              \
+            "UMD", UmdLogGroupName(group_bit), "WARN",                          \
+            __FILE__, __func__, __LINE__, __VA_ARGS__);                         \
     } while (0)
 
 #define UMD_LOG_ERR(group_bit, res, ...)                                        \
     do {                                                                        \
-        ::cam::LogManager::Instance().LogErr(                                   \
+        ::cam::LogManager::Instance().LogErrWithFile(                           \
             "UMD", UmdLogGroupName(group_bit), (res),                           \
-            __func__, __LINE__, __VA_ARGS__);                                   \
+            __FILE__, __func__, __LINE__, __VA_ARGS__);                         \
     } while (0)
 
 #define CAM_TRACE(trace_bit, ...)                                               \
     do {                                                                        \
         if (::cam::LogManager::Instance().IsTraceEnabled(trace_bit)) {          \
-            ::cam::LogManager::Instance().Log(                                  \
+            ::cam::LogManager::Instance().LogWithFile(                          \
                 "TRACE", TraceGroupName(trace_bit), "TRC",                      \
-                __func__, __LINE__, __VA_ARGS__);                               \
+                __FILE__, __func__, __LINE__, __VA_ARGS__);                     \
         }                                                                       \
     } while (0)
 

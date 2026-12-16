@@ -22,6 +22,7 @@ Usage:
 
 import argparse
 import bisect
+import datetime
 import glob
 import json
 import os
@@ -34,6 +35,20 @@ from pathlib import Path
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 TRACE_DIR = ROOT_DIR / "logs" / "trace"
+UMD_LOG_DIR = ROOT_DIR / "logs" / "umd"
+KMD_LOG_DIR = ROOT_DIR / "logs" / "kmd"
+
+# New format:  2026-12-16 16:05:12.345 [B:2575072.198] [T:29825] [UMD][SYNC][WARN] file.cpp:705(Func) - msg
+# Legacy fmt:  2026-12-16 15:34:08.316 [UMD][STREAM][INFO] Open:351 - msg
+UMD_LINE_RE = re.compile(
+    r"^(?P<wall>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3})\s+"
+    r"(?:\[B:(?P<boot>[0-9.]+)\]\s+)?"
+    r"(?:\[T:(?P<tid>\d+)\]\s+)?"
+    r"\[(?P<dom>[A-Z]+)\]\[(?P<grp>[A-Z0-9_]+)\]\[(?P<lvl>[A-Z]+)\]\s+"
+    r"(?P<loc>[^\s]+)\s+-\s+(?P<msg>.*)$"
+)
+# dmesg -T format: [Tue Dec 16 15:34:08 2026] [KMD]...
+KMD_LINE_RE = re.compile(r"^\[(?P<wall>[A-Z][a-z]{2}\s+[A-Z][a-z]{2}\s+\d+\s+\d{2}:\d{2}:\d{2}\s+\d{4})\]\s+(?P<msg>.*)$")
 
 # Camera, Argus, and Tegra VI/CSI thread name patterns of interest
 CAM_THREAD_RE = re.compile(
@@ -143,12 +158,30 @@ def parse_pftrace(path: str):
     switches_by_cpu = defaultdict(list)  # cpu -> [(ts_ns, prev_state, next_pid, next_comm)]
     wakings_by_cpu = defaultdict(list)   # cpu -> [(ts_ns, wakee_pid, target_cpu, wakee_comm)]
     tid_names = {}          # tid -> name
+    clock_offset_us = None  # realtime_us - boottime_us (from ClockSnapshot pf=6)
 
     for fnum, wt, s, e in _iter_fields(data, 0, len(data)):
         if fnum != 1 or wt != 2:
             continue
         for pf, pwt, ps, pe in _iter_fields(data, s, e):
-            if pf == 1 and pwt == 2:
+            if pf == 6 and pwt == 2 and clock_offset_us is None:
+                # TracePacket.clock_snapshot: clock_id 1=REALTIME, 6=BOOTTIME
+                rt_ns = bt_ns = None
+                for cf, cwt, cs, ce in _iter_fields(data, ps, pe):
+                    if cf == 1 and cwt == 2:
+                        cid = ts_v = 0
+                        for kf, kwt, ks, ke in _iter_fields(data, cs, ce):
+                            if kf == 1 and kwt == 0:
+                                cid = ks
+                            elif kf == 2 and kwt == 0:
+                                ts_v = ks
+                        if cid == 1:
+                            rt_ns = ts_v
+                        elif cid == 6:
+                            bt_ns = ts_v
+                if rt_ns is not None and bt_ns is not None:
+                    clock_offset_us = (rt_ns - bt_ns) / 1000.0
+            elif pf == 1 and pwt == 2:
                 # FtraceEventBundle
                 cpu = 0
                 for bf, bwt, bs, be in _iter_fields(data, ps, pe):
@@ -249,6 +282,7 @@ def parse_pftrace(path: str):
         "switches_by_cpu": switches_by_cpu,
         "wakings_by_cpu": wakings_by_cpu,
         "tid_names": tid_names,
+        "clock_offset_us": clock_offset_us,
     }
 
 
@@ -290,7 +324,141 @@ def parse_json_trace(path: str):
         "switches_by_cpu": {},
         "wakings_by_cpu": {},
         "tid_names": tid_names,
+        "clock_offset_us": None,
     }
+
+
+def _build_source_index():
+    """Map source file basenames -> workspace-relative paths for instant code pointers."""
+    idx = {}
+    for sub in ("common", "driver", "umd", "apps"):
+        base = ROOT_DIR / sub
+        if not base.exists():
+            continue
+        for p in base.rglob("*"):
+            if p.suffix in (".cpp", ".hpp", ".h", ".c"):
+                idx[p.name] = str(p.relative_to(ROOT_DIR))
+    return idx
+
+
+def _parse_wall_epoch_us(wall_str: str) -> float:
+    dt = datetime.datetime.strptime(wall_str, "%Y-%m-%d %H:%M:%S.%f")
+    return dt.timestamp() * 1e6
+
+
+def _resolve_code_pointer(loc: str, src_index: dict) -> str:
+    # New format: file.cpp:123(Func)  |  Legacy format: Func:123
+    m = re.match(r"^([A-Za-z0-9_.-]+\.(?:cpp|hpp|h|c)):(\d+)", loc)
+    if m:
+        fname, line = m.group(1), m.group(2)
+        rel = src_index.get(fname, fname)
+        return f"{rel}:{line}"
+    return loc
+
+
+def find_matching_umd_log(trace_path: str, t0_wall_s: float = None, t1_wall_s: float = None) -> str:
+    """Pick the UMD log whose time span best covers the trace (zero manual guessing)."""
+    logs = sorted(glob.glob(str(UMD_LOG_DIR / "cam_umd_*.log")), key=os.path.getmtime, reverse=True)
+    if not logs:
+        return ""
+    if t0_wall_s is not None and t1_wall_s is not None:
+        for lp in logs:
+            try:
+                st = os.stat(lp)
+                # Quick filename timestamp parse: cam_umd_YYYYMMDD_HHMMSS.log
+                m = re.search(r"cam_umd_(\d{8}_\d{6})\.log$", lp)
+                if m:
+                    start_s = datetime.datetime.strptime(m.group(1), "%Y%m%d_%H%M%S").timestamp()
+                    end_s = st.st_mtime + 2.0
+                    if start_s <= t1_wall_s + 2.0 and end_s >= t0_wall_s - 2.0:
+                        return lp
+            except Exception:
+                continue
+    # Fallback: closest mtime to trace file
+    tr_mt = os.path.getmtime(trace_path)
+    best = min(logs, key=lambda p: abs(os.path.getmtime(p) - tr_mt))
+    if abs(os.path.getmtime(best) - tr_mt) < 3600.0:
+        return best
+    return ""
+
+
+def load_correlated_logs(log_path: str,
+                         kmd_path: str,
+                         t0_us: float,
+                         t1_us: float,
+                         clock_offset_us,
+                         src_index: dict):
+    """Load ONLY log lines inside [trace_start - 500ms .. trace_end + 500ms] aligned to trace rel_us."""
+    entries = []
+    align_mode = "NONE"
+    pad_us = 500000.0
+
+    if log_path and os.path.exists(log_path):
+        with open(log_path, "r", encoding="utf-8", errors="ignore") as f:
+            for ln in f:
+                m = UMD_LINE_RE.match(ln.rstrip("\r\n"))
+                if not m:
+                    continue
+                boot_s = m.group("boot")
+                rel_us = None
+                if boot_s is not None:
+                    # Exact zero-drift CLOCK_BOOTTIME alignment!
+                    abs_us = float(boot_s) * 1000.0
+                    rel_us = abs_us - t0_us
+                    align_mode = "BOOTTIME_EXACT"
+                elif clock_offset_us is not None:
+                    # Legacy log backward-compatible alignment via .pftrace ClockSnapshot
+                    wall_us = _parse_wall_epoch_us(m.group("wall"))
+                    abs_boot_us = wall_us - clock_offset_us
+                    rel_us = abs_boot_us - t0_us
+                    if align_mode == "NONE":
+                        align_mode = "CLOCK_SNAPSHOT"
+                if rel_us is None:
+                    continue
+                if rel_us < -pad_us or rel_us > (t1_us - t0_us) + pad_us:
+                    continue
+                tid = int(m.group("tid")) if m.group("tid") else 0
+                loc = m.group("loc")
+                entries.append({
+                    "rel_us": rel_us,
+                    "source": "UMD",
+                    "group": m.group("grp"),
+                    "level": m.group("lvl"),
+                    "tid": tid,
+                    "loc": loc,
+                    "code_ptr": _resolve_code_pointer(loc, src_index),
+                    "msg": m.group("msg"),
+                })
+
+    if kmd_path and os.path.exists(kmd_path) and clock_offset_us is not None:
+        with open(kmd_path, "r", encoding="utf-8", errors="ignore") as f:
+            for ln in f:
+                m = KMD_LINE_RE.match(ln.rstrip("\r\n"))
+                if not m:
+                    continue
+                try:
+                    dt = datetime.datetime.strptime(m.group("wall"), "%a %b %d %H:%M:%S %Y")
+                    rel_us = (dt.timestamp() * 1e6 - clock_offset_us) - t0_us
+                except Exception:
+                    continue
+                if rel_us < -1500000.0 or rel_us > (t1_us - t0_us) + 1500000.0:
+                    continue
+                msg = m.group("msg")
+                lvl = "ERR" if ("err" in msg.lower() or "fail" in msg.lower()) else (
+                      "WARN" if ("warn" in msg.lower() or "drop" in msg.lower()) else "INFO")
+                entries.append({
+                    "rel_us": rel_us,
+                    "source": "KMD",
+                    "group": "KMD",
+                    "level": lvl,
+                    "tid": 0,
+                    "loc": "nv_imx219.c",
+                    "code_ptr": "driver/nv_imx219.c",
+                    "msg": msg,
+                })
+
+    entries.sort(key=lambda x: x["rel_us"])
+    return entries, align_mode
 
 
 def build_slices(parsed: dict):
@@ -520,7 +688,11 @@ def analyze_sched(parsed: dict, t0_ns: int):
     }
 
 
-def analyze_trace(path: str, gap_thresh_ms: float = 22.0, max_anomalies: int = 5):
+def analyze_trace(path: str,
+                  gap_thresh_ms: float = 22.0,
+                  max_anomalies: int = 5,
+                  log_spec: str = "auto",
+                  kmd_path: str = ""):
     if path.endswith(".json"):
         parsed = parse_json_trace(path)
     else:
@@ -540,6 +712,20 @@ def analyze_trace(path: str, gap_thresh_ms: float = 22.0, max_anomalies: int = 5
     t0_us = min(ts_all)
     t1_us = max(ts_all)
     dur_s = max(0.001, (t1_us - t0_us) / 1e6)
+
+    clock_offset_us = parsed.get("clock_offset_us")
+    src_index = _build_source_index()
+    resolved_log = ""
+    if log_spec and log_spec.lower() != "none":
+        if log_spec.lower() == "auto":
+            t0_w = (t0_us + clock_offset_us) / 1e6 if clock_offset_us is not None else None
+            t1_w = (t1_us + clock_offset_us) / 1e6 if clock_offset_us is not None else None
+            resolved_log = find_matching_umd_log(path, t0_w, t1_w)
+        else:
+            resolved_log = log_spec
+    corr_logs, log_align_mode = load_correlated_logs(
+        resolved_log, kmd_path, t0_us, t1_us, clock_offset_us, src_index
+    )
 
     # Group counters
     by_counter = defaultdict(list)
@@ -667,6 +853,21 @@ def analyze_trace(path: str, gap_thresh_ms: float = 22.0, max_anomalies: int = 5
                         "at_ms": st_u / 1000.0,
                     })
             conc_stalls.sort(key=lambda x: -x["dur_ms"])
+        # Correlate UMD/KMD logs within [t - 50ms .. t + 20ms] and tag exact TID matches!
+        stall_tids = {s["pid"] for s in conc_stalls if s["pid"] > 0}
+        conc_logs = []
+        for lg in corr_logs:
+            if w0 <= lg["rel_us"] <= w1:
+                lg_copy = dict(lg)
+                lg_copy["dt_ms"] = (lg["rel_us"] - rel_us) / 1000.0
+                lg_copy["tid_match"] = (lg["tid"] > 0 and lg["tid"] in stall_tids)
+                lg_copy["tid_name"] = parsed["tid_names"].get(lg["tid"], "")
+                conc_logs.append(lg_copy)
+        # Prioritize ERR/WARN/TID-matched logs first
+        conc_logs.sort(key=lambda x: (
+            0 if x["level"] == "ERR" else (1 if x["level"] == "WARN" else (2 if x["tid_match"] else 3)),
+            abs(x["dt_ms"]),
+        ))
         anomaly_windows.append({
             "kind": kind,
             "at_ms": rel_us / 1000.0,
@@ -675,6 +876,7 @@ def analyze_trace(path: str, gap_thresh_ms: float = 22.0, max_anomalies: int = 5
             "in_power_transition": ip,
             "top_slices": conc_slices[:6],
             "top_stalls": conc_stalls[:6],
+            "corr_logs": conc_logs[:6],
         })
 
     # Relevant camera/Argus/VI threads ranked by (D-state + Runnable + Running)
@@ -702,6 +904,22 @@ def analyze_trace(path: str, gap_thresh_ms: float = 22.0, max_anomalies: int = 5
             })
         cam_threads.sort(key=lambda x: -(x["d_max_ms"] * 10.0 + x["runnable_max_ms"] * 5.0 + x["run_ms"]))
 
+    # Collect ERR/WARN logs across the entire trace window + unique code pointers to verify
+    err_warn_logs = [lg for lg in corr_logs if lg["level"] in ("ERR", "WARN")]
+    code_pointers = []
+    seen_ptrs = set()
+    for lg in err_warn_logs:
+        ptr = lg["code_ptr"]
+        if ptr and ptr not in seen_ptrs:
+            seen_ptrs.add(ptr)
+            code_pointers.append((ptr, lg["level"], lg["group"]))
+    for aw in anomaly_windows:
+        for lg in aw.get("corr_logs", []):
+            ptr = lg["code_ptr"]
+            if ptr and ptr not in seen_ptrs:
+                seen_ptrs.add(ptr)
+                code_pointers.append((ptr, lg["level"], lg["group"]))
+
     return {
         "file": str(path),
         "format": parsed["format"],
@@ -716,6 +934,13 @@ def analyze_trace(path: str, gap_thresh_ms: float = 22.0, max_anomalies: int = 5
         "affinity_violations": sched["affinity_violations"] if sched else [],
         "core_occupants": sched["core_occupants"] if sched else {},
         "anomalies": anomaly_windows,
+        "log_file": resolved_log,
+        "log_align_mode": log_align_mode,
+        "corr_logs_count": len(corr_logs),
+        "err_warn_logs": err_warn_logs[:20],
+        "code_pointers": code_pointers[:12],
+        "corr_logs": corr_logs,
+        "tid_names": parsed["tid_names"],
         "rel_slices": rel_slices,
         "sched": sched,
     }
@@ -746,6 +971,23 @@ def print_window_dump(rep: dict, start_ms: float, end_ms: float, thread_filter: 
             ps = f" preempted_by={prem}" if prem else ""
             print(f"  t={st_u/1000.0:8.2f}ms | {st_kind:8s} {d_u/1000.0:7.2f}ms | "
                   f"{comm}({pid}) C{cpu} | waker={waker}{ps}")
+
+    w_logs = [
+        lg for lg in rep.get("corr_logs", [])
+        if w0 <= lg["rel_us"] <= w1 and (
+            not thread_filter or
+            thread_filter.lower() in lg["msg"].lower() or
+            thread_filter.lower() in lg["group"].lower() or
+            thread_filter.lower() in rep.get("tid_names", {}).get(lg["tid"], "").lower()
+        )
+    ]
+    if w_logs:
+        print(f"Correlated Logs in Window ({len(w_logs)}, align={rep.get('log_align_mode')}):")
+        for lg in w_logs[:20]:
+            t_nm = rep.get("tid_names", {}).get(lg["tid"], "")
+            tid_s = f"T:{lg['tid']}({t_nm})" if lg["tid"] else "T:?"
+            print(f"  t={lg['rel_us']/1000.0:8.2f}ms | [{lg['level']:4s}][{lg['group']}] {tid_s} "
+                  f"{lg['code_ptr']} - {lg['msg'][:110]}")
 
 
 def print_report(rep: dict):
@@ -816,6 +1058,33 @@ def print_report(rep: dict):
         if a["top_slices"]:
             sl_s = "; ".join(f"{nm}={d:.2f}ms" for nm, d, _ in a["top_slices"][:4])
             print(f"      Active Slices: {sl_s}")
+        if a.get("corr_logs"):
+            for lg in a["corr_logs"][:3]:
+                tm = " [TID_MATCH]" if lg.get("tid_match") else ""
+                tn = f"({lg['tid_name']})" if lg.get("tid_name") else ""
+                tid_s = f"T:{lg['tid']}{tn}" if lg["tid"] else ""
+                print(f"      Correlated Log ({lg['dt_ms']:+.1f}ms): [{lg['level']}][{lg['group']}] "
+                      f"{tid_s}{tm} {lg['code_ptr']} - {lg['msg'][:95]}")
+
+    print("\n6. Correlated Log Summary & Code Pointers (Triangulation Anchors)")
+    if not rep.get("log_file"):
+        print("  Single-Stream Mode: no UMD log loaded (pass --log auto or --log <path> for Dual-Stream).")
+    else:
+        ew = rep.get("err_warn_logs", [])
+        n_err = sum(1 for x in ew if x["level"] == "ERR")
+        n_warn = sum(1 for x in ew if x["level"] == "WARN")
+        print(f"  UMD Log: {os.path.basename(rep['log_file'])} | Align: {rep['log_align_mode']} | "
+              f"Window Lines: {rep['corr_logs_count']} | ERR: {n_err} | WARN: {n_warn}")
+        for lg in ew[:10]:
+            tn = rep.get("tid_names", {}).get(lg["tid"], "")
+            tid_s = f"T:{lg['tid']}({tn})" if lg["tid"] else ""
+            print(f"  [{lg['level']:4s}] t={lg['rel_us']/1000.0:7.1f}ms | [{lg['group']}] {tid_s} "
+                  f"{lg['code_ptr']} - {lg['msg'][:100]}")
+        ptrs = rep.get("code_pointers", [])
+        if ptrs:
+            print("  Code Pointers to Verify via read_file:")
+            for ptr, lvl, grp in ptrs[:8]:
+                print(f"    - {ptr}  ([{lvl}][{grp}])")
 
 
 def print_compare(cur: dict, base: dict):
@@ -861,6 +1130,9 @@ def main():
     ap.add_argument("--anomalies", type=int, default=5, help="Max anomaly windows to detail")
     ap.add_argument("--window", default="", help="Custom window dump start_ms:end_ms (e.g. 1200:1350)")
     ap.add_argument("--thread", default="", help="Optional thread/slice substring filter for --window")
+    ap.add_argument("--log", default="auto",
+                    help="UMD log correlation: 'auto' (match overlapping log), 'none' (single-stream), or file path")
+    ap.add_argument("--kmd", default="", help="Optional KMD dmesg -T log file for kernel correlation")
     ap.add_argument("--compare", default="", help="Optional baseline .pftrace/.json to diff against")
     ap.add_argument("--sql", default="", help="Optional PerfettoSQL query (requires trace_processor_shell)")
     ap.add_argument("--json", action="store_true", help="Output compact JSON summary")
@@ -870,9 +1142,10 @@ def main():
     if args.sql:
         sys.exit(run_sql_passthrough(trace_path, args.sql))
 
-    rep = analyze_trace(trace_path, gap_thresh_ms=args.gap_thresh_ms, max_anomalies=args.anomalies)
+    rep = analyze_trace(trace_path, gap_thresh_ms=args.gap_thresh_ms,
+                        max_anomalies=args.anomalies, log_spec=args.log, kmd_path=args.kmd)
     if args.json:
-        out = {k: v for k, v in rep.items() if k not in ("rel_slices", "sched")}
+        out = {k: v for k, v in rep.items() if k not in ("rel_slices", "sched", "corr_logs", "tid_names")}
         print(json.dumps(out, indent=2))
         return
 
@@ -881,7 +1154,8 @@ def main():
         s_str, e_str = args.window.split(":", 1)
         print_window_dump(rep, float(s_str), float(e_str), args.thread)
     if args.compare:
-        base = analyze_trace(args.compare, gap_thresh_ms=args.gap_thresh_ms, max_anomalies=args.anomalies)
+        base = analyze_trace(args.compare, gap_thresh_ms=args.gap_thresh_ms,
+                             max_anomalies=args.anomalies, log_spec="none")
         print_compare(rep, base)
 
 

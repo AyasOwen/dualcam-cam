@@ -71,8 +71,8 @@ sudo python3 /home/aa/Camera/scripts/cam_load_test.py --stress-cores 3 --compare
 ```
 10 阶段依次覆盖：`S1 单摄稳态` -> `S2 并发 MJPEG + /reload-config` -> `S3 1x→12x 缩放 + 12x↔1x 快速拖拽` -> `S4 /main-cam 锁定 + /mode 双摄` -> `S5 3A Sync 三模式矩阵` -> `S6 Scene + Highlight-AE + Wide/Tele Tap-AE + Glare` -> `S7 Tele 逆 LSC` -> `S8 ZSL + Lazy-StillStream AEB HDR + AUTO 拍照` -> `S9 /capture-yuv + 60fps NV12 录像（自动清理临时录像）` -> `S10 自动冷却回 SINGLE_WIDE + Perfetto/Log 审计`。
 
-### Phase 2: 按失败指标路由正交诊断（严禁全开掩码）
-> **Trace 深度分析入口**：凡涉及 `.pftrace` / `.json` 丢帧、长尾抖动、`Runnable` / `D-state` 线程卡顿、核亲和抢占或切摄间隔分析，**先调用 `cam-trace-analysis` Skill**，运行 `python3 /home/aa/Camera/scripts/cam_trace_analyzer.py --latest --anomalies 5` 获取完整证据链再定责。
+### Phase 2: 按失败指标路由正交诊断（单流优先 -> 疑难自动升级 Log+Trace+代码三角定位）
+> **联合分析入口**：明确单一错误/配置问题直接查 Log（省 Token）；纯基线帧率巡检可 `--log none` 仅看 Trace；凡遇丢帧原因不明、长尾抖动、`Runnable`/`D-state` 卡顿、核抢占或切摄/3A/同步疑难问题，**必须调用 `cam-trace-analysis` Skill**，执行 `python3 /home/aa/Camera/scripts/cam_trace_analyzer.py --latest --log auto --anomalies 5` 完成时间轴（`[B:boottime]`/`ClockSnapshot`）与线程（`[T:tid]`）双流对齐，并按日志输出的 `file:line` 代码指针用 `read_file` 回到源码核实后才能定责。
 
 | 异常指标 | 定向掩码 / 工具 | 判据与根因定位 |
 | :--- | :--- | :--- |
