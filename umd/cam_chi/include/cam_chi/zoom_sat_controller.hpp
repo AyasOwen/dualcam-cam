@@ -45,13 +45,18 @@ public:
     CamResult SetZoomDenoiseEnabled(bool enable);
     bool IsZoomDenoiseEnabled() const noexcept { return zoom_denoise_.load(std::memory_order_relaxed); }
     void SetZoomDenoiseParams(float start_dz, float strength) noexcept;
+    void SetNoiseStress(float stress) noexcept {
+        noise_stress_.store(std::max(0.0f, std::min(1.0f, stress)), std::memory_order_relaxed);
+    }
+    float GetNoiseStress() const noexcept { return noise_stress_.load(std::memory_order_relaxed); }
 
-    // Layer 3: Pre-upscale small-ROI edge-preserving Y bilateral + UV chroma denoise (unit-testable).
-    // Returns CAM_RESULT_SCENE_NOT_MATCHED for zero-cost skip when digital_zoom < start_dz.
+    // Layer 3: Noise-stress-gated pre-upscale small-ROI chroma smoothing + mild 3x3 edge-preserving
+    // luma cleanup (zero oil-painting smear; skips luma filter on low-noise sensors / daylight).
     static CamResult ApplyZoomDenoiseAndRefine(cv::Mat& roi_bgr,
                                                float digital_zoom,
                                                float start_dz = 1.40f,
-                                               float strength = 0.55f);
+                                               float strength = 0.45f,
+                                               float noise_stress = 0.80f);
 
     void SetMaxZoom(float max_zoom);
     float GetMaxZoom() const noexcept { return max_zoom_.load(std::memory_order_relaxed); }
@@ -128,7 +133,8 @@ private:
     std::atomic<bool> color_match_{true};
     std::atomic<bool> zoom_denoise_{true};
     std::atomic<float> zoom_denoise_start_{1.40f};
-    std::atomic<float> zoom_denoise_strength_{0.55f};
+    std::atomic<float> zoom_denoise_strength_{0.45f};
+    std::atomic<float> noise_stress_{0.50f};
     std::atomic<bool> power_save_{true};
     std::atomic<uint32_t> cooldown_ms_{2500};
     std::atomic<uint64_t> last_zoom_change_us_{0};
