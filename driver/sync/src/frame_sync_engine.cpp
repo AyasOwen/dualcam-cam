@@ -2,6 +2,7 @@
 
 #include <pthread.h>
 #include <sched.h>
+#include <sys/resource.h>
 #include <unistd.h>
 
 #include <chrono>
@@ -460,6 +461,8 @@ void FrameSyncEngine::ProducerLoop(bool is_wide) {
         CPU_SET(is_wide ? 2 : 3, &cpuset);
         (void)::pthread_setaffinity_np(::pthread_self(), sizeof(cpu_set_t), &cpuset);
     }
+    // Opportunistic nice -5 boost for 60fps KMD sensor capture threads (succeeds if CAP_SYS_NICE/root)
+    (void)::setpriority(PRIO_PROCESS, 0, -5);
 
     auto& running = is_wide ? wide_running_ : tele_running_;
     auto& warmed = is_wide ? wide_warmed_ : tele_warmed_;

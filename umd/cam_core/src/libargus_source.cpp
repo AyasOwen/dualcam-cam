@@ -65,7 +65,7 @@ struct NvBufSlot {
 };
 
 struct LibArgusSource::Impl {
-    static constexpr size_t kNvBufRingSize = 5;  // 5-slot zero-copy ring (2-frame ZSL + 3 in-flight, minimal DMA-BUF RAM)
+    static constexpr size_t kNvBufRingSize = 6;  // 6-slot zero-copy ring (2 ZSL + 2 VideoQ + 1 VideoWriter + 1 in-flight = 0 overflow!)
 
     domain::CameraProfile profile{};
     mutable std::mutex ctrl_mtx;
