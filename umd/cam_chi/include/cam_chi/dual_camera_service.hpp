@@ -189,7 +189,7 @@ private:
     std::atomic<uint64_t> master_frame_seq_{1};
     core::CamPipeline pipeline_{"DualCamNv12Pipeline"};
     adapters::outbound::Nv12VideoRecorder video_recorder_;
-    core::BufferQueue<std::shared_ptr<domain::SyncedDualFrame>> video_queue_{4, "VideoRecBufQ"};
+    core::BufferQueue<std::shared_ptr<domain::SyncedDualFrame>> video_queue_{2, "VideoRecBufQ"};
     std::atomic<bool> video_writer_running_{false};
     std::thread video_writer_thread_;
 

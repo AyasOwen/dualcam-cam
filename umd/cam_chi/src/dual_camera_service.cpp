@@ -931,7 +931,8 @@ CamResult DualCameraService::SetVideoStreamEnabled(bool enable, std::string* out
 
 void DualCameraService::VideoWriterLoop() {
     (void)::pthread_setname_np(::pthread_self(), "CHI_VideoRec");
-    // Isolate disk I/O writer off sensor cores (Core 2=CAM0, Core 3=CAM1)
+    // Isolate disk I/O writer off sensor cores (Core 2=CAM0, Core 3=CAM1) and mark SCHED_BATCH
+    // (no root required) so 165MB/s NV12 disk writes NEVER preempt CHI_ResultPipe under 5-core load!
     cpu_set_t cpuset;
     CPU_ZERO(&cpuset);
     CPU_SET(0, &cpuset);
@@ -939,6 +940,9 @@ void DualCameraService::VideoWriterLoop() {
     CPU_SET(4, &cpuset);
     CPU_SET(5, &cpuset);
     (void)::pthread_setaffinity_np(::pthread_self(), sizeof(cpuset), &cpuset);
+    struct sched_param sp{};
+    sp.sched_priority = 0;
+    (void)::pthread_setschedparam(::pthread_self(), SCHED_BATCH, &sp);
     while (video_writer_running_.load(std::memory_order_relaxed)) {
         std::shared_ptr<domain::SyncedDualFrame> f;
         CamResult r = video_queue_.PopWait(f, 50);
