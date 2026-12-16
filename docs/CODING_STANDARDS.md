@@ -18,7 +18,7 @@
 | `umd/cam_core/` | C++17 + CMake/Ninja | **`libcam_core.so`（CamX）**：Domain 模型、纯虚 `ports/`、`DRQ`/`CamFence`/`CamPipeline` 及 Argus/Storage/Composer 适配器 |
 | `umd/cam_chi/` | C++17 + CMake/Ninja | **`libcam_chi.so`（CHI）**：`DualCameraService`、3A Sync、SceneAnalyzer、去反光、ZSL/HDR、SAT Zoom、逆 LSC 等全部算法 |
 | `apps/` | C++17 + CMake/Ninja | 顶层薄壳（`camera_preview_app`）：Composition Root 注入 + 轻量 HTTP 调试界面，禁止写核心算法 |
-| `scripts/` | Bash / Python3 | Perfetto SLA（`test_trace_perf.py`）、四层诊断（`cam_tiered_verify.py`）、原生 NV12 验收（`verify_native_iq.py`）与离线抓包（`cam_diag.sh`） |
+| `scripts/` | Bash / Python3 | Perfetto SLA（`test_trace_perf.py`）、四层诊断（`cam_tiered_verify.py`）、原生 NV12 验收（`verify_native_iq.py` / `verify_zoom_continuity.py`）、负载压测（`cam_load_test.py`）与离线抓包（`cam_diag.sh`） |
 
 ---
 
@@ -31,9 +31,9 @@
 
 ### 2.2 精简代码与反 AI-Slop 约束
 1. **先减法后加法**：清理僵尸适配器、无用依赖与重复逻辑后再加新代码；禁止发明无实际需求支撑的兼容层与过度抽象。
-2. **只写解释“为什么”的注释**：不写复述代码字面意思的废话注释，保留硬件约束/物理公式/线程安全契约注释。
-- **热路径零无谓开销**：场景未命中返回 `CAM_RESULT_SCENE_NOT_MATCHED`；热循环内禁止逐像素加锁、堆分配或重复拷贝大结构体。
-- **Orin Nano 4GB `nvargus-daemon` 内存度量铁律**：`nvargus-daemon` 属 `root` 进程，压测脚本 `cam_load_test.py` 必须用 `sudo python3` 运行才能读取真实 `/proc/<pid>/smaps_rollup` RSS/PSS；无 `sudo` 时会回退到 `/proc/<pid>/status` `VmRSS`（虚高 `~+90~140 MB` Tegra NvMap/DMA-BUF 映射）。
+2. **只写解释“为什么”的注释**：保留硬件约束、物理公式与线程安全契约注释，不写复述代码字面意思的废话注释。
+3. **热路径零无谓开销**：场景未命中返回 `CAM_RESULT_SCENE_NOT_MATCHED`；热循环内禁止逐像素加锁、堆分配或重复拷贝大结构体。
+4. **Orin Nano 4GB `nvargus-daemon` 内存度量铁律**：`nvargus-daemon` 属 `root` 进程，`cam_load_test.py` 必须用 `sudo python3` 运行才能读取真实 `/proc/<pid>/smaps_rollup` RSS/PSS；无 `sudo` 时回退到 `/proc/<pid>/status` `VmRSS`（虚高 `~+90~140 MB` Tegra NvMap 映射）。
 
 ---
 
@@ -55,7 +55,7 @@
 2. **Submit-Before-Signal & 全路径必 Signal**：同一 `request_id` 的所有 DRQ 节点必须全部 `Submit()` 后再 `Signal(SyncFrame_Fence)`；无论节点成功、跳过还是失败，输出 Fence 必须被 Signal，且汇聚节点（`StreamDispatch` / `3ASyncSlave` / `Hal3ResultJoin`）必须设置 `run_on_dep_error = true`，防止 `HAL3_ResultDone_Fence` 泄漏或 `inflight_q_` 死锁。
 3. **跨请求生命周期 Fence 非阻塞观测**：传感器冷启/热切换等跨多帧操作使用独立 `StandbyReady_Fence` 在 `CHI_PowerCtrl` 后台线程执行，由 `FrameSyncEngine` 非阻塞感知；切入 `DUAL_SYNC` 时不清空活跃路队列，取消唤醒时立即 Signal 防止悬空。
 4. **低频卡死可观测（Stall Watchdog）**：`CHI_ResultPipe` 以低频（~1Hz）调用 `DRQ::DumpPendingStalls(15000us)`，仅在真实超时卡死时通过 `UMD_LOG_FENCE`/`UMD_LOG_DRQ` 输出 `blocker_dep_name` 与未就绪依赖列表（包含未 Signal Fence 与未发布的 `PropertyId`），平时零日志刷屏。
-5. **高通 CRM 丢帧短路与防爆发补帧契约**：当单帧等待超过 `2.5×` 帧周期（60fps 下 `42ms`；冷启动保护窗 `450ms`，切摄 VI 停流或 AEB 拍照窗放宽至 `110ms`），UMD 直接短路跳过整条 DRQ 管线，通过 `FrameSyncEngine::NotifyUmdFrameDrop`（仅清过期帧、保留刚到达的新帧）+ `IKmdControl::NotifyFrameDrop`（`nv_imx219.ko` `umd_drop_notify` sysfs）双向同步、日志打印 `frame=-1 [DROP]` 并跳过该 `req_id`（`CAM_RESULT_E_FRAME_DROP`），`ready_q_` 积压 `>1` 帧时自动丢弃旧帧只保留最新帧，彻底杜绝空窗后爆发式出帧。
+5. **高通 CRM 丢帧短路与防爆发补帧契约**：当单帧等待超过 `3.3×` 帧周期（60fps 下 `55ms`；冷启动保护窗 `450ms`，切摄 VI 停流或 AEB 拍照窗放宽至 `110ms`），UMD 直接短路跳过整条 DRQ 管线，通过 `FrameSyncEngine::NotifyUmdFrameDrop`（仅清过期帧、保留刚到达的新帧）+ `IKmdControl::NotifyFrameDrop`（`nv_imx219.ko` `umd_drop_notify` sysfs）双向同步、日志打印 `frame=-1 [DROP]` 并跳过该 `req_id`（`CAM_RESULT_E_FRAME_DROP`），`ready_q_` 积压 `>1` 帧时自动丢弃旧帧只保留最新帧，彻底杜绝空窗后爆发式出帧。
 
 ### 3.3 CamX `ICamNode` 拆分与 `DRQ 2.0` 调度规范（3A / EIS / OIS / AI 统一契约）
 - **万物皆 Node（强制拆分习惯）**：所有算法与管线功能必须实现 `cam::core::ICamNode`（`umd/cam_core/include/cam_core/cam_node.hpp`），严禁在 `DualCameraService` 中堆砌匿名 lambda。3A 已拆分为 `SceneAnalysisNode`、`AeSyncNode`、`AwbSyncNode`、`Slave3AIpcNode`；后续新增 **`EisNode`**、**`OisNode`**、AI 节点等一律按独立 `ICamNode` 接入。
@@ -92,7 +92,7 @@
 
 ---
 
-## 7. 双目内参/外参 & IMU 联合标定契约（预留接口与刚体约束）
+## 6. 双目内参/外参 & IMU 联合标定契约（预留接口与刚体约束）
 
 - **热加载接口**：`config/cam_override_settings.txt` 预留 `stereoCalibPath=<path.yaml>`（标准 OpenCV `FileStorage` YAML/XML，含 `K0, D0, K1, D1` 及可选 `R, T`）。路径为空或文件不存在时，`OnlineSpatialAligner::LoadStereoCalibration()` 返回 `CAM_RESULT_SCENE_NOT_MATCHED` 并**零开销无缝回退至在线 ORB 4-DoF 对齐**；加载有效内参后自动对 ORB 特征点执行 `cv::undistortPoints` 去畸变并以 `tele_fx / wide_fx` 作为光学倍率先验。
 - **标定刚体约束（物理铁律）**：
