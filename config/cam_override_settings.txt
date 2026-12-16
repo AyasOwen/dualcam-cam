@@ -57,6 +57,7 @@
 #   zoomTnrStrength=0.65      (0.0..0.85: static-pixel temporal persistence; auto-resets to 0 on motion/pan)
 #   shadowToeEnable=1         (0/1: midtone-preserving shadow-toe LUT anchored at Y=128, Wide+Tele anti-washout)
 #   shadowToeStrength=0.55    (0.0..1.0: max shadow deepening gated by live SceneAnalyzer p05_y)
+#   stereoCalibPath=          (optional OpenCV YAML/XML K0/D0/K1/D1/R/T path; empty = online ORB fallback)
 #   teleLscEnable=1           (0/1: override profile CAM1 flat-field inverse LSC color shading correction)
 #   ispDenoiseStrength=0.65   (0.0..1.0: Orin hardware ISP DENOISE_MODE_FAST strength, 0% CPU)
 #   ispEdgeEnhanceStrength=0.20 (0.0..1.0: Orin hardware ISP EDGE_ENHANCE_MODE_FAST strength, 0% CPU)

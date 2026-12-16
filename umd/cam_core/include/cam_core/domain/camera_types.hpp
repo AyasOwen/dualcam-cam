@@ -260,6 +260,20 @@ struct OverrideSettings {
     float tele_lsc_black_floor{-1.0f};
     float tele_lsc_sat_gain{-1.0f};
     std::string tele_calib_path;
+    std::string stereo_calib_path;
+};
+
+struct StereoCalibration {
+    bool intrinsics_valid{false};
+    bool extrinsics_valid{false};
+    int width{1280};
+    int height{720};
+    double wide_K[9]{1, 0, 0, 0, 1, 0, 0, 0, 1};
+    double wide_D[5]{0, 0, 0, 0, 0};
+    double tele_K[9]{1, 0, 0, 0, 1, 0, 0, 0, 1};
+    double tele_D[5]{0, 0, 0, 0, 0};
+    double R_w2t[9]{1, 0, 0, 0, 1, 0, 0, 0, 1};
+    double T_w2t[3]{0, 0, 0};
 };
 
 struct LscStatus {

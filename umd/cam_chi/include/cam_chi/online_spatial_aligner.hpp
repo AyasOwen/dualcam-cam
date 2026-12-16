@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <string>
 
 #include "cam_core/domain/camera_types.hpp"
 #include "cam_result.h"
@@ -31,6 +32,10 @@ public:
 
     void SetExpectedScale(float scale);
     void Reset();
+    // Optional OpenCV YAML/XML stereo intrinsics (K0,D0,K1,D1) + extrinsics (R,T) loader.
+    // Returns CAM_RESULT_SCENE_NOT_MATCHED when path is empty/missing -> seamless online ORB fallback.
+    CamResult LoadStereoCalibration(const std::string& path);
+    bool HasStereoCalibration() const noexcept;
     domain::SpatialAlignment GetAlignment() const;
 
 private:

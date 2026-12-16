@@ -115,6 +115,7 @@ CamResult DualCameraService::ReloadConfig(domain::OverrideSettings* out_applied)
         zoom_sat_->SetMaxZoom(loaded.sat_max_zoom);
         zoom_sat_->SetDefaultOpticalScale(loaded.sat_default_scale);
         zoom_sat_->SetLensProfileName(loaded.tele_lens_profile);
+        (void)zoom_sat_->LoadStereoCalibration(loaded.stereo_calib_path);
         (void)zoom_sat_->SetPowerSaveEnabled(loaded.sat_power_save);
         zoom_sat_->SetCooldownMs(loaded.sat_cooldown_ms);
     }
@@ -1339,14 +1340,50 @@ void DualCameraService::MaybeAdaptIspDenoise(const domain::SyncedDualFrame& fram
             active_stress = wide_stress;
         }
         zoom_sat_->SetNoiseStress(active_stress);
-        // Closed-loop midtone-preserving shadow-toe LUT gated by live SceneAnalyzer p05_y:
-        // auto-zeros on naturally deep-black sensors (p05 <= 26), deepens milky shadows otherwise!
+        // Closed-loop midtone-preserving shadow-toe LUT gated INDEPENDENTLY by Wide & Tele p05_y:
+        // Tele runs at higher isp_digital_gain (~2x), lifting its shadow pedestal ~+20 above Wide;
+        // measuring Tele's own sparse p05 (<5us) aligns both cameras' black floors without washing out!
         const bool toe_en = shadow_toe_enable_.load(std::memory_order_relaxed);
         const float toe_max = shadow_toe_strength_.load(std::memory_order_relaxed);
-        const float p05_haze = (scene_p05_y > 1.0f)
-                                   ? std::max(0.0f, std::min(1.0f, (scene_p05_y - 26.0f) / 30.0f))
-                                   : 0.60f;
-        zoom_sat_->SetShadowToeParams(toe_en, toe_max * p05_haze);
+        const float wide_p05_haze = (scene_p05_y > 1.0f)
+                                        ? std::max(0.0f, std::min(1.0f, (scene_p05_y - 26.0f) / 30.0f))
+                                        : 0.60f;
+        float tele_p05_y = scene_p05_y;
+        if (frame.tele.HasValidPixels() && frame.tele.format == domain::PixelFormat::NV12 &&
+            frame.tele.YPlane() != nullptr && frame.tele.width >= 32 && frame.tele.height >= 32) {
+            const uint8_t* ty = frame.tele.YPlane();
+            const int tw = frame.tele.width;
+            const int th = frame.tele.height;
+            const int ts = frame.tele.YStride();
+            uint32_t hist[256] = {0};
+            uint32_t cnt = 0;
+            const int sx = std::max(2, (tw * 70 / 100) / 24);
+            const int sy = std::max(2, (th * 70 / 100) / 14);
+            for (int y = th * 15 / 100; y < th * 85 / 100; y += sy) {
+                const uint8_t* row = ty + static_cast<size_t>(y) * static_cast<size_t>(ts);
+                for (int x = tw * 15 / 100; x < tw * 85 / 100; x += sx) {
+                    ++hist[row[x]];
+                    ++cnt;
+                }
+            }
+            if (cnt > 0) {
+                const uint32_t target = std::max<uint32_t>(1U, (cnt * 5U) / 100U);
+                uint32_t acc = 0;
+                for (int v = 0; v < 256; ++v) {
+                    acc += hist[v];
+                    if (acc >= target) {
+                        tele_p05_y = static_cast<float>(v);
+                        break;
+                    }
+                }
+            }
+        }
+        const float tele_p05_haze = (tele_p05_y > 1.0f)
+                                        ? std::max(0.0f, std::min(1.0f, (tele_p05_y - 20.0f) / 22.0f))
+                                        : wide_p05_haze;
+        const float wide_eff = toe_max * wide_p05_haze;
+        const float tele_eff = std::min(0.95f, toe_max * 1.65f) * tele_p05_haze;
+        zoom_sat_->SetShadowToeParams(toe_en, wide_eff, tele_eff);
     }
 }
 

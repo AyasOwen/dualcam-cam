@@ -56,7 +56,7 @@ public:
     void SetZoomTnrStrength(float strength) noexcept {
         zoom_tnr_strength_.store(std::max(0.0f, std::min(0.85f, strength)), std::memory_order_relaxed);
     }
-    void SetShadowToeParams(bool enable, float eff_strength) noexcept;
+    void SetShadowToeParams(bool enable, float wide_eff_strength, float tele_eff_strength = -1.0f) noexcept;
     void SetNoiseStress(float stress) noexcept {
         noise_stress_.store(std::max(0.0f, std::min(1.0f, stress)), std::memory_order_relaxed);
     }
@@ -125,6 +125,10 @@ public:
 
     // Trigger explicit re-calibration (e.g. from /zoom?recal=1)
     void ResetAlignment();
+    CamResult LoadStereoCalibration(const std::string& path) {
+        return aligner_.LoadStereoCalibration(path);
+    }
+    bool HasStereoCalibration() const noexcept { return aligner_.HasStereoCalibration(); }
 
     // Compute desired SensorPowerMode given current zoom_ratio + hysteresis (when power_save=true)
     domain::SensorPowerMode ComputeDesiredPowerMode(domain::SensorPowerMode current_mode) const;
@@ -166,6 +170,7 @@ private:
     std::atomic<float> zoom_tnr_strength_{0.65f};
     std::atomic<bool> shadow_toe_enable_{true};
     std::atomic<float> shadow_toe_eff_{0.0f};
+    std::atomic<float> shadow_toe_tele_eff_{0.0f};
     std::atomic<float> noise_stress_{0.50f};
     mutable std::mutex tnr_mtx_;
     mutable cv::Mat tnr_prev_bgr_;
@@ -174,7 +179,11 @@ private:
     mutable uint64_t tnr_prev_seq_{0};
     mutable std::mutex toe_mtx_;
     uint8_t shadow_toe_lut_[256]{};
+    uint8_t shadow_toe_tele_lut_[256]{};
     bool shadow_toe_lut_ready_{false};
+    mutable std::mutex tone_mtx_;
+    mutable float tele_tone_gain_[3]{1.0f, 1.0f, 1.0f};
+    mutable uint64_t tele_tone_ts_us_{0};
     std::atomic<bool> power_save_{true};
     std::atomic<uint32_t> cooldown_ms_{2500};
     std::atomic<uint64_t> last_zoom_change_us_{0};
