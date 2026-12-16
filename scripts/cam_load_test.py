@@ -4,7 +4,7 @@ Repeatable 10-Stage Full-Feature Load Test & Footprint Regression Harness.
 
 Built on scripts/cam_debug_lib.py. Executes ALL camera features under configurable
 CPU stress (--stress-cores 3) + live concurrent MJPEG preview (/stream/main):
-  S1  Single-Wide idle baseline (60fps, <260MB RAM, 0 drops)
+  S1  Single-Wide idle baseline (60fps, <250MB RAM, 0 drops)
   S2  Concurrent MJPEG stream + /reload-config hot-reload
   S3  SAT Zoom progressive sweep (1x->12x) + rapid 12x<->1x drag
   S4  Main Camera pinning (/main-cam) & explicit /mode switches
@@ -97,7 +97,8 @@ def _cleanup_video_files(prefix: str):
 def main():
     ap = argparse.ArgumentParser(description="10-Stage Full-Feature Camera Load Test Harness")
     ap.add_argument("--stress-cores", type=int, default=3, help="Background CPU burn cores")
-    ap.add_argument("--ram-budget-mb", type=float, default=260.0, help="Total Camera RSS SLA (MB)")
+    ap.add_argument("--ram-budget-mb", "--budget-mb", dest="ram_budget_mb", type=float, default=250.0,
+                    help="Total Camera RSS/PSS SLA (MB)")
     ap.add_argument("--no-mjpeg", action="store_true", help="Disable concurrent /stream/main client")
     ap.add_argument("--save-baseline", default="", help="Optional path to save JSON baseline")
     ap.add_argument("--compare", default="", help="Optional baseline JSON to diff against")
@@ -137,16 +138,21 @@ def main():
             report["feature_checks"]["reload_config"] = (rel.get("result") in ("SUCCESS", "CAM_RESULT_SUCCESS"))
             report["stages"]["S2_MjpegAndReload"] = run_stage_snapshot(http)
 
-            # S3: Progressive SAT Zoom Sweep (1x->12x) + Rapid 12x<->1x Drag
+            # S3: Progressive SAT Zoom Sweep (1x->maxZoom, exercising ZoomDenoise + ColorMatch) + Rapid Drag
+            zinfo, _ = http.zoom()
+            max_z = float(zinfo.get("maxZoom", 8.0))
+            sweep_pts = [r for r in (1.5, 2.3, 2.65, 4.0, 6.0, 8.0, 10.0, 12.0) if r <= max_z + 0.01]
+            if not sweep_pts or abs(sweep_pts[-1] - max_z) > 0.2:
+                sweep_pts.append(max_z)
             zoom_lats = []
             modes_seen = []
-            for r in (1.5, 3.0, 4.5, 6.0, 7.8, 9.5, 12.0):
+            for r in sweep_pts:
                 zres, lat_ms = http.zoom({"ratio": f"{r:.2f}"})
                 zoom_lats.append(round(lat_ms, 2))
                 modes_seen.append(zres.get("powerMode"))
                 time.sleep(0.35)
-            # Rapid drag back to 1x and up to 12x and back to 1x
-            for r in (1.0, 12.0, 1.0):
+            # Rapid drag back to 1x and up to maxZoom and back to 1x
+            for r in (1.0, max_z, 1.0):
                 zres, lat_ms = http.zoom({"ratio": f"{r:.2f}"})
                 zoom_lats.append(round(lat_ms, 2))
                 modes_seen.append(zres.get("powerMode"))

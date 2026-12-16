@@ -98,6 +98,8 @@ CamResult DualCameraService::ReloadConfig(domain::OverrideSettings* out_applied)
         (void)zoom_sat_->SetSmoothDurationMs(loaded.zoom_smooth_ms);
         (void)zoom_sat_->SetAntiGhostEnabled(loaded.zoom_anti_ghost);
         (void)zoom_sat_->SetColorMatchEnabled(loaded.sat_color_match);
+        (void)zoom_sat_->SetZoomDenoiseEnabled(loaded.zoom_denoise_enable);
+        zoom_sat_->SetZoomDenoiseParams(loaded.zoom_denoise_start, loaded.zoom_denoise_strength);
         zoom_sat_->SetMaxZoom(loaded.sat_max_zoom);
         zoom_sat_->SetDefaultOpticalScale(loaded.sat_default_scale);
         zoom_sat_->SetLensProfileName(loaded.tele_lens_profile);
@@ -106,6 +108,7 @@ CamResult DualCameraService::ReloadConfig(domain::OverrideSettings* out_applied)
     }
     if (tele_lsc_) {
         tele_lsc_->SetEnabled(loaded.tele_lsc_enable);
+        tele_lsc_->SetChromaSmoothEnabled(loaded.tele_lsc_chroma_smooth);
         if (!loaded.tele_lsc_lut_path.empty()) {
             (void)tele_lsc_->SetLutPathAndReload(loaded.tele_lsc_lut_path);
         }
@@ -113,6 +116,12 @@ CamResult DualCameraService::ReloadConfig(domain::OverrideSettings* out_applied)
             tele_lsc_->SetToneParams(loaded.tele_lsc_black_floor, loaded.tele_lsc_sat_gain);
         }
     }
+    isp_auto_denoise_.store(loaded.isp_auto_denoise, std::memory_order_relaxed);
+    isp_base_denoise_.store(loaded.isp_denoise_strength, std::memory_order_relaxed);
+    isp_base_edge_enhance_.store(loaded.isp_edge_enhance_strength, std::memory_order_relaxed);
+    last_isp_adapt_us_.store(0, std::memory_order_relaxed);
+    last_wide_isp_dn_ = loaded.isp_denoise_strength;
+    last_tele_isp_dn_ = loaded.isp_denoise_strength;
     if (wide_source_) {
         wide_source_->SetLazyStillStream(loaded.lazy_still_stream);
         (void)wide_source_->SetIspTuning(loaded.isp_denoise_strength, loaded.isp_edge_enhance_strength);
@@ -394,8 +403,11 @@ void DualCameraService::SubmitFeederLoop() {
             req.timeout_ms = 110;
         } else {
             const int fps = (wide_profile_.fps > 0) ? wide_profile_.fps : 60;
-            const uint32_t deadline = static_cast<uint32_t>((2500 + fps - 1) / fps);
-            req.timeout_ms = std::max<uint32_t>(42U, deadline);
+            // 3.3x frame period (55ms @ 60fps): absorbs rare single-frame Argus/VIC 42-44ms jitter
+            // in long-run DUAL_SYNC without triggering false CRM ripple drops, while still catching
+            // genuine >=4-frame hardware stalls.
+            const uint32_t deadline = static_cast<uint32_t>((3300 + fps - 1) / fps);
+            req.timeout_ms = std::max<uint32_t>(55U, deadline);
         }
 
         (void)ProcessRequest(req);
@@ -506,6 +518,17 @@ void DualCameraService::ProcessResult(const InFlightRequest& inflight,
     //    - Single-Cam: ZERO AeSync/AwbSync/ZoomSatAlign nodes submitted (zero empty DRQ overhead!)
     //    - Dual-Cam  : Split 3A (AeSync -> AwbSync -> Slave3AIpc) + Detached BACKGROUND ZoomSatAlign
     auto master_ev_cb = [this](float ev) -> CamResult { return ApplyMasterExposureComp(ev); };
+    // Zero-overhead fast check: only allocate PostIpcFn once every 1.5s (~0.67Hz) when HW ISP
+    // gain-adaptive denoise is actually due, keeping 89/90 frames completely allocation-free!
+    Slave3AIpcNode::PostIpcFn isp_adapt_cb;
+    if (isp_auto_denoise_.load(std::memory_order_relaxed)) {
+        const uint64_t prev_us = last_isp_adapt_us_.load(std::memory_order_relaxed);
+        if (prev_us == 0ULL || (NowUs() - prev_us) >= 1500000ULL) {
+            isp_adapt_cb = [this, f = ctx->frame]() {
+                if (f) MaybeAdaptIspDenoise(*f);
+            };
+        }
+    }
     if (dual_topology) {
         auto f_ae = std::make_shared<core::CamFence>(req_id, "AeSync_Fence");
         auto f_awb = std::make_shared<core::CamFence>(req_id, "AwbSync_Fence");
@@ -513,7 +536,7 @@ void DualCameraService::ProcessResult(const InFlightRequest& inflight,
         auto ae_node = std::make_shared<AeSyncNode>(three_a_sync_.get(), tele_lsc_.get(), ctx->frame);
         auto awb_node = std::make_shared<AwbSyncNode>(three_a_sync_.get());
         auto ipc_node = std::make_shared<Slave3AIpcNode>(
-            three_a_sync_.get(), master_ev_cb, true, sync_status);
+            three_a_sync_.get(), master_ev_cb, true, sync_status, isp_adapt_cb);
 
         (void)drq_.Submit(make_node_item(ae_node, {f_sync_frame}, {}, nullptr, f_ae, false));
         (void)drq_.Submit(make_node_item(
@@ -530,7 +553,7 @@ void DualCameraService::ProcessResult(const InFlightRequest& inflight,
         }
     } else {
         auto ev_node = std::make_shared<Slave3AIpcNode>(
-            nullptr, master_ev_cb, false, sync_status);
+            nullptr, master_ev_cb, false, sync_status, isp_adapt_cb);
         (void)drq_.Submit(make_node_item(
             ev_node, {f_scene_done}, {}, nullptr, f_ipc_done, true));
     }
@@ -1057,6 +1080,60 @@ CamResult DualCameraService::SetZoomAntiGhost(bool enable) {
 CamResult DualCameraService::SetZoomColorMatch(bool enable) {
     if (!zoom_sat_) return CAM_RESULT_E_NOT_READY;
     return zoom_sat_->SetColorMatchEnabled(enable);
+}
+
+CamResult DualCameraService::SetZoomDenoise(bool enable) {
+    if (!zoom_sat_) return CAM_RESULT_E_NOT_READY;
+    return zoom_sat_->SetZoomDenoiseEnabled(enable);
+}
+
+void DualCameraService::MaybeAdaptIspDenoise(const domain::SyncedDualFrame& frame) {
+    if (!isp_auto_denoise_.load(std::memory_order_relaxed)) return;
+    if (aeb_active_.load(std::memory_order_relaxed)) return;
+
+    const uint64_t now_us = NowUs();
+    uint64_t prev_us = last_isp_adapt_us_.load(std::memory_order_relaxed);
+    // Rate-limit HW ISP tuning updates to <= 0.67 Hz (1.5s) off the preview critical path
+    if (prev_us > 0ULL && (now_us - prev_us) < 1500000ULL) return;
+    if (!last_isp_adapt_us_.compare_exchange_strong(prev_us, now_us, std::memory_order_relaxed)) {
+        return;
+    }
+
+    const float base_dn = isp_base_denoise_.load(std::memory_order_relaxed);
+    const float base_ee = isp_base_edge_enhance_.load(std::memory_order_relaxed);
+    auto compute_band = [base_dn, base_ee](float eff_gain, float& out_dn, float& out_ee) {
+        if (eff_gain >= 6.0f) {
+            out_dn = std::max(base_dn, 0.90f);
+            out_ee = std::min(base_ee, 0.05f);
+        } else if (eff_gain >= 2.5f) {
+            out_dn = std::max(base_dn, 0.76f);
+            out_ee = std::min(base_ee, 0.14f);
+        } else {
+            out_dn = base_dn;
+            out_ee = base_ee;
+        }
+    };
+
+    if (wide_source_ && wide_source_->IsOpen() && frame.wide.valid && frame.wide.meta.analog_gain > 0.5f) {
+        const float eff_g = frame.wide.meta.analog_gain * std::max(1.0f, frame.wide.meta.isp_digital_gain);
+        float dn = base_dn, ee = base_ee;
+        compute_band(eff_g, dn, ee);
+        if (std::fabs(dn - last_wide_isp_dn_) >= 0.08f) {
+            if (CAM_SUCCEEDED(wide_source_->SetIspTuning(dn, ee))) {
+                last_wide_isp_dn_ = dn;
+            }
+        }
+    }
+    if (tele_source_ && tele_source_->IsOpen() && frame.tele.valid && frame.tele.meta.analog_gain > 0.5f) {
+        const float eff_g = frame.tele.meta.analog_gain * std::max(1.0f, frame.tele.meta.isp_digital_gain);
+        float dn = base_dn, ee = base_ee;
+        compute_band(eff_g, dn, ee);
+        if (std::fabs(dn - last_tele_isp_dn_) >= 0.08f) {
+            if (CAM_SUCCEEDED(tele_source_->SetIspTuning(dn, ee))) {
+                last_tele_isp_dn_ = dn;
+            }
+        }
+    }
 }
 
 CamResult DualCameraService::SetSatPowerSave(bool enable) {

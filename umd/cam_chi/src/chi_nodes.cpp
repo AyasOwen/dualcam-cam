@@ -105,11 +105,13 @@ CamResult AwbSyncNode::Execute(core::NodeExecContext& ctx) {
 Slave3AIpcNode::Slave3AIpcNode(ThreeASyncController* ctrl,
                                MasterEvFn master_ev_fn,
                                bool dual_active,
-                               CamResult sync_status)
+                               CamResult sync_status,
+                               PostIpcFn post_ipc_fn)
     : ctrl_(ctrl),
       master_ev_fn_(std::move(master_ev_fn)),
       dual_active_(dual_active),
-      sync_status_(sync_status) {}
+      sync_status_(sync_status),
+      post_ipc_fn_(std::move(post_ipc_fn)) {}
 
 CamResult Slave3AIpcNode::Execute(core::NodeExecContext& ctx) {
     if (CAM_FAILED(sync_status_)) return sync_status_;
@@ -118,6 +120,10 @@ CamResult Slave3AIpcNode::Execute(core::NodeExecContext& ctx) {
     if (ctx.req_props && ctx.req_props->Get(core::PropertyId::kPropSceneEvAction, ev_action) &&
         ev_action.should_apply_ev && master_ev_fn_) {
         (void)master_ev_fn_(ev_action.target_ev);
+    }
+
+    if (post_ipc_fn_) {
+        post_ipc_fn_();
     }
 
     if (!dual_active_ || !ctrl_) {

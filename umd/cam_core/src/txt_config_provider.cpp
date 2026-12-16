@@ -157,7 +157,9 @@ CamResult TxtConfigProvider::ParseContent(const std::string& content,
             } else if (key == "sceneenable" || key == "scenehighlightaeenable" ||
                        key == "glareoverlay" || key == "zoomantighost" ||
                        key == "telelscenable" || key == "satpowersave" ||
-                       key == "lazystillstream" || key == "satcolormatch") {
+                       key == "lazystillstream" || key == "satcolormatch" ||
+                       key == "ispautodenoise" || key == "telelscchromasmooth" ||
+                       key == "zoomdenoiseenable") {
                 bool b = false;
                 if (!ParseBool(val_str, b)) {
                     return CAM_RESULT_E_INVALID_PARAM;
@@ -178,11 +180,18 @@ CamResult TxtConfigProvider::ParseContent(const std::string& content,
                     out_settings.lazy_still_stream = b;
                 } else if (key == "satcolormatch") {
                     out_settings.sat_color_match = b;
+                } else if (key == "ispautodenoise") {
+                    out_settings.isp_auto_denoise = b;
+                } else if (key == "telelscchromasmooth") {
+                    out_settings.tele_lsc_chroma_smooth = b;
+                } else if (key == "zoomdenoiseenable") {
+                    out_settings.zoom_denoise_enable = b;
                 }
             } else if (key == "threeaslewevperstep" || key == "ispdenoisestrength" ||
                        key == "ispedgeenhancestrength" || key == "satdefaultscale" ||
                        key == "satmaxzoom" || key == "telestandaloneevcomp" ||
-                       key == "telelscblackfloor" || key == "telelscsatgain") {
+                       key == "telelscblackfloor" || key == "telelscsatgain" ||
+                       key == "zoomdenoisestart" || key == "zoomdenoisestrength") {
                 float f = 0.0f;
                 if (!ParseFloat(val_str, f)) {
                     return CAM_RESULT_E_INVALID_PARAM;
@@ -203,6 +212,10 @@ CamResult TxtConfigProvider::ParseContent(const std::string& content,
                     out_settings.tele_lsc_black_floor = std::max(0.0f, std::min(35.0f, f));
                 } else if (key == "telelscsatgain") {
                     out_settings.tele_lsc_sat_gain = std::max(0.50f, std::min(1.80f, f));
+                } else if (key == "zoomdenoisestart") {
+                    out_settings.zoom_denoise_start = std::max(1.05f, std::min(4.0f, f));
+                } else if (key == "zoomdenoisestrength") {
+                    out_settings.zoom_denoise_strength = std::max(0.0f, std::min(1.0f, f));
                 }
             } else if (key == "telelensprofile") {
                 out_settings.tele_lens_profile = val_str;

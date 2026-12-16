@@ -108,6 +108,7 @@ public:
     CamResult SetZoomSmoothMs(uint32_t smooth_ms);
     CamResult SetZoomAntiGhost(bool enable);
     CamResult SetZoomColorMatch(bool enable);
+    CamResult SetZoomDenoise(bool enable);
     CamResult SetSatPowerSave(bool enable);
     CamResult SetMainCameraSource(domain::MainCameraSource src);
     domain::MainCameraSource GetMainCameraSource() const;
@@ -199,9 +200,17 @@ private:
     domain::CameraProfile wide_profile_;
     domain::CameraProfile tele_profile_;
 
+    void MaybeAdaptIspDenoise(const domain::SyncedDualFrame& frame);
+
     mutable std::mutex settings_mutex_;
     domain::OverrideSettings settings_;
     std::atomic<uint32_t> hal3_summary_every_n_{60};
+    std::atomic<bool> isp_auto_denoise_{true};
+    std::atomic<float> isp_base_denoise_{0.65f};
+    std::atomic<float> isp_base_edge_enhance_{0.20f};
+    std::atomic<uint64_t> last_isp_adapt_us_{0};
+    float last_wide_isp_dn_{-1.0f};
+    float last_tele_isp_dn_{-1.0f};
 
     mutable std::mutex frame_mutex_;
     std::shared_ptr<domain::SyncedDualFrame> latest_frame_;
