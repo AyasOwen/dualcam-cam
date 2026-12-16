@@ -77,8 +77,9 @@ public:
     CamResult CalibrateRadialFromSceneNv12(const std::vector<domain::FrameBuffer>& raw_frames,
                                            std::string* out_detail = nullptr);
 
-    // Optional lens stray-light black-floor dehaze [0..35] and shadow-tapered saturation [0.5..1.8]
-    void SetToneParams(float black_floor, float sat_gain) noexcept;
+    // Optional lens stray-light black-floor dehaze [0..35] and shadow-tapered saturation [0.5..1.8].
+    // Set persist=false for dynamic runtime adaptation (avoids flash wear / dirtying calibrated LUT files).
+    void SetToneParams(float black_floor, float sat_gain, bool persist = true) noexcept;
 
     CamResult SetLutPathAndReload(const std::string& path);
     CamResult LoadFromFile(const std::string& path = "");

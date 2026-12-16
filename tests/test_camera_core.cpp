@@ -2002,6 +2002,97 @@ int main() {
         REQUIRE((right_m - left_m) > 100.0);
     }
 
+    // 26. Bidirectional 3A Continuity, SINGLE_TELE Relay (No Raw Unlock) & Zoom-Activity Drag Hold
+    {
+        class SeedProbeSource final : public cam::ports::ICameraSource {
+        public:
+            CamResult Open(const cam::domain::CameraProfile&) override { open_ = true; return CAM_RESULT_SUCCESS; }
+            CamResult ReadFrame(cam::domain::FrameBuffer&) override { return CAM_RESULT_E_NOT_READY; }
+            CamResult Close() override { open_ = false; return CAM_RESULT_SUCCESS; }
+            bool IsOpen() const override { return open_; }
+            bool Supports3AControl() const override { return true; }
+            cam::domain::Sensor3ACapability Get3ACapability() const override {
+                cam::domain::Sensor3ACapability c{};
+                c.supports_hw_ae = true; c.supports_hw_awb = true; c.supports_hw_ccm = true;
+                c.min_exp_ns = 100000ULL; c.max_exp_ns = 16000000ULL;
+                c.min_gain = 1.0f; c.max_gain = 10.625f; c.min_isp_gain = 1.0f; c.max_isp_gain = 8.0f;
+                return c;
+            }
+            CamResult Apply3AControl(const cam::domain::Sensor3AControl& ctrl) override {
+                last_ctrl = ctrl;
+                ++apply_count;
+                return CAM_RESULT_SUCCESS;
+            }
+            void SetInitial3ASeed(const cam::domain::Sensor3AControl& ctrl, bool enable) override {
+                seed_enabled = enable;
+                last_seed = ctrl;
+            }
+            bool open_{false};
+            int apply_count{0};
+            bool seed_enabled{false};
+            cam::domain::Sensor3AControl last_ctrl{};
+            cam::domain::Sensor3AControl last_seed{};
+        };
+
+        auto w_src = std::make_shared<SeedProbeSource>();
+        auto t_src = std::make_shared<SeedProbeSource>();
+        cam::application::ThreeASyncController ctrl(t_src, cam::domain::ThreeASyncMode::MASTER_SLAVE_ALL);
+        ctrl.SetMasterSource(w_src);
+
+        // 26a. Cold start (Frame #0): BuildCrossCameraSeed returns false (no historical dependency)
+        cam::domain::Sensor3AControl seed{};
+        REQUIRE(!ctrl.BuildCrossCameraSeed(cam::domain::CameraId::TELE, seed));
+        REQUIRE(!ctrl.BuildCrossCameraSeed(cam::domain::CameraId::WIDE, seed));
+
+        // Record Wide Frame #1 -> positive WIDE->TELE seed
+        cam::domain::FrameMetadata wm{};
+        wm.exposure_ns = 10000000ULL;
+        wm.analog_gain = 8.0f;
+        wm.isp_digital_gain = 1.2f;
+        wm.awb_valid = true;
+        wm.awb_gains[0] = 1.60f; wm.awb_gains[1] = 1.0f; wm.awb_gains[2] = 1.0f; wm.awb_gains[3] = 1.45f;
+        wm.ccm_valid = true;
+        wm.ccm[0] = 1.15f; wm.ccm[4] = 1.05f; wm.ccm[8] = 1.10f;
+        ctrl.RecordFrame3A(cam::domain::CameraId::WIDE, 10, wm, 128.0f);
+        REQUIRE(ctrl.BuildCrossCameraSeed(cam::domain::CameraId::TELE, seed));
+        REQUIRE(seed.manual_ae && seed.manual_awb && seed.apply_ccm);
+        REQUIRE(std::fabs(seed.awb_gains[0] - 1.60f) < 0.05f);
+
+        // Apply synced control to Tele -> transition to SINGLE_TELE MUST retain AE+AWB+CCM (NO raw unlock!)
+        cam::application::ThreeASyncDecision dec{};
+        dec.should_apply_hw = true;
+        dec.target_ctrl = seed;
+        dec.target_ctrl.seq_id = 1;
+        REQUIRE(CAM_SUCCEEDED(ctrl.ApplySlaveControl(dec)));
+        const int applies_before = t_src->apply_count;
+        ctrl.PreparePowerModeTransition(cam::domain::SensorPowerMode::SINGLE_TELE);
+        REQUIRE(t_src->apply_count == applies_before);  // Did NOT unlock to raw Auto-AWB!
+        REQUIRE(t_src->last_ctrl.manual_awb && t_src->last_ctrl.apply_ccm);
+
+        // Reverse TELE -> WIDE seed when waking Wide from SINGLE_TELE
+        w_src->open_ = false;
+        t_src->open_ = true;
+        ctrl.RecordFrame3A(cam::domain::CameraId::TELE, 42, wm, 125.0f);
+        ctrl.PreparePowerModeTransition(cam::domain::SensorPowerMode::DUAL_SYNC);
+        REQUIRE(w_src->seed_enabled);
+        REQUIRE(w_src->last_seed.manual_ae && w_src->last_seed.manual_awb);
+
+        // 26b. Zoom-Activity Hold blocks mid-drag DUAL_SYNC->SINGLE_* teardown & warmup cancellation
+        cam::application::ZoomSatController zdrag;
+        zdrag.SetMaxZoom(8.0f);
+        zdrag.SetDefaultOpticalScale(2.45f);
+        zdrag.SetCooldownMs(1500);
+        zdrag.SetZoomRatio(8.0f);
+        REQUIRE(zdrag.IsZoomActivelyChanging(1200U));
+        REQUIRE(zdrag.ComputeDesiredPowerMode(cam::domain::SensorPowerMode::DUAL_SYNC) ==
+                cam::domain::SensorPowerMode::DUAL_SYNC);
+        REQUIRE(zdrag.ComputeDesiredPowerMode(cam::domain::SensorPowerMode::WARMUP_WIDE) ==
+                cam::domain::SensorPowerMode::DUAL_SYNC);
+        // Upgrades (SINGLE_WIDE -> DUAL_SYNC) still fire immediately during drag!
+        REQUIRE(zdrag.ComputeDesiredPowerMode(cam::domain::SensorPowerMode::SINGLE_WIDE) ==
+                cam::domain::SensorPowerMode::DUAL_SYNC);
+    }
+
     std::cout << "[test_camera_core] ALL TESTS PASSED!\n";
     return 0;
 }

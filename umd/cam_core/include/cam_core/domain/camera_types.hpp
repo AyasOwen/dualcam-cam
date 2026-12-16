@@ -339,6 +339,21 @@ struct Sensor3AControl {
     uint64_t seq_id{0};
 };
 
+// Sticky previous-frame 3A state for Frame(N-1)->Frame(N) temporal & Wide<->Tele camera-switch handoff
+struct Frame3ASnapshot {
+    bool valid{false};
+    CameraId source_cam{CameraId::WIDE};
+    uint64_t seq{0};
+    uint64_t exposure_ns{10000000ULL};
+    float analog_gain{1.0f};
+    float isp_digital_gain{1.0f};
+    float awb_gains[4]{1.0f, 1.0f, 1.0f, 1.0f};
+    bool awb_valid{false};
+    float ccm[9]{1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f};
+    bool ccm_valid{false};
+    float mean_y{120.0f};
+};
+
 struct ThreeASyncStats {
     ThreeASyncMode mode{ThreeASyncMode::MASTER_SLAVE_ALL};
     bool hw_control_supported{false};

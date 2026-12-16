@@ -362,7 +362,7 @@ CamResult ColorShadingCorrector::CalibrateFromNv12Frames(
     return CAM_SUCCEEDED(save_res) ? CAM_RESULT_SUCCESS : CAM_RESULT_E_DEGRADED;
 }
 
-void ColorShadingCorrector::SetToneParams(float black_floor, float sat_gain) noexcept {
+void ColorShadingCorrector::SetToneParams(float black_floor, float sat_gain, bool persist) noexcept {
     const float bf = ClampF(black_floor, 0.0f, 35.0f);
     const float sg = ClampF(sat_gain, 0.50f, 1.80f);
     {
@@ -377,11 +377,11 @@ void ColorShadingCorrector::SetToneParams(float black_floor, float sat_gain) noe
             active_lut_ = updated;
         }
     }
-    if (calibrated_.load(std::memory_order_relaxed)) {
+    if (persist && calibrated_.load(std::memory_order_relaxed)) {
         (void)SaveToFile();
     }
-    UMD_LOG(UMD_LOG_LSC, "CAM1 LSC tone params updated: blackFloor=%.1f satGain=%.2f",
-            static_cast<double>(bf), static_cast<double>(sg));
+    UMD_LOG(UMD_LOG_LSC, "CAM1 LSC tone params updated: blackFloor=%.1f satGain=%.2f%s",
+            static_cast<double>(bf), static_cast<double>(sg), persist ? "" : " (runtime)");
 }
 
 CamResult ColorShadingCorrector::CalibrateRadialFromSceneNv12(
@@ -783,12 +783,30 @@ void ColorShadingCorrector::CorrectYuvSampleFast(const LutData& lut, float nx, f
         const int g = nb + (((fl - nb) * lut.clip_t_q8_lut[b_in]) >> 8);
         if (g > nb) nb = g;
     }
+    int ng = g_in;
     nr = ClampU8(nr);
     nb = ClampU8(nb);
 
-    yv  = ClampU8(16 + ((66 * nr + 129 * g_in + 25 * nb + 128) >> 8));
-    cbv = ClampU8(128 + ((-38 * nr - 74 * g_in + 112 * nb + 128) >> 8));
-    crv = ClampU8(128 + ((112 * nr - 94 * g_in - 18 * nb + 128) >> 8));
+    // Match ApplyBgr / ApplyNv12ToCopy tone curve (dehaze + saturation) so 3A closed-loop
+    // metering sees the exact rendered Y/Cb/Cr instead of drifting darker when blackFloor > 0!
+    if (lut.do_dehaze) {
+        nr = lut.dehaze_lut[nr];
+        ng = lut.dehaze_lut[ng];
+        nb = lut.dehaze_lut[nb];
+    }
+    if (lut.do_sat) {
+        const int luma = (77 * nr + 150 * ng + 29 * nb) >> 8;
+        const int extra_q8 = lut.sat_extra_q8_lut[luma];
+        if (extra_q8 != 0) {
+            nr = ClampU8(nr + (((nr - luma) * extra_q8) >> 8));
+            ng = ClampU8(ng + (((ng - luma) * extra_q8) >> 8));
+            nb = ClampU8(nb + (((nb - luma) * extra_q8) >> 8));
+        }
+    }
+
+    yv  = ClampU8(16 + ((66 * nr + 129 * ng + 25 * nb + 128) >> 8));
+    cbv = ClampU8(128 + ((-38 * nr - 74 * ng + 112 * nb + 128) >> 8));
+    crv = ClampU8(128 + ((112 * nr - 94 * ng - 18 * nb + 128) >> 8));
 }
 
 CamResult ColorShadingCorrector::ApplyBgr(uint8_t* bgr, int width, int height, int stride,

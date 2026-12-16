@@ -32,7 +32,11 @@ DualCameraService::DualCameraService(
       kmd_control_(std::move(kmd_control)),
       frame_composer_(std::move(frame_composer)),
       capture_root_dir_(std::move(capture_root_dir)),
-      pipeline_depth_(pipeline_depth > 0 ? pipeline_depth : kDefaultPipelineDepth) {}
+      pipeline_depth_(pipeline_depth > 0 ? pipeline_depth : kDefaultPipelineDepth) {
+    if (three_a_sync_) {
+        three_a_sync_->SetMasterSource(wide_source_);
+    }
+}
 
 DualCameraService::~DualCameraService() {
     (void)Stop();
@@ -113,7 +117,10 @@ CamResult DualCameraService::ReloadConfig(domain::OverrideSettings* out_applied)
             (void)tele_lsc_->SetLutPathAndReload(loaded.tele_lsc_lut_path);
         }
         if (loaded.tele_lsc_black_floor >= 0.0f && loaded.tele_lsc_sat_gain > 0.0f) {
-            tele_lsc_->SetToneParams(loaded.tele_lsc_black_floor, loaded.tele_lsc_sat_gain);
+            tele_base_black_floor_ = loaded.tele_lsc_black_floor;
+            tele_base_sat_gain_ = loaded.tele_lsc_sat_gain;
+            last_applied_tele_bf_ = loaded.tele_lsc_black_floor;
+            tele_lsc_->SetToneParams(loaded.tele_lsc_black_floor, loaded.tele_lsc_sat_gain, false);
         }
     }
     isp_auto_denoise_.store(loaded.isp_auto_denoise, std::memory_order_relaxed);
@@ -518,16 +525,41 @@ void DualCameraService::ProcessResult(const InFlightRequest& inflight,
     //    - Single-Cam: ZERO AeSync/AwbSync/ZoomSatAlign nodes submitted (zero empty DRQ overhead!)
     //    - Dual-Cam  : Split 3A (AeSync -> AwbSync -> Slave3AIpc) + Detached BACKGROUND ZoomSatAlign
     auto master_ev_cb = [this](float ev) -> CamResult { return ApplyMasterExposureComp(ev); };
-    // Zero-overhead fast check: only allocate PostIpcFn once every 1.5s (~0.67Hz) when HW ISP
-    // gain-adaptive denoise is actually due, keeping 89/90 frames completely allocation-free!
-    Slave3AIpcNode::PostIpcFn isp_adapt_cb;
-    if (isp_auto_denoise_.load(std::memory_order_relaxed)) {
-        const uint64_t prev_us = last_isp_adapt_us_.load(std::memory_order_relaxed);
-        if (prev_us == 0ULL || (NowUs() - prev_us) >= 1500000ULL) {
-            isp_adapt_cb = [this, f = ctx->frame]() {
-                if (f) MaybeAdaptIspDenoise(*f);
-            };
-        }
+    // Frame-to-frame 3A temporal tracking + SINGLE_TELE continuous 3A relay + low-rate HW ISP adaptation.
+    // All run inside Slave3AIpcNode strictly off the <1ms preview critical path!
+    const bool need_isp_adapt =
+        isp_auto_denoise_.load(std::memory_order_relaxed) &&
+        (last_isp_adapt_us_.load(std::memory_order_relaxed) == 0ULL ||
+         (NowUs() - last_isp_adapt_us_.load(std::memory_order_relaxed)) >= 1500000ULL);
+    const bool single_tele_frame =
+        (!dual_topology && ctx->frame && !ctx->frame->wide.HasValidPixels() &&
+         ctx->frame->tele.HasValidPixels());
+    const bool single_wide_frame =
+        (!dual_topology && ctx->frame && ctx->frame->wide.HasValidPixels() &&
+         !ctx->frame->tele.HasValidPixels());
+
+    Slave3AIpcNode::PostIpcFn post_ipc_cb;
+    if (need_isp_adapt || single_tele_frame || single_wide_frame || dual_topology) {
+        post_ipc_cb = [this, f = ctx->frame, need_isp_adapt, single_tele_frame, single_wide_frame]() {
+            if (!f) return;
+            if (three_a_sync_) {
+                if (single_tele_frame) {
+                    (void)three_a_sync_->UpdateStandaloneTele3A(f->tele, tele_lsc_.get());
+                } else if (single_wide_frame) {
+                    const float mean_y =
+                        scene_analyzer_ ? scene_analyzer_->GetState().metrics.mean_y : -1.0f;
+                    three_a_sync_->RecordFrame3A(domain::CameraId::WIDE, f->wide.seq,
+                                                 f->wide.meta, mean_y);
+                }
+                const auto snap3a = three_a_sync_->GetLastValid3A();
+                if (snap3a.valid) {
+                    sticky_props_.Publish(core::PropertyId::kPropLastValid3A, snap3a);
+                }
+            }
+            if (need_isp_adapt) {
+                MaybeAdaptIspDenoise(*f);
+            }
+        };
     }
     if (dual_topology) {
         auto f_ae = std::make_shared<core::CamFence>(req_id, "AeSync_Fence");
@@ -536,7 +568,7 @@ void DualCameraService::ProcessResult(const InFlightRequest& inflight,
         auto ae_node = std::make_shared<AeSyncNode>(three_a_sync_.get(), tele_lsc_.get(), ctx->frame);
         auto awb_node = std::make_shared<AwbSyncNode>(three_a_sync_.get());
         auto ipc_node = std::make_shared<Slave3AIpcNode>(
-            three_a_sync_.get(), master_ev_cb, true, sync_status, isp_adapt_cb);
+            three_a_sync_.get(), master_ev_cb, true, sync_status, post_ipc_cb);
 
         (void)drq_.Submit(make_node_item(ae_node, {f_sync_frame}, {}, nullptr, f_ae, false));
         (void)drq_.Submit(make_node_item(
@@ -553,7 +585,7 @@ void DualCameraService::ProcessResult(const InFlightRequest& inflight,
         }
     } else {
         auto ev_node = std::make_shared<Slave3AIpcNode>(
-            nullptr, master_ev_cb, false, sync_status, isp_adapt_cb);
+            nullptr, master_ev_cb, false, sync_status, post_ipc_cb);
         (void)drq_.Submit(make_node_item(
             ev_node, {f_scene_done}, {}, nullptr, f_ipc_done, true));
     }
@@ -934,13 +966,16 @@ std::shared_ptr<core::CamFence> DualCameraService::RequestPowerModeAsync(
         if (pending_standby_fence_ && !pending_standby_fence_->IsSignaled()) {
             (void)pending_standby_fence_->Signal(CAM_RESULT_E_NOT_READY);
         }
-        // Only cancel an in-flight warmup when the new target NO LONGER needs the waking sensor!
-        // (e.g. if WARMUP_TELE is running and user drags to 12x -> SINGLE_TELE, do NOT cancel Tele!)
+        // Only cancel an in-flight warmup when user is NOT actively dragging zoom AND the new
+        // target no longer needs the waking sensor (prevents Open->Cancel->Close thrashing!).
+        const bool active_drag = zoom_sat_ && zoom_sat_->IsZoomActivelyChanging(1200U);
         const auto cur_now = GetPowerMode();
         const bool cancel_tele_warmup =
+            !active_drag &&
             (cur_now == domain::SensorPowerMode::WARMUP_TELE &&
              mode == domain::SensorPowerMode::SINGLE_WIDE);
         const bool cancel_wide_warmup =
+            !active_drag &&
             (cur_now == domain::SensorPowerMode::WARMUP_WIDE &&
              mode == domain::SensorPowerMode::SINGLE_TELE);
         if (sync_engine_ && (cancel_tele_warmup || cancel_wide_warmup)) {
@@ -1101,13 +1136,16 @@ void DualCameraService::MaybeAdaptIspDenoise(const domain::SyncedDualFrame& fram
 
     const float base_dn = isp_base_denoise_.load(std::memory_order_relaxed);
     const float base_ee = isp_base_edge_enhance_.load(std::memory_order_relaxed);
-    auto compute_band = [base_dn, base_ee](float eff_gain, float& out_dn, float& out_ee) {
+    auto compute_band = [base_dn, base_ee](float eff_gain, bool is_tele, float& out_dn, float& out_ee) {
         if (eff_gain >= 6.0f) {
-            out_dn = std::max(base_dn, 0.90f);
-            out_ee = std::min(base_ee, 0.05f);
+            // Keep Tele M12 lens sharper (dn=0.78, ee=0.18) than Wide (dn=0.88, ee=0.08) so 3x
+            // Tele stays crisp instead of looking soft/over-smoothed at high indoor ISO!
+            out_dn = std::max(base_dn, is_tele ? 0.78f : 0.88f);
+            out_ee = is_tele ? std::max(0.16f, std::min(base_ee, 0.22f))
+                             : std::min(base_ee, 0.08f);
         } else if (eff_gain >= 2.5f) {
-            out_dn = std::max(base_dn, 0.76f);
-            out_ee = std::min(base_ee, 0.14f);
+            out_dn = std::max(base_dn, is_tele ? 0.72f : 0.76f);
+            out_ee = is_tele ? std::max(0.18f, base_ee) : std::min(base_ee, 0.14f);
         } else {
             out_dn = base_dn;
             out_ee = base_ee;
@@ -1117,20 +1155,32 @@ void DualCameraService::MaybeAdaptIspDenoise(const domain::SyncedDualFrame& fram
     if (wide_source_ && wide_source_->IsOpen() && frame.wide.valid && frame.wide.meta.analog_gain > 0.5f) {
         const float eff_g = frame.wide.meta.analog_gain * std::max(1.0f, frame.wide.meta.isp_digital_gain);
         float dn = base_dn, ee = base_ee;
-        compute_band(eff_g, dn, ee);
-        if (std::fabs(dn - last_wide_isp_dn_) >= 0.08f) {
+        compute_band(eff_g, false, dn, ee);
+        if (std::fabs(dn - last_wide_isp_dn_) >= 0.06f) {
             if (CAM_SUCCEEDED(wide_source_->SetIspTuning(dn, ee))) {
                 last_wide_isp_dn_ = dn;
             }
         }
     }
     if (tele_source_ && tele_source_->IsOpen() && frame.tele.valid && frame.tele.meta.analog_gain > 0.5f) {
-        const float eff_g = frame.tele.meta.analog_gain * std::max(1.0f, frame.tele.meta.isp_digital_gain);
+        const float isp_g = std::max(1.0f, frame.tele.meta.isp_digital_gain);
+        const float eff_g = frame.tele.meta.analog_gain * isp_g;
         float dn = base_dn, ee = base_ee;
-        compute_band(eff_g, dn, ee);
-        if (std::fabs(dn - last_tele_isp_dn_) >= 0.08f) {
+        compute_band(eff_g, true, dn, ee);
+        if (std::fabs(dn - last_tele_isp_dn_) >= 0.06f) {
             if (CAM_SUCCEEDED(tele_source_->SetIspTuning(dn, ee))) {
                 last_tele_isp_dn_ = dn;
+            }
+        }
+        // Gain-aware black-floor dehaze: when high Tele isp_digital_gain (>1.40x) amplifies sensor
+        // pedestal & M12 lens veiling glare (causing milky shadows at 3.0x), dynamically offset
+        // black_floor up to +4.5 (max 9.0) to match Wide's crisp shadow contrast without noise lift!
+        if (tele_lsc_ && tele_lsc_->IsActive()) {
+            const float extra_bf = std::max(0.0f, std::min(4.5f, (isp_g - 1.40f) * 3.0f));
+            const float dyn_bf = std::max(0.0f, std::min(9.0f, tele_base_black_floor_ + extra_bf));
+            if (last_applied_tele_bf_ < 0.0f || std::fabs(dyn_bf - last_applied_tele_bf_) >= 0.8f) {
+                tele_lsc_->SetToneParams(dyn_bf, tele_base_sat_gain_, false);
+                last_applied_tele_bf_ = dyn_bf;
             }
         }
     }
@@ -1462,7 +1512,10 @@ CamResult DualCameraService::CalibrateTeleLsc(domain::LscStatus& out_status,
 
 CamResult DualCameraService::SetTeleLscToneParams(float black_floor, float sat_gain) {
     if (!tele_lsc_) return CAM_RESULT_E_NOT_READY;
-    tele_lsc_->SetToneParams(black_floor, sat_gain);
+    tele_base_black_floor_ = black_floor;
+    tele_base_sat_gain_ = sat_gain;
+    last_applied_tele_bf_ = black_floor;
+    tele_lsc_->SetToneParams(black_floor, sat_gain, true);
     {
         std::lock_guard<std::mutex> lock(jpeg_cache_mtx_);
         cached_jpeg_.clear();
