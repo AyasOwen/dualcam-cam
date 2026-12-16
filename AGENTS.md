@@ -34,6 +34,7 @@ Authoritative contracts live in `docs/CODING_STANDARDS.md`; task playbooks, hard
 
 ## 5. Orthogonal Logging & Perfetto Trace
 - Define all one-hot `kmdLogMask`, `umdLogMask` (L1), `umdVerboseMask` (L2), and `traceMask` bits in `common/include/cam_logmask.h` with `/reload-config` hot-reload; keep logs separated in `logs/{kmd,umd,trace}/` and emit sensor frames as vertical needle pulses (`0 -> seq -> 0`).
+- **Mandatory Trace-Analysis Skill**: Whenever analyzing any `.pftrace`/`.json` trace or diagnosing 60fps frame drops, tail-latency spikes, `Runnable`/`D-state` stalls, Core 2/3 preemption, or power-switch gaps, **invoke the `cam-trace-analysis` skill** (`.agents/skills/cam-trace-analysis/SKILL.md`) and run `python3 /home/aa/Camera/scripts/cam_trace_analyzer.py` for Chain-of-Evidence root-cause attribution before editing code.
 - **NEVER enable all verbose/trace bits simultaneously** (disk I/O breaks 60fps). Profile hot paths with targeted masks or `scripts/cam_tiered_verify.py`, and always restore `config/cam_override_settings.txt` afterward.
 - **Periodic Disk Hygiene**: Prune `logs/{kmd,umd,trace}/` and temporary test `captures/video/*.nv12` periodically (keep only active logs, latest 5 traces/flamegraphs, and `load_baseline.json`) so Jetson storage never fills up.
 
