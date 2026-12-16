@@ -293,8 +293,8 @@ CamResult FrameSyncEngine::SetPowerMode(domain::SensorPowerMode mode) {
         }
     } trans_guard(power_transition_active_, power_transition_until_us_);
 
-    const bool need_wide = (mode != domain::SensorPowerMode::SINGLE_TELE);
-    const bool need_tele = (mode != domain::SensorPowerMode::SINGLE_WIDE);
+    bool need_wide = (mode != domain::SensorPowerMode::SINGLE_TELE);
+    bool need_tele = (mode != domain::SensorPowerMode::SINGLE_WIDE);
     const bool waking_wide = need_wide && !wide_running_.load();
     const bool waking_tele = need_tele && !tele_running_.load();
     // Gate warm-up when waking a cold sensor on hardware supporting real AE/exposure metadata
@@ -321,13 +321,35 @@ CamResult FrameSyncEngine::SetPowerMode(domain::SensorPowerMode mode) {
         return CAM_RESULT_E_NOT_READY;
     }
 
+    // Graceful single-sensor fault tolerance: NEVER power off the only healthy active sensor
+    // when the target sensor failed to power on (e.g., loose CSI cable or missing secondary sensor)!
+    domain::SensorPowerMode effective_mode = mode;
+    bool degraded_fallback = false;
+    if (effective_mode == domain::SensorPowerMode::SINGLE_TELE &&
+        !tele_running_.load() && wide_running_.load()) {
+        UMD_LOG(UMD_LOG_POWER,
+                "TELE unavailable on SINGLE_TELE request; keeping WIDE active (graceful fallback)");
+        effective_mode = domain::SensorPowerMode::SINGLE_WIDE;
+        need_wide = true;
+        need_tele = false;
+        degraded_fallback = true;
+    } else if (effective_mode == domain::SensorPowerMode::SINGLE_WIDE &&
+               !wide_running_.load() && tele_running_.load()) {
+        UMD_LOG(UMD_LOG_POWER,
+                "WIDE unavailable on SINGLE_WIDE request; keeping TELE active (graceful fallback)");
+        effective_mode = domain::SensorPowerMode::SINGLE_TELE;
+        need_tele = true;
+        need_wide = false;
+        degraded_fallback = true;
+    }
+
     // 2. Atomically switch active power_mode_ WITHOUT dropping active frames!
     //    When upgrading SINGLE -> DUAL_SYNC, flush any pre-warmup active frame straight to ready_q_
     //    so a 16ms-older pre-warmup Wide/Tele frame never collides with the newly woken partner.
     std::vector<std::pair<CamResult, std::shared_ptr<domain::SyncedDualFrame>>> pre_handoff;
     {
         std::lock_guard<std::mutex> ql(sync_mtx_);
-        if (mode == domain::SensorPowerMode::DUAL_SYNC && (waking_wide || waking_tele)) {
+        if (effective_mode == domain::SensorPowerMode::DUAL_SYNC && (waking_wide || waking_tele)) {
             if (waking_tele) {
                 while (!wide_q_.empty()) {
                     auto out = AllocatePooledSyncedFrame();
@@ -356,7 +378,7 @@ CamResult FrameSyncEngine::SetPowerMode(domain::SensorPowerMode mode) {
         }
         if (!need_wide) wide_q_.clear();
         if (!need_tele) tele_q_.clear();
-        power_mode_.store(mode);
+        power_mode_.store(effective_mode);
     }
     if (!pre_handoff.empty()) {
         std::lock_guard<std::mutex> rl(ready_mtx_);
@@ -376,7 +398,7 @@ CamResult FrameSyncEngine::SetPowerMode(domain::SensorPowerMode mode) {
     if (need_wide && !wide_running_.load() && need_tele && !tele_running_.load()) {
         return CAM_RESULT_E_FAILED;
     }
-    if ((need_wide && !wide_running_.load()) || (need_tele && !tele_running_.load())) {
+    if (degraded_fallback || (need_wide && !wide_running_.load()) || (need_tele && !tele_running_.load())) {
         return CAM_RESULT_E_DEGRADED;
     }
     return CAM_RESULT_SUCCESS;

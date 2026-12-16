@@ -249,18 +249,20 @@ void HttpMjpegServer::ServeHtmlIndex(int client_fd) {
         "<button onclick=\"fetch('/reload-config').then(r=>r.text()).then(t=>document.getElementById('action').innerText=t)\">Reload LogMask</button>"
         "</div>"
         "<div class='bar' style='color:#e6edf3;'>"
-        "Main Camera Zoom (1x-12x): "
+        "Main Camera Zoom (<span id='zrange'>1x-12x</span>): "
         "<button class='preset' onclick='setZoom(1.0)'>1.0x</button>"
         "<button class='preset' onclick='setZoom(2.5)'>2.5x</button>"
-        "<button class='preset' onclick='setZoom(5.0)'>5.0x</button>"
-        "<button class='preset' onclick='setZoom(7.75)'>7.75x</button>"
-        "<button class='preset' onclick='setZoom(10.0)'>10.0x</button>"
+        "<button class='preset' onclick='setZoom(4.0)'>4.0x</button>"
+        "<button class='preset' onclick='setZoom(6.0)'>6.0x</button>"
+        "<button class='preset' onclick='setZoom(8.0)'>8.0x</button>"
         "<button class='preset' onclick='setZoom(12.0)'>12.0x</button>"
         "<input id='zslider' type='range' min='1.0' max='12.0' step='0.05' value='1.0' style='width:240px;vertical-align:middle;' "
         "oninput=\"setZoom(parseFloat(this.value))\"/> "
         "<span id='zval'>1.00x</span> "
         "<button class='sec' onclick=\"fetch('/zoom?anti_ghost=1').then(r=>r.text()).then(t=>document.getElementById('action').innerText=t)\">Anti-Ghost ON</button>"
         "<button class='sec' onclick=\"fetch('/zoom?anti_ghost=0').then(r=>r.text()).then(t=>document.getElementById('action').innerText=t)\">Anti-Ghost OFF</button>"
+        "<button class='sec' onclick=\"fetch('/zoom?color_match=1').then(r=>r.text()).then(t=>document.getElementById('action').innerText=t)\">ColorMatch ON</button>"
+        "<button class='sec' onclick=\"fetch('/zoom?color_match=0').then(r=>r.text()).then(t=>document.getElementById('action').innerText=t)\">ColorMatch OFF</button>"
         "<button class='sec' onclick=\"fetch('/zoom?power_save=1').then(r=>r.text()).then(t=>document.getElementById('action').innerText=t)\">SAT PowerSave ON</button>"
         "<button class='sec' onclick=\"fetch('/zoom?power_save=0').then(r=>r.text()).then(t=>document.getElementById('action').innerText=t)\">SAT PowerSave OFF</button>"
         "<button class='sec' onclick=\"fetch('/zoom?recal=1').then(r=>r.text()).then(t=>document.getElementById('action').innerText=t)\">Re-Align</button>"
@@ -347,8 +349,10 @@ void HttpMjpegServer::ServeHtmlIndex(int client_fd) {
         "}).catch(()=>{});"
         "fetch('/zoom').then(r=>r.json()).then(z=>{"
         "activeMainCam=(z.activeCamera==='TELE')?'tele':'wide';"
+        "if(z.maxZoom){const sl=document.getElementById('zslider');if(parseFloat(sl.max)!==z.maxZoom){sl.max=z.maxZoom;document.getElementById('zrange').innerText='1x-'+z.maxZoom.toFixed(0)+'x';}}"
         "const bm=document.getElementById('b_main');"
-        "bm.innerText='Main: '+z.mainSource+' -> '+z.activeCamera+' '+z.zoomRatio.toFixed(2)+'x (H:'+z.handoffZoom.toFixed(1)+'x)';"
+        "const lp=z.lensProfile?(' ['+z.lensProfile+']'):'';"
+        "bm.innerText='Main: '+z.mainSource+' -> '+z.activeCamera+' '+z.zoomRatio.toFixed(2)+'x'+lp+' (H:'+z.handoffZoom.toFixed(1)+'x)';"
         "}).catch(()=>{});"
         "fetch('/lsc').then(r=>r.json()).then(l=>{"
         "const bl=document.getElementById('b_lsc');"
@@ -721,6 +725,11 @@ void HttpMjpegServer::ServeZoom(int client_fd, const std::string& path) {
     } else if (path.find("anti_ghost=0") != std::string::npos) {
         (void)service_->SetZoomAntiGhost(false);
     }
+    if (path.find("color_match=1") != std::string::npos) {
+        (void)service_->SetZoomColorMatch(true);
+    } else if (path.find("color_match=0") != std::string::npos) {
+        (void)service_->SetZoomColorMatch(false);
+    }
     const auto smpos = path.find("smooth_ms=");
     if (smpos != std::string::npos) {
         const long ms = std::strtol(path.c_str() + smpos + 10, nullptr, 10);
@@ -745,20 +754,23 @@ void HttpMjpegServer::ServeZoom(int client_fd, const std::string& path) {
 
     const auto z = service_->GetZoomStats();
     const auto& al = z.alignment;
-    char body[768];
+    char body[896];
     const int blen = std::snprintf(
         body, sizeof(body),
-        "{\"zoomRatio\":%.2f,\"targetZoom\":%.2f,\"handoffZoom\":%.2f,\"blendAlpha\":%.2f,"
-        "\"smoothMs\":%u,\"antiGhost\":%s,\"ghostRatioPct\":%.1f,"
+        "{\"zoomRatio\":%.2f,\"targetZoom\":%.2f,\"maxZoom\":%.1f,\"handoffZoom\":%.2f,\"blendAlpha\":%.2f,"
+        "\"smoothMs\":%u,\"antiGhost\":%s,\"colorMatch\":%s,\"ghostRatioPct\":%.1f,\"lensProfile\":\"%s\","
         "\"mainSource\":\"%s\",\"activeCamera\":\"%s\",\"powerMode\":\"%s\",\"satPowerSave\":%s,"
         "\"alignValid\":%s,\"alignLocked\":%s,\"scale\":%.3f,"
         "\"dx\":%.1f,\"dy\":%.1f,\"rotDeg\":%.2f,\"inliers\":%d,\"inlierRatio\":%.2f,"
         "\"updates\":%llu,\"recalCount\":%llu,\"lastAlignMs\":%.2f}\n",
         static_cast<double>(z.zoom_ratio), static_cast<double>(z.target_zoom),
+        static_cast<double>(z.max_zoom),
         static_cast<double>(z.handoff_zoom),
         static_cast<double>(z.blend_alpha),
         z.smooth_ms, z.anti_ghost_enabled ? "true" : "false",
+        z.color_match_enabled ? "true" : "false",
         static_cast<double>(z.last_ghost_ratio * 100.0f),
+        z.lens_profile.c_str(),
         domain::MainCameraSourceToStr(z.main_source),
         (z.active_camera == domain::CameraId::WIDE) ? "WIDE" : "TELE",
         domain::SensorPowerModeToStr(z.power_mode),

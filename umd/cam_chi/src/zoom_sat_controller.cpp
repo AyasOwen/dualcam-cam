@@ -15,8 +15,8 @@ namespace cam::application {
 namespace {
 
 constexpr float kMinZoom = 1.0f;
-constexpr float kMaxZoom = 12.0f;
-constexpr float kDefaultOpticalScale = 7.75f;
+constexpr float kMaxZoomHardCap = 12.0f;
+constexpr float kDefaultOpticalScale = 2.45f;
 
 void Nv12ToBgrZeroCopy(const domain::FrameBuffer& fb, cv::Mat& out_bgr) {
     const uint8_t* y_ptr = fb.YPlane();
@@ -88,9 +88,10 @@ uint64_t ZoomSatController::SteadyNowUs() {
             .count());
 }
 
-float ZoomSatController::ClampZoom(float z) {
+float ZoomSatController::ClampZoom(float z) const noexcept {
+    const float max_z = max_zoom_.load(std::memory_order_relaxed);
     if (z < kMinZoom) return kMinZoom;
-    if (z > kMaxZoom) return kMaxZoom;
+    if (z > max_z) return max_z;
     return z;
 }
 
@@ -150,6 +151,26 @@ CamResult ZoomSatController::SetAntiGhostEnabled(bool enable) {
     return CAM_RESULT_SUCCESS;
 }
 
+CamResult ZoomSatController::SetColorMatchEnabled(bool enable) {
+    color_match_.store(enable, std::memory_order_relaxed);
+    UMD_LOG(UMD_LOG_ZOOM, "SAT Fusion Color/Luma Matching: %s", enable ? "ENABLED" : "DISABLED");
+    return CAM_RESULT_SUCCESS;
+}
+
+void ZoomSatController::SetMaxZoom(float max_zoom) {
+    const float clamped = std::max(2.0f, std::min(kMaxZoomHardCap, max_zoom));
+    max_zoom_.store(clamped, std::memory_order_relaxed);
+    const float cur_tgt = target_zoom_.load(std::memory_order_relaxed);
+    if (cur_tgt > clamped) {
+        (void)SetZoomRatio(clamped);
+    }
+}
+
+void ZoomSatController::SetLensProfileName(std::string name) {
+    std::lock_guard<std::mutex> lock(state_mtx_);
+    lens_profile_ = std::move(name);
+}
+
 CamResult ZoomSatController::SetPowerSaveEnabled(bool enable) {
     power_save_.store(enable, std::memory_order_relaxed);
     UMD_LOG(UMD_LOG_ZOOM, "SAT PowerSave mode: %s", enable ? "ENABLED" : "DISABLED");
@@ -167,11 +188,16 @@ CamResult ZoomSatController::SetMainCameraSource(domain::MainCameraSource src) {
 
 void ZoomSatController::SetDefaultOpticalScale(float scale) {
     const float clamped = std::max(1.20f, std::min(10.00f, scale));
-    std::lock_guard<std::mutex> lock(state_mtx_);
-    default_scale_ = clamped;
-    if (!aligner_.GetAlignment().valid) {
-        learned_scale_ = clamped;
+    bool big_shift = false;
+    {
+        std::lock_guard<std::mutex> lock(state_mtx_);
+        big_shift = (std::fabs(clamped - default_scale_) > 0.35f);
+        default_scale_ = clamped;
+        if (big_shift || !aligner_.GetAlignment().valid) {
+            learned_scale_ = clamped;
+        }
     }
+    aligner_.SetExpectedScale(clamped);
 }
 
 void ZoomSatController::ResetAlignment() {
@@ -194,10 +220,11 @@ void ZoomSatController::ComputeHandoffParams(const domain::SpatialAlignment& al,
     // Qualcomm SAT geometric invariant: NEVER start blending Tele before Tele's physical FOV
     // covers 100% of the output viewport (z >= 1.02*s). Blending at z < s leaves missing Tele
     // borders that fall back to blurry upscaled Wide pixels, creating a sharp split-seam!
+    const float max_z = max_zoom_.load(std::memory_order_relaxed);
     const float start_ratio = 1.02f;
     const float end_ratio = 1.15f;
-    out_start = std::max(1.20f, std::min(kMaxZoom - 0.50f, s * start_ratio));
-    out_end = std::min(kMaxZoom - 0.10f, std::max(out_start + 0.35f, s * end_ratio));
+    out_start = std::max(1.20f, std::min(max_z - 0.50f, s * start_ratio));
+    out_end = std::min(max_z - 0.10f, std::max(out_start + 0.35f, s * end_ratio));
 }
 
 domain::SensorPowerMode ZoomSatController::ComputeDesiredPowerMode(
@@ -216,9 +243,10 @@ domain::SensorPowerMode ZoomSatController::ComputeDesiredPowerMode(
     //   - Pre-warm Tele ~0.52*s (~4.0x) so ~400-500ms Argus Open + AE warm-up completes
     //     in background BEFORE reaching blend start (~5.5x).
     //   - Hysteresis + cooldown prevents sensor open/close ping-pong during fine zoom nudges.
+    const float max_z = max_zoom_.load(std::memory_order_relaxed);
     const float warmup_tele_on = std::max(1.20f, std::min(h_start - 0.35f, s * 0.52f));
     const float warmup_tele_off = std::max(1.08f, warmup_tele_on - std::min(0.70f, s * 0.10f));
-    const float deep_tele_on = std::min(kMaxZoom - 0.15f, h_end + 0.45f);
+    const float deep_tele_on = std::min(max_z - 0.15f, h_end + 0.45f);
     const float deep_tele_off = std::max(h_end + 0.15f, deep_tele_on - 0.25f);
 
     domain::SensorPowerMode raw_desired = current_mode;
@@ -298,6 +326,85 @@ CamResult ZoomSatController::OnSyncedFrame(const domain::SyncedDualFrame& frame,
         learned_scale_ = al.scale;
     }
     return r;
+}
+
+CamResult ZoomSatController::MatchTransitionTone(cv::Mat& wide_view,
+                                                 cv::Mat& tele_view,
+                                                 const cv::Mat& tele_valid_small,
+                                                 float alpha) {
+    if (wide_view.empty() || tele_view.empty() ||
+        wide_view.size() != tele_view.size() ||
+        wide_view.type() != CV_8UC3 || tele_view.type() != CV_8UC3) {
+        return CAM_RESULT_E_INVALID_PARAM;
+    }
+    const float a = std::max(0.0f, std::min(1.0f, alpha));
+    if (a <= 0.001f || a >= 0.999f) {
+        return CAM_RESULT_SCENE_NOT_MATCHED;
+    }
+
+    // Fast quarter-res statistics over overlapped valid pixels (<0.15ms on 640x360)
+    const int sw = std::max(32, wide_view.cols / 4);
+    const int sh = std::max(18, wide_view.rows / 4);
+    cv::Mat ws, ts;
+    cv::resize(wide_view, ws, cv::Size(sw, sh), 0, 0, cv::INTER_AREA);
+    cv::resize(tele_view, ts, cv::Size(sw, sh), 0, 0, cv::INTER_AREA);
+
+    cv::Mat mask;
+    if (!tele_valid_small.empty() && tele_valid_small.size() == cv::Size(sw, sh)) {
+        mask = tele_valid_small;
+    }
+    const cv::Scalar mw = cv::mean(ws, mask);
+    const cv::Scalar mt = cv::mean(ts, mask);
+
+    // Bi-directional target mean:
+    //   a->0: target = mw -> Wide gain=1.0 (exact raw Wide), Tele matches Wide
+    //   a=0.5: both converge to exact midpoint (mw+mt)/2 -> zero cross-fade tone seam
+    //   a->1: target = mt -> Tele gain=1.0 (exact raw Tele), Wide matches Tele
+    auto build_lut = [](const double src_m[3], const double tgt_m[3], uint8_t lut[3][256]) -> bool {
+        bool any = false;
+        for (int c = 0; c < 3; ++c) {
+            double g = 1.0;
+            if (src_m[c] >= 12.0 && tgt_m[c] >= 12.0) {
+                g = std::max(0.75, std::min(1.32, tgt_m[c] / src_m[c]));
+            }
+            if (std::fabs(g - 1.0) >= 0.012) any = true;
+            for (int v = 0; v < 256; ++v) {
+                const int out = static_cast<int>(std::lround(static_cast<double>(v) * g));
+                lut[c][v] = static_cast<uint8_t>(std::max(0, std::min(255, out)));
+            }
+        }
+        return any;
+    };
+
+    const double w_arr[3] = {mw[0], mw[1], mw[2]};
+    const double t_arr[3] = {mt[0], mt[1], mt[2]};
+    double tgt[3];
+    for (int c = 0; c < 3; ++c) {
+        tgt[c] = (1.0 - static_cast<double>(a)) * w_arr[c] + static_cast<double>(a) * t_arr[c];
+    }
+
+    uint8_t lut_w[3][256];
+    uint8_t lut_t[3][256];
+    const bool apply_w = build_lut(w_arr, tgt, lut_w);
+    const bool apply_t = build_lut(t_arr, tgt, lut_t);
+
+    auto apply_lut_bgr = [](cv::Mat& img, const uint8_t lut[3][256]) {
+        const int rows = img.rows;
+        const int cols = img.cols;
+        for (int y = 0; y < rows; ++y) {
+            uint8_t* p = img.ptr<uint8_t>(y);
+            for (int x = 0; x < cols; ++x) {
+                p[0] = lut[0][p[0]];
+                p[1] = lut[1][p[1]];
+                p[2] = lut[2][p[2]];
+                p += 3;
+            }
+        }
+    };
+
+    if (apply_w) apply_lut_bgr(wide_view, lut_w);
+    if (apply_t) apply_lut_bgr(tele_view, lut_t);
+    return CAM_RESULT_SUCCESS;
 }
 
 CamResult ZoomSatController::BlendTransitionAntiGhost(const cv::Mat& wide_view,
@@ -661,6 +768,11 @@ CamResult ZoomSatController::RenderZoomJpeg(const domain::SyncedDualFrame& frame
             }
         }
 
+        // Lens-agnostic real-time bi-directional color/luma alignment across handoff zone
+        if (color_match_.load(std::memory_order_relaxed)) {
+            (void)MatchTransitionTone(wide_view, tele_view, tele_valid_small, alpha);
+        }
+
         if (anti_ghost_.load(std::memory_order_relaxed)) {
             (void)BlendTransitionAntiGhost(wide_view, tele_view, tele_valid_small,
                                            alpha, canvas, &ghost_ratio);
@@ -710,9 +822,15 @@ domain::ZoomSatStats ZoomSatController::GetStats(domain::SensorPowerMode current
     domain::ZoomSatStats st{};
     st.zoom_ratio = GetZoomRatio();
     st.target_zoom = target_zoom_.load(std::memory_order_relaxed);
+    st.max_zoom = max_zoom_.load(std::memory_order_relaxed);
     st.smooth_ms = smooth_ms_.load(std::memory_order_relaxed);
     st.anti_ghost_enabled = anti_ghost_.load(std::memory_order_relaxed);
+    st.color_match_enabled = color_match_.load(std::memory_order_relaxed);
     st.last_ghost_ratio = last_ghost_ratio_.load(std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> lock(state_mtx_);
+        st.lens_profile = lens_profile_;
+    }
     st.main_source = main_source_.load(std::memory_order_relaxed);
     st.sat_power_save = power_save_.load(std::memory_order_relaxed);
     st.power_mode = current_power_mode;

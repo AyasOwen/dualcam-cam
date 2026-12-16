@@ -544,13 +544,13 @@ CamResult ColorShadingCorrector::CalibrateRadialFromSceneNv12(
 }
 
 CamResult ColorShadingCorrector::SaveToFile(const std::string& path) const {
-    const std::string target = path.empty() ? lut_path_ : path;
-    if (target.empty()) return CAM_RESULT_E_INVALID_PARAM;
-
+    std::string target = path;
     std::shared_ptr<const LutData> snap;
     float c_rg = 1.0f, c_bg = 1.0f, e_rg = 1.0f, bf = 6.0f, sg = 1.12f;
     {
         std::lock_guard<std::mutex> lock(mtx_);
+        if (target.empty()) target = lut_path_;
+        if (target.empty()) return CAM_RESULT_E_INVALID_PARAM;
         if (!active_lut_ || !active_lut_->valid) return CAM_RESULT_E_NOT_READY;
         snap = active_lut_;
         c_rg = center_rg_;
@@ -592,8 +592,46 @@ CamResult ColorShadingCorrector::SaveToFile(const std::string& path) const {
     return ofs.good() ? CAM_RESULT_SUCCESS : CAM_RESULT_E_IO;
 }
 
+CamResult ColorShadingCorrector::SetLutPathAndReload(const std::string& path) {
+    if (path.empty()) return CAM_RESULT_E_INVALID_PARAM;
+    bool changed = false;
+    {
+        std::lock_guard<std::mutex> lock(mtx_);
+        changed = (path != lut_path_);
+        lut_path_ = path;
+    }
+    if (!changed && calibrated_.load(std::memory_order_relaxed)) {
+        return CAM_RESULT_SUCCESS;
+    }
+    CamResult res = LoadFromFile(path);
+    if (res == CAM_RESULT_SCENE_NOT_MATCHED) {
+        // New lens profile has no calibrated LUT yet: clear stale LUT so another lens's
+        // gains are never misapplied onto the newly installed lens!
+        {
+            std::lock_guard<std::mutex> lock(mtx_);
+            active_lut_.reset();
+            center_rg_ = 1.0f;
+            center_bg_ = 1.0f;
+            edge_rg_before_ = 1.0f;
+            min_gain_r_ = 1.0f;
+            max_gain_r_ = 1.0f;
+            min_gain_b_ = 1.0f;
+            max_gain_b_ = 1.0f;
+        }
+        calibrated_.store(false, std::memory_order_relaxed);
+        UMD_LOG(UMD_LOG_LSC,
+                "CAM1 LSC LUT not found at %s (pass-through until /lsc?cal=1 or /lsc?auto=1)",
+                path.c_str());
+    }
+    return res;
+}
+
 CamResult ColorShadingCorrector::LoadFromFile(const std::string& path) {
-    const std::string target = path.empty() ? lut_path_ : path;
+    std::string target = path;
+    if (target.empty()) {
+        std::lock_guard<std::mutex> lock(mtx_);
+        target = lut_path_;
+    }
     if (target.empty()) return CAM_RESULT_E_INVALID_PARAM;
 
     std::ifstream ifs(target);
@@ -1174,8 +1212,8 @@ domain::LscStatus ColorShadingCorrector::GetStatus() const {
     st.grid_w = kGridW;
     st.grid_h = kGridH;
     st.last_exec_us = last_exec_us_.load(std::memory_order_relaxed);
-    st.lut_path = lut_path_;
     std::lock_guard<std::mutex> lock(mtx_);
+    st.lut_path = lut_path_;
     st.center_rg = center_rg_;
     st.center_bg = center_bg_;
     st.edge_rg_before = edge_rg_before_;

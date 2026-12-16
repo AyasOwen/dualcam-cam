@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <sstream>
 
@@ -76,7 +77,33 @@ CamResult TxtConfigProvider::Load(domain::OverrideSettings& out_settings) {
     }
     std::ostringstream oss;
     oss << ifs.rdbuf();
-    return ParseContent(oss.str(), out_settings);
+    const std::string main_content = oss.str();
+
+    // Two-pass profile layering: if main config names a teleLensProfile (e.g. "3.6mm"),
+    // load <config_dir>/lenses/tele_<profile>.cfg first as baseline, then overlay main config
+    // so explicit keys in cam_override_settings.txt always take precedence.
+    domain::OverrideSettings probe{};
+    CamResult probe_res = ParseContent(main_content, probe);
+    if (CAM_FAILED(probe_res)) {
+        return probe_res;
+    }
+    if (!probe.tele_lens_profile.empty() &&
+        probe.tele_lens_profile != "none" &&
+        probe.tele_lens_profile != "custom") {
+        const std::filesystem::path base_dir = std::filesystem::path(file_path_).parent_path();
+        const std::filesystem::path profile_path =
+            base_dir / "lenses" / ("tele_" + probe.tele_lens_profile + ".cfg");
+        std::ifstream pifs(profile_path);
+        if (pifs.is_open()) {
+            std::ostringstream poss;
+            poss << pifs.rdbuf();
+            CamResult pres = ParseContent(poss.str(), out_settings);
+            if (CAM_FAILED(pres)) {
+                return pres;
+            }
+        }
+    }
+    return ParseContent(main_content, out_settings);
 }
 
 CamResult TxtConfigProvider::ParseContent(const std::string& content,
@@ -130,7 +157,7 @@ CamResult TxtConfigProvider::ParseContent(const std::string& content,
             } else if (key == "sceneenable" || key == "scenehighlightaeenable" ||
                        key == "glareoverlay" || key == "zoomantighost" ||
                        key == "telelscenable" || key == "satpowersave" ||
-                       key == "lazystillstream") {
+                       key == "lazystillstream" || key == "satcolormatch") {
                 bool b = false;
                 if (!ParseBool(val_str, b)) {
                     return CAM_RESULT_E_INVALID_PARAM;
@@ -149,10 +176,13 @@ CamResult TxtConfigProvider::ParseContent(const std::string& content,
                     out_settings.sat_power_save = b;
                 } else if (key == "lazystillstream") {
                     out_settings.lazy_still_stream = b;
+                } else if (key == "satcolormatch") {
+                    out_settings.sat_color_match = b;
                 }
             } else if (key == "threeaslewevperstep" || key == "ispdenoisestrength" ||
                        key == "ispedgeenhancestrength" || key == "satdefaultscale" ||
-                       key == "telestandaloneevcomp") {
+                       key == "satmaxzoom" || key == "telestandaloneevcomp" ||
+                       key == "telelscblackfloor" || key == "telelscsatgain") {
                 float f = 0.0f;
                 if (!ParseFloat(val_str, f)) {
                     return CAM_RESULT_E_INVALID_PARAM;
@@ -165,9 +195,23 @@ CamResult TxtConfigProvider::ParseContent(const std::string& content,
                     out_settings.isp_edge_enhance_strength = std::max(0.0f, std::min(1.0f, f));
                 } else if (key == "satdefaultscale") {
                     out_settings.sat_default_scale = std::max(1.2f, std::min(10.0f, f));
+                } else if (key == "satmaxzoom") {
+                    out_settings.sat_max_zoom = std::max(2.0f, std::min(12.0f, f));
                 } else if (key == "telestandaloneevcomp") {
                     out_settings.tele_standalone_ev_comp = std::max(-2.0f, std::min(2.0f, f));
+                } else if (key == "telelscblackfloor") {
+                    out_settings.tele_lsc_black_floor = std::max(0.0f, std::min(35.0f, f));
+                } else if (key == "telelscsatgain") {
+                    out_settings.tele_lsc_sat_gain = std::max(0.50f, std::min(1.80f, f));
                 }
+            } else if (key == "telelensprofile") {
+                out_settings.tele_lens_profile = val_str;
+            } else if (key == "telelsclutpath") {
+                if (!val_str.empty()) {
+                    out_settings.tele_lsc_lut_path = val_str;
+                }
+            } else if (key == "telecalibpath") {
+                out_settings.tele_calib_path = val_str;
             } else if (key == "glaremode") {
                 if (val_low == "off") {
                     out_settings.glare_mode = domain::GlareMode::OFF;

@@ -1848,6 +1848,74 @@ int main() {
         REQUIRE(kept != nullptr && kept->wide.seq == 999U);
     }
 
+    // 24. High-Compatibility Multi-Lens Profile, Bi-Directional ColorMatch & Single-Sensor Fallback
+    {
+        // 24a. TxtConfigProvider two-pass profile layering (config/lenses/tele_3.6mm.cfg + override)
+        cam::adapters::outbound::TxtConfigProvider prof_cfg(
+            "/home/aa/Camera/config/cam_override_settings.txt");
+        cam::domain::OverrideSettings loaded{};
+        REQUIRE(CAM_SUCCEEDED(prof_cfg.Load(loaded)));
+        REQUIRE(loaded.tele_lens_profile == "3.6mm");
+        REQUIRE(std::fabs(loaded.sat_default_scale - 2.45f) < 0.05f);
+        REQUIRE(std::fabs(loaded.sat_max_zoom - 8.0f) < 0.05f);
+        REQUIRE(loaded.sat_color_match);
+        REQUIRE(loaded.tele_lsc_lut_path.find("cam1_lsc_3.6mm.txt") != std::string::npos);
+
+        // Explicit override in content beats profile default
+        cam::domain::OverrideSettings ov{};
+        REQUIRE(CAM_SUCCEEDED(cam::adapters::outbound::TxtConfigProvider::ParseContent(
+            "teleLensProfile=3.6mm;satDefaultScale=3.80;satMaxZoom=10.0;satColorMatch=0;", ov)));
+        REQUIRE(ov.tele_lens_profile == "3.6mm");
+        REQUIRE(std::fabs(ov.sat_default_scale - 3.80f) < 0.01f);
+        REQUIRE(std::fabs(ov.sat_max_zoom - 10.0f) < 0.01f);
+        REQUIRE(!ov.sat_color_match);
+
+        // 24b. ZoomSatController adaptive 3.6mm handoff & max zoom clamp
+        cam::application::ZoomSatController zc36;
+        zc36.SetSmoothDurationMs(0);
+        zc36.SetCooldownMs(0);
+        zc36.SetMaxZoom(8.0f);
+        zc36.SetDefaultOpticalScale(2.45f);
+        zc36.SetZoomRatio(12.0f);
+        REQUIRE(std::fabs(zc36.GetZoomRatio() - 8.0f) < 0.01f);
+        REQUIRE(zc36.ComputeDesiredPowerMode(cam::domain::SensorPowerMode::DUAL_SYNC) ==
+                cam::domain::SensorPowerMode::SINGLE_TELE);
+        zc36.SetZoomRatio(1.0f);
+        REQUIRE(zc36.ComputeDesiredPowerMode(cam::domain::SensorPowerMode::SINGLE_WIDE) ==
+                cam::domain::SensorPowerMode::SINGLE_WIDE);
+        zc36.SetZoomRatio(1.5f);  // Past 3.6mm warmup_tele_on (~1.27x)
+        REQUIRE(zc36.ComputeDesiredPowerMode(cam::domain::SensorPowerMode::SINGLE_WIDE) ==
+                cam::domain::SensorPowerMode::DUAL_SYNC);
+
+        // 24c. Bi-directional MatchTransitionTone: boundary identity at a=0/1 & convergence at a=0.5
+        cv::Mat w_img(72, 128, CV_8UC3, cv::Scalar(140, 140, 140));
+        cv::Mat t_img(72, 128, CV_8UC3, cv::Scalar(110, 110, 110));
+        cv::Mat w0 = w_img.clone(), t0 = t_img.clone();
+        REQUIRE(cam::application::ZoomSatController::MatchTransitionTone(w0, t0, cv::Mat(), 0.0f) ==
+                CAM_RESULT_SCENE_NOT_MATCHED);
+        REQUIRE(cv::mean(w0)[0] == 140.0);
+        cv::Mat wm = w_img.clone(), tm = t_img.clone();
+        REQUIRE(CAM_SUCCEEDED(
+            cam::application::ZoomSatController::MatchTransitionTone(wm, tm, cv::Mat(), 0.5f)));
+        const double diff_mid = std::fabs(cv::mean(wm)[0] - cv::mean(tm)[0]);
+        REQUIRE(diff_mid < 2.0);
+
+        // 24d. FrameSyncEngine graceful fallback: failing Tele Open() MUST NOT kill active Wide!
+        auto w_ok = std::make_shared<MockCameraSource>(true);
+        auto t_fail = std::make_shared<MockCameraSource>(false);
+        cam::kmd_sync::FrameSyncEngine fb_eng(w_ok, t_fail);
+        REQUIRE(CAM_SUCCEEDED(fb_eng.Configure(wp, tp)));
+        REQUIRE(CAM_SUCCEEDED(fb_eng.SetPowerMode(cam::domain::SensorPowerMode::SINGLE_WIDE)));
+        REQUIRE(CAM_SUCCEEDED(fb_eng.Start()));
+        CamResult st_res = fb_eng.SetPowerMode(cam::domain::SensorPowerMode::SINGLE_TELE);
+        REQUIRE(st_res == CAM_RESULT_E_DEGRADED);
+        REQUIRE(fb_eng.GetPowerMode() == cam::domain::SensorPowerMode::SINGLE_WIDE);
+        std::shared_ptr<cam::domain::SyncedDualFrame> alive;
+        REQUIRE(CAM_SUCCEEDED(fb_eng.PopReadySyncedFrame(150, alive)));
+        REQUIRE(alive != nullptr && alive->wide.valid && alive->wide.seq > 0U);
+        REQUIRE(CAM_SUCCEEDED(fb_eng.Stop()));
+    }
+
     std::cout << "[test_camera_core] ALL TESTS PASSED!\n";
     return 0;
 }

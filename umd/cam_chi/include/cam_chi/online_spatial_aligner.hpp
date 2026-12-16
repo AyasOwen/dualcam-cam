@@ -29,6 +29,7 @@ public:
                      bool force_now = false,
                      bool zoom_active = false);
 
+    void SetExpectedScale(float scale);
     void Reset();
     domain::SpatialAlignment GetAlignment() const;
 

@@ -97,12 +97,21 @@ CamResult DualCameraService::ReloadConfig(domain::OverrideSettings* out_applied)
     if (zoom_sat_) {
         (void)zoom_sat_->SetSmoothDurationMs(loaded.zoom_smooth_ms);
         (void)zoom_sat_->SetAntiGhostEnabled(loaded.zoom_anti_ghost);
+        (void)zoom_sat_->SetColorMatchEnabled(loaded.sat_color_match);
+        zoom_sat_->SetMaxZoom(loaded.sat_max_zoom);
         zoom_sat_->SetDefaultOpticalScale(loaded.sat_default_scale);
+        zoom_sat_->SetLensProfileName(loaded.tele_lens_profile);
         (void)zoom_sat_->SetPowerSaveEnabled(loaded.sat_power_save);
         zoom_sat_->SetCooldownMs(loaded.sat_cooldown_ms);
     }
     if (tele_lsc_) {
         tele_lsc_->SetEnabled(loaded.tele_lsc_enable);
+        if (!loaded.tele_lsc_lut_path.empty()) {
+            (void)tele_lsc_->SetLutPathAndReload(loaded.tele_lsc_lut_path);
+        }
+        if (loaded.tele_lsc_black_floor >= 0.0f && loaded.tele_lsc_sat_gain > 0.0f) {
+            tele_lsc_->SetToneParams(loaded.tele_lsc_black_floor, loaded.tele_lsc_sat_gain);
+        }
     }
     if (wide_source_) {
         wide_source_->SetLazyStillStream(loaded.lazy_still_stream);
@@ -114,11 +123,15 @@ CamResult DualCameraService::ReloadConfig(domain::OverrideSettings* out_applied)
     }
 
     UMD_LOG(UMD_LOG_CONFIG,
-            "applied overrides: kmd=0x%04x umd=0x%05x verb=0x%05x trace=0x%04x hal3EveryN=%u scene=%d hiAE=%d evalHz=%u slewEV=%.2f",
+            "applied overrides: kmd=0x%04x umd=0x%05x verb=0x%05x trace=0x%04x hal3EveryN=%u scene=%d hiAE=%d evalHz=%u slewEV=%.2f | lens=%s scale=%.2fx maxZ=%.1fx colorMatch=%d",
             loaded.kmd_log_mask, loaded.umd_log_mask, loaded.umd_verbose_mask,
             loaded.trace_mask, loaded.hal3_summary_every_n,
             loaded.scene_enable ? 1 : 0, loaded.scene_highlight_ae_enable ? 1 : 0,
-            loaded.scene_eval_hz, static_cast<double>(loaded.three_a_slew_ev_per_step));
+            loaded.scene_eval_hz, static_cast<double>(loaded.three_a_slew_ev_per_step),
+            loaded.tele_lens_profile.empty() ? "custom" : loaded.tele_lens_profile.c_str(),
+            static_cast<double>(loaded.sat_default_scale),
+            static_cast<double>(loaded.sat_max_zoom),
+            loaded.sat_color_match ? 1 : 0);
 
     if (kmd_control_) {
         CamResult kmd_res = kmd_control_->ApplyMasks(loaded.kmd_log_mask, loaded.trace_mask);
@@ -146,7 +159,7 @@ CamResult DualCameraService::Initialize(const domain::CameraProfile& wide_profil
         UMD_LOG(UMD_LOG_STATUS, "using default LogMask settings due to config load error (%s)",
                 CamResultToStr(cfg_res));
     }
-    if (tele_lsc_) {
+    if (tele_lsc_ && !tele_lsc_->IsCalibrated()) {
         (void)tele_lsc_->LoadFromFile();
     }
 
@@ -1039,6 +1052,11 @@ CamResult DualCameraService::SetZoomSmoothMs(uint32_t smooth_ms) {
 CamResult DualCameraService::SetZoomAntiGhost(bool enable) {
     if (!zoom_sat_) return CAM_RESULT_E_NOT_READY;
     return zoom_sat_->SetAntiGhostEnabled(enable);
+}
+
+CamResult DualCameraService::SetZoomColorMatch(bool enable) {
+    if (!zoom_sat_) return CAM_RESULT_E_NOT_READY;
+    return zoom_sat_->SetColorMatchEnabled(enable);
 }
 
 CamResult DualCameraService::SetSatPowerSave(bool enable) {
