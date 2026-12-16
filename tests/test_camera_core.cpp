@@ -2280,6 +2280,50 @@ int main() {
         REQUIRE(std::fabs(parsed_tnr.tele_hw_ccm_sat_gain - 1.14f) < 0.001f);
     }
 
+    // 30. High-Pass Center Fusion Anti-Ghosting (Shifted Foreground Rejection) + Optional Stereo Calibration
+    {
+        // 30a. Shifted foreground dark chair silhouette must NOT produce ghosting, and base tone stays pinned to Wide
+        cv::Mat wide_fg(120, 160, CV_8UC3, cv::Scalar(140, 140, 140));
+        cv::Mat tele_fg(120, 160, CV_8UC3, cv::Scalar(120, 132, 130));  // Slightly cyan-tinted Tele base
+        wide_fg(cv::Rect(30, 20, 45, 80)).setTo(cv::Scalar(55, 68, 62));   // Dark olive chair at x=30..75
+        tele_fg(cv::Rect(42, 20, 45, 80)).setTo(cv::Scalar(55, 68, 62));   // 12px parallax shift at x=42..87
+        cv::Mat vmask(30, 40, CV_8UC1, cv::Scalar(255));
+        cv::Mat fused_fg;
+        REQUIRE(CAM_SUCCEEDED(cam::application::ZoomSatController::BlendCenterFeatheredFusion(
+            wide_fg, tele_fg, vmask, 0.80f, fused_fg)));
+        // At x=80 (inside shifted Tele silhouette, outside Wide silhouette), fused MUST stay near Wide=140 (no dark ghost!)
+        const int ghost_px = fused_fg.at<cv::Vec3b>(60, 80)[0];
+        REQUIRE(std::abs(ghost_px - 140) <= 6);
+        // Base tone outside foreground must remain pinned to Wide (140), NOT dragged toward Tele's 120!
+        const int bg_px = fused_fg.at<cv::Vec3b>(60, 130)[0];
+        REQUIRE(std::abs(bg_px - 140) <= 4);
+
+        // 30b. Optional stereo calibration loader: graceful fallback on empty/missing + valid YAML load
+        cam::application::OnlineSpatialAligner align_cal;
+        REQUIRE(align_cal.LoadStereoCalibration("") == CAM_RESULT_SCENE_NOT_MATCHED);
+        REQUIRE(!align_cal.HasStereoCalibration());
+        REQUIRE(align_cal.LoadStereoCalibration("/tmp/nonexistent_stereo_calib_xyz.yaml") == CAM_RESULT_SCENE_NOT_MATCHED);
+        const std::string cal_path = "/tmp/cam_test_stereo_calib.yaml";
+        {
+            cv::FileStorage fs(cal_path, cv::FileStorage::WRITE);
+            cv::Mat K0 = (cv::Mat_<double>(3, 3) << 620.0, 0.0, 640.0, 0.0, 620.0, 360.0, 0.0, 0.0, 1.0);
+            cv::Mat D0 = (cv::Mat_<double>(1, 5) << -0.28, 0.08, 0.0, 0.0, 0.0);
+            cv::Mat K1 = (cv::Mat_<double>(3, 3) << 1510.0, 0.0, 640.0, 0.0, 1510.0, 360.0, 0.0, 0.0, 1.0);
+            cv::Mat D1 = (cv::Mat_<double>(1, 5) << -0.05, 0.01, 0.0, 0.0, 0.0);
+            cv::Mat R = cv::Mat::eye(3, 3, CV_64F);
+            cv::Mat T = (cv::Mat_<double>(3, 1) << 0.045, 0.0, 0.0);
+            fs << "K0" << K0 << "D0" << D0 << "K1" << K1 << "D1" << D1 << "R" << R << "T" << T;
+        }
+        REQUIRE(CAM_SUCCEEDED(align_cal.LoadStereoCalibration(cal_path)));
+        REQUIRE(align_cal.HasStereoCalibration());
+        (void)std::remove(cal_path.c_str());
+
+        cam::domain::OverrideSettings parsed_cal{};
+        REQUIRE(CAM_SUCCEEDED(cam::adapters::outbound::TxtConfigProvider::ParseContent(
+            "stereoCalibPath=/home/aa/Camera/config/stereo_calib.yaml;", parsed_cal)));
+        REQUIRE(parsed_cal.stereo_calib_path == "/home/aa/Camera/config/stereo_calib.yaml");
+    }
+
     std::cout << "[test_camera_core] ALL TESTS PASSED!\n";
     return 0;
 }

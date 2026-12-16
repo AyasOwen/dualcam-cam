@@ -1258,7 +1258,7 @@ void ColorShadingCorrector::BuildShadowToeLut(uint8_t out_lut[256], float eff_st
         for (int v = 0; v < 256; ++v) out_lut[v] = static_cast<uint8_t>(v);
         return;
     }
-    const float gamma = 1.0f + 0.85f * s;
+    const float gamma = 1.0f + 1.05f * s;
     for (int v = 0; v < 128; ++v) {
         const float u = static_cast<float>(v) / 128.0f;
         const float mapped = 128.0f * std::pow(u, gamma);

@@ -16,9 +16,9 @@ constexpr uint64_t kFeedbackSettleUs = 120000ULL;       // Wait >=120ms (~7 fram
 constexpr uint64_t kExpDeadbandNs = 150000ULL;          // 0.15 ms exposure deadband
 constexpr double kExpDeadbandRel = 0.025;               // 2.5% relative exposure deadband
 constexpr float kGainDeadband = 0.12f;                  // Analog gain deadband
-constexpr float kAwbDeadband = 0.035f;                  // Bayer WB gain deadband
+constexpr float kAwbDeadband = 0.020f;                  // Tighter Bayer WB gain deadband for zero cyan/pink drift
 constexpr float kLumaDeadband = 3.5f;                   // Y mean deadband (0..255)
-constexpr float kChromaDeadband = 1.5f;                 // Cb/Cr mean deadband (0..255)
+constexpr float kChromaDeadband = 0.8f;                 // Tighter Cb/Cr mean deadband (0..255) to eliminate residual tint
 
 struct CenterYuvStats {
     bool valid{false};
@@ -840,8 +840,8 @@ CamResult ThreeASyncController::ComputeMasterDecision(const domain::SyncedDualFr
     const bool converged = yuv_valid
                                ? (std::fabs(y_delta) <= luma_deadband &&
                                   (mode != domain::ThreeASyncMode::MASTER_SLAVE_ALL ||
-                                   (std::fabs(cb_delta) <= kChromaDeadband * 1.8f &&
-                                    std::fabs(cr_delta) <= kChromaDeadband * 1.8f)))
+                                   (std::fabs(cb_delta) <= kChromaDeadband * 1.5f &&
+                                    std::fabs(cr_delta) <= kChromaDeadband * 1.5f)))
                                : (dual_meta_valid &&
                                   std::llabs(exp_delta_us) <= 400 &&
                                   std::fabs(gain_delta) <= 0.25f);

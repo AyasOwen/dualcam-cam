@@ -225,15 +225,23 @@ void ZoomSatController::SetZoomDenoiseParams(float start_dz, float strength) noe
     zoom_denoise_strength_.store(std::max(0.0f, std::min(1.0f, strength)), std::memory_order_relaxed);
 }
 
-void ZoomSatController::SetShadowToeParams(bool enable, float eff_strength) noexcept {
-    const float clamped = std::max(0.0f, std::min(1.0f, eff_strength));
+void ZoomSatController::SetShadowToeParams(bool enable, float wide_eff_strength, float tele_eff_strength) noexcept {
+    const float w_clamped = std::max(0.0f, std::min(1.0f, wide_eff_strength));
+    const float t_clamped = (tele_eff_strength < 0.0f)
+                                ? w_clamped
+                                : std::max(0.0f, std::min(1.0f, tele_eff_strength));
     shadow_toe_enable_.store(enable, std::memory_order_relaxed);
-    const float prev = shadow_toe_eff_.exchange(clamped, std::memory_order_relaxed);
-    if (!shadow_toe_lut_ready_ || std::fabs(prev - clamped) >= 0.02f) {
-        uint8_t lut[256];
-        ColorShadingCorrector::BuildShadowToeLut(lut, clamped);
+    const float prev_w = shadow_toe_eff_.exchange(w_clamped, std::memory_order_relaxed);
+    const float prev_t = shadow_toe_tele_eff_.exchange(t_clamped, std::memory_order_relaxed);
+    if (!shadow_toe_lut_ready_ || std::fabs(prev_w - w_clamped) >= 0.02f ||
+        std::fabs(prev_t - t_clamped) >= 0.02f) {
+        uint8_t w_lut[256];
+        uint8_t t_lut[256];
+        ColorShadingCorrector::BuildShadowToeLut(w_lut, w_clamped);
+        ColorShadingCorrector::BuildShadowToeLut(t_lut, t_clamped);
         std::lock_guard<std::mutex> lock(toe_mtx_);
-        std::memcpy(shadow_toe_lut_, lut, sizeof(lut));
+        std::memcpy(shadow_toe_lut_, w_lut, sizeof(w_lut));
+        std::memcpy(shadow_toe_tele_lut_, t_lut, sizeof(t_lut));
         shadow_toe_lut_ready_ = true;
     }
 }
@@ -258,8 +266,7 @@ CamResult ZoomSatController::BlendCenterFeatheredFusion(const cv::Mat& wide_view
     const int sw = tele_valid_small.cols;
     const int sh = tele_valid_small.rows;
 
-    // 1. Erode outer border (~10% of valid width) + wide Gaussian feather so Tele center blends
-    //    into Wide with ZERO hard "red-box" seam!
+    // 1. Erode outer border (~10% of valid width) + wide Gaussian feather for zero outer-box seam
     const int k_er = std::max(3, (sw / 12) | 1);
     cv::Mat eroded;
     cv::erode(tele_valid_small, eroded,
@@ -268,19 +275,48 @@ CamResult ZoomSatController::BlendCenterFeatheredFusion(const cv::Mat& wide_view
     cv::Mat feather_u8;
     cv::GaussianBlur(eroded, feather_u8, cv::Size(k_bl, k_bl), static_cast<double>(k_bl) * 0.35);
 
-    // 2. Anti-ghost parallax gate: suppress Tele weight wherever |Wide - Tele| indicates moving
-    //    foreground object or parallax mismatch!
-    cv::Mat w_s, t_s, diff_s, diff_g;
+    // 2. Strict color + Sobel gradient parallax hard-rejection (eliminates dark foreground chair
+    //    double-edge ghosting even when |Wide - Tele| intensity diff is subtle!)
+    cv::Mat w_s, t_s, w_gray, t_gray, diff_s;
     cv::resize(wide_view, w_s, cv::Size(sw, sh), 0, 0, cv::INTER_AREA);
     cv::resize(tele_view, t_s, cv::Size(sw, sh), 0, 0, cv::INTER_AREA);
-    cv::absdiff(w_s, t_s, diff_s);
-    cv::cvtColor(diff_s, diff_g, cv::COLOR_BGR2GRAY);
-    cv::GaussianBlur(diff_g, diff_g, cv::Size(5, 5), 1.2);
+    cv::cvtColor(w_s, w_gray, cv::COLOR_BGR2GRAY);
+    cv::cvtColor(t_s, t_gray, cv::COLOR_BGR2GRAY);
+
+    // Mean-aligned per-channel absdiff so minor exposure/tint difference never false-triggers
+    const cv::Scalar mw = cv::mean(w_s, tele_valid_small);
+    const cv::Scalar mt = cv::mean(t_s, tele_valid_small);
+    cv::Mat wf3, tf3, bgr_abs, color_diff;
+    w_s.convertTo(wf3, CV_32FC3, 1.0 / 255.0);
+    t_s.convertTo(tf3, CV_32FC3, 1.0 / 255.0);
+    tf3 += cv::Scalar((mw[0] - mt[0]) / 255.0, (mw[1] - mt[1]) / 255.0, (mw[2] - mt[2]) / 255.0);
+    cv::absdiff(wf3, tf3, bgr_abs);
+    std::vector<cv::Mat> chs(3);
+    cv::split(bgr_abs, chs);
+    cv::max(chs[0], chs[1], color_diff);
+    cv::max(color_diff, chs[2], color_diff);
+
+    cv::Mat wf, tf, wgx, wgy, tgx, tgy, wmag, tmag, gdiff, disc;
+    w_gray.convertTo(wf, CV_32F, 1.0 / 255.0);
+    t_gray.convertTo(tf, CV_32F, 1.0 / 255.0);
+    cv::Sobel(wf, wgx, CV_32F, 1, 0, 3);
+    cv::Sobel(wf, wgy, CV_32F, 0, 1, 3);
+    cv::Sobel(tf, tgx, CV_32F, 1, 0, 3);
+    cv::Sobel(tf, tgy, CV_32F, 0, 1, 3);
+    cv::magnitude(wgx, wgy, wmag);
+    cv::magnitude(tgx, tgy, tmag);
+    cv::absdiff(wmag, tmag, gdiff);
+
+    cv::addWeighted(color_diff, 0.55, gdiff, 0.45, 0.0, disc);
+    // Dilate discrepancy slightly so the entire shifted foreground silhouette halo is rejected
+    static const cv::Mat k_dil = cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(5, 5));
+    cv::dilate(disc, disc, k_dil);
+    cv::GaussianBlur(disc, disc, cv::Size(5, 5), 1.0);
 
     cv::Mat mask_s(sh, sw, CV_8UC1);
     for (int y = 0; y < sh; ++y) {
         const uint8_t* f_row = feather_u8.ptr<uint8_t>(y);
-        const uint8_t* d_row = diff_g.ptr<uint8_t>(y);
+        const float* d_row = disc.ptr<float>(y);
         uint8_t* m_row = mask_s.ptr<uint8_t>(y);
         for (int x = 0; x < sw; ++x) {
             const float fv = static_cast<float>(f_row[x]) * (1.0f / 255.0f);
@@ -288,11 +324,11 @@ CamResult ZoomSatController::BlendCenterFeatheredFusion(const cv::Mat& wide_view
                 m_row[x] = 0;
                 continue;
             }
-            const float dv = static_cast<float>(d_row[x]);
-            // Soft parallax suppression between diff=18..48
+            const float dv = d_row[x];
+            // Tight parallax hard-reject gate: [0.06 .. 0.14] -> 0.0 (zero foreground ghosting!)
             float ghost_keep = 1.0f;
-            if (dv > 18.0f) {
-                ghost_keep = std::max(0.0f, 1.0f - (dv - 18.0f) / 30.0f);
+            if (dv > 0.06f) {
+                ghost_keep = std::max(0.0f, 1.0f - (dv - 0.06f) / 0.08f);
             }
             const int w_u8 = static_cast<int>(std::lround(fv * ghost_keep * pw * 255.0f));
             m_row[x] = static_cast<uint8_t>(std::max(0, std::min(255, w_u8)));
@@ -302,26 +338,37 @@ CamResult ZoomSatController::BlendCenterFeatheredFusion(const cv::Mat& wide_view
     cv::Mat mask_full;
     cv::resize(mask_s, mask_full, cv::Size(W, H), 0, 0, cv::INTER_LINEAR);
 
+    // 3. High-Frequency Optical Detail Transfer (zero base-color/p05 shift & zero 80%->8% cliff!):
+    //    Inject Tele's high-pass optical detail (Tele - LowPass(Tele)) onto Wide's base tone so
+    //    Wide's color/black-floor stay 100% continuous right across h_start while center sharpness rises!
+    cv::Mat tele_lp;
+    cv::GaussianBlur(tele_view, tele_lp, cv::Size(7, 7), 1.8);
+
     out_canvas.create(H, W, CV_8UC3);
     for (int y = 0; y < H; ++y) {
         const uint8_t* w_row = wide_view.ptr<uint8_t>(y);
         const uint8_t* t_row = tele_view.ptr<uint8_t>(y);
+        const uint8_t* lp_row = tele_lp.ptr<uint8_t>(y);
         const uint8_t* m_row = mask_full.ptr<uint8_t>(y);
         uint8_t* o_row = out_canvas.ptr<uint8_t>(y);
         for (int x = 0; x < W; ++x) {
-            const uint32_t au = m_row[x];
-            if (au == 0U) {
-                const int c = x * 3;
+            const int au = static_cast<int>(m_row[x]);
+            const int c = x * 3;
+            if (au == 0) {
                 o_row[c + 0] = w_row[c + 0];
                 o_row[c + 1] = w_row[c + 1];
                 o_row[c + 2] = w_row[c + 2];
             } else {
-                const uint32_t a = au + (au >> 7);
-                const uint32_t ia = 256U - a;
-                const int c = x * 3;
-                o_row[c + 0] = static_cast<uint8_t>((w_row[c + 0] * ia + t_row[c + 0] * a + 128U) >> 8);
-                o_row[c + 1] = static_cast<uint8_t>((w_row[c + 1] * ia + t_row[c + 1] * a + 128U) >> 8);
-                o_row[c + 2] = static_cast<uint8_t>((w_row[c + 2] * ia + t_row[c + 2] * a + 128U) >> 8);
+                const int a = au + (au >> 7);  // 0..256
+                const int db = static_cast<int>(t_row[c + 0]) - static_cast<int>(lp_row[c + 0]);
+                const int dg = static_cast<int>(t_row[c + 1]) - static_cast<int>(lp_row[c + 1]);
+                const int dr = static_cast<int>(t_row[c + 2]) - static_cast<int>(lp_row[c + 2]);
+                const int ob = static_cast<int>(w_row[c + 0]) + ((db * a) >> 8);
+                const int og = static_cast<int>(w_row[c + 1]) + ((dg * a) >> 8);
+                const int or_ = static_cast<int>(w_row[c + 2]) + ((dr * a) >> 8);
+                o_row[c + 0] = static_cast<uint8_t>(std::max(0, std::min(255, ob)));
+                o_row[c + 1] = static_cast<uint8_t>(std::max(0, std::min(255, og)));
+                o_row[c + 2] = static_cast<uint8_t>(std::max(0, std::min(255, or_)));
             }
         }
     }
@@ -927,12 +974,40 @@ CamResult ZoomSatController::RenderZoomJpeg(const domain::SyncedDualFrame& frame
     const bool run_cpu_spatial_dn = do_zdn && !tnr_active;
     float cf_weight_applied = 0.0f;
 
+    // Fetch per-camera Midtone-Preserving Shadow-Toe LUTs ONCE so Wide and Tele align their
+    // black floors BEFORE cross-fade & pure-Tele rendering (eliminates washed-out Tele p05 jump!).
+    uint8_t wide_toe_lut[256];
+    uint8_t tele_toe_lut[256];
+    bool apply_wide_toe = false;
+    bool apply_tele_toe = false;
+    if (shadow_toe_enable_.load(std::memory_order_relaxed)) {
+        const bool w_on = shadow_toe_eff_.load(std::memory_order_relaxed) > 0.01f;
+        const bool t_on = shadow_toe_tele_eff_.load(std::memory_order_relaxed) > 0.01f;
+        if (w_on || t_on) {
+            std::lock_guard<std::mutex> lock(toe_mtx_);
+            if (shadow_toe_lut_ready_) {
+                if (w_on) {
+                    std::memcpy(wide_toe_lut, shadow_toe_lut_, sizeof(wide_toe_lut));
+                    apply_wide_toe = true;
+                }
+                if (t_on) {
+                    std::memcpy(tele_toe_lut, shadow_toe_tele_lut_, sizeof(tele_toe_lut));
+                    apply_tele_toe = true;
+                }
+            }
+        }
+    }
+
     if (alpha <= 0.001f) {
         // Pure Wide digital zoom with smooth pre-pan + LANCZOS4 + noise-gated sharpen
         CropZoomNv12ToBgr(frame.wide, z, out_width, out_height, canvas,
                           static_cast<float>(pan_wx), static_cast<float>(pan_wy),
                           run_cpu_spatial_dn, zdn_start, zdn_str, cur_stress);
         ApplyNoiseGatedSharpen(canvas, z, 1.50f, 0.20f, 9);
+        if (apply_wide_toe) {
+            ColorShadingCorrector::ApplyShadowToeBgr(
+                canvas.data, canvas.cols, canvas.rows, static_cast<int>(canvas.step), wide_toe_lut);
+        }
 
         // Pre-Handoff Feathered Tele Center Fusion (0.65*s .. h_start, e.g. 1.57x..2.47x):
         // Reuses the ALREADY streaming DUAL_SYNC Tele 60fps frames (0MB extra RAM!) to ramp
@@ -1004,8 +1079,24 @@ CamResult ZoomSatController::RenderZoomJpeg(const domain::SyncedDualFrame& frame
                 cv::warpAffine(ones_mask, tele_valid_small, Ms, cv::Size(sw, sh),
                                cv::INTER_NEAREST | cv::WARP_INVERSE_MAP, cv::BORDER_CONSTANT, cv::Scalar(0));
 
+                if (apply_tele_toe && !tele_view.empty()) {
+                    ColorShadingCorrector::ApplyShadowToeBgr(
+                        tele_view.data, tele_view.cols, tele_view.rows, static_cast<int>(tele_view.step), tele_toe_lut);
+                }
                 if (color_match_.load(std::memory_order_relaxed)) {
-                    // Align Tele tone closely onto Wide (alpha=0.05) so center injection has zero color patch
+                    // Learn Tele->Wide RGB ratio on aligned overlap so pure-Tele handoff decays smoothly!
+                    const cv::Scalar mw = cv::mean(canvas, tele_valid_small.empty() ? cv::noArray() : cv::Mat());
+                    const cv::Scalar mt = cv::mean(tele_view);
+                    if (mw[0] > 15.0 && mw[1] > 15.0 && mw[2] > 15.0 &&
+                        mt[0] > 15.0 && mt[1] > 15.0 && mt[2] > 15.0) {
+                        std::lock_guard<std::mutex> tlock(tone_mtx_);
+                        for (int c = 0; c < 3; ++c) {
+                            const float raw_g = static_cast<float>(std::max(0.80, std::min(1.25, mw[c] / mt[c])));
+                            tele_tone_gain_[c] = 0.75f * tele_tone_gain_[c] + 0.25f * raw_g;
+                        }
+                        tele_tone_ts_us_ = SteadyNowUs();
+                    }
+                    // Align Tele tone closely onto Wide (alpha=0.05) before high-pass detail extraction
                     (void)MatchTransitionTone(canvas, tele_view, tele_valid_small, 0.05f);
                 }
                 cv::Mat fused;
@@ -1030,6 +1121,47 @@ CamResult ZoomSatController::RenderZoomJpeg(const domain::SyncedDualFrame& frame
         }
         // Restrained noise-gated sharpening (higher coring=10 prevents amplifying noise blobs at 7.65x!)
         ApplyNoiseGatedSharpen(canvas, tele_z, 1.05f, 0.20f, 10);
+        if (apply_tele_toe) {
+            ColorShadingCorrector::ApplyShadowToeBgr(
+                canvas.data, canvas.cols, canvas.rows, static_cast<int>(canvas.step), tele_toe_lut);
+        }
+        // Exponentially smooth residual Tele->Wide tone bridge after crossing alpha=1.0 (tau=0.6s)
+        // so entering pure Tele at 2.85x NEVER produces an abrupt color pop!
+        if (color_match_.load(std::memory_order_relaxed) && msrc == domain::MainCameraSource::AUTO_SAT) {
+            float g_eff[3] = {1.0f, 1.0f, 1.0f};
+            bool apply_bridge = false;
+            {
+                std::lock_guard<std::mutex> tlock(tone_mtx_);
+                const uint64_t now_us = SteadyNowUs();
+                if (tele_tone_ts_us_ > 0ULL && now_us >= tele_tone_ts_us_) {
+                    const double dt_s = static_cast<double>(now_us - tele_tone_ts_us_) * 1e-6;
+                    // Smooth decay from 1.0 -> 0.35 residual bridge (keeps residual cyan/tint neutral!)
+                    const float decay = static_cast<float>(0.35 + 0.65 * std::exp(-dt_s / 0.60));
+                    for (int c = 0; c < 3; ++c) {
+                        g_eff[c] = 1.0f + (tele_tone_gain_[c] - 1.0f) * decay;
+                        if (std::fabs(g_eff[c] - 1.0f) >= 0.012f) apply_bridge = true;
+                    }
+                }
+            }
+            if (apply_bridge) {
+                uint8_t blut[3][256];
+                for (int c = 0; c < 3; ++c) {
+                    for (int v = 0; v < 256; ++v) {
+                        const int o = static_cast<int>(std::lround(static_cast<float>(v) * g_eff[c]));
+                        blut[c][v] = static_cast<uint8_t>(std::max(0, std::min(255, o)));
+                    }
+                }
+                for (int y = 0; y < canvas.rows; ++y) {
+                    uint8_t* p = canvas.ptr<uint8_t>(y);
+                    for (int x = 0; x < canvas.cols; ++x) {
+                        p[0] = blut[0][p[0]];
+                        p[1] = blut[1][p[1]];
+                        p[2] = blut[2][p[2]];
+                        p += 3;
+                    }
+                }
+            }
+        }
     } else {
         // Transition Cross-Fade Zone (z >= 1.02*s): Wide & Tele are already centered on Tele's
         // optical center and overlap 100% full-frame (zero missing-border blurry seam!).
@@ -1038,6 +1170,10 @@ CamResult ZoomSatController::RenderZoomJpeg(const domain::SyncedDualFrame& frame
                           static_cast<float>(pan_wx), static_cast<float>(pan_wy),
                           run_cpu_spatial_dn, zdn_start, zdn_str, cur_stress);
         ApplyNoiseGatedSharpen(wide_view, z, 1.50f, 0.20f, 9);
+        if (apply_wide_toe) {
+            ColorShadingCorrector::ApplyShadowToeBgr(
+                wide_view.data, wide_view.cols, wide_view.rows, static_cast<int>(wide_view.step), wide_toe_lut);
+        }
 
         // Fast 2x NV12 downscale BEFORE cvtColor for <=960w canvases (4x fewer Tele pixels -> ~3x faster!)
         cv::Mat tele_bgr;
@@ -1156,8 +1292,25 @@ CamResult ZoomSatController::RenderZoomJpeg(const domain::SyncedDualFrame& frame
             }
         }
 
+        if (apply_tele_toe && !tele_view.empty()) {
+            ColorShadingCorrector::ApplyShadowToeBgr(
+                tele_view.data, tele_view.cols, tele_view.rows, static_cast<int>(tele_view.step), tele_toe_lut);
+        }
+
         // Lens-agnostic real-time bi-directional color/luma alignment across handoff zone
         if (color_match_.load(std::memory_order_relaxed)) {
+            // Update learned Tele->Wide tone bridge ratio from aligned overlap
+            const cv::Scalar mw = cv::mean(wide_view);
+            const cv::Scalar mt = cv::mean(tele_view);
+            if (mw[0] > 15.0 && mw[1] > 15.0 && mw[2] > 15.0 &&
+                mt[0] > 15.0 && mt[1] > 15.0 && mt[2] > 15.0) {
+                std::lock_guard<std::mutex> tlock(tone_mtx_);
+                for (int c = 0; c < 3; ++c) {
+                    const float raw_g = static_cast<float>(std::max(0.80, std::min(1.25, mw[c] / mt[c])));
+                    tele_tone_gain_[c] = 0.70f * tele_tone_gain_[c] + 0.30f * raw_g;
+                }
+                tele_tone_ts_us_ = SteadyNowUs();
+            }
             (void)MatchTransitionTone(wide_view, tele_view, tele_valid_small, alpha);
         }
 
@@ -1180,25 +1333,6 @@ CamResult ZoomSatController::RenderZoomJpeg(const domain::SyncedDualFrame& frame
 
     if (post_hook && alpha < 0.5f) {
         post_hook(canvas.data, canvas.cols, canvas.rows, static_cast<int>(canvas.step));
-    }
-
-    // Unified Wide + Tele Midtone-Preserving Shadow-Toe LUT (<0.12ms, 0MB RAM, anchored at Y=128):
-    // Deepens washed-out shadows without shifting midtones or fighting 3A-Sync brightness control!
-    if (shadow_toe_enable_.load(std::memory_order_relaxed) &&
-        shadow_toe_eff_.load(std::memory_order_relaxed) > 0.01f) {
-        uint8_t lut[256];
-        bool ready = false;
-        {
-            std::lock_guard<std::mutex> lock(toe_mtx_);
-            if (shadow_toe_lut_ready_) {
-                std::memcpy(lut, shadow_toe_lut_, sizeof(lut));
-                ready = true;
-            }
-        }
-        if (ready) {
-            ColorShadingCorrector::ApplyShadowToeBgr(
-                canvas.data, canvas.cols, canvas.rows, static_cast<int>(canvas.step), lut);
-        }
     }
 
     // Motion-Adaptive Temporal Noise Reduction on zoomed canvas (z >= 1.35x, <0.35ms, <0.7MB):

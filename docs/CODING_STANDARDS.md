@@ -88,3 +88,14 @@
 
 - **Bash 脚本**：统一 `#!/usr/bin/env bash` + `set -euo pipefail`，动态读取 `KVER=$(uname -r)` 与本机 `PARTUUID`，支持幂等、`--check`、`--dry-run`。
 - **Git 原子提交**：遵循 Conventional Commits（`feat:` / `fix:` / `perf:` / `refactor:` / `docs:` / `chore:`），构建产物与运行期标定/抓拍文件由 `.gitignore` 排除；提交前执行 `git status` / `git diff --stat` 自检，确保无越界文件、无残留调试配置与临时文件。
+
+---
+
+## 7. 双目内参/外参 & IMU 联合标定契约（预留接口与刚体约束）
+
+- **热加载接口**：`config/cam_override_settings.txt` 预留 `stereoCalibPath=<path.yaml>`（标准 OpenCV `FileStorage` YAML/XML，含 `K0, D0, K1, D1` 及可选 `R, T`）。路径为空或文件不存在时，`OnlineSpatialAligner::LoadStereoCalibration()` 返回 `CAM_RESULT_SCENE_NOT_MATCHED` 并**零开销无缝回退至在线 ORB 4-DoF 对齐**；加载有效内参后自动对 ORB 特征点执行 `cv::undistortPoints` 去畸变并以 `tele_fx / wide_fx` 作为光学倍率先验。
+- **标定刚体约束（物理铁律）**：
+  1. **内参（$K, D$）**：仅与镜头光路和焦距相关；只要不拧动调焦环/不换镜头，整组模组拆装或装机后依然永久有效。
+  2. **双目外参（$R_{w\to t}, t_{w\to t}$）**：依赖 CAM0 与 CAM1 之间的**刚体相对位姿**；桌面软排线测试阶段无需做外参标定，须等双目固定至无人机刚性支架后再标定一次。
+  3. **相机-IMU 外参（$T_{\text{cam}\_\text{imu}}$）**：要求双目支架与 IMU 刚性固连在同一块机身/减震板上（三者相对位置不可松动）；若相机装在独立活动云台上，则不能使用固定外参，需结合云台编码器实时解算。
+  4. **3D 视差边界**：即使双目内外参 100% 精确，单一 2D 变换也无法同时对齐近景（~1m）与远景（~3m）；因此切换前融合必须采用**边缘梯度视差硬剔除 + 高频细节注入**（严禁对未对齐前景做原始像素覆盖）。

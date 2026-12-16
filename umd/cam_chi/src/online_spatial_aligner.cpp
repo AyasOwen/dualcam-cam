@@ -47,6 +47,8 @@ struct OnlineSpatialAligner::Impl {
     float pending_dx{0.0f};
     float pending_dy{0.0f};
     float pending_scale{2.45f};
+    domain::StereoCalibration stereo_calib{};
+    cv::Mat wide_K_mat, wide_D_mat, tele_K_mat, tele_D_mat;
 
     void PreferredTierOrder(int order[3]) const noexcept {
         if (expected_scale < 3.0f) {
@@ -103,6 +105,81 @@ void OnlineSpatialAligner::Reset() {
     impl_->miss_streak = 0;
     impl_->displace_streak = 0;
     impl_->locked_crop_tier = -1;
+}
+
+CamResult OnlineSpatialAligner::LoadStereoCalibration(const std::string& path) {
+    std::lock_guard<std::mutex> lock(impl_->mtx);
+    impl_->stereo_calib = domain::StereoCalibration{};
+    impl_->wide_K_mat.release();
+    impl_->wide_D_mat.release();
+    impl_->tele_K_mat.release();
+    impl_->tele_D_mat.release();
+    if (path.empty()) {
+        return CAM_RESULT_SCENE_NOT_MATCHED;
+    }
+    try {
+        cv::FileStorage fs(path, cv::FileStorage::READ);
+        if (!fs.isOpened()) {
+            UMD_LOG(UMD_LOG_ZOOM, "Stereo calib file not found (%s) -> using online ORB fallback", path.c_str());
+            return CAM_RESULT_SCENE_NOT_MATCHED;
+        }
+        cv::Mat K0, D0, K1, D1, R, T;
+        fs["K0"] >> K0;
+        fs["D0"] >> D0;
+        fs["K1"] >> K1;
+        fs["D1"] >> D1;
+        fs["R"] >> R;
+        fs["T"] >> T;
+        if (K0.rows == 3 && K0.cols == 3 && K1.rows == 3 && K1.cols == 3) {
+            K0.convertTo(impl_->wide_K_mat, CV_64F);
+            K1.convertTo(impl_->tele_K_mat, CV_64F);
+            if (!D0.empty()) D0.convertTo(impl_->wide_D_mat, CV_64F);
+            if (!D1.empty()) D1.convertTo(impl_->tele_D_mat, CV_64F);
+            for (int i = 0; i < 9; ++i) {
+                impl_->stereo_calib.wide_K[i] = impl_->wide_K_mat.at<double>(i / 3, i % 3);
+                impl_->stereo_calib.tele_K[i] = impl_->tele_K_mat.at<double>(i / 3, i % 3);
+            }
+            for (int i = 0; i < 5 && !impl_->wide_D_mat.empty() && i < static_cast<int>(impl_->wide_D_mat.total()); ++i) {
+                impl_->stereo_calib.wide_D[i] = impl_->wide_D_mat.at<double>(i);
+            }
+            for (int i = 0; i < 5 && !impl_->tele_D_mat.empty() && i < static_cast<int>(impl_->tele_D_mat.total()); ++i) {
+                impl_->stereo_calib.tele_D[i] = impl_->tele_D_mat.at<double>(i);
+            }
+            impl_->stereo_calib.intrinsics_valid = true;
+            const double w_fx = impl_->stereo_calib.wide_K[0];
+            const double t_fx = impl_->stereo_calib.tele_K[0];
+            if (w_fx > 10.0 && t_fx > 10.0) {
+                const float ratio = static_cast<float>(t_fx / w_fx);
+                if (ratio >= 1.15f && ratio <= 9.5f) {
+                    impl_->expected_scale = ratio;
+                    impl_->pending_scale = ratio;
+                }
+            }
+        }
+        if (R.rows == 3 && R.cols == 3 && T.total() >= 3) {
+            cv::Mat Rd, Td;
+            R.convertTo(Rd, CV_64F);
+            T.convertTo(Td, CV_64F);
+            for (int i = 0; i < 9; ++i) impl_->stereo_calib.R_w2t[i] = Rd.at<double>(i / 3, i % 3);
+            for (int i = 0; i < 3; ++i) impl_->stereo_calib.T_w2t[i] = Td.at<double>(i);
+            impl_->stereo_calib.extrinsics_valid = true;
+        }
+        if (!impl_->stereo_calib.intrinsics_valid) {
+            return CAM_RESULT_E_INVALID_PARAM;
+        }
+        UMD_LOG(UMD_LOG_ZOOM,
+                "Loaded stereo calibration (%s): intrinsics=1 extrinsics=%d focalScale=%.2fx",
+                path.c_str(), impl_->stereo_calib.extrinsics_valid ? 1 : 0,
+                static_cast<double>(impl_->expected_scale));
+        return CAM_RESULT_SUCCESS;
+    } catch (...) {
+        return CAM_RESULT_E_INVALID_PARAM;
+    }
+}
+
+bool OnlineSpatialAligner::HasStereoCalibration() const noexcept {
+    std::lock_guard<std::mutex> lock(impl_->mtx);
+    return impl_->stereo_calib.intrinsics_valid;
 }
 
 domain::SpatialAlignment OnlineSpatialAligner::GetAlignment() const {
@@ -223,10 +300,24 @@ CamResult OnlineSpatialAligner::Update(const domain::FrameBuffer& wide,
             continue;
         }
 
-        // 4. Fit 4-DoF Similarity Transform (scale, rotation, tx, ty) via RANSAC
+        // 4. Fit 4-DoF Similarity Transform (scale, rotation, tx, ty) via RANSAC.
+        //    When offline stereo intrinsics (K0,D0,K1,D1) are loaded, undistort keypoints first
+        //    so 120-deg Wide barrel distortion never biases outer-FOV alignment!
+        std::vector<cv::Point2f> fit_w = pts_w;
+        std::vector<cv::Point2f> fit_t = pts_t;
+        {
+            std::lock_guard<std::mutex> lock(impl_->mtx);
+            if (impl_->stereo_calib.intrinsics_valid &&
+                !impl_->wide_K_mat.empty() && !impl_->tele_K_mat.empty()) {
+                cv::undistortPoints(pts_w, fit_w, impl_->wide_K_mat, impl_->wide_D_mat,
+                                    cv::noArray(), impl_->wide_K_mat);
+                cv::undistortPoints(pts_t, fit_t, impl_->tele_K_mat, impl_->tele_D_mat,
+                                    cv::noArray(), impl_->tele_K_mat);
+            }
+        }
         cv::Mat inlier_mask;
         cv::Mat cand_M = cv::estimateAffinePartial2D(
-            pts_w, pts_t, inlier_mask, cv::RANSAC, 12.0, 400, 0.99, 10);
+            fit_w, fit_t, inlier_mask, cv::RANSAC, 12.0, 400, 0.99, 10);
         if (cand_M.empty() || cand_M.rows != 2 || cand_M.cols != 3) {
             continue;
         }

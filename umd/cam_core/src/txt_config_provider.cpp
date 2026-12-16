@@ -262,6 +262,8 @@ CamResult TxtConfigProvider::ParseContent(const std::string& content,
                 }
             } else if (key == "telecalibpath") {
                 out_settings.tele_calib_path = val_str;
+            } else if (key == "stereocalibpath") {
+                out_settings.stereo_calib_path = val_str;
             } else if (key == "glaremode") {
                 if (val_low == "off") {
                     out_settings.glare_mode = domain::GlareMode::OFF;
