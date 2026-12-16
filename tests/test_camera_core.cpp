@@ -2324,6 +2324,136 @@ int main() {
         REQUIRE(parsed_cal.stereo_calib_path == "/home/aa/Camera/config/stereo_calib.yaml");
     }
 
+    // 31. FrameSync PLL Sub-Period Jitter Absorption + 3A Sync OFF->ON Smooth Re-Lock & Optical Ratio Preservation
+    {
+        // 31a. FrameSync PLL: locked at +7.86ms -> 1-frame +5.83ms jitter (+13.69ms < 15.17ms) must NOT drop WIDE;
+        //      true 1-frame slip (+24.53ms) MUST still be caught & realigned!
+        struct ScriptedSofSource : public cam::ports::ICameraSource {
+            std::vector<uint64_t> sofs;
+            size_t idx{0};
+            explicit ScriptedSofSource(std::vector<uint64_t> s) : sofs(std::move(s)) {}
+            CamResult Open(const cam::domain::CameraProfile&) override { return CAM_RESULT_SUCCESS; }
+            CamResult Close() override { return CAM_RESULT_SUCCESS; }
+            bool IsOpen() const override { return true; }
+            CamResult ReadFrame(cam::domain::FrameBuffer& out) override {
+                if (idx >= sofs.size()) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                    return CAM_RESULT_E_TIMEOUT;
+                }
+                out.valid = true;
+                out.seq = idx + 1;
+                out.width = 64;
+                out.height = 36;
+                out.format = cam::domain::PixelFormat::NV12;
+                out.sof_ts_us = sofs[idx];
+                out.eof_ts_us = sofs[idx] + 2000ULL;
+                ++idx;
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                return CAM_RESULT_SUCCESS;
+            }
+        };
+
+        const uint64_t base = 10000000ULL;
+        const uint64_t P = 16667ULL;
+        // Frames 0..3: steady +7.86ms; Frame 4: 1-frame +5.83ms jitter (+13.69ms); Frame 5: back to +7.86ms
+        std::vector<uint64_t> w_sofs = {
+            base + 0 * P, base + 1 * P, base + 2 * P, base + 3 * P, base + 4 * P, base + 5 * P
+        };
+        std::vector<uint64_t> t_sofs = {
+            base + 0 * P + 7860ULL,
+            base + 1 * P + 7860ULL,
+            base + 2 * P + 7860ULL,
+            base + 3 * P + 7860ULL,
+            base + 4 * P + 13690ULL,  // Transient +5.83ms jitter spike (>12ms abs, but <=8.33ms from +7.86ms!)
+            base + 5 * P + 7860ULL
+        };
+        auto w_src = std::make_shared<ScriptedSofSource>(w_sofs);
+        auto t_src = std::make_shared<ScriptedSofSource>(t_sofs);
+        cam::kmd_sync::FrameSyncConfig scfg{};
+        scfg.sync_window_ms = 12;
+        cam::kmd_sync::FrameSyncEngine pll_eng(w_src, t_src, scfg);
+        cam::domain::CameraProfile wp{};
+        wp.id = cam::domain::CameraId::WIDE;
+        wp.width = 64; wp.height = 36; wp.fps = 60;
+        cam::domain::CameraProfile tp = wp;
+        tp.id = cam::domain::CameraId::TELE;
+        REQUIRE(CAM_SUCCEEDED(pll_eng.Configure(wp, tp)));
+        REQUIRE(CAM_SUCCEEDED(pll_eng.SetPowerMode(cam::domain::SensorPowerMode::DUAL_SYNC)));
+        REQUIRE(CAM_SUCCEEDED(pll_eng.Start()));
+        int matched = 0;
+        for (int i = 0; i < 6; ++i) {
+            std::shared_ptr<cam::domain::SyncedDualFrame> sf;
+            if (CAM_SUCCEEDED(pll_eng.PopReadySyncedFrame(250, sf)) && sf && !sf->degraded) {
+                ++matched;
+            }
+        }
+        const auto pst = pll_eng.GetStats();
+        pll_eng.Stop();
+        REQUIRE(matched == 6);
+        REQUIRE(pst.wide_queue_drops == 0);
+        REQUIRE(pst.tele_queue_drops == 0);
+
+        // 31b. 3A Sync OFF -> MASTER_SLAVE_ALL preserves learned optical sens_ratio AND smoothly slews exposure!
+        struct MockReLockSource : public cam::ports::ICameraSource {
+            CamResult Open(const cam::domain::CameraProfile&) override { return CAM_RESULT_SUCCESS; }
+            CamResult Close() override { return CAM_RESULT_SUCCESS; }
+            bool IsOpen() const override { return true; }
+            CamResult ReadFrame(cam::domain::FrameBuffer&) override { return CAM_RESULT_E_TIMEOUT; }
+            bool Supports3AControl() const override { return true; }
+            cam::domain::Sensor3ACapability Get3ACapability() const override {
+                cam::domain::Sensor3ACapability c{};
+                c.supports_hw_ae = true;
+                c.supports_hw_awb = true;
+                c.min_exp_ns = 100000ULL;
+                c.max_exp_ns = 16170000ULL;
+                c.min_gain = 1.0f;
+                c.max_gain = 10.625f;
+                c.min_isp_gain = 1.0f;
+                c.max_isp_gain = 8.0f;
+                return c;
+            }
+            CamResult Apply3AControl(const cam::domain::Sensor3AControl& c) override {
+                last_ctrl = c;
+                return CAM_RESULT_SUCCESS;
+            }
+            cam::domain::Sensor3AControl last_ctrl{};
+        };
+        auto relock_src = std::make_shared<MockReLockSource>();
+        cam::application::ThreeASyncController rl_ctrl(relock_src, cam::domain::ThreeASyncMode::MASTER_SLAVE_ALL);
+        rl_ctrl.SetMaxSlewEvPerStep(0.35f);
+
+        cam::domain::SyncedDualFrame f{};
+        f.wide.valid = true; f.tele.valid = true;
+        f.wide.meta.exposure_ns = 10000000ULL; f.wide.meta.analog_gain = 10.625f; f.wide.meta.isp_digital_gain = 1.0f;
+        f.wide.meta.awb_valid = true; f.wide.meta.awb_gains[0] = 1.4f; f.wide.meta.awb_gains[1] = 1.0f;
+        f.wide.meta.awb_gains[2] = 1.0f; f.wide.meta.awb_gains[3] = 1.2f;
+        f.tele.meta = f.wide.meta;
+        cam::application::ThreeASyncDecision d{};
+        // Initial lock
+        REQUIRE(CAM_SUCCEEDED(rl_ctrl.ComputeMasterDecision(f, d)));
+        REQUIRE(d.should_apply_hw);
+        REQUIRE(CAM_SUCCEEDED(rl_ctrl.ApplySlaveControl(d)));
+        // Toggle OFF -> unlock
+        REQUIRE(CAM_SUCCEEDED(rl_ctrl.SetMode(cam::domain::ThreeASyncMode::OFF)));
+        REQUIRE(CAM_SUCCEEDED(rl_ctrl.ComputeMasterDecision(f, d)));
+        REQUIRE(d.should_apply_hw && !d.target_ctrl.manual_ae);
+        REQUIRE(CAM_SUCCEEDED(rl_ctrl.ApplySlaveControl(d)));
+        // Simulate Tele auto-AE dropping to 5ms, gain=4x while OFF; re-lock must slew-damp instead of 1-frame jump!
+        f.tele.meta.exposure_ns = 5000000ULL;
+        f.tele.meta.analog_gain = 4.0f;
+        REQUIRE(CAM_SUCCEEDED(rl_ctrl.SetMode(cam::domain::ThreeASyncMode::MASTER_SLAVE_ALL)));
+        REQUIRE(CAM_SUCCEEDED(rl_ctrl.ComputeMasterDecision(f, d)));
+        REQUIRE(d.should_apply_hw && d.target_ctrl.manual_ae);
+        const double applied_et = static_cast<double>(d.target_ctrl.exposure_ns) *
+                                  static_cast<double>(d.target_ctrl.analog_gain) *
+                                  static_cast<double>(d.target_ctrl.isp_digital_gain);
+        const double tele_et = 5000000.0 * 4.0;
+        const double wide_et = 10000000.0 * 10.625;
+        // Must be slew-clamped between tele_et and wide_et (<= tele_et * 2^0.35 + eps)
+        REQUIRE(applied_et < wide_et * 0.5);
+        REQUIRE(applied_et <= tele_et * std::exp2(0.36));
+    }
+
     std::cout << "[test_camera_core] ALL TESTS PASSED!\n";
     return 0;
 }

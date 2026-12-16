@@ -521,10 +521,8 @@ CamResult ThreeASyncController::SetMode(domain::ThreeASyncMode mode) {
             last_feedback_ts_us_ = 0;
             unconverged_frames_ = 0;
             if (mode == domain::ThreeASyncMode::OFF) {
-                sens_ratio_ = 1.0f;
-                wb_trim_r_ = 1.0f;
-                wb_trim_b_ = 1.0f;
-                wb_trim_learned_ = false;
+                // Preserve learned physical cross-lens optical ratios (sens_ratio_, wb_trim_r/b_)
+                // across OFF->LOCK toggles so re-locking avoids a -30Y dark flash & 25x Argus repeat() storm!
                 if (standalone_tele_relay_ && hw_locked_) {
                     unlock_standalone = true;
                     standalone_tele_relay_ = false;
@@ -1011,24 +1009,30 @@ CamResult ThreeASyncController::ComputeMasterDecision(const domain::SyncedDualFr
     const double raw_target_et = master_et * static_cast<double>(sens_ratio_);
 
     // 4a. Logarithmic exposure slew-rate damping: limits per-step brightness jump to +/-max_slew_ev_per_step_
+    //     Also smooths OFF->LOCK re-entry from Slave's live auto-AE state (prevents abrupt 10ms->16ms step!).
     double target_et = raw_target_et;
     bool slew_clamped = false;
+    double prev_et = 0.0;
     if (hw_locked_ && last_applied_.manual_ae && last_applied_.exposure_ns > 0) {
-        const double prev_et = static_cast<double>(last_applied_.exposure_ns) *
-                               static_cast<double>(std::max(0.1f, last_applied_.analog_gain)) *
-                               static_cast<double>(std::max(1.0f, last_applied_.isp_digital_gain));
-        if (prev_et > 1.0) {
-            const double max_ratio = std::exp2(static_cast<double>(max_slew_ev_per_step_));
-            const double min_ratio = 1.0 / max_ratio;
-            const double lo_et = prev_et * min_ratio;
-            const double hi_et = prev_et * max_ratio;
-            if (target_et > hi_et) {
-                target_et = hi_et;
-                slew_clamped = true;
-            } else if (target_et < lo_et) {
-                target_et = lo_et;
-                slew_clamped = true;
-            }
+        prev_et = static_cast<double>(last_applied_.exposure_ns) *
+                  static_cast<double>(std::max(0.1f, last_applied_.analog_gain)) *
+                  static_cast<double>(std::max(1.0f, last_applied_.isp_digital_gain));
+    } else if (!hw_locked_ && last_applied_.seq_id > 0 && tm.exposure_ns > 0ULL && tm.analog_gain > 0.05f) {
+        prev_et = static_cast<double>(tm.exposure_ns) *
+                  static_cast<double>(tm.analog_gain) *
+                  static_cast<double>(std::max(1.0f, tm.isp_digital_gain));
+    }
+    if (prev_et > 1.0) {
+        const double max_ratio = std::exp2(static_cast<double>(max_slew_ev_per_step_));
+        const double min_ratio = 1.0 / max_ratio;
+        const double lo_et = prev_et * min_ratio;
+        const double hi_et = prev_et * max_ratio;
+        if (target_et > hi_et) {
+            target_et = hi_et;
+            slew_clamped = true;
+        } else if (target_et < lo_et) {
+            target_et = lo_et;
+            slew_clamped = true;
         }
     }
     last_slew_clamped_ = slew_clamped;

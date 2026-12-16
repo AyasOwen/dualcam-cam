@@ -655,11 +655,16 @@ void FrameSyncEngine::EvaluateSyncInstant() {
                 }
             }
             const bool in_grace = (grace_until > 0 && now_us < grace_until);
-            // Acquisition vs tracking hysteresis:
+            const int64_t period_us =
+                (wide_profile_.fps > 0) ? (1000000LL / static_cast<int64_t>(wide_profile_.fps)) : 16667LL;
+            // Acquisition vs locked PLL tracking:
             //  - During initial 150ms post-warmup acquisition (in_grace), lock tightly within
             //    half_period+0.5ms (8.83ms @ 60fps) so we ALWAYS latch onto the true nearest
             //    neighbor (|dt|<=8.33ms) instead of an unstable +11.8ms far neighbor.
-            //  - After lock, track with +4.5ms hysteresis (12.83ms @ 60fps) to absorb clock jitter.
+            //  - Once locked (!in_grace && sync_locked), track within eff_window_us (12ms) OR
+            //    absorb single-frame sub-period VI/Argus timestamp jitter when |delta - last_dt|
+            //    <= half_period_us AND |delta| < period_us - 1.5ms (strictly <1 full frame; true
+            //    1-frame slips always have |delta - last_dt| ~ period_us > half_period_us!).
             const int64_t eff_window_us =
                 in_grace ? std::min<int64_t>(window_us, half_period_us + 500)
                          : std::min<int64_t>(static_cast<int64_t>(cfg_.sync_window_ms) * 1000,
@@ -668,8 +673,13 @@ void FrameSyncEngine::EvaluateSyncInstant() {
                 const int64_t w_sof = static_cast<int64_t>(wide_q_.front()->sof_ts_us);
                 const int64_t t_sof = static_cast<int64_t>(tele_q_.front()->sof_ts_us);
                 const int64_t delta_us = t_sof - w_sof;
+                const bool within_abs = (std::llabs(delta_us) <= eff_window_us);
+                const bool pll_same_pair =
+                    !in_grace && stats_.sync_locked &&
+                    (std::llabs(delta_us - stats_.last_phase_delta_us) <= half_period_us) &&
+                    (std::llabs(delta_us) < (period_us - 1500LL));
 
-                if (std::llabs(delta_us) <= eff_window_us) {
+                if (within_abs || pll_same_pair) {
                     auto out = AllocatePooledSyncedFrame();
                     out->power_mode = mode;
                     out->wide = std::move(*wide_q_.front());
@@ -678,7 +688,10 @@ void FrameSyncEngine::EvaluateSyncInstant() {
                     tele_q_.pop_front();
                     out->phase_delta_us = delta_us;
                     out->degraded = false;
-                    stats_.last_phase_delta_us = delta_us;
+                    // Keep PLL anchor pinned to clean steady-state phase during 1-frame jitter spikes
+                    if (within_abs) {
+                        stats_.last_phase_delta_us = delta_us;
+                    }
                     stats_.sync_locked = true;
                     stats_.wide_meta = out->wide.meta;
                     stats_.tele_meta = out->tele.meta;
@@ -692,22 +705,26 @@ void FrameSyncEngine::EvaluateSyncInstant() {
                     wide_q_.pop_front();
                     if (!in_grace) ++stats_.wide_queue_drops;
                     UMD_LOG(UMD_LOG_SYNC,
-                            "%s WIDE #%llu (sof_delta=+%.2fms > %.2fms)",
+                            "%s WIDE #%llu (sof_delta=+%.2fms > %.2fms, prev_dt=%+.2fms, q=%zu/%zu)",
                             in_grace ? "phase-align discard" : "drop stale",
                             static_cast<unsigned long long>(seq),
                             static_cast<double>(delta_us) / 1000.0,
-                            static_cast<double>(eff_window_us) / 1000.0);
+                            static_cast<double>(eff_window_us) / 1000.0,
+                            static_cast<double>(stats_.last_phase_delta_us) / 1000.0,
+                            wide_q_.size(), tele_q_.size());
                 } else {
                     // Stale TELE frame -> discard & realign on next
                     const uint64_t seq = tele_q_.front()->seq;
                     tele_q_.pop_front();
                     if (!in_grace) ++stats_.tele_queue_drops;
                     UMD_LOG(UMD_LOG_SYNC,
-                            "%s TELE #%llu (sof_delta=%.2fms < -%.2fms)",
+                            "%s TELE #%llu (sof_delta=%.2fms < -%.2fms, prev_dt=%+.2fms, q=%zu/%zu)",
                             in_grace ? "phase-align discard" : "drop stale",
                             static_cast<unsigned long long>(seq),
                             static_cast<double>(delta_us) / 1000.0,
-                            static_cast<double>(eff_window_us) / 1000.0);
+                            static_cast<double>(eff_window_us) / 1000.0,
+                            static_cast<double>(stats_.last_phase_delta_us) / 1000.0,
+                            wide_q_.size(), tele_q_.size());
                 }
             }
         }
