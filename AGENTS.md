@@ -1,6 +1,6 @@
 # Camera Project Rules (Jetson Orin Nano Dual-IMX219 CamX/CHI)
 
-Authoritative contracts live in `docs/CODING_STANDARDS.md`; task playbooks, hardware gotchas, and Trace/Log triage live in workspace skill `jetson-argus-camx-dev`. Follow these hard guardrails on every change in `/home/aa/Camera`.
+Authoritative contracts live in `docs/CODING_STANDARDS.md`; multi-bot Orca division of labor lives in `docs/ORCA_BOTS.md`; task playbooks, hardware gotchas, and Trace/Log triage live in workspace skill `jetson-argus-camx-dev`. Follow these hard guardrails on every change in `/home/aa/Camera`.
 
 ## 0. Named Engineering Principles (Cite or Invoke by Name)
 - **`go-deep-before-coding`**: Read exact interfaces/hardware specs and collect live native/trace evidence before editing.
