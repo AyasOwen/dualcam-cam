@@ -1,6 +1,6 @@
-# Dual-IMX219 CamX/CHI 实时双摄系统（Jetson Orin Nano）
+# Dual-IMX219 实时双摄计算摄影平台（Jetson Orin Nano）
 
-> 面向 **NVIDIA Jetson Orin Nano (4GB)** 边缘计算平台的工业级双摄实时计算摄影与视频管线系统。项目仿照高通 **CamX / CHI** 架构从零构建，覆盖 **Linux KMD 驱动与设备树（DTBO）→ 零拷贝内存管线 → DRQ 2.0 异步调度 → 双摄 3A / SAT 连续变焦算法 → Perfetto 全栈性能剖析** 全链路，在 4GB 内存与无硬编（No NVENC）约束下实现 **60fps 零丢帧**、**`< 205 MB` 低内存占用** 与 **`1x–8x` 平滑连续变焦**。
+> 面向 **NVIDIA Jetson Orin Nano (4GB)** 边缘计算平台的双摄实时计算摄影与视频管线系统。项目从 **Linux KMD 驱动与设备树（DTBO）→ 零拷贝内存管线 → DRQ 2.0 依赖图调度 → 双摄 3A / SAT 连续变焦算法 → Perfetto 全栈性能剖析** 全链路自研，在 4GB 内存与无硬编（No NVENC）约束下实现 **60fps 零丢帧**、**`< 205 MB` 低内存占用** 与 **`1x–8x` 平滑连续变焦**。
 
 ---
 
@@ -28,9 +28,9 @@
 
 ## 项目亮点
 
-### 1. 仿 CamX/CHI 六边形分层与 `DRQ 2.0` 节点编排
-- **严格依赖隔离**：按 `driver/`（KMD + DTBO）→ `libcam_kmd_sync.so` → `libcam_core.so`（Domain/Ports/Adapters）→ `libcam_chi.so`（纯算法域）→ `camera_preview_app` 分层构建，算法层零 OS / Socket / Argus 头文件耦合。
-- **高性能节点调度**：所有 3A、SAT、LSC 及后续 EIS/AI 特性均实现为统一 `ICamNode`，运行于 `DRQ 2.0` + `PropertyBus`；主链路仅等待纯 CPU `Scene_EarlyFence`，`>3 ms` 重计算（如 `ZoomSatAlignNode`）剥离至 `BACKGROUND` 异步旁路，单摄场景由 `UsecaseTopology` 自动剪枝。
+### 1. 六边形分层与严格依赖隔离（Dependency Inversion & DRQ 2.0 DAG）
+- **严格向内依赖边界**：按 `driver/`（KMD + DTBO）→ `libcam_kmd_sync.so` → `libcam_core.so`（Domain/Ports/Adapters）→ `libcam_chi.so`（纯算法域）→ `camera_preview_app` 分层构建，Domain 与算法域零 OS / Socket / Argus / sysfs 头文件耦合，通过统一 `CamResult` 契约实现零开销跳过（`SCENE_NOT_MATCHED`）与优雅降级（`E_DEGRADED`）。
+- **节点依赖图（Dependency & Fence）调度**：所有 3A、SAT、LSC 及后续 EIS/AI 特性均实现为插件化 `ICamNode`，运行于 `DRQ 2.0` 优先级线程池与 `PropertyBus`；通过 `Scene_EarlyFence`、`StandbyReady_Fence` 等异步围栏解耦节点依赖（Dependency），主链路仅等待纯 CPU 轻量围栏，`>3 ms` 重计算（如 `ZoomSatAlignNode`）剥离至 `BACKGROUND` 旁路，单摄场景由 `UsecaseTopology` 自动剪枝。
 
 ### 2. 端到端零拷贝与 60fps 硬实时保障
 - **零拷贝图像流转**：基于只读 `NvBufSurface` Ring Buffer 指针与 `dmabuf_fd` 传递图像，规避 Tegra Block-Linear 内存拷贝开销。
@@ -43,8 +43,9 @@
 ### 4. 4GB Orin Nano 极致内存治理
 - 针对 Jetson Orin Nano 4GB（约 `3,589 MB` 可用内存、无 NVENC）场景，通过 `CUDA_MODULE_LOADING=LAZY`、`MALLOC_ARENA_MAX=1`、Lazy-StillStream 按需分配与 `ispDenoiseMode` 策略，显著降低 `nvargus-daemon` 常驻内存（节省 `100–158 MB`），为共驻外部业务预留充足算力与内存余量。
 
-### 5. 全栈可观测性与自动化回归闭环
-- **Log + Trace + Code 三位一体定位**：支持运行时 `/reload-config` 热重载正交日志/Trace 掩码，结合自研 `cam_trace_analyzer.py` 将 Perfetto `.pftrace` 微秒级调度事件与 UMD `BOOTTIME`/`TID`/`file:line` 日志精准对齐。
+### 5. 正交分级 LogMask 与全栈可观测性闭环
+- **正交 `logMask` / `traceMask` 热重载**：在 `common/include/cam_logmask.h` 中统一定义 `kmdLogMask`、`umdLogMask`（L1）、`umdVerboseMask`（L2）与 `traceMask` 单比特掩码，支持 `/reload-config` 运行时无重启动态开关；`ERR`/`WARN` 级别不受掩码限制且即时落盘。
+- **Log + Trace + Code 三位一体定位**：结合自研 `cam_trace_analyzer.py` 将 Perfetto `.pftrace` 微秒级调度事件与 UMD `[B:<boottime_ms>] [T:<tid>]`、`file:line` 日志精准对齐。
 - **证据驱动验证**：内置原生 `1280x720` NV12 画质审计（`verify_native_iq.py`）、快速变焦/连续性测试与多阶段负载压测（`cam_load_test.py`）。
 
 ---
