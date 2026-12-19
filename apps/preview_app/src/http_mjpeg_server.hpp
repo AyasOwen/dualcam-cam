@@ -18,6 +18,13 @@ public:
     CamResult Start();
     CamResult Stop();
     uint16_t GetPort() const noexcept { return port_; }
+    int ActiveMjpegClients() const noexcept { return active_mjpeg_clients_.load(std::memory_order_relaxed); }
+
+    // Unit-testable HTTP /format query & runtime switch handler (socket-free)
+    static void HandleFormatRequest(application::DualCameraService& service,
+                                    const std::string& path,
+                                    int& out_http_status,
+                                    std::string& out_json_body);
 
 private:
     void AcceptLoop();
@@ -38,6 +45,7 @@ private:
     void ServeScene(int client_fd, const std::string& path);
     void ServeAeRoi(int client_fd, const std::string& path);
     void ServeLsc(int client_fd, const std::string& path);
+    void ServeFormat(int client_fd, const std::string& path);
     void ServeCapturePhoto(int client_fd, const std::string& path);
     void ServeSnapshotMode(int client_fd, domain::PreviewMode mode);
     static bool SendAll(int fd, const void* data, size_t len);

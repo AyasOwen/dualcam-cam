@@ -9,6 +9,7 @@
 #include <string>
 #include <thread>
 
+#include "app_config_cli.hpp"
 #include "http_mjpeg_server.hpp"
 #ifdef CAM_HAS_GST_BACKEND
 #include "cam_core/adapters/gst_appsink_source.hpp"
@@ -28,61 +29,19 @@ void SignalHandler(int) {
     g_stop_requested.store(true, std::memory_order_relaxed);
 }
 
-void PrintUsage(const char* prog) {
-    std::cout << "Usage: " << prog << " [options]\n"
-              << "  --port <N>          HTTP MJPEG port (default: 8080)\n"
-              << "  --width <N>         Capture width per sensor (default: 1280)\n"
-              << "  --height <N>        Capture height per sensor (default: 720)\n"
-              << "  --still-width <N>   Optional dedicated StillStream width (0 = mode native)\n"
-              << "  --still-height <N>  Optional dedicated StillStream height (0 = mode native)\n"
-              << "  --fps <N>           Capture FPS (default: 30)\n"
-              << "  --backend argus|gst Camera backend (default: argus = native libargus HW SOF)\n"
-              << "  --config <path>     Override settings txt\n"
-              << "  --log-dir <dir>     Offline log directory (default: /home/aa/Camera/logs)\n"
-              << "  --console-log       Also echo UMD logs to stderr (default: file only)\n"
-              << "  --help              Show this help\n";
-}
-
 }  // namespace
 
 int main(int argc, char** argv) {
-    uint16_t port = 8080;
-    int width = 1280;
-    int height = 720;
-    int still_width = 0;
-    int still_height = 0;
-    int fps = 30;
-    std::string backend = "argus";
-    std::string config_path = "/home/aa/Camera/config/cam_override_settings.txt";
-    std::string log_dir = "/home/aa/Camera/logs";
-    bool console_log = false;
-
-    for (int i = 1; i < argc; ++i) {
-        const std::string arg = argv[i];
-        if (arg == "--port" && i + 1 < argc) {
-            port = static_cast<uint16_t>(std::atoi(argv[++i]));
-        } else if (arg == "--width" && i + 1 < argc) {
-            width = std::atoi(argv[++i]);
-        } else if (arg == "--height" && i + 1 < argc) {
-            height = std::atoi(argv[++i]);
-        } else if (arg == "--still-width" && i + 1 < argc) {
-            still_width = std::atoi(argv[++i]);
-        } else if (arg == "--still-height" && i + 1 < argc) {
-            still_height = std::atoi(argv[++i]);
-        } else if (arg == "--fps" && i + 1 < argc) {
-            fps = std::atoi(argv[++i]);
-        } else if (arg == "--backend" && i + 1 < argc) {
-            backend = argv[++i];
-        } else if (arg == "--config" && i + 1 < argc) {
-            config_path = argv[++i];
-        } else if (arg == "--log-dir" && i + 1 < argc) {
-            log_dir = argv[++i];
-        } else if (arg == "--console-log") {
-            console_log = true;
-        } else if (arg == "--help" || arg == "-h") {
-            PrintUsage(argv[0]);
-            return 0;
-        }
+    cam::app::AppCliOptions opts{};
+    std::string cli_err;
+    const CamResult cli_res = cam::app::ParseAppCliArgs(argc, argv, opts, cli_err);
+    if (CAM_FAILED(cli_res)) {
+        std::cerr << "[ERROR] " << cli_err << "\n" << cam::app::FormatAppUsage(argv[0]);
+        return 1;
+    }
+    if (opts.show_help) {
+        std::cout << cam::app::FormatAppUsage(argv[0]);
+        return 0;
     }
 
     std::signal(SIGINT, SignalHandler);
@@ -100,12 +59,33 @@ int main(int argc, char** argv) {
     // EGLStream::FrameConsumer::create() with BadParameter!
     (void)::unsetenv("DISPLAY");
 
-    (void)cam::LogManager::Instance().InitFileLogging(log_dir, console_log);
+    (void)cam::LogManager::Instance().InitFileLogging(opts.log_dir, opts.console_log);
+
+    auto cfg_provider = std::make_shared<cam::adapters::outbound::TxtConfigProvider>(opts.config_path);
+    {
+        cam::domain::OverrideSettings startup_cfg{};
+        const CamResult cfg_res = cfg_provider->Load(startup_cfg);
+        if (CAM_SUCCEEDED(cfg_res)) {
+            std::string cfg_err;
+            const CamResult fmt_res =
+                cam::app::ResolveCaptureFormatWithConfig(opts, startup_cfg, cfg_err);
+            if (CAM_FAILED(fmt_res)) {
+                UMD_LOG_ERR(UMD_LOG_CONFIG, fmt_res, "Startup capture format invalid: %s",
+                            cfg_err.c_str());
+                std::cerr << "[ERROR] " << cfg_err << "\n";
+                return 1;
+            }
+        } else {
+            UMD_LOG(UMD_LOG_CONFIG,
+                    "startup config pre-load skipped (%s); using CLI/default capture format",
+                    CamResultToStr(cfg_res));
+        }
+    }
 
     // Composition Root: plug LibArgusSource (true HW SOF + 3A meta) or GstAppsinkSource
     std::shared_ptr<cam::ports::ICameraSource> wide_src;
     std::shared_ptr<cam::ports::ICameraSource> tele_src;
-    if (backend == "gst") {
+    if (opts.backend == "gst") {
 #ifdef CAM_HAS_GST_BACKEND
         wide_src = std::make_shared<cam::adapters::outbound::GstAppsinkSource>();
         tele_src = std::make_shared<cam::adapters::outbound::GstAppsinkSource>();
@@ -118,7 +98,6 @@ int main(int argc, char** argv) {
         wide_src = std::make_shared<cam::adapters::outbound::LibArgusSource>();
         tele_src = std::make_shared<cam::adapters::outbound::LibArgusSource>();
     }
-    auto cfg_provider = std::make_shared<cam::adapters::outbound::TxtConfigProvider>(config_path);
     auto kmd_ctrl = std::make_shared<cam::adapters::outbound::KmdSysfsAdapter>();
     auto composer = std::make_shared<cam::adapters::outbound::OpenCvFrameComposer>(72);
 
@@ -126,11 +105,11 @@ int main(int argc, char** argv) {
         wide_src, tele_src, cfg_provider, kmd_ctrl, composer);
 
     cam::domain::CameraProfile wide_prof{
-        cam::domain::CameraId::WIDE, 0, width, height, fps, "CAM0: WIDE (120deg)",
-        still_width, still_height, true};
+        cam::domain::CameraId::WIDE, 0, opts.width, opts.height, opts.fps, "CAM0: WIDE (120deg)",
+        opts.still_width, opts.still_height, true, true, opts.pixel_format};
     cam::domain::CameraProfile tele_prof{
-        cam::domain::CameraId::TELE, 1, width, height, fps, "CAM1: TELE (77deg+12mm)",
-        still_width, still_height, false};
+        cam::domain::CameraId::TELE, 1, opts.width, opts.height, opts.fps, "CAM1: TELE (77deg+12mm)",
+        opts.still_width, opts.still_height, false, true, opts.pixel_format};
 
     CamResult init_res = service->Initialize(wide_prof, tele_prof);
     if (CAM_FAILED(init_res)) {
@@ -144,15 +123,17 @@ int main(int argc, char** argv) {
 
     (void)service->Start();
 
-    cam::adapters::inbound::HttpMjpegServer server(service, port);
+    cam::adapters::inbound::HttpMjpegServer server(service, opts.port);
     CamResult srv_res = server.Start();
     if (CAM_FAILED(srv_res)) {
-        UMD_LOG_ERR(UMD_LOG_STATUS, srv_res, "Failed to start HTTP server on port %u", port);
+        UMD_LOG_ERR(UMD_LOG_STATUS, srv_res, "Failed to start HTTP server on port %u", opts.port);
         (void)service->Stop();
         return 1;
     }
 
-    std::cout << "Dual IMX219 preview running on port " << port
+    std::cout << "Dual IMX219 preview running on port " << opts.port
+              << " (" << opts.width << "x" << opts.height << "@" << opts.fps << "fps "
+              << cam::domain::PixelFormatToStr(opts.pixel_format) << ")"
               << " | UMD log: " << cam::LogManager::Instance().GetUmdLogPath() << "\n";
 
     while (!g_stop_requested.load(std::memory_order_relaxed)) {

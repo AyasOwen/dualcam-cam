@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdlib>
 
+#include "chi_pixel_utils.hpp"
 #include "cam_logger.hpp"
 
 namespace cam::application {
@@ -32,17 +33,12 @@ struct CenterYuvStats {
 CenterYuvStats SampleCenterYuv(const domain::FrameBuffer& fb,
                                const ColorShadingCorrector::LutData* lsc_lut = nullptr) {
     CenterYuvStats out{};
-    if (!fb.HasValidPixels() || fb.format != domain::PixelFormat::NV12) {
+    if (!fb.HasValidPixels() || !detail::IsSupportedColorFormat(fb.format)) {
         return out;
     }
-    const uint8_t* y_plane = fb.YPlane();
-    const uint8_t* uv_plane = fb.UvPlane();
-    if (!y_plane || !uv_plane) return out;
 
     const int w = fb.width;
     const int h = fb.height;
-    const int ys = fb.YStride();
-    const int uvs = fb.UvStride();
     if (w < 32 || h < 32) return out;
     const bool use_lsc = (lsc_lut != nullptr && lsc_lut->valid);
     const float inv_w = 1.0f / static_cast<float>(std::max(1, w - 1));
@@ -64,14 +60,10 @@ CenterYuvStats SampleCenterYuv(const domain::FrameBuffer& fb,
     int neutral_count = 0;
 
     for (int y = y0; y < y1; y += step_y) {
-        const uint8_t* y_row = y_plane + static_cast<size_t>(y) * static_cast<size_t>(ys);
-        const uint8_t* uv_row = uv_plane + static_cast<size_t>(y / 2) * static_cast<size_t>(uvs);
         const float ny = static_cast<float>(y) * inv_h;
         for (int x = x0; x < x1; x += step_x) {
-            const int uv_x = x & ~1;
-            int yv = y_row[x];
-            int cbv = uv_row[uv_x];
-            int crv = uv_row[uv_x + 1];
+            int yv = 0, cbv = 128, crv = 128;
+            if (!detail::SamplePixelYuv(fb, x, y, yv, cbv, crv)) continue;
             if (use_lsc) {
                 ColorShadingCorrector::CorrectYuvSampleFast(*lsc_lut, static_cast<float>(x) * inv_w, ny, yv, cbv, crv);
             }
@@ -115,14 +107,9 @@ bool SampleAlignedOverlapYuv(const domain::FrameBuffer& wide,
     out_w = CenterYuvStats{};
     out_t = CenterYuvStats{};
     if (!al.valid || !wide.HasValidPixels() || !tele.HasValidPixels() ||
-        wide.format != domain::PixelFormat::NV12 || tele.format != domain::PixelFormat::NV12) {
+        !detail::IsSupportedColorFormat(wide.format) || !detail::IsSupportedColorFormat(tele.format)) {
         return false;
     }
-    const uint8_t* wy_p = wide.YPlane();
-    const uint8_t* wuv_p = wide.UvPlane();
-    const uint8_t* ty_p = tele.YPlane();
-    const uint8_t* tuv_p = tele.UvPlane();
-    if (!wy_p || !wuv_p || !ty_p || !tuv_p) return false;
 
     const double a = static_cast<double>(al.affine_w2t[0]);
     const double b = static_cast<double>(al.affine_w2t[1]);
@@ -135,9 +122,7 @@ bool SampleAlignedOverlapYuv(const domain::FrameBuffer& wide,
     const double inv_det = 1.0 / det;
 
     const int ww = wide.width, wh = wide.height;
-    const int wys = wide.YStride(), wuvs = wide.UvStride();
     const int tw = tele.width, th = tele.height;
-    const int tys = tele.YStride(), tuvs = tele.UvStride();
 
     const int tx0 = (tw * 10) / 100;
     const int tx1 = (tw * 90) / 100;
@@ -155,8 +140,6 @@ bool SampleAlignedOverlapYuv(const domain::FrameBuffer& wide,
     int neutral_pairs = 0;
 
     for (int yt = ty0; yt < ty1; yt += step_y) {
-        const uint8_t* ty_row = ty_p + static_cast<size_t>(yt) * static_cast<size_t>(tys);
-        const uint8_t* tuv_row = tuv_p + static_cast<size_t>(yt / 2) * static_cast<size_t>(tuvs);
         const double py_t = static_cast<double>(yt) - f;
         for (int xt = tx0; xt < tx1; xt += step_x) {
             const double px_t = static_cast<double>(xt) - c;
@@ -165,20 +148,17 @@ bool SampleAlignedOverlapYuv(const domain::FrameBuffer& wide,
             if (xw < w_margin_x || xw >= ww - w_margin_x || yw < w_margin_y || yw >= wh - w_margin_y) {
                 continue;
             }
-            const int wyv = wy_p[static_cast<size_t>(yw) * static_cast<size_t>(wys) + static_cast<size_t>(xw)];
-            const int tyv = ty_row[xt];
+            int wyv = 0, wcb = 128, wcr = 128;
+            int tyv = 0, tcb = 128, tcr = 128;
+            if (!detail::SamplePixelYuv(wide, xw, yw, wyv, wcb, wcr) ||
+                !detail::SamplePixelYuv(tele, xt, yt, tyv, tcb, tcr)) {
+                continue;
+            }
             // Exclude clipped lights/deep shadows and strong near-field parallax edge outliers
             if (wyv < 24 || wyv > 235 || tyv < 24 || tyv > 235) continue;
             if (std::abs(tyv - wyv) > 65) continue;
 
-            const int wuv_x = xw & ~1;
-            const int tuv_x = xt & ~1;
-            const uint8_t* wuv_row = wuv_p + static_cast<size_t>(yw / 2) * static_cast<size_t>(wuvs);
-            const int wcb = wuv_row[wuv_x];
-            const int wcr = wuv_row[wuv_x + 1];
             int tyv_c = tyv;
-            int tcb = tuv_row[tuv_x];
-            int tcr = tuv_row[tuv_x + 1];
             if (tele_lsc_lut && tele_lsc_lut->valid) {
                 ColorShadingCorrector::CorrectYuvSampleFast(
                     *tele_lsc_lut,
@@ -399,7 +379,7 @@ bool ThreeASyncController::BuildCrossCameraSeed(domain::CameraId target_cam,
 
 CamResult ThreeASyncController::UpdateStandaloneTele3A(const domain::FrameBuffer& tele_frame,
                                                        const ColorShadingCorrector* tele_lsc) {
-    if (!tele_frame.HasValidPixels() || tele_frame.format != domain::PixelFormat::NV12) {
+    if (!tele_frame.HasValidPixels() || !detail::IsSupportedColorFormat(tele_frame.format)) {
         return CAM_RESULT_SCENE_NOT_MATCHED;
     }
 

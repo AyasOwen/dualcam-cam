@@ -17,6 +17,20 @@ public:
     // Optional zero-copy driver DMA-BUF capability (avoids CPU ByteBufferPool allocation)
     virtual bool SupportsZeroCopy() const { return false; }
 
+    // Optional sensor mode & active format discovery (default implementations preserve ABI compatibility)
+    virtual domain::CameraProfile GetActiveProfile() const {
+        domain::CameraProfile empty{};
+        empty.width = 0;
+        empty.height = 0;
+        empty.fps = 0;
+        return empty;
+    }
+    virtual std::vector<domain::SensorModeInfo> GetSupportedModes() const { return {}; }
+    virtual std::vector<domain::PixelFormat> GetSupportedPixelFormats() const {
+        return {domain::PixelFormat::NV12};
+    }
+    virtual size_t GetActiveRingCapacity() const { return 0U; }
+
     // Optional hardware 3A control & capability discovery (sensor-agnostic Hexagonal Port)
     virtual bool Supports3AControl() const { return false; }
     virtual domain::Sensor3ACapability Get3ACapability() const { return {}; }

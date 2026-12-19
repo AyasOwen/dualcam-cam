@@ -8,6 +8,7 @@
 #include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
 
+#include "chi_pixel_utils.hpp"
 #include "cam_logger.hpp"
 
 namespace cam::application {
@@ -19,20 +20,7 @@ constexpr float kMaxZoomHardCap = 12.0f;
 constexpr float kDefaultOpticalScale = 2.45f;
 
 void Nv12ToBgrZeroCopy(const domain::FrameBuffer& fb, cv::Mat& out_bgr) {
-    const uint8_t* y_ptr = fb.YPlane();
-    const uint8_t* uv_ptr = fb.UvPlane();
-    const int ys = fb.YStride();
-    const int uvs = fb.UvStride();
-    if (!fb.IsZeroCopy() && ys == fb.width && uvs == fb.width) {
-        cv::Mat nv12(fb.height * 3 / 2, fb.width, CV_8UC1, const_cast<uint8_t*>(y_ptr));
-        cv::cvtColor(nv12, out_bgr, cv::COLOR_YUV2BGR_NV12);
-    } else {
-        cv::Mat y_mat(fb.height, fb.width, CV_8UC1,
-                      const_cast<uint8_t*>(y_ptr), static_cast<size_t>(ys));
-        cv::Mat uv_mat(fb.height / 2, fb.width / 2, CV_8UC2,
-                       const_cast<uint8_t*>(uv_ptr), static_cast<size_t>(uvs));
-        cv::cvtColorTwoPlane(y_mat, uv_mat, out_bgr, cv::COLOR_YUV2BGR_NV12);
-    }
+    (void)detail::FrameToBgrZeroCopy(fb, out_bgr);
 }
 
 void CropZoomBgr(const cv::Mat& src, float zoom, int out_w, int out_h, cv::Mat& dst) {
@@ -63,14 +51,52 @@ void CropZoomNv12ToBgr(const domain::FrameBuffer& fb, float zoom, int out_w, int
     cw = std::min(cw, (fb.width - x0) & ~1);
     ch = std::min(ch, (fb.height - y0) & ~1);
 
-    const uint8_t* y_ptr = fb.YPlane() + static_cast<size_t>(y0) * static_cast<size_t>(fb.YStride()) + x0;
-    const uint8_t* uv_ptr = fb.UvPlane() + static_cast<size_t>(y0 / 2) * static_cast<size_t>(fb.UvStride()) + x0;
-
-    cv::Mat y_roi(ch, cw, CV_8UC1, const_cast<uint8_t*>(y_ptr), static_cast<size_t>(fb.YStride()));
-    cv::Mat uv_roi(ch / 2, cw / 2, CV_8UC2, const_cast<uint8_t*>(uv_ptr), static_cast<size_t>(fb.UvStride()));
-
     cv::Mat roi_bgr;
-    cv::cvtColorTwoPlane(y_roi, uv_roi, roi_bgr, cv::COLOR_YUV2BGR_NV12);
+    if (fb.format == domain::PixelFormat::NV12 || fb.format == domain::PixelFormat::NV21) {
+        const uint8_t* y_ptr = fb.YPlane() + static_cast<size_t>(y0) * static_cast<size_t>(fb.YStride()) + x0;
+        const uint8_t* uv_ptr = fb.UvPlane() + static_cast<size_t>(y0 / 2) * static_cast<size_t>(fb.UvStride()) + x0;
+        cv::Mat y_roi(ch, cw, CV_8UC1, const_cast<uint8_t*>(y_ptr), static_cast<size_t>(fb.YStride()));
+        cv::Mat uv_roi(ch / 2, cw / 2, CV_8UC2, const_cast<uint8_t*>(uv_ptr), static_cast<size_t>(fb.UvStride()));
+        const int cvt_code = (fb.format == domain::PixelFormat::NV21)
+                                 ? cv::COLOR_YUV2BGR_NV21
+                                 : cv::COLOR_YUV2BGR_NV12;
+        // Fast YUV420-first downscale BEFORE cvtColor when shrinking to preview size (4x fewer pixels!)
+        if (!(enable_denoise && z >= denoise_start) &&
+            out_w >= 2 && out_h >= 2 && (out_w % 2 == 0) && (out_h % 2 == 0) &&
+            cw > out_w && ch > out_h) {
+            cv::Mat y_small, uv_small;
+            cv::resize(y_roi, y_small, cv::Size(out_w, out_h), 0, 0, cv::INTER_AREA);
+            cv::resize(uv_roi, uv_small, cv::Size(out_w / 2, out_h / 2), 0, 0, cv::INTER_NEAREST);
+            cv::cvtColorTwoPlane(y_small, uv_small, dst, cvt_code);
+            return;
+        }
+        cv::cvtColorTwoPlane(y_roi, uv_roi, roi_bgr, cvt_code);
+    } else if (fb.format == domain::PixelFormat::I420) {
+        const size_t y_bytes = static_cast<size_t>(cw) * static_cast<size_t>(ch);
+        const size_t uv_bytes = y_bytes / 4U;
+        std::vector<uint8_t> buf(y_bytes + uv_bytes * 2U);
+        const uint8_t* yp = fb.YPlane() + static_cast<size_t>(y0) * static_cast<size_t>(fb.YStride()) + x0;
+        const uint8_t* up = fb.UPlane() + static_cast<size_t>(y0 / 2) * static_cast<size_t>(fb.UvStride()) + (x0 / 2);
+        const uint8_t* vp = fb.VPlane() + static_cast<size_t>(y0 / 2) * static_cast<size_t>(fb.VStride()) + (x0 / 2);
+        cv::Mat(ch, cw, CV_8UC1, const_cast<uint8_t*>(yp), static_cast<size_t>(fb.YStride()))
+            .copyTo(cv::Mat(ch, cw, CV_8UC1, buf.data()));
+        cv::Mat(ch / 2, cw / 2, CV_8UC1, const_cast<uint8_t*>(up), static_cast<size_t>(fb.UvStride()))
+            .copyTo(cv::Mat(ch / 2, cw / 2, CV_8UC1, buf.data() + y_bytes));
+        cv::Mat(ch / 2, cw / 2, CV_8UC1, const_cast<uint8_t*>(vp), static_cast<size_t>(fb.VStride()))
+            .copyTo(cv::Mat(ch / 2, cw / 2, CV_8UC1, buf.data() + y_bytes + uv_bytes));
+        cv::Mat i420(ch * 3 / 2, cw, CV_8UC1, buf.data());
+        cv::cvtColor(i420, roi_bgr, cv::COLOR_YUV2BGR_I420);
+    } else if (fb.format == domain::PixelFormat::BGRX || fb.format == domain::PixelFormat::RGBA) {
+        const size_t step = std::max(static_cast<size_t>(fb.YStride()), static_cast<size_t>(fb.width) * 4U);
+        const uint8_t* p = fb.YPlane() + static_cast<size_t>(y0) * step + static_cast<size_t>(x0) * 4U;
+        cv::Mat c4_roi(ch, cw, CV_8UC4, const_cast<uint8_t*>(p), step);
+        cv::cvtColor(c4_roi, roi_bgr,
+                     (fb.format == domain::PixelFormat::RGBA) ? cv::COLOR_RGBA2BGR : cv::COLOR_BGRA2BGR);
+    } else {
+        const size_t step = std::max(static_cast<size_t>(fb.YStride()), static_cast<size_t>(fb.width) * 3U);
+        const uint8_t* p = fb.YPlane() + static_cast<size_t>(y0) * step + static_cast<size_t>(x0) * 3U;
+        cv::Mat(ch, cw, CV_8UC3, const_cast<uint8_t*>(p), step).copyTo(roi_bgr);
+    }
     if (enable_denoise && z >= denoise_start) {
         (void)ZoomSatController::ApplyZoomDenoiseAndRefine(
             roi_bgr, z, denoise_start, denoise_strength, noise_stress);
@@ -903,8 +929,8 @@ CamResult ZoomSatController::RenderZoomJpeg(const domain::SyncedDualFrame& frame
     float h_start = 1.55f, h_end = 1.85f, s = kDefaultOpticalScale;
     ComputeHandoffParams(al, h_start, h_end, s);
 
-    const bool has_wide = frame.wide.HasValidPixels() && frame.wide.format == domain::PixelFormat::NV12;
-    const bool has_tele = frame.tele.HasValidPixels() && frame.tele.format == domain::PixelFormat::NV12;
+    const bool has_wide = frame.wide.HasValidPixels() && detail::IsSupportedColorFormat(frame.wide.format);
+    const bool has_tele = frame.tele.HasValidPixels() && detail::IsSupportedColorFormat(frame.tele.format);
     if (!has_wide && !has_tele) {
         return CAM_RESULT_E_NOT_READY;
     }
@@ -1022,7 +1048,9 @@ CamResult ZoomSatController::RenderZoomJpeg(const domain::SyncedDualFrame& frame
             if (peak_w > 0.02f) {
                 cv::Mat tele_bgr;
                 double tele_scale_inv = 1.0;
-                if (out_width <= 960 && frame.tele.width >= 1280 && frame.tele.height >= 720) {
+                if (out_width <= 960 && frame.tele.width >= 1280 && frame.tele.height >= 720 &&
+                    (frame.tele.format == domain::PixelFormat::NV12 ||
+                     frame.tele.format == domain::PixelFormat::NV21)) {
                     const int tw = frame.tele.width / 2;
                     const int th = frame.tele.height / 2;
                     cv::Mat ty_src(frame.tele.height, frame.tele.width, CV_8UC1,
@@ -1034,7 +1062,10 @@ CamResult ZoomSatController::RenderZoomJpeg(const domain::SyncedDualFrame& frame
                     cv::Mat ty_s, tuv_s;
                     cv::resize(ty_src, ty_s, cv::Size(tw, th), 0, 0, cv::INTER_AREA);
                     cv::resize(tuv_src, tuv_s, cv::Size(tw / 2, th / 2), 0, 0, cv::INTER_NEAREST);
-                    cv::cvtColorTwoPlane(ty_s, tuv_s, tele_bgr, cv::COLOR_YUV2BGR_NV12);
+                    cv::cvtColorTwoPlane(ty_s, tuv_s, tele_bgr,
+                                         (frame.tele.format == domain::PixelFormat::NV21)
+                                             ? cv::COLOR_YUV2BGR_NV21
+                                             : cv::COLOR_YUV2BGR_NV12);
                     tele_scale_inv = 0.5;
                 } else {
                     Nv12ToBgrZeroCopy(frame.tele, tele_bgr);
@@ -1175,10 +1206,12 @@ CamResult ZoomSatController::RenderZoomJpeg(const domain::SyncedDualFrame& frame
                 wide_view.data, wide_view.cols, wide_view.rows, static_cast<int>(wide_view.step), wide_toe_lut);
         }
 
-        // Fast 2x NV12 downscale BEFORE cvtColor for <=960w canvases (4x fewer Tele pixels -> ~3x faster!)
+        // Fast 2x YUV420 downscale BEFORE cvtColor for <=960w canvases (4x fewer Tele pixels -> ~3x faster!)
         cv::Mat tele_bgr;
         double tele_scale_inv = 1.0;
-        if (out_width <= 960 && frame.tele.width >= 1280 && frame.tele.height >= 720) {
+        if (out_width <= 960 && frame.tele.width >= 1280 && frame.tele.height >= 720 &&
+            (frame.tele.format == domain::PixelFormat::NV12 ||
+             frame.tele.format == domain::PixelFormat::NV21)) {
             const int tw = frame.tele.width / 2;
             const int th = frame.tele.height / 2;
             cv::Mat ty_src(frame.tele.height, frame.tele.width, CV_8UC1,
@@ -1190,7 +1223,10 @@ CamResult ZoomSatController::RenderZoomJpeg(const domain::SyncedDualFrame& frame
             cv::Mat ty_s, tuv_s;
             cv::resize(ty_src, ty_s, cv::Size(tw, th), 0, 0, cv::INTER_AREA);
             cv::resize(tuv_src, tuv_s, cv::Size(tw / 2, th / 2), 0, 0, cv::INTER_NEAREST);
-            cv::cvtColorTwoPlane(ty_s, tuv_s, tele_bgr, cv::COLOR_YUV2BGR_NV12);
+            cv::cvtColorTwoPlane(ty_s, tuv_s, tele_bgr,
+                                 (frame.tele.format == domain::PixelFormat::NV21)
+                                     ? cv::COLOR_YUV2BGR_NV21
+                                     : cv::COLOR_YUV2BGR_NV12);
             tele_scale_inv = 0.5;
         } else {
             Nv12ToBgrZeroCopy(frame.tele, tele_bgr);

@@ -70,10 +70,19 @@ public:
     }
 
     StreamStatus Status() const {
+        std::lock_guard<std::mutex> lock(cb_mtx_);
         return StreamStatus{
             cfg_.stream_id, cfg_.type, cfg_.format, cfg_.name,
             IsEnabled(), frames_delivered_.load(std::memory_order_relaxed)
         };
+    }
+
+    void UpdateFormat(int width, int height, int fps, domain::PixelFormat fmt) {
+        std::lock_guard<std::mutex> lock(cb_mtx_);
+        cfg_.width = width;
+        cfg_.height = height;
+        cfg_.fps = fps;
+        cfg_.format = fmt;
     }
 
     const domain::StreamConfig& Config() const noexcept { return cfg_; }
@@ -176,6 +185,15 @@ public:
             out.push_back(s->Status());
         }
         return out;
+    }
+
+    void UpdateStreamFormats(int width, int height, int fps, domain::PixelFormat fmt) {
+        std::lock_guard<std::mutex> lock(mtx_);
+        for (auto& s : streams_) {
+            if (s) {
+                s->UpdateFormat(width, height, fps, fmt);
+            }
+        }
     }
 
     const std::string& Name() const noexcept { return name_; }

@@ -17,17 +17,22 @@ public:
     GstAppsinkSource();
     ~GstAppsinkSource() override;
 
+    CamResult SetOutputFormat(domain::PixelFormat fmt);
+    domain::PixelFormat GetOutputFormat() const noexcept { return output_format_; }
+
     CamResult Open(const domain::CameraProfile& profile) override;
     CamResult ReadFrame(domain::FrameBuffer& out_frame) override;
     CamResult Close() override;
     bool IsOpen() const override;
 
 private:
-    static std::string BuildPipeline(const domain::CameraProfile& profile);
+    static std::string BuildPipeline(const domain::CameraProfile& profile,
+                                     domain::PixelFormat fmt);
 
     void* pipeline_{nullptr};
     void* appsink_{nullptr};
     domain::CameraProfile profile_{};
+    domain::PixelFormat output_format_{domain::PixelFormat::NV12};
     uint64_t seq_{0};
     bool is_open_{false};
 };

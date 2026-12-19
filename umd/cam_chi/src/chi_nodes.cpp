@@ -1,5 +1,6 @@
 #include "cam_chi/chi_nodes.hpp"
 
+#include "chi_pixel_utils.hpp"
 #include "cam_logger.hpp"
 
 namespace cam::application {
@@ -18,7 +19,7 @@ CamResult SceneAnalysisNode::Execute(core::NodeExecContext& ctx) {
     }
     const domain::FrameBuffer& primary =
         frame_->wide.HasValidPixels() ? frame_->wide : frame_->tele;
-    if (!primary.HasValidPixels() || primary.format != domain::PixelFormat::NV12) {
+    if (!primary.HasValidPixels() || !detail::IsSupportedColorFormat(primary.format)) {
         ctx.SignalEarlyFence(CAM_RESULT_SUCCESS);
         return CAM_RESULT_SCENE_NOT_MATCHED;
     }

@@ -71,6 +71,9 @@ public:
 
     domain::SyncStats GetStats() const;
     core::ByteBufferPool::Stats GetBufferPoolStats() const;
+    uint64_t GetEffectivePeriodUs() const noexcept {
+        return effective_period_us_.load(std::memory_order_relaxed);
+    }
 
 private:
     using FramePtr = std::shared_ptr<domain::FrameBuffer>;
@@ -111,6 +114,7 @@ private:
     std::atomic<bool> power_transition_active_{false};
     std::atomic<uint64_t> power_transition_until_us_{0};
     std::atomic<uint64_t> dual_grace_until_us_{0};
+    std::atomic<uint64_t> effective_period_us_{16667ULL};
     mutable std::mutex warmup_mtx_;
     std::condition_variable warmup_cv_;
     std::thread wide_thread_;

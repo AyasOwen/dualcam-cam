@@ -1,4 +1,5 @@
 #include "http_mjpeg_server.hpp"
+#include "app_config_cli.hpp"
 
 #include <arpa/inet.h>
 #include <malloc.h>
@@ -9,9 +10,13 @@
 #include <unistd.h>
 
 #include <chrono>
+#include <climits>
+#include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <iomanip>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -215,6 +220,8 @@ void HttpMjpegServer::HandleClient(int client_fd) {
         ServeAeRoi(client_fd, path);
     } else if (path.rfind("/lsc", 0) == 0) {
         ServeLsc(client_fd, path);
+    } else if (path == "/format" || path.rfind("/format?", 0) == 0) {
+        ServeFormat(client_fd, path);
     } else {
         const char* resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\n\r\nNot Found";
         (void)SendAll(client_fd, resp, std::strlen(resp));
@@ -416,6 +423,17 @@ void HttpMjpegServer::ServeMjpegStream(int client_fd, domain::PreviewMode mode) 
         return;
     }
 
+    // Register active MJPEG subscriber with DualCameraService for on-demand preview gating
+    struct ScopedPreviewSubscriber {
+        application::DualCameraService* svc{nullptr};
+        explicit ScopedPreviewSubscriber(application::DualCameraService* s) noexcept : svc(s) {
+            if (svc) svc->RegisterPreviewSubscriber();
+        }
+        ~ScopedPreviewSubscriber() {
+            if (svc) svc->UnregisterPreviewSubscriber();
+        }
+    } preview_sub{service_.get()};
+
     // Automatically hold a Dual-Cam lease while a dual side-by-side debug client is connected
     struct ScopedDualStreamLease {
         application::DualCameraService* svc{nullptr};
@@ -500,7 +518,7 @@ void HttpMjpegServer::ServeStats(int client_fd) {
         CAM_TRACE_COUNTER(TRACE_MASK_MEM, "App_RSS_KB", static_cast<int64_t>(rss_mb * 1024.0));
         CAM_TRACE_COUNTER(TRACE_MASK_MEM, "App_PSS_KB", static_cast<int64_t>(pss_mb * 1024.0));
     }
-    char body[1088];
+    char body[1280];
     const int blen = std::snprintf(
         body, sizeof(body),
         "{\"mode\":\"%s\",\"wideFps\":%.1f,\"teleFps\":%.1f,\"deltaMs\":%.3f,"
@@ -511,7 +529,8 @@ void HttpMjpegServer::ServeStats(int client_fd) {
         "\"readoutMs\":%.2f,\"wideLux\":%.1f,"
         "\"threeASync\":\"%s\",\"threeAConverged\":%s,\"threeAUpdates\":%llu,"
         "\"expDeltaUs\":%lld,\"gainDelta\":%.2f,\"cctDelta\":%d,"
-        "\"yDelta\":%.1f,\"cbDelta\":%.1f,\"crDelta\":%.1f}\n",
+        "\"yDelta\":%.1f,\"cbDelta\":%.1f,\"crDelta\":%.1f,"
+        "\"previewClients\":%d,\"previewOnDemand\":%s,\"previewSkipped\":%llu}\n",
         domain::SensorPowerModeToStr(mode), st.wide_fps, st.tele_fps,
         static_cast<double>(st.last_phase_delta_us) / 1000.0,
         st.sync_locked ? "true" : "false",
@@ -537,7 +556,10 @@ void HttpMjpegServer::ServeStats(int client_fd) {
         a3.cct_delta,
         static_cast<double>(a3.y_delta),
         static_cast<double>(a3.cb_delta),
-        static_cast<double>(a3.cr_delta));
+        static_cast<double>(a3.cr_delta),
+        active_mjpeg_clients_.load(std::memory_order_relaxed),
+        service_->IsOnDemandPreviewEnabled() ? "true" : "false",
+        static_cast<unsigned long long>(service_->GetPreviewSkippedCount()));
 
     char hdr[160];
     const int hlen = std::snprintf(
@@ -1103,6 +1125,284 @@ void HttpMjpegServer::ServeLsc(int client_fd, const std::string& path) {
         blen);
     (void)SendAll(client_fd, hdr, static_cast<size_t>(hlen));
     (void)SendAll(client_fd, body, static_cast<size_t>(blen));
+}
+
+namespace {
+
+bool ParseStrictQueryInt(const std::string& raw, int& out_val) noexcept {
+    if (raw.empty()) return false;
+    for (char c : raw) {
+        if (c < '0' || c > '9') return false;
+    }
+    char* end_ptr = nullptr;
+    const long v = std::strtol(raw.c_str(), &end_ptr, 10);
+    if (end_ptr == raw.c_str() || *end_ptr != '\0' || v < 0 || v > INT_MAX) {
+        return false;
+    }
+    out_val = static_cast<int>(v);
+    return true;
+}
+
+std::string JsonEscapeString(const std::string& s) {
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (char c : s) {
+        if (c == '\\') out += "\\\\";
+        else if (c == '"') out += "\\\"";
+        else if (c == '\n') out += "\\n";
+        else if (c == '\r') out += "\\r";
+        else if (c == '\t') out += "\\t";
+        else out.push_back(c);
+    }
+    return out;
+}
+
+std::string SerializeFormatJson(CamResult res,
+                                bool switched,
+                                const application::ActiveFormatStatus& st,
+                                const std::string& detail) {
+    const auto& act = (st.wide_active.width > 0 && st.wide_active.height > 0)
+                          ? st.wide_active
+                          : st.wide_requested;
+    const int act_fps = (act.fps > 0) ? act.fps : st.wide_requested.fps;
+    const auto& tele_act = (st.tele_active.width > 0 && st.tele_active.height > 0)
+                               ? st.tele_active
+                               : st.tele_requested;
+    const int tele_fps = (tele_act.fps > 0) ? tele_act.fps : st.tele_requested.fps;
+
+    std::ostringstream oss;
+    oss << std::fixed << std::setprecision(1);
+    oss << "{\"result\":\"" << CamResultToStr(res) << "\""
+        << ",\"switched\":" << (switched ? "true" : "false")
+        << ",\"width\":" << act.width
+        << ",\"height\":" << act.height
+        << ",\"fps\":" << act_fps
+        << ",\"pixelFormat\":\"" << domain::PixelFormatToStr(act.pixel_format) << "\""
+        << ",\"requestedWidth\":" << st.wide_requested.width
+        << ",\"requestedHeight\":" << st.wide_requested.height
+        << ",\"requestedFps\":" << st.wide_requested.fps
+        << ",\"requestedPixelFormat\":\"" << domain::PixelFormatToStr(st.wide_requested.pixel_format) << "\""
+        << ",\"teleWidth\":" << tele_act.width
+        << ",\"teleHeight\":" << tele_act.height
+        << ",\"teleFps\":" << tele_fps
+        << ",\"telePixelFormat\":\"" << domain::PixelFormatToStr(tele_act.pixel_format) << "\""
+        << ",\"effectivePeriodUs\":" << st.effective_period_us
+        << ",\"wideRingCapacity\":" << st.wide_ring_capacity
+        << ",\"teleRingCapacity\":" << st.tele_ring_capacity
+        << ",\"detail\":\"" << JsonEscapeString(detail) << "\""
+        << ",\"supportedModes\":[";
+    for (size_t i = 0; i < st.supported_modes.size(); ++i) {
+        const auto& m = st.supported_modes[i];
+        if (i > 0) oss << ",";
+        oss << "{\"modeIndex\":" << m.mode_index
+            << ",\"width\":" << m.width
+            << ",\"height\":" << m.height
+            << ",\"minFps\":" << m.min_fps
+            << ",\"maxFps\":" << m.max_fps
+            << ",\"rawBitDepth\":" << m.raw_bit_depth << "}";
+    }
+    oss << "],\"supportedPixelFormats\":[";
+    for (size_t i = 0; i < st.supported_pixel_formats.size(); ++i) {
+        if (i > 0) oss << ",";
+        oss << "\"" << domain::PixelFormatToStr(st.supported_pixel_formats[i]) << "\"";
+    }
+    oss << "]}\n";
+    return oss.str();
+}
+
+}  // namespace
+
+void HttpMjpegServer::HandleFormatRequest(application::DualCameraService& service,
+                                          const std::string& path,
+                                          int& out_http_status,
+                                          std::string& out_json_body) {
+    const application::ActiveFormatStatus cur = service.GetFormatStatus();
+    const auto& cur_act = (cur.wide_active.width > 0 && cur.wide_active.height > 0)
+                              ? cur.wide_active
+                              : cur.wide_requested;
+
+    const size_t qpos = path.find('?');
+    if (qpos == std::string::npos || qpos + 1 >= path.size()) {
+        out_http_status = 200;
+        out_json_body = SerializeFormatJson(CAM_RESULT_SUCCESS, false, cur, "active format");
+        return;
+    }
+
+    const std::string query = path.substr(qpos + 1);
+    bool has_switch_param = false;
+    bool mode_set = false;
+    int mode_idx = -1;
+    bool res_set = false;
+    int res_w = 0;
+    int res_h = 0;
+    bool width_set = false;
+    int req_w = 0;
+    bool height_set = false;
+    int req_h = 0;
+    bool fps_set = false;
+    int req_fps = 0;
+    bool fmt_set = false;
+    domain::PixelFormat req_fmt = cur_act.pixel_format;
+
+    auto fail_bad_request = [&](CamResult code, const std::string& msg) {
+        out_http_status = 400;
+        out_json_body = SerializeFormatJson(code, false, cur, msg);
+    };
+
+    size_t start = 0;
+    while (start <= query.size()) {
+        const size_t amp = query.find('&', start);
+        const std::string pair = (amp == std::string::npos)
+                                     ? query.substr(start)
+                                     : query.substr(start, amp - start);
+        start = (amp == std::string::npos) ? (query.size() + 1) : (amp + 1);
+        if (pair.empty()) continue;
+
+        const size_t eq = pair.find('=');
+        if (eq == std::string::npos || eq == 0 || eq + 1 >= pair.size()) {
+            fail_bad_request(CAM_RESULT_E_INVALID_PARAM, "malformed query parameter: " + pair);
+            return;
+        }
+        const std::string key = pair.substr(0, eq);
+        const std::string val = pair.substr(eq + 1);
+
+        if (key == "mode") {
+            if (!ParseStrictQueryInt(val, mode_idx)) {
+                fail_bad_request(CAM_RESULT_E_INVALID_PARAM, "invalid mode index: " + val);
+                return;
+            }
+            mode_set = true;
+            has_switch_param = true;
+        } else if (key == "res" || key == "resolution") {
+            if (!app::ParseResolutionWxH(val, res_w, res_h)) {
+                fail_bad_request(CAM_RESULT_E_INVALID_PARAM, "invalid resolution (expected even WxH): " + val);
+                return;
+            }
+            res_set = true;
+            has_switch_param = true;
+        } else if (key == "width" || key == "w") {
+            if (!ParseStrictQueryInt(val, req_w) || req_w < 64 || req_w > 8192 || (req_w & 1) != 0) {
+                fail_bad_request(CAM_RESULT_E_INVALID_PARAM, "invalid width (expected even 64..8192): " + val);
+                return;
+            }
+            width_set = true;
+            has_switch_param = true;
+        } else if (key == "height" || key == "h") {
+            if (!ParseStrictQueryInt(val, req_h) || req_h < 64 || req_h > 8192 || (req_h & 1) != 0) {
+                fail_bad_request(CAM_RESULT_E_INVALID_PARAM, "invalid height (expected even 64..8192): " + val);
+                return;
+            }
+            height_set = true;
+            has_switch_param = true;
+        } else if (key == "fps") {
+            if (!ParseStrictQueryInt(val, req_fps) || req_fps < 1 || req_fps > 240) {
+                fail_bad_request(CAM_RESULT_E_INVALID_PARAM, "invalid fps (expected 1..240): " + val);
+                return;
+            }
+            fps_set = true;
+            has_switch_param = true;
+        } else if (key == "fmt" || key == "format" || key == "pixel_format" || key == "pixelFormat") {
+            domain::PixelFormat parsed = domain::PixelFormat::NV12;
+            if (!domain::ParsePixelFormatStr(val, parsed)) {
+                fail_bad_request(CAM_RESULT_E_INVALID_PARAM, "unknown pixel format: " + val);
+                return;
+            }
+            if (!app::IsRuntimeSupportedPixelFormat(parsed)) {
+                fail_bad_request(CAM_RESULT_E_NOT_SUPPORTED,
+                                 std::string("unsupported pixel format: ") + domain::PixelFormatToStr(parsed));
+                return;
+            }
+            bool backend_ok = cur.supported_pixel_formats.empty();
+            for (auto sf : cur.supported_pixel_formats) {
+                if (sf == parsed) {
+                    backend_ok = true;
+                    break;
+                }
+            }
+            if (!backend_ok) {
+                fail_bad_request(CAM_RESULT_E_NOT_SUPPORTED,
+                                 std::string("backend does not support pixel format: ") +
+                                     domain::PixelFormatToStr(parsed));
+                return;
+            }
+            req_fmt = parsed;
+            fmt_set = true;
+            has_switch_param = true;
+        } else {
+            fail_bad_request(CAM_RESULT_E_INVALID_PARAM, "unknown query parameter: " + key);
+            return;
+        }
+    }
+
+    if (!has_switch_param) {
+        out_http_status = 200;
+        out_json_body = SerializeFormatJson(CAM_RESULT_SUCCESS, false, cur, "active format");
+        return;
+    }
+
+    int target_w = (cur_act.width > 0) ? cur_act.width : 1280;
+    int target_h = (cur_act.height > 0) ? cur_act.height : 720;
+    int target_fps = (cur_act.fps > 0) ? cur_act.fps : ((cur.wide_requested.fps > 0) ? cur.wide_requested.fps : 30);
+    domain::PixelFormat target_fmt = cur_act.pixel_format;
+
+    if (mode_set) {
+        const domain::SensorModeInfo* matched = nullptr;
+        for (const auto& m : cur.supported_modes) {
+            if (m.mode_index == mode_idx) {
+                matched = &m;
+                break;
+            }
+        }
+        if (!matched) {
+            fail_bad_request(CAM_RESULT_E_INVALID_PARAM, "sensor mode index not found");
+            return;
+        }
+        target_w = static_cast<int>(matched->width);
+        target_h = static_cast<int>(matched->height);
+        if (matched->max_fps >= 1.0) {
+            target_fps = std::max(1, std::min(240, static_cast<int>(std::lround(matched->max_fps))));
+        }
+    }
+    if (res_set) {
+        target_w = res_w;
+        target_h = res_h;
+    }
+    if (width_set) target_w = req_w;
+    if (height_set) target_h = req_h;
+    if (fps_set) target_fps = req_fps;
+    if (fmt_set) target_fmt = req_fmt;
+
+    application::ActiveFormatStatus updated{};
+    std::string detail;
+    const CamResult res =
+        service.ReconfigureFormat(target_w, target_h, target_fps, target_fmt, &updated, &detail);
+
+    if (!CAM_FAILED(res)) {
+        out_http_status = 200;
+        const bool switched = (detail != "format unchanged");
+        out_json_body = SerializeFormatJson(res, switched, updated, detail);
+        return;
+    }
+
+    out_http_status = (res == CAM_RESULT_E_INVALID_PARAM || res == CAM_RESULT_E_NOT_SUPPORTED) ? 400 : 500;
+    out_json_body = SerializeFormatJson(res, false, updated, detail);
+}
+
+void HttpMjpegServer::ServeFormat(int client_fd, const std::string& path) {
+    int status = 200;
+    std::string body;
+    HandleFormatRequest(*service_, path, status, body);
+    const char* status_text = (status == 200) ? "OK"
+                                              : ((status == 400) ? "Bad Request"
+                                                                 : ((status == 501) ? "Not Implemented"
+                                                                                    : "Internal Server Error"));
+    char hdr[192];
+    const int hlen = std::snprintf(
+        hdr, sizeof(hdr),
+        "HTTP/1.1 %d %s\r\nContent-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
+        status, status_text, body.size());
+    (void)SendAll(client_fd, hdr, static_cast<size_t>(hlen));
+    (void)SendAll(client_fd, body.data(), body.size());
 }
 
 }  // namespace cam::adapters::inbound

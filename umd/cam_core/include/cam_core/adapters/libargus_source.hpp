@@ -1,6 +1,8 @@
 #pragma once
 
+#include <cstdint>
 #include <memory>
+#include <vector>
 
 #include "cam_core/ports/camera_ports.hpp"
 
@@ -17,8 +19,39 @@ namespace cam::adapters::outbound {
  */
 class LibArgusSource final : public ports::ICameraSource {
 public:
+    struct SensorModeCandidate {
+        uint32_t width{0};
+        uint32_t height{0};
+        uint64_t min_frame_duration_ns{0};
+        uint64_t max_frame_duration_ns{0};
+    };
+
+    // Deterministic aspect-ratio & FPS-aware sensor mode selector (unit-testable)
+    static int SelectBestSensorModeIndex(const std::vector<SensorModeCandidate>& modes,
+                                         int req_w, int req_h, int req_fps) noexcept;
+
+    // 4GB Orin Nano adaptive NvBuf ring capacity: 6 slots at <=2MP YUV420 (720p/1080p zero regression),
+    // adaptively scaled to 3..4 slots for >2MP or 4Bpp (BGRX/RGBA) frames to stay inside RAM budget.
+    static size_t ComputeAdaptiveRingCapacity(int width, int height, domain::PixelFormat fmt) noexcept;
+
+    // AArch64 NEON vectorized Pitch-Linear BGRx -> packed 24-bit BGR converter (unit-testable)
+    static void PackBgrxToBgr(const uint8_t* src_bgrx,
+                              uint32_t width,
+                              uint32_t height,
+                              uint32_t src_pitch,
+                              uint8_t* dst_bgr,
+                              uint32_t dst_pitch) noexcept;
+
+    // Release residual CPU heap capacity on a FrameBuffer when switching to zero-copy DMA-BUF
+    static void ReleaseFrameCpuData(domain::FrameBuffer& frame) noexcept;
+
     LibArgusSource();
     ~LibArgusSource() override;
+
+    // Select output pixel format (NV12 default, NV21, I420, BGRX, RGBA zero-copy VIC; BGR packed)
+    CamResult SetOutputFormat(domain::PixelFormat fmt);
+    domain::PixelFormat GetOutputFormat() const noexcept;
+    int GetEffectiveFps() const noexcept;
 
     CamResult Open(const domain::CameraProfile& profile) override;
     CamResult ReadFrame(domain::FrameBuffer& out_frame) override;
@@ -26,6 +59,10 @@ public:
     bool IsOpen() const override;
 
     bool SupportsZeroCopy() const override { return true; }
+    domain::CameraProfile GetActiveProfile() const override;
+    std::vector<domain::SensorModeInfo> GetSupportedModes() const override;
+    std::vector<domain::PixelFormat> GetSupportedPixelFormats() const override;
+    size_t GetActiveRingCapacity() const override;
     bool Supports3AControl() const override { return true; }
     domain::Sensor3ACapability Get3ACapability() const override;
     CamResult Apply3AControl(const domain::Sensor3AControl& ctrl) override;

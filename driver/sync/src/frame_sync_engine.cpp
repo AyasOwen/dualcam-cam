@@ -41,6 +41,9 @@ CamResult FrameSyncEngine::Configure(const domain::CameraProfile& wide_profile,
     }
     wide_profile_ = wide_profile;
     tele_profile_ = tele_profile;
+    const int base_fps = (wide_profile_.fps > 0) ? wide_profile_.fps : 60;
+    effective_period_us_.store(1000000ULL / static_cast<uint64_t>(base_fps),
+                               std::memory_order_relaxed);
     const bool need_cpu_pool =
         (wide_source_ && !wide_source_->SupportsZeroCopy()) ||
         (tele_source_ && !tele_source_->SupportsZeroCopy());
@@ -76,6 +79,8 @@ FrameSyncEngine::FramePtr FrameSyncEngine::AcquirePooledFrameBuffer(bool use_cpu
         raw->valid = false;
         raw->ext_y_ptr = nullptr;
         raw->ext_uv_ptr = nullptr;
+        raw->ext_v_ptr = nullptr;
+        raw->v_stride = 0;
         raw->dmabuf_fd = -1;
         raw->native_owner.reset();
         raw->data.clear();
@@ -89,6 +94,7 @@ FrameSyncEngine::FramePtr FrameSyncEngine::AcquirePooledFrameBuffer(bool use_cpu
             fb->native_owner.reset();  // NEVER retain DMA-BUF ring slot inside object pool!
             fb->ext_y_ptr = nullptr;
             fb->ext_uv_ptr = nullptr;
+            fb->ext_v_ptr = nullptr;
             fb->dmabuf_fd = -1;
             fb->valid = false;
             if (pool && fb->data.capacity() > 0) {
@@ -140,8 +146,10 @@ std::shared_ptr<domain::SyncedDualFrame> FrameSyncEngine::AllocatePooledSyncedFr
             sf->tele.native_owner.reset();
             sf->wide.ext_y_ptr = nullptr;
             sf->wide.ext_uv_ptr = nullptr;
+            sf->wide.ext_v_ptr = nullptr;
             sf->tele.ext_y_ptr = nullptr;
             sf->tele.ext_uv_ptr = nullptr;
+            sf->tele.ext_v_ptr = nullptr;
             sf->wide.valid = false;
             sf->tele.valid = false;
             sf->glare_rois.clear();
@@ -196,8 +204,16 @@ void FrameSyncEngine::StartSensorThread(bool is_wide, bool wait_warmup) {
                     is_wide ? "WIDE" : "TELE", prof.sensor_id);
         return;
     }
-    UMD_LOG(UMD_LOG_POWER, "sensor %s POWER ON (%dx%d@%dfps, warmup_gate=%d)",
-            is_wide ? "WIDE" : "TELE", prof.width, prof.height, prof.fps, wait_warmup ? 1 : 0);
+    const auto active_prof = src->GetActiveProfile();
+    const int eff_fps = (active_prof.fps > 0) ? active_prof.fps : prof.fps;
+    if (eff_fps > 0) {
+        effective_period_us_.store(1000000ULL / static_cast<uint64_t>(eff_fps),
+                                   std::memory_order_relaxed);
+    }
+    UMD_LOG(UMD_LOG_POWER, "sensor %s POWER ON (%dx%d@%dfps eff=%dfps fmt=%s, warmup_gate=%d)",
+            is_wide ? "WIDE" : "TELE", prof.width, prof.height, prof.fps, eff_fps,
+            domain::PixelFormatToStr(active_prof.width > 0 ? active_prof.pixel_format : prof.pixel_format),
+            wait_warmup ? 1 : 0);
 
     warmed.store(!wait_warmup, std::memory_order_relaxed);
     running.store(true);
@@ -207,8 +223,11 @@ void FrameSyncEngine::StartSensorThread(bool is_wide, bool wait_warmup) {
         // Wait for newly woken sensor to flush cold dark boot frames & settle AE in background
         // BEFORE exposing it to DUAL_SYNC preview (eliminates single->dual flicker!)
         std::unique_lock<std::mutex> wl(warmup_mtx_);
+        const uint64_t period_us = effective_period_us_.load(std::memory_order_relaxed);
+        const uint32_t warmup_timeout_ms =
+            std::max<uint32_t>(1300U, static_cast<uint32_t>((period_us * 60ULL) / 1000ULL));
         const bool ok = warmup_cv_.wait_for(
-            wl, std::chrono::milliseconds(1300),
+            wl, std::chrono::milliseconds(warmup_timeout_ms),
             [&]() {
                 return warmed.load(std::memory_order_relaxed) ||
                        cancel_warmup_.load(std::memory_order_relaxed) ||
@@ -373,7 +392,9 @@ CamResult FrameSyncEngine::SetPowerMode(domain::SensorPowerMode mode) {
                     pre_handoff.emplace_back(CAM_RESULT_SUCCESS, std::move(out));
                 }
             }
-            dual_grace_until_us_.store(SteadyNowUs() + 150000ULL, std::memory_order_relaxed);
+            const uint64_t grace_us = std::max<uint64_t>(
+                150000ULL, effective_period_us_.load(std::memory_order_relaxed) * 9ULL);
+            dual_grace_until_us_.store(SteadyNowUs() + grace_us, std::memory_order_relaxed);
         } else {
             dual_grace_until_us_.store(0ULL, std::memory_order_relaxed);
         }
@@ -544,6 +565,11 @@ void FrameSyncEngine::ProducerLoop(bool is_wide) {
 
 void FrameSyncEngine::OnSensorFrame(bool is_wide, std::shared_ptr<domain::FrameBuffer> frame) {
     if (!frame) return;
+    if (frame->meta.frame_duration_ns >= 8000000ULL &&
+        frame->meta.frame_duration_ns <= 500000000ULL) {
+        effective_period_us_.store(frame->meta.frame_duration_ns / 1000ULL,
+                                   std::memory_order_relaxed);
+    }
     size_t q_depth = 0;
     {
         std::lock_guard<std::mutex> lock(sync_mtx_);
@@ -567,14 +593,16 @@ void FrameSyncEngine::OnSensorFrame(bool is_wide, std::shared_ptr<domain::FrameB
 void FrameSyncEngine::EvaluateSyncInstant() {
     CAM_TRACE_SCOPE(TRACE_MASK_SYNC, "FrameSync::Evaluate");
     const auto mode = power_mode_.load(std::memory_order_relaxed);
-    // Cap pairing window to half frame period (+3.5ms hysteresis, <= sync_window_ms=12ms) so two
-    // free-running 60fps sensors lock onto the nearest neighbor without anti-phase (+/-8.33ms
-    // + MIPI/3-core jitter) ping-pong drops while still strictly rejecting 16.67ms off-by-one pairs.
-    const int64_t half_period_us =
-        (wide_profile_.fps > 0) ? (500000LL / static_cast<int64_t>(wide_profile_.fps)) : 8333LL;
-    const int64_t window_us = std::min<int64_t>(
-        static_cast<int64_t>(cfg_.sync_window_ms) * 1000LL,
-        half_period_us + 3500LL);
+    // Cap pairing window to half frame period (+3.5ms hysteresis, preserving sync_window_ms=12ms
+    // at 60fps while expanding automatically for <=40fps modes such as 30/28/21fps) so two
+    // free-running sensors always lock onto their nearest neighbor without anti-phase drops.
+    const int64_t period_us = static_cast<int64_t>(
+        std::max<uint64_t>(8333ULL, effective_period_us_.load(std::memory_order_relaxed)));
+    const int64_t half_period_us = period_us / 2LL;
+    const int64_t cfg_win_us = static_cast<int64_t>(cfg_.sync_window_ms) * 1000LL;
+    const int64_t min_lock_cap_us = std::min<int64_t>(period_us - 1500LL, half_period_us + 3500LL);
+    const int64_t eff_cap_us = std::max<int64_t>(cfg_win_us, min_lock_cap_us);
+    const int64_t window_us = std::min<int64_t>(eff_cap_us, half_period_us + 3500LL);
 
     std::vector<std::pair<CamResult, std::shared_ptr<domain::SyncedDualFrame>>> emitted;
 
@@ -658,20 +686,17 @@ void FrameSyncEngine::EvaluateSyncInstant() {
                 }
             }
             const bool in_grace = (grace_until > 0 && now_us < grace_until);
-            const int64_t period_us =
-                (wide_profile_.fps > 0) ? (1000000LL / static_cast<int64_t>(wide_profile_.fps)) : 16667LL;
             // Acquisition vs locked PLL tracking:
-            //  - During initial 150ms post-warmup acquisition (in_grace), lock tightly within
+            //  - During initial post-warmup acquisition (in_grace), lock tightly within
             //    half_period+0.5ms (8.83ms @ 60fps) so we ALWAYS latch onto the true nearest
-            //    neighbor (|dt|<=8.33ms) instead of an unstable +11.8ms far neighbor.
-            //  - Once locked (!in_grace && sync_locked), track within eff_window_us (12ms) OR
+            //    neighbor (|dt|<=half_period) instead of an unstable far neighbor.
+            //  - Once locked (!in_grace && sync_locked), track within eff_window_us (12ms @ 60fps) OR
             //    absorb single-frame sub-period VI/Argus timestamp jitter when |delta - last_dt|
             //    <= half_period_us AND |delta| < period_us - 1.5ms (strictly <1 full frame; true
             //    1-frame slips always have |delta - last_dt| ~ period_us > half_period_us!).
             const int64_t eff_window_us =
-                in_grace ? std::min<int64_t>(window_us, half_period_us + 500)
-                         : std::min<int64_t>(static_cast<int64_t>(cfg_.sync_window_ms) * 1000,
-                                             half_period_us + 4500);
+                in_grace ? std::min<int64_t>(window_us, half_period_us + 500LL)
+                         : std::min<int64_t>(eff_cap_us, half_period_us + 4500LL);
             while (!wide_q_.empty() && !tele_q_.empty()) {
                 const int64_t w_sof = static_cast<int64_t>(wide_q_.front()->sof_ts_us);
                 const int64_t t_sof = static_cast<int64_t>(tele_q_.front()->sof_ts_us);
@@ -788,7 +813,7 @@ CamResult FrameSyncEngine::PopReadySyncedFrame(
 uint64_t FrameSyncEngine::NotifyUmdFrameDrop(uint64_t req_id, const char* reason) {
     const uint64_t now_us = SteadyNowUs();
     const uint64_t period_us =
-        (wide_profile_.fps > 0) ? (1000000ULL / static_cast<uint64_t>(wide_profile_.fps)) : 16667ULL;
+        std::max<uint64_t>(8333ULL, effective_period_us_.load(std::memory_order_relaxed));
     // Flush ONLY frames older than 1.8x frame period (~30ms @ 60fps) so a single 2-frame
     // Argus/VIC jitter never discards a fresh waiting partner frame and triggers a 3-frame ripple!
     const uint64_t stale_age_us = (period_us * 9ULL) / 5ULL;
