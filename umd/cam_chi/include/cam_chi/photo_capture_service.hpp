@@ -43,6 +43,7 @@ public:
 
     // Called from PreviewStream consumer (<3us, pure shared_ptr push, zero pixel copy)
     void PushZslFrame(const std::shared_ptr<domain::SyncedDualFrame>& frame);
+    void ClearZsl();
 
     // Pure algorithmic ZSL best-frame selector (exposed for unit testing)
     static CamResult SelectBestZslFrame(

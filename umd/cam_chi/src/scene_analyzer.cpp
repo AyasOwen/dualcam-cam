@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdlib>
 
+#include "chi_pixel_utils.hpp"
 #include "cam_logger.hpp"
 
 namespace cam::application {
@@ -634,12 +635,15 @@ CamResult SceneAnalyzer::Evaluate(const domain::FrameBuffer& frame,
         }
     }
 
-    if (!frame.HasValidPixels() || frame.format != domain::PixelFormat::NV12) {
+    if (!frame.HasValidPixels() || !detail::IsSupportedColorFormat(frame.format)) {
         return CAM_RESULT_E_INVALID_PARAM;
     }
     const uint8_t* y_plane = frame.YPlane();
     const uint8_t* uv_plane = frame.UvPlane();
-    if (!y_plane || !uv_plane || frame.width < 16 || frame.height < 16) {
+    if (!y_plane ||
+        ((frame.format == domain::PixelFormat::NV12 || frame.format == domain::PixelFormat::NV21) && !uv_plane) ||
+        (frame.format == domain::PixelFormat::I420 && (!uv_plane || !frame.VPlane())) ||
+        frame.width < 16 || frame.height < 16) {
         return CAM_RESULT_E_INVALID_PARAM;
     }
 
@@ -654,7 +658,7 @@ CamResult SceneAnalyzer::Evaluate(const domain::FrameBuffer& frame,
     const int ys = frame.YStride();
     const int uvs = frame.UvStride();
 
-    // 1. Single-pass zero-copy 160x90 grid sample directly from DMA-BUF Y & UV planes
+    // 1. Single-pass zero-copy 160x90 grid sample directly from DMA-BUF / packed frame
     //    Precompute sx lookup table once to eliminate 14,400 integer divisions per eval.
     uint32_t hist[256] = {};
     uint64_t sum_y = 0;
@@ -669,27 +673,51 @@ CamResult SceneAnalyzer::Evaluate(const domain::FrameBuffer& frame,
         uvx_lut[gx] = sx & ~1;
     }
 
-    for (int gy = 0; gy < kGridH; ++gy) {
-        const int sy = (gy * H) / kGridH;
-        const uint8_t* y_row = y_plane + static_cast<size_t>(sy) * static_cast<size_t>(ys);
-        const uint8_t* uv_row = uv_plane + static_cast<size_t>(sy / 2) * static_cast<size_t>(uvs);
-        const int row_off = gy * kGridW;
+    if (frame.format == domain::PixelFormat::NV12 || frame.format == domain::PixelFormat::NV21) {
+        const int cb_off = (frame.format == domain::PixelFormat::NV21) ? 1 : 0;
+        const int cr_off = 1 - cb_off;
+        for (int gy = 0; gy < kGridH; ++gy) {
+            const int sy = (gy * H) / kGridH;
+            const uint8_t* y_row = y_plane + static_cast<size_t>(sy) * static_cast<size_t>(ys);
+            const uint8_t* uv_row = uv_plane + static_cast<size_t>(sy / 2) * static_cast<size_t>(uvs);
+            const int row_off = gy * kGridW;
 
-        for (int gx = 0; gx < kGridW; ++gx) {
-            const uint8_t yv = y_row[sx_lut[gx]];
-            const int uv_x = uvx_lut[gx];
-            const int cb = static_cast<int>(uv_row[uv_x]) - 128;
-            const int cr = static_cast<int>(uv_row[uv_x + 1]) - 128;
-            const int chroma = std::abs(cb) + std::abs(cr);
+            for (int gx = 0; gx < kGridW; ++gx) {
+                const uint8_t yv = y_row[sx_lut[gx]];
+                const int uv_x = uvx_lut[gx];
+                const int cb = static_cast<int>(uv_row[uv_x + cb_off]) - 128;
+                const int cr = static_cast<int>(uv_row[uv_x + cr_off]) - 128;
+                const int chroma = std::abs(cb) + std::abs(cr);
 
-            grid_y_[row_off + gx] = yv;
-            grid_chroma_[row_off + gx] = static_cast<uint8_t>(std::min(255, chroma));
-            grid_spec_[row_off + gx] = 0;
+                grid_y_[row_off + gx] = yv;
+                grid_chroma_[row_off + gx] = static_cast<uint8_t>(std::min(255, chroma));
+                grid_spec_[row_off + gx] = 0;
 
-            ++hist[yv];
-            sum_y += yv;
-            if (yv > 240U) ++hi_cnt;
-            if (yv < 35U) ++lo_cnt;
+                ++hist[yv];
+                sum_y += yv;
+                if (yv > 240U) ++hi_cnt;
+                if (yv < 35U) ++lo_cnt;
+            }
+        }
+    } else {
+        for (int gy = 0; gy < kGridH; ++gy) {
+            const int sy = (gy * H) / kGridH;
+            const int row_off = gy * kGridW;
+            for (int gx = 0; gx < kGridW; ++gx) {
+                int yv_i = 0, cbv = 128, crv = 128;
+                (void)detail::SamplePixelYuv(frame, sx_lut[gx], sy, yv_i, cbv, crv);
+                const uint8_t yv = static_cast<uint8_t>(yv_i);
+                const int chroma = std::abs(cbv - 128) + std::abs(crv - 128);
+
+                grid_y_[row_off + gx] = yv;
+                grid_chroma_[row_off + gx] = static_cast<uint8_t>(std::min(255, chroma));
+                grid_spec_[row_off + gx] = 0;
+
+                ++hist[yv];
+                sum_y += yv;
+                if (yv > 240U) ++hi_cnt;
+                if (yv < 35U) ++lo_cnt;
+            }
         }
     }
 

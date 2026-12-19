@@ -13,6 +13,7 @@
 #include <fstream>
 #include <sstream>
 
+#include "chi_pixel_utils.hpp"
 #include "cam_logger.hpp"
 
 namespace cam::application {
@@ -204,27 +205,21 @@ CamResult ColorShadingCorrector::CalibrateFromNv12Frames(
     int valid_frames = 0;
 
     for (const auto& fb : raw_frames) {
-        if (!fb.HasValidPixels() || fb.format != domain::PixelFormat::NV12 ||
+        if (!fb.HasValidPixels() || !detail::IsSupportedColorFormat(fb.format) ||
             fb.width < kGridW * 4 || fb.height < kGridH * 4) {
             continue;
         }
-        const uint8_t* yp = fb.YPlane();
-        const uint8_t* uvp = fb.UvPlane();
-        if (!yp || !uvp) continue;
-        const int ys = fb.YStride();
-        const int uvs = fb.UvStride();
         const int w = fb.width;
         const int h = fb.height;
         ++valid_frames;
 
         for (int y = 0; y < h; y += 2) {
             const int gy = std::min(kGridH - 1, (y * kGridH) / h);
-            const uint8_t* y_row = yp + static_cast<size_t>(y) * static_cast<size_t>(ys);
-            const uint8_t* uv_row = uvp + static_cast<size_t>(y / 2) * static_cast<size_t>(uvs);
             for (int x = 0; x < w; x += 2) {
                 const int gx = std::min(kGridW - 1, (x * kGridW) / w);
                 const size_t idx = static_cast<size_t>(gy * kGridW + gx);
-                const int yv = y_row[x];
+                int yv = 0, cbv = 128, crv = 128;
+                if (!detail::SamplePixelYuv(fb, x, y, yv, cbv, crv)) continue;
                 ++all_samples;
                 if (yv > 242) {
                     ++clipped_cnt;
@@ -234,9 +229,8 @@ CamResult ColorShadingCorrector::CalibrateFromNv12Frames(
                     ++dark_cnt;
                     continue;
                 }
-                const int uvx = x & ~1;
                 float r = 0.0f, g = 0.0f, b = 0.0f;
-                YuvToRgbFloat(yv, uv_row[uvx], uv_row[uvx + 1], r, g, b);
+                YuvToRgbFloat(yv, cbv, crv, r, g, b);
                 if (g < 15.0f) continue;
                 sum_r[idx] += static_cast<double>(r);
                 sum_g[idx] += static_cast<double>(g);
@@ -406,15 +400,11 @@ CamResult ColorShadingCorrector::CalibrateRadialFromSceneNv12(
     int valid_frames = 0;
 
     for (const auto& fb : raw_frames) {
-        if (!fb.HasValidPixels() || fb.format != domain::PixelFormat::NV12 ||
+        if (!fb.HasValidPixels() || !detail::IsSupportedColorFormat(fb.format) ||
             fb.width < 320 || fb.height < 180) {
             continue;
         }
-        const uint8_t* yp = fb.YPlane();
-        const uint8_t* uvp = fb.UvPlane();
-        if (!yp || !uvp) continue;
         const int w = fb.width, h = fb.height;
-        const int ys = fb.YStride(), uvs = fb.UvStride();
         const float aspect = static_cast<float>(h) / static_cast<float>(w);
         ++valid_frames;
 
@@ -426,13 +416,11 @@ CamResult ColorShadingCorrector::CalibrateRadialFromSceneNv12(
                 int cnt = 0;
                 bool has_clip = false;
                 for (int y = py - 6; y <= py + 6; y += 2) {
-                    const uint8_t* yr = yp + static_cast<size_t>(y) * static_cast<size_t>(ys);
-                    const uint8_t* uvr = uvp + static_cast<size_t>(y / 2) * static_cast<size_t>(uvs);
                     for (int x = px - 6; x <= px + 6; x += 2) {
-                        const int yv = yr[x];
-                        const int uvx = x & ~1;
+                        int yv = 0, cbv = 128, crv = 128;
+                        if (!detail::SamplePixelYuv(fb, x, y, yv, cbv, crv)) continue;
                         float r = 0.0f, g = 0.0f, b = 0.0f;
-                        YuvToRgbFloat(yv, uvr[uvx], uvr[uvx + 1], r, g, b);
+                        YuvToRgbFloat(yv, cbv, crv, r, g, b);
                         if (r > 244.0f || g > 244.0f || b > 244.0f) {
                             has_clip = true;
                         }
@@ -1271,14 +1259,70 @@ void ColorShadingCorrector::BuildShadowToeLut(uint8_t out_lut[256], float eff_st
 
 void ColorShadingCorrector::ApplyShadowToeBgr(uint8_t* bgr, int width, int height, int stride,
                                               const uint8_t lut[256]) noexcept {
-    if (!bgr || width <= 0 || height <= 0 || stride < width * 3) return;
+    if (!bgr || !lut || width <= 0 || height <= 0 || stride < width * 3) return;
     const int n_bytes = width * 3;
+#if defined(__aarch64__)
+    // Full 256-entry [0..255] AArch64 NEON table lookup via 4x64-byte TBL/TBX (resident in 16 regs,
+    // zero heap allocation, bit-exact with scalar row[i] = lut[row[i]] across all 256 byte values).
+    const uint8x16x4_t t0 = vld1q_u8_x4(lut + 0);
+    const uint8x16x4_t t1 = vld1q_u8_x4(lut + 64);
+    const uint8x16x4_t t2 = vld1q_u8_x4(lut + 128);
+    const uint8x16x4_t t3 = vld1q_u8_x4(lut + 192);
+    const uint8x16_t v64 = vdupq_n_u8(64);
+    const int simd32_end = n_bytes & ~31;
+    const int simd16_end = n_bytes & ~15;
+
+    for (int y = 0; y < height; ++y) {
+        uint8_t* __restrict__ row = bgr + static_cast<size_t>(y) * static_cast<size_t>(stride);
+        int i = 0;
+        for (; i < simd32_end; i += 32) {
+            uint8x16_t idx0 = vld1q_u8(row + i);
+            uint8x16_t idx1 = vld1q_u8(row + i + 16);
+
+            uint8x16_t r0 = vqtbl4q_u8(t0, idx0);
+            uint8x16_t r1 = vqtbl4q_u8(t0, idx1);
+
+            idx0 = vsubq_u8(idx0, v64);
+            idx1 = vsubq_u8(idx1, v64);
+            r0 = vqtbx4q_u8(r0, t1, idx0);
+            r1 = vqtbx4q_u8(r1, t1, idx1);
+
+            idx0 = vsubq_u8(idx0, v64);
+            idx1 = vsubq_u8(idx1, v64);
+            r0 = vqtbx4q_u8(r0, t2, idx0);
+            r1 = vqtbx4q_u8(r1, t2, idx1);
+
+            idx0 = vsubq_u8(idx0, v64);
+            idx1 = vsubq_u8(idx1, v64);
+            r0 = vqtbx4q_u8(r0, t3, idx0);
+            r1 = vqtbx4q_u8(r1, t3, idx1);
+
+            vst1q_u8(row + i, r0);
+            vst1q_u8(row + i + 16, r1);
+        }
+        for (; i < simd16_end; i += 16) {
+            uint8x16_t idx = vld1q_u8(row + i);
+            uint8x16_t r = vqtbl4q_u8(t0, idx);
+            idx = vsubq_u8(idx, v64);
+            r = vqtbx4q_u8(r, t1, idx);
+            idx = vsubq_u8(idx, v64);
+            r = vqtbx4q_u8(r, t2, idx);
+            idx = vsubq_u8(idx, v64);
+            r = vqtbx4q_u8(r, t3, idx);
+            vst1q_u8(row + i, r);
+        }
+        for (; i < n_bytes; ++i) {
+            row[i] = lut[row[i]];
+        }
+    }
+#else
     for (int y = 0; y < height; ++y) {
         uint8_t* __restrict__ row = bgr + static_cast<size_t>(y) * static_cast<size_t>(stride);
         for (int i = 0; i < n_bytes; ++i) {
             row[i] = lut[row[i]];
         }
     }
+#endif
 }
 
 domain::LscStatus ColorShadingCorrector::GetStatus() const {

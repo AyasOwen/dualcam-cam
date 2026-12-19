@@ -132,7 +132,9 @@ CamResult TxtConfigProvider::ParseContent(const std::string& content,
             if (key == "kmdlogmask" || key == "umdlogmask" ||
                 key == "umdverbosemask" || key == "tracemask" ||
                 key == "hal3summaryeveryn" || key == "sceneevalhz" ||
-                key == "zoomsmoothms" || key == "satcooldownms") {
+                key == "zoomsmoothms" || key == "satcooldownms" ||
+                key == "capturewidth" || key == "captureheight" ||
+                key == "capturefps") {
                 uint32_t val = 0;
                 if (!ParseUint32(val_str, val)) {
                     return CAM_RESULT_E_INVALID_PARAM;
@@ -153,6 +155,12 @@ CamResult TxtConfigProvider::ParseContent(const std::string& content,
                     out_settings.zoom_smooth_ms = std::min(2000U, val);
                 } else if (key == "satcooldownms") {
                     out_settings.sat_cooldown_ms = std::min(30000U, val);
+                } else if (key == "capturewidth") {
+                    out_settings.capture_width = static_cast<int>(std::min(8192U, val));
+                } else if (key == "captureheight") {
+                    out_settings.capture_height = static_cast<int>(std::min(8192U, val));
+                } else if (key == "capturefps") {
+                    out_settings.capture_fps = static_cast<int>(std::min(240U, val));
                 }
             } else if (key == "sceneenable" || key == "scenehighlightaeenable" ||
                        key == "glareoverlay" || key == "zoomantighost" ||
@@ -274,6 +282,13 @@ CamResult TxtConfigProvider::ParseContent(const std::string& content,
                 } else {
                     return CAM_RESULT_E_INVALID_PARAM;
                 }
+            } else if (key == "pixelformat") {
+                domain::PixelFormat pf = domain::PixelFormat::NV12;
+                if (!domain::ParsePixelFormatStr(val_str, pf)) {
+                    return CAM_RESULT_E_INVALID_PARAM;
+                }
+                out_settings.pixel_format = pf;
+                out_settings.has_pixel_format = true;
             } else if (key == "photomode") {
                 if (val_low == "auto") {
                     out_settings.photo_mode = domain::PhotoMode::AUTO;

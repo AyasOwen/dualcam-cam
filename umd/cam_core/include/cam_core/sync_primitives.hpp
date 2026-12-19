@@ -273,6 +273,7 @@ public:
 
     void Prewarm(size_t count, size_t bytes) {
         std::lock_guard<std::mutex> lock(mtx_);
+        used_ = true;
         while (pool_.size() < count && pool_.size() < max_buffers_) {
             std::vector<uint8_t> buf(bytes, 0);  // Touch pages once to eliminate runtime faults
             pool_.push_back(std::move(buf));
@@ -283,6 +284,7 @@ public:
         std::vector<uint8_t> buf;
         {
             std::lock_guard<std::mutex> lock(mtx_);
+            used_ = true;
             if (!pool_.empty()) {
                 buf = std::move(pool_.back());
                 pool_.pop_back();
@@ -301,10 +303,21 @@ public:
     void Release(std::vector<uint8_t>&& buf) {
         if (buf.capacity() == 0) return;
         std::lock_guard<std::mutex> lock(mtx_);
-        if (pool_.size() < max_buffers_) {
+        // Only pool buffers when this pool is actively used via Prewarm()/Acquire() and has room.
+        // Otherwise free heap capacity immediately so zero-copy sources (e.g. LibArgus BGR) never
+        // retain ~2.76MB/frame inside an unused pool or pooled FrameBuffer object!
+        if (used_ && pool_.size() < max_buffers_) {
             pool_.push_back(std::move(buf));
             ++returns_;
+            return;
         }
+        std::vector<uint8_t>().swap(buf);
+    }
+
+    void Clear() {
+        std::lock_guard<std::mutex> lock(mtx_);
+        std::vector<std::vector<uint8_t>>().swap(pool_);
+        used_ = false;
     }
 
     Stats GetStats() const {
@@ -316,6 +329,7 @@ private:
     size_t max_buffers_;
     mutable std::mutex mtx_;
     std::vector<std::vector<uint8_t>> pool_;
+    bool used_{false};
     uint64_t hits_{0};
     uint64_t misses_{0};
     uint64_t returns_{0};

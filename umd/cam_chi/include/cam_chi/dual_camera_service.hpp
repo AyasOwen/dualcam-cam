@@ -36,6 +36,18 @@ struct SnapshotReport {
     int64_t phase_delta_us{0};
 };
 
+struct ActiveFormatStatus {
+    domain::CameraProfile wide_requested{};
+    domain::CameraProfile tele_requested{};
+    domain::CameraProfile wide_active{};
+    domain::CameraProfile tele_active{};
+    uint64_t effective_period_us{16667ULL};
+    size_t wide_ring_capacity{0};
+    size_t tele_ring_capacity{0};
+    std::vector<domain::SensorModeInfo> supported_modes;
+    std::vector<domain::PixelFormat> supported_pixel_formats;
+};
+
 struct InFlightRequest {
     domain::CaptureRequest req;
     uint64_t submit_ts_us{0};
@@ -149,9 +161,28 @@ public:
                             std::vector<uint8_t>& out_jpeg,
                             bool streaming = false) const;
 
+    // On-demand MJPEG preview gating: skip 640x360 preview conversion/ShadowToe/JPEG encode when
+    // no /stream client is subscribed (while /snapshot requests trigger single-frame on-demand render).
+    void SetOnDemandPreviewEnabled(bool enable) noexcept;
+    bool IsOnDemandPreviewEnabled() const noexcept;
+    void RegisterPreviewSubscriber() noexcept;
+    void UnregisterPreviewSubscriber() noexcept;
+    int GetPreviewSubscriberCount() const noexcept;
+    bool HasPreviewDemand() const noexcept;
+    uint64_t GetPreviewSkippedCount() const noexcept;
+
     domain::OverrideSettings GetCurrentSettings() const;
     domain::SyncStats GetSyncStats() const;
+    ActiveFormatStatus GetFormatStatus() const;
+    CamResult ReconfigureFormat(int width, int height, int fps,
+                                domain::PixelFormat pixel_format,
+                                ActiveFormatStatus* out_status = nullptr,
+                                std::string* out_detail = nullptr);
     bool IsDegraded() const noexcept { return degraded_.load(std::memory_order_relaxed); }
+
+    // Aspect-preserving preview tile sizing bounded strictly inside (max_w x max_h) (unit-testable)
+    static void ComputePreviewTileSize(int src_w, int src_h, int max_w, int max_h,
+                                       int& out_w, int& out_h) noexcept;
 
     // Sensor-agnostic normalized noise stress in [0.0, 1.0] computed from each sensor's
     // OWN runtime-discovered analog & ISP digital gain capabilities (unit-testable).
@@ -202,6 +233,8 @@ private:
     mutable std::mutex cb_mtx_;
     ResultCallback result_cb_;
 
+    mutable std::mutex format_mtx_;
+    std::mutex reconfig_mtx_;
     domain::CameraProfile wide_profile_;
     domain::CameraProfile tele_profile_;
 
@@ -242,6 +275,12 @@ private:
     mutable uint64_t cached_glare_sig_{0};
     mutable std::vector<uint8_t> cached_jpeg_;
     mutable std::atomic<uint64_t> jpeg_cache_hits_{0};
+
+    // On-demand MJPEG preview state machine
+    std::atomic<bool> on_demand_preview_enabled_{true};
+    std::atomic<int> preview_subscribers_{0};
+    mutable std::atomic<uint32_t> pending_preview_snapshots_{0};
+    mutable std::atomic<uint64_t> preview_skipped_count_{0};
 
     std::atomic<uint64_t> next_request_id_{1};
     std::atomic<bool> first_frame_seen_{false};

@@ -45,6 +45,55 @@ static inline const char* SensorPowerModeToStr(SensorPowerMode m) {
     }
 }
 
+enum class PixelFormat : int {
+    NV12  = 0,  // YUV420 semi-planar (Y plane W*H + interleaved UV plane W*H/2 = 1.5 Bpp)
+    RAW10 = 1,  // Bayer RAW10 (reserved for future RAW ISP / MFNR)
+    BGR   = 2,  // Packed 3-channel BGR (legacy OpenCV adapter)
+    BGRX  = 3,  // Packed 4-channel BGRx
+    NV21  = 4,  // YUV420 semi-planar (Y plane W*H + interleaved VU plane W*H/2 = 1.5 Bpp)
+    I420  = 5,  // YUV420 3-plane planar (Y W*H + U W*H/4 + V W*H/4 = 1.5 Bpp)
+    RGBA  = 6,  // Packed 4-channel RGBA (hardware VIC zero-copy compatible)
+};
+
+static inline const char* PixelFormatToStr(PixelFormat fmt) {
+    switch (fmt) {
+    case PixelFormat::NV12:  return "NV12";
+    case PixelFormat::RAW10: return "RAW10";
+    case PixelFormat::BGR:   return "BGR";
+    case PixelFormat::BGRX:  return "BGRX";
+    case PixelFormat::NV21:  return "NV21";
+    case PixelFormat::I420:  return "I420";
+    case PixelFormat::RGBA:  return "RGBA";
+    default:                 return "UNKNOWN";
+    }
+}
+
+static inline bool ParsePixelFormatStr(const std::string& raw, PixelFormat& out_fmt) {
+    std::string up;
+    up.reserve(raw.size());
+    for (unsigned char c : raw) {
+        if (c >= 'a' && c <= 'z') up.push_back(static_cast<char>(c - 'a' + 'A'));
+        else up.push_back(static_cast<char>(c));
+    }
+    if (up == "NV12")  { out_fmt = PixelFormat::NV12;  return true; }
+    if (up == "NV21")  { out_fmt = PixelFormat::NV21;  return true; }
+    if (up == "I420" || up == "YUV420") { out_fmt = PixelFormat::I420; return true; }
+    if (up == "BGRX" || up == "BGRA")   { out_fmt = PixelFormat::BGRX; return true; }
+    if (up == "RGBA" || up == "RGBX")   { out_fmt = PixelFormat::RGBA; return true; }
+    if (up == "BGR")   { out_fmt = PixelFormat::BGR;   return true; }
+    if (up == "RAW10") { out_fmt = PixelFormat::RAW10; return true; }
+    return false;
+}
+
+struct SensorModeInfo {
+    int mode_index{0};
+    uint32_t width{0};
+    uint32_t height{0};
+    double min_fps{0.0};
+    double max_fps{0.0};
+    uint32_t raw_bit_depth{10};
+};
+
 struct CameraProfile {
     CameraId id{CameraId::WIDE};
     int sensor_id{0};
@@ -56,6 +105,7 @@ struct CameraProfile {
     int still_height{0};  // Optional dedicated StillStream height (0 = sensor mode native)
     bool enable_still_stream{true};  // Set false on Tele to save idle EGL/ISP StillStream RAM
     bool lazy_still_stream{true};    // Create StillStream on-demand during AEB HDR & tear down after
+    PixelFormat pixel_format{PixelFormat::NV12};  // Output pixel format (default NV12)
 };
 
 enum class SceneDecision : int {
@@ -261,6 +311,12 @@ struct OverrideSettings {
     float tele_lsc_sat_gain{-1.0f};
     std::string tele_calib_path;
     std::string stereo_calib_path;
+    // Optional startup capture format overrides (0 = keep CLI/default)
+    int capture_width{0};
+    int capture_height{0};
+    int capture_fps{0};
+    bool has_pixel_format{false};
+    PixelFormat pixel_format{PixelFormat::NV12};
 };
 
 struct StereoCalibration {
@@ -293,23 +349,6 @@ struct LscStatus {
     uint64_t last_exec_us{0};
     std::string lut_path;
 };
-
-enum class PixelFormat : int {
-    NV12  = 0,  // YUV420 semi-planar (Y plane W*H + interleaved UV plane W*H/2 = 1.5 Bpp)
-    RAW10 = 1,  // Bayer RAW10 (reserved for future RAW ISP / MFNR)
-    BGR   = 2,  // Packed 3-channel BGR (legacy OpenCV adapter)
-    BGRX  = 3,  // Packed 4-channel BGRx
-};
-
-static inline const char* PixelFormatToStr(PixelFormat fmt) {
-    switch (fmt) {
-    case PixelFormat::NV12:  return "NV12";
-    case PixelFormat::RAW10: return "RAW10";
-    case PixelFormat::BGR:   return "BGR";
-    case PixelFormat::BGRX:  return "BGRX";
-    default:                 return "UNKNOWN";
-    }
-}
 
 enum class StreamType : int {
     PREVIEW  = 0,  // Always-on lightweight preview stream
@@ -494,8 +533,9 @@ struct FrameBuffer {
     PixelFormat format{PixelFormat::NV12};
     int width{0};
     int height{0};
-    int stride{0};             // Row pitch in bytes (Y plane pitch for NV12)
-    int uv_stride{0};          // UV plane pitch in bytes (defaults to stride)
+    int stride{0};             // Row pitch in bytes (Y plane pitch for YUV420; row bytes for packed)
+    int uv_stride{0};          // UV (NV12/NV21) or U (I420) plane pitch in bytes
+    int v_stride{0};           // V plane pitch in bytes (I420 only; defaults to UvStride)
     int channels{3};
     uint64_t seq{0};
     uint64_t sof_ts_us{0};     // Start-of-Frame true hardware sensor timestamp (us)
@@ -504,10 +544,11 @@ struct FrameBuffer {
     bool valid{false};
 
     // TRUE ZERO-COPY hardware driver DMA-BUF view (populated by LibArgus NvBufSurface ring pool).
-    // When native_owner != nullptr, YPlane()/UvPlane() point directly into hardware DMA-BUF memory
+    // When native_owner != nullptr, YPlane()/UvPlane()/VPlane() point directly into DMA-BUF memory
     // with ZERO memcpy and ZERO CPU vector allocation! Released automatically via ref-counting.
     const uint8_t* ext_y_ptr{nullptr};
-    const uint8_t* ext_uv_ptr{nullptr};
+    const uint8_t* ext_uv_ptr{nullptr};  // Interleaved UV/VU (NV12/NV21) or U plane (I420)
+    const uint8_t* ext_v_ptr{nullptr};   // V plane (I420 only)
     int dmabuf_fd{-1};
     std::shared_ptr<void> native_owner;
 
@@ -516,26 +557,55 @@ struct FrameBuffer {
 
     bool IsZeroCopy() const noexcept { return ext_y_ptr != nullptr && native_owner != nullptr; }
 
-    int YStride() const noexcept { return stride > 0 ? stride : width; }
-    int UvStride() const noexcept { return uv_stride > 0 ? uv_stride : YStride(); }
+    int YStride() const noexcept {
+        if (stride > 0) return stride;
+        switch (format) {
+        case PixelFormat::BGR:  return width * 3;
+        case PixelFormat::BGRX:
+        case PixelFormat::RGBA: return width * 4;
+        default:                return width;
+        }
+    }
+    int UvStride() const noexcept {
+        if (uv_stride > 0) return uv_stride;
+        return (format == PixelFormat::I420) ? (YStride() / 2) : YStride();
+    }
+    int VStride() const noexcept { return v_stride > 0 ? v_stride : UvStride(); }
 
-    // Zero-copy plane helpers for downstream YUV algorithms (3A, Preview, VideoRec, Zoom, EIS, AI)
+    // Zero-copy plane helpers for downstream algorithms (3A, Preview, VideoRec, Zoom, EIS, AI)
     const uint8_t* YPlane() const noexcept {
         if (ext_y_ptr) return ext_y_ptr;
         return data.empty() ? nullptr : data.data();
     }
     const uint8_t* UvPlane() const noexcept {
         if (ext_uv_ptr) return ext_uv_ptr;
-        if (format != PixelFormat::NV12 || data.empty() || width <= 0 || height <= 0) {
+        if ((format != PixelFormat::NV12 && format != PixelFormat::NV21 && format != PixelFormat::I420) ||
+            data.empty() || width <= 0 || height <= 0) {
             return nullptr;
         }
         const size_t y_bytes = static_cast<size_t>(YStride()) * static_cast<size_t>(height);
         return data.size() > y_bytes ? (data.data() + y_bytes) : nullptr;
     }
+    const uint8_t* UPlane() const noexcept { return UvPlane(); }
+    const uint8_t* VPlane() const noexcept {
+        if (ext_v_ptr) return ext_v_ptr;
+        if (format != PixelFormat::I420 || data.empty() || width <= 0 || height <= 0) {
+            return nullptr;
+        }
+        const size_t y_bytes = static_cast<size_t>(YStride()) * static_cast<size_t>(height);
+        const size_t u_bytes = static_cast<size_t>(UvStride()) * static_cast<size_t>(height / 2);
+        return data.size() > (y_bytes + u_bytes) ? (data.data() + y_bytes + u_bytes) : nullptr;
+    }
     bool HasValidPixels() const noexcept {
         if (!valid || width <= 0 || height <= 0) return false;
         if (ext_y_ptr) {
-            return (format != PixelFormat::NV12) || (ext_uv_ptr != nullptr);
+            if (format == PixelFormat::NV12 || format == PixelFormat::NV21) {
+                return ext_uv_ptr != nullptr;
+            }
+            if (format == PixelFormat::I420) {
+                return ext_uv_ptr != nullptr && ext_v_ptr != nullptr;
+            }
+            return true;
         }
         const size_t exp = ExpectedBytes();
         return exp > 0 && data.size() >= exp;
@@ -544,11 +614,23 @@ struct FrameBuffer {
         if (width <= 0 || height <= 0) return 0;
         const size_t row = static_cast<size_t>(YStride());
         switch (format) {
-        case PixelFormat::NV12:  return row * static_cast<size_t>(height) * 3U / 2U;
-        case PixelFormat::BGR:   return static_cast<size_t>(width) * static_cast<size_t>(height) * 3U;
-        case PixelFormat::BGRX:  return static_cast<size_t>(width) * static_cast<size_t>(height) * 4U;
-        case PixelFormat::RAW10: return row * static_cast<size_t>(height);
-        default:                 return 0;
+        case PixelFormat::NV12:
+        case PixelFormat::NV21:
+            return row * static_cast<size_t>(height) +
+                   static_cast<size_t>(UvStride()) * static_cast<size_t>(height / 2);
+        case PixelFormat::I420:
+            return row * static_cast<size_t>(height) +
+                   static_cast<size_t>(UvStride()) * static_cast<size_t>(height / 2) +
+                   static_cast<size_t>(VStride()) * static_cast<size_t>(height / 2);
+        case PixelFormat::BGR:
+            return std::max(row, static_cast<size_t>(width) * 3U) * static_cast<size_t>(height);
+        case PixelFormat::BGRX:
+        case PixelFormat::RGBA:
+            return std::max(row, static_cast<size_t>(width) * 4U) * static_cast<size_t>(height);
+        case PixelFormat::RAW10:
+            return row * static_cast<size_t>(height);
+        default:
+            return 0;
         }
     }
 };

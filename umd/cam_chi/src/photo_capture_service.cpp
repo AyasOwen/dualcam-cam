@@ -17,6 +17,7 @@
 
 #include "cam_chi/specular_glare_remover.hpp"
 #include "cam_core/adapters/yuv_file_storage.hpp"
+#include "chi_pixel_utils.hpp"
 #include "cam_logger.hpp"
 
 namespace cam::application {
@@ -24,25 +25,7 @@ namespace cam::application {
 namespace {
 
 bool Nv12ToBgrZeroCopy(const domain::FrameBuffer& fb, cv::Mat& out_bgr) {
-    if (!fb.HasValidPixels() || fb.format != domain::PixelFormat::NV12) {
-        return false;
-    }
-    const uint8_t* y_ptr = fb.YPlane();
-    const uint8_t* uv_ptr = fb.UvPlane();
-    if (!y_ptr || !uv_ptr) return false;
-    const int ys = fb.YStride();
-    const int uvs = fb.UvStride();
-    if (!fb.IsZeroCopy() && ys == fb.width && uvs == fb.width) {
-        cv::Mat nv12(fb.height * 3 / 2, fb.width, CV_8UC1, const_cast<uint8_t*>(y_ptr));
-        cv::cvtColor(nv12, out_bgr, cv::COLOR_YUV2BGR_NV12);
-    } else {
-        cv::Mat y_mat(fb.height, fb.width, CV_8UC1,
-                      const_cast<uint8_t*>(y_ptr), static_cast<size_t>(ys));
-        cv::Mat uv_mat(fb.height / 2, fb.width / 2, CV_8UC2,
-                       const_cast<uint8_t*>(uv_ptr), static_cast<size_t>(uvs));
-        cv::cvtColorTwoPlane(y_mat, uv_mat, out_bgr, cv::COLOR_YUV2BGR_NV12);
-    }
-    return !out_bgr.empty();
+    return detail::FrameToBgrZeroCopy(fb, out_bgr);
 }
 
 }  // namespace
@@ -115,8 +98,13 @@ void PhotoCaptureService::PushZslFrame(const std::shared_ptr<domain::SyncedDualF
     }
 }
 
+void PhotoCaptureService::ClearZsl() {
+    std::lock_guard<std::mutex> lock(zsl_mtx_);
+    zsl_ring_.clear();
+}
+
 double PhotoCaptureService::ComputeCenterLaplacianVariance(const domain::FrameBuffer& fb) {
-    if (!fb.HasValidPixels() || fb.format != domain::PixelFormat::NV12) {
+    if (!fb.HasValidPixels() || !detail::IsSupportedColorFormat(fb.format)) {
         return 0.0;
     }
     const uint8_t* y_ptr = fb.YPlane();
@@ -134,20 +122,38 @@ double PhotoCaptureService::ComputeCenterLaplacianVariance(const domain::FrameBu
     double sum_sq = 0.0;
     int count = 0;
 
-    for (int y = y0 + step; y < y0 + rh - step; y += step) {
-        const uint8_t* prev_row = y_ptr + static_cast<size_t>(y - step) * static_cast<size_t>(ys);
-        const uint8_t* cur_row = y_ptr + static_cast<size_t>(y) * static_cast<size_t>(ys);
-        const uint8_t* next_row = y_ptr + static_cast<size_t>(y + step) * static_cast<size_t>(ys);
-        for (int x = x0 + step; x < x0 + rw - step; x += step) {
-            const int lap = static_cast<int>(prev_row[x]) +
-                            static_cast<int>(next_row[x]) +
-                            static_cast<int>(cur_row[x - step]) +
-                            static_cast<int>(cur_row[x + step]) -
-                            4 * static_cast<int>(cur_row[x]);
-            const double lv = static_cast<double>(lap);
-            sum += lv;
-            sum_sq += lv * lv;
-            ++count;
+    if (fb.format == domain::PixelFormat::NV12 ||
+        fb.format == domain::PixelFormat::NV21 ||
+        fb.format == domain::PixelFormat::I420) {
+        for (int y = y0 + step; y < y0 + rh - step; y += step) {
+            const uint8_t* prev_row = y_ptr + static_cast<size_t>(y - step) * static_cast<size_t>(ys);
+            const uint8_t* cur_row = y_ptr + static_cast<size_t>(y) * static_cast<size_t>(ys);
+            const uint8_t* next_row = y_ptr + static_cast<size_t>(y + step) * static_cast<size_t>(ys);
+            for (int x = x0 + step; x < x0 + rw - step; x += step) {
+                const int lap = static_cast<int>(prev_row[x]) +
+                                static_cast<int>(next_row[x]) +
+                                static_cast<int>(cur_row[x - step]) +
+                                static_cast<int>(cur_row[x + step]) -
+                                4 * static_cast<int>(cur_row[x]);
+                const double lv = static_cast<double>(lap);
+                sum += lv;
+                sum_sq += lv * lv;
+                ++count;
+            }
+        }
+    } else {
+        for (int y = y0 + step; y < y0 + rh - step; y += step) {
+            for (int x = x0 + step; x < x0 + rw - step; x += step) {
+                const int lap = detail::SamplePixelLuma(fb, x, y - step) +
+                                detail::SamplePixelLuma(fb, x, y + step) +
+                                detail::SamplePixelLuma(fb, x - step, y) +
+                                detail::SamplePixelLuma(fb, x + step, y) -
+                                4 * detail::SamplePixelLuma(fb, x, y);
+                const double lv = static_cast<double>(lap);
+                sum += lv;
+                sum_sq += lv * lv;
+                ++count;
+            }
         }
     }
     if (count <= 1) return 0.0;
@@ -458,7 +464,8 @@ domain::PhotoCaptureStatus PhotoCaptureService::ExecuteJob(const CaptureJob& job
     }
 
     if (job.save_nv12 && nv12_to_save && nv12_to_save->HasValidPixels()) {
-        st.nv12_path = dir + "/photo_" + ts + "_" + tag + "_" + std::to_string(job.capture_id) + ".nv12";
+        st.nv12_path = dir + "/photo_" + ts + "_" + tag + "_" + std::to_string(job.capture_id) +
+                       detail::PixelFormatFileExt(nv12_to_save->format);
         (void)adapters::outbound::YuvFileStorage::SaveFrameNv12(*nv12_to_save, st.nv12_path);
     }
 

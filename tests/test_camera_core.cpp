@@ -12,6 +12,8 @@
 #include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
 
+#include "app_config_cli.hpp"
+#include "http_mjpeg_server.hpp"
 #include "cam_chi/color_shading_corrector.hpp"
 #include "cam_chi/dual_camera_service.hpp"
 #include "cam_chi/photo_capture_service.hpp"
@@ -19,8 +21,10 @@
 #include "cam_chi/specular_glare_remover.hpp"
 #include "cam_chi/three_a_sync_node.hpp"
 #include "cam_chi/zoom_sat_controller.hpp"
+#include "cam_core/adapters/libargus_source.hpp"
 #include "cam_core/adapters/opencv_frame_composer.hpp"
 #include "cam_core/adapters/txt_config_provider.hpp"
+#include "cam_core/adapters/yuv_file_storage.hpp"
 #include "cam_core/drq.hpp"
 #include "cam_core/sync_primitives.hpp"
 #include "cam_kmd_sync/frame_sync_engine.hpp"
@@ -2452,6 +2456,970 @@ int main() {
         // Must be slew-clamped between tele_et and wide_et (<= tele_et * 2^0.35 + eps)
         REQUIRE(applied_et < wide_et * 0.5);
         REQUIRE(applied_et <= tele_et * std::exp2(0.36));
+    }
+
+    // 32. Multi-Format Compatibility (NV12/NV21/I420/BGRX/RGBA/BGR + RAW10 safety + Mode/Aspect Selection)
+    {
+        // 32a. PixelFormat string parsing & round-trip
+        cam::domain::PixelFormat pf = cam::domain::PixelFormat::NV12;
+        REQUIRE(cam::domain::ParsePixelFormatStr("nv12", pf) && pf == cam::domain::PixelFormat::NV12);
+        REQUIRE(cam::domain::ParsePixelFormatStr("NV21", pf) && pf == cam::domain::PixelFormat::NV21);
+        REQUIRE(cam::domain::ParsePixelFormatStr("i420", pf) && pf == cam::domain::PixelFormat::I420);
+        REQUIRE(cam::domain::ParsePixelFormatStr("YUV420", pf) && pf == cam::domain::PixelFormat::I420);
+        REQUIRE(cam::domain::ParsePixelFormatStr("bgrx", pf) && pf == cam::domain::PixelFormat::BGRX);
+        REQUIRE(cam::domain::ParsePixelFormatStr("BGRA", pf) && pf == cam::domain::PixelFormat::BGRX);
+        REQUIRE(cam::domain::ParsePixelFormatStr("rgba", pf) && pf == cam::domain::PixelFormat::RGBA);
+        REQUIRE(cam::domain::ParsePixelFormatStr("RGBX", pf) && pf == cam::domain::PixelFormat::RGBA);
+        REQUIRE(cam::domain::ParsePixelFormatStr("bgr", pf) && pf == cam::domain::PixelFormat::BGR);
+        REQUIRE(cam::domain::ParsePixelFormatStr("RAW10", pf) && pf == cam::domain::PixelFormat::RAW10);
+        REQUIRE(!cam::domain::ParsePixelFormatStr("JPEG", pf));
+        REQUIRE(!cam::domain::ParsePixelFormatStr("", pf));
+        REQUIRE(std::string(cam::domain::PixelFormatToStr(cam::domain::PixelFormat::NV21)) == "NV21");
+        REQUIRE(std::string(cam::domain::PixelFormatToStr(cam::domain::PixelFormat::I420)) == "I420");
+        REQUIRE(std::string(cam::domain::PixelFormatToStr(cam::domain::PixelFormat::RGBA)) == "RGBA");
+
+        // 32b. Helper to build valid synthetic frames in any of the 6 color formats
+        auto make_color_frame = [](cam::domain::PixelFormat fmt, int w, int h,
+                                   uint8_t y_val, uint8_t u_val, uint8_t v_val) {
+            cam::domain::FrameBuffer fb{};
+            fb.valid = true;
+            fb.format = fmt;
+            fb.width = w;
+            fb.height = h;
+            if (fmt == cam::domain::PixelFormat::NV12 || fmt == cam::domain::PixelFormat::NV21) {
+                fb.stride = w;
+                fb.uv_stride = w;
+                fb.channels = 1;
+                fb.data.resize(static_cast<size_t>(w) * static_cast<size_t>(h) * 3U / 2U);
+                std::memset(fb.data.data(), y_val, static_cast<size_t>(w) * static_cast<size_t>(h));
+                uint8_t* uv = fb.data.data() + static_cast<size_t>(w) * static_cast<size_t>(h);
+                for (size_t i = 0; i < static_cast<size_t>(w) * static_cast<size_t>(h) / 2U; i += 2) {
+                    uv[i] = (fmt == cam::domain::PixelFormat::NV12) ? u_val : v_val;
+                    uv[i + 1] = (fmt == cam::domain::PixelFormat::NV12) ? v_val : u_val;
+                }
+            } else if (fmt == cam::domain::PixelFormat::I420) {
+                fb.stride = w;
+                fb.uv_stride = w / 2;
+                fb.v_stride = w / 2;
+                fb.channels = 1;
+                const size_t y_sz = static_cast<size_t>(w) * static_cast<size_t>(h);
+                const size_t c_sz = y_sz / 4U;
+                fb.data.resize(y_sz + 2U * c_sz);
+                std::memset(fb.data.data(), y_val, y_sz);
+                std::memset(fb.data.data() + y_sz, u_val, c_sz);
+                std::memset(fb.data.data() + y_sz + c_sz, v_val, c_sz);
+            } else if (fmt == cam::domain::PixelFormat::BGR) {
+                fb.stride = w * 3;
+                fb.channels = 3;
+                fb.data.resize(static_cast<size_t>(w) * static_cast<size_t>(h) * 3U);
+                for (size_t i = 0; i < fb.data.size(); i += 3) {
+                    fb.data[i] = y_val;
+                    fb.data[i + 1] = y_val;
+                    fb.data[i + 2] = y_val;
+                }
+            } else {
+                fb.stride = w * 4;
+                fb.channels = 4;
+                fb.data.resize(static_cast<size_t>(w) * static_cast<size_t>(h) * 4U);
+                for (size_t i = 0; i < fb.data.size(); i += 4) {
+                    fb.data[i] = y_val;
+                    fb.data[i + 1] = y_val;
+                    fb.data[i + 2] = y_val;
+                    fb.data[i + 3] = 255;
+                }
+            }
+            return fb;
+        };
+
+        const cam::domain::PixelFormat all_color_fmts[6] = {
+            cam::domain::PixelFormat::NV12,
+            cam::domain::PixelFormat::NV21,
+            cam::domain::PixelFormat::I420,
+            cam::domain::PixelFormat::BGRX,
+            cam::domain::PixelFormat::RGBA,
+            cam::domain::PixelFormat::BGR,
+        };
+        cam::adapters::outbound::OpenCvFrameComposer comp(75);
+        for (auto fmt : all_color_fmts) {
+            auto fb = make_color_frame(fmt, 320, 240, 128, 128, 128);
+            REQUIRE(fb.HasValidPixels());
+            REQUIRE(fb.ExpectedBytes() == fb.data.size());
+            if (fmt == cam::domain::PixelFormat::I420) {
+                REQUIRE(fb.UPlane() == fb.data.data() + 320U * 240U);
+                REQUIRE(fb.VPlane() == fb.data.data() + 320U * 240U + 320U * 240U / 4U);
+            }
+
+            // Composer encodes single, dual, and native-dual JPEG cleanly for all 6 formats
+            std::vector<uint8_t> jpg1, jpg2, jpg3;
+            REQUIRE(CAM_SUCCEEDED(comp.EncodeSingleJpeg(fb, "FMT_TEST", 30.0, 160, 120, jpg1)));
+            REQUIRE(jpg1.size() > 200U && jpg1[0] == 0xFF && jpg1[1] == 0xD8);
+            REQUIRE(CAM_SUCCEEDED(comp.ComposeDualJpeg(fb, fb, 30.0, 30.0, 160, 120, jpg2)));
+            REQUIRE(jpg2.size() > 200U);
+            REQUIRE(CAM_SUCCEEDED(comp.ComposeNativeDualJpeg(fb, fb, 80, jpg3)));
+            REQUIRE(jpg3.size() > 200U);
+
+            // SceneAnalyzer evaluates all 6 formats without failing
+            cam::application::SceneAnalyzer sa_fmt;
+            cam::application::SceneEvalAction act_fmt{};
+            REQUIRE(CAM_SUCCEEDED(sa_fmt.Evaluate(fb, &act_fmt, true)));
+            REQUIRE(sa_fmt.GetState().metrics.mean_y > 100.0f && sa_fmt.GetState().metrics.mean_y < 150.0f);
+
+            // YuvFileStorage saves exact byte count & format sidecar for all 6 formats
+            const std::string out_path = std::string("/tmp/cam_test_fmt_") +
+                                         cam::domain::PixelFormatToStr(fmt) + ".bin";
+            REQUIRE(CAM_SUCCEEDED(cam::adapters::outbound::YuvFileStorage::SaveFrameNv12(fb, out_path)));
+            std::ifstream raw_ifs(out_path, std::ios::binary | std::ios::ate);
+            REQUIRE(raw_ifs.is_open());
+            REQUIRE(static_cast<size_t>(raw_ifs.tellg()) == fb.ExpectedBytes());
+            std::ifstream meta_ifs(out_path + ".meta.txt");
+            REQUIRE(meta_ifs.is_open());
+            std::string meta_txt((std::istreambuf_iterator<char>(meta_ifs)),
+                                 std::istreambuf_iterator<char>());
+            REQUIRE(meta_txt.find(std::string("format=") + cam::domain::PixelFormatToStr(fmt)) !=
+                    std::string::npos);
+            (void)std::remove(out_path.c_str());
+            (void)std::remove((out_path + ".meta.txt").c_str());
+        }
+
+        // Safe RAW10 preview path must NOT read out of bounds (stride = width*2)
+        cam::domain::FrameBuffer raw10_fb{};
+        raw10_fb.valid = true;
+        raw10_fb.format = cam::domain::PixelFormat::RAW10;
+        raw10_fb.width = 160;
+        raw10_fb.height = 120;
+        raw10_fb.stride = 320;
+        raw10_fb.data.resize(320U * 120U, 0x02);
+        REQUIRE(raw10_fb.HasValidPixels());
+        std::vector<uint8_t> raw_jpg;
+        REQUIRE(CAM_SUCCEEDED(comp.EncodeSingleJpeg(raw10_fb, "RAW10", 21.0, 160, 120, raw_jpg)));
+        REQUIRE(raw_jpg.size() > 200U);
+
+        // 32c. Sensor mode selection (IMX219 mode table: 8MP@21, 3280x1848@28, 1920x1080@30, 1640x1232@30, 1280x720@60)
+        using Cand = cam::adapters::outbound::LibArgusSource::SensorModeCandidate;
+        std::vector<Cand> imx219_modes = {
+            {3280, 2464, 47619048ULL, 500000000ULL},  // 0: 4:3 8MP @ 21fps
+            {3280, 1848, 35714286ULL, 500000000ULL},  // 1: 16:9 @ 28fps
+            {1920, 1080, 33333333ULL, 500000000ULL},  // 2: 16:9 1080p @ 30fps
+            {1640, 1232, 33333333ULL, 500000000ULL},  // 3: 4:3 @ 30fps
+            {1280,  720, 16666667ULL, 500000000ULL},  // 4: 16:9 720p @ 60fps
+        };
+        REQUIRE(cam::adapters::outbound::LibArgusSource::SelectBestSensorModeIndex(
+                    imx219_modes, 1280, 720, 60) == 4);
+        REQUIRE(cam::adapters::outbound::LibArgusSource::SelectBestSensorModeIndex(
+                    imx219_modes, 1640, 1232, 30) == 3);
+        REQUIRE(cam::adapters::outbound::LibArgusSource::SelectBestSensorModeIndex(
+                    imx219_modes, 1920, 1080, 30) == 2);
+        REQUIRE(cam::adapters::outbound::LibArgusSource::SelectBestSensorModeIndex(
+                    imx219_modes, 3280, 2464, 21) == 0);
+        // 4:3 downscaled request (800x600@30) picks 4:3 1640x1232 (mode 3), NOT 16:9 1280x720!
+        REQUIRE(cam::adapters::outbound::LibArgusSource::SelectBestSensorModeIndex(
+                    imx219_modes, 800, 600, 30) == 3);
+        // Empty mode list returns -1
+        REQUIRE(cam::adapters::outbound::LibArgusSource::SelectBestSensorModeIndex(
+                    {}, 1280, 720, 60) == -1);
+
+        // 32d. Aspect-preserving preview tile sizing NEVER inflates past 640x360!
+        int tw = 0, th = 0;
+        cam::application::DualCameraService::ComputePreviewTileSize(1280, 720, 640, 360, tw, th);
+        REQUIRE(tw == 640 && th == 360);
+        cam::application::DualCameraService::ComputePreviewTileSize(1920, 1080, 640, 360, tw, th);
+        REQUIRE(tw == 640 && th == 360);
+        cam::application::DualCameraService::ComputePreviewTileSize(1640, 1232, 640, 360, tw, th);
+        REQUIRE(tw == 480 && th == 360);
+        cam::application::DualCameraService::ComputePreviewTileSize(3280, 2464, 640, 360, tw, th);
+        REQUIRE(tw == 480 && th == 360);
+        cam::application::DualCameraService::ComputePreviewTileSize(1080, 1080, 640, 360, tw, th);
+        REQUIRE(tw == 360 && th == 360);
+    }
+
+    // 33. FPS-Adaptive FrameSyncEngine (30fps/21fps window & period adaptation + 60fps zero regression)
+    {
+        struct AdaptiveFpsMockSource final : public cam::ports::ICameraSource {
+            std::vector<uint64_t> sofs;
+            uint64_t frame_dur_ns;
+            int active_fps;
+            size_t idx{0};
+            bool open_{false};
+            cam::domain::CameraProfile prof_{};
+
+            AdaptiveFpsMockSource(std::vector<uint64_t> s, uint64_t dur_ns, int eff_fps)
+                : sofs(std::move(s)), frame_dur_ns(dur_ns), active_fps(eff_fps) {}
+
+            CamResult Open(const cam::domain::CameraProfile& p) override {
+                prof_ = p;
+                prof_.fps = active_fps;
+                open_ = true;
+                return CAM_RESULT_SUCCESS;
+            }
+            CamResult Close() override { open_ = false; return CAM_RESULT_SUCCESS; }
+            bool IsOpen() const override { return open_; }
+            cam::domain::CameraProfile GetActiveProfile() const override { return prof_; }
+            CamResult ReadFrame(cam::domain::FrameBuffer& out) override {
+                if (idx >= sofs.size()) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                    return CAM_RESULT_E_TIMEOUT;
+                }
+                out.valid = true;
+                out.seq = idx + 1;
+                out.width = prof_.width;
+                out.height = prof_.height;
+                out.format = prof_.pixel_format;
+                out.sof_ts_us = sofs[idx];
+                out.eof_ts_us = sofs[idx] + 2000ULL;
+                out.meta.frame_duration_ns = frame_dur_ns;
+                ++idx;
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                return CAM_RESULT_SUCCESS;
+            }
+        };
+
+        // 33a. 21fps (period ~47.62ms): +22ms inter-camera phase delta (which exceeds 60fps 12ms window!)
+        //      MUST lock cleanly with 0 drops when effective FPS is 21fps!
+        const uint64_t base21 = 20000000ULL;
+        const uint64_t P21 = 47619ULL;
+        std::vector<uint64_t> w21 = {base21 + 0 * P21, base21 + 1 * P21, base21 + 2 * P21, base21 + 3 * P21};
+        std::vector<uint64_t> t21 = {
+            base21 + 0 * P21 + 22000ULL,
+            base21 + 1 * P21 + 22000ULL,
+            base21 + 2 * P21 + 22000ULL,
+            base21 + 3 * P21 + 22000ULL,
+        };
+        auto w_src21 = std::make_shared<AdaptiveFpsMockSource>(w21, 47619048ULL, 21);
+        auto t_src21 = std::make_shared<AdaptiveFpsMockSource>(t21, 47619048ULL, 21);
+        cam::kmd_sync::FrameSyncEngine eng21(w_src21, t_src21);
+        cam::domain::CameraProfile p_req{};
+        p_req.id = cam::domain::CameraId::WIDE;
+        p_req.width = 3280; p_req.height = 2464; p_req.fps = 60;  // Requested 60, sensor clamps to 21!
+        cam::domain::CameraProfile p_req_t = p_req;
+        p_req_t.id = cam::domain::CameraId::TELE;
+        REQUIRE(CAM_SUCCEEDED(eng21.Configure(p_req, p_req_t)));
+        REQUIRE(CAM_SUCCEEDED(eng21.SetPowerMode(cam::domain::SensorPowerMode::DUAL_SYNC)));
+        REQUIRE(CAM_SUCCEEDED(eng21.Start()));
+        int matched21 = 0;
+        for (int i = 0; i < 4; ++i) {
+            std::shared_ptr<cam::domain::SyncedDualFrame> sf;
+            if (CAM_SUCCEEDED(eng21.PopReadySyncedFrame(250, sf)) && sf && !sf->degraded) {
+                ++matched21;
+            }
+        }
+        const uint64_t eff_p21 = eng21.GetEffectivePeriodUs();
+        const auto st21 = eng21.GetStats();
+        (void)eng21.Stop();
+        REQUIRE(eff_p21 >= 47000ULL && eff_p21 <= 48000ULL);
+        REQUIRE(matched21 == 4);
+        REQUIRE(st21.sync_locked);
+        REQUIRE(st21.wide_queue_drops == 0U);
+        REQUIRE(st21.tele_queue_drops == 0U);
+
+        // 33b. 60fps path zero regression: effective period stays ~16667us and a +22ms 1-frame slip IS dropped!
+        const uint64_t base60 = 30000000ULL;
+        const uint64_t P60 = 16667ULL;
+        std::vector<uint64_t> w60 = {base60 + 0 * P60, base60 + 1 * P60, base60 + 2 * P60};
+        std::vector<uint64_t> t60 = {base60 + 0 * P60 + 22000ULL, base60 + 1 * P60 + 22000ULL, base60 + 2 * P60 + 22000ULL};
+        auto w_src60 = std::make_shared<AdaptiveFpsMockSource>(w60, 16666667ULL, 60);
+        auto t_src60 = std::make_shared<AdaptiveFpsMockSource>(t60, 16666667ULL, 60);
+        cam::kmd_sync::FrameSyncEngine eng60(w_src60, t_src60);
+        cam::domain::CameraProfile p60{};
+        p60.id = cam::domain::CameraId::WIDE;
+        p60.width = 1280; p60.height = 720; p60.fps = 60;
+        cam::domain::CameraProfile p60_t = p60;
+        p60_t.id = cam::domain::CameraId::TELE;
+        REQUIRE(CAM_SUCCEEDED(eng60.Configure(p60, p60_t)));
+        REQUIRE(CAM_SUCCEEDED(eng60.SetPowerMode(cam::domain::SensorPowerMode::DUAL_SYNC)));
+        REQUIRE(CAM_SUCCEEDED(eng60.Start()));
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        const uint64_t eff_p60 = eng60.GetEffectivePeriodUs();
+        const auto st60 = eng60.GetStats();
+        (void)eng60.Stop();
+        REQUIRE(eff_p60 >= 16500ULL && eff_p60 <= 16700ULL);
+        // At 60fps, W[0] is 22ms behind T[0], so W[0] MUST be dropped and W[1] pairs with T[0] (~+5.3ms)!
+        REQUIRE(st60.wide_queue_drops >= 1U);
+
+        // 33c. 30fps (1640x1232 / 1920x1080, period ~33.33ms): +15ms phase delta locks cleanly with 0 drops
+        const uint64_t base30 = 40000000ULL;
+        const uint64_t P30 = 33333ULL;
+        std::vector<uint64_t> w30 = {base30 + 0 * P30, base30 + 1 * P30, base30 + 2 * P30};
+        std::vector<uint64_t> t30 = {
+            base30 + 0 * P30 + 15000ULL,
+            base30 + 1 * P30 + 15000ULL,
+            base30 + 2 * P30 + 15000ULL,
+        };
+        auto w_src30 = std::make_shared<AdaptiveFpsMockSource>(w30, 33333333ULL, 30);
+        auto t_src30 = std::make_shared<AdaptiveFpsMockSource>(t30, 33333333ULL, 30);
+        cam::kmd_sync::FrameSyncEngine eng30(w_src30, t_src30);
+        cam::domain::CameraProfile p30{};
+        p30.id = cam::domain::CameraId::WIDE;
+        p30.width = 1640; p30.height = 1232; p30.fps = 30;
+        cam::domain::CameraProfile p30_t = p30;
+        p30_t.id = cam::domain::CameraId::TELE;
+        REQUIRE(CAM_SUCCEEDED(eng30.Configure(p30, p30_t)));
+        REQUIRE(CAM_SUCCEEDED(eng30.SetPowerMode(cam::domain::SensorPowerMode::DUAL_SYNC)));
+        REQUIRE(CAM_SUCCEEDED(eng30.Start()));
+        int matched30 = 0;
+        for (int i = 0; i < 3; ++i) {
+            std::shared_ptr<cam::domain::SyncedDualFrame> sf;
+            if (CAM_SUCCEEDED(eng30.PopReadySyncedFrame(250, sf)) && sf && !sf->degraded) {
+                ++matched30;
+            }
+        }
+        const uint64_t eff_p30 = eng30.GetEffectivePeriodUs();
+        const auto st30 = eng30.GetStats();
+        (void)eng30.Stop();
+        REQUIRE(eff_p30 >= 33000ULL && eff_p30 <= 33700ULL);
+        REQUIRE(matched30 == 3);
+        REQUIRE(st30.sync_locked);
+        REQUIRE(st30.wide_queue_drops == 0U);
+        REQUIRE(st30.tele_queue_drops == 0U);
+    }
+
+    // 34. Adaptive NvBuf Ring Capacity & Multi-Format BufferQ / ByteBufferPool Strategy
+    {
+        using Fmt = cam::domain::PixelFormat;
+        // <=2.1MP YUV420 preserves exact kNvBufRingSize=6 (zero regression for 720p/1640x1232/1080p)
+        REQUIRE(cam::adapters::outbound::LibArgusSource::ComputeAdaptiveRingCapacity(1280, 720, Fmt::NV12) == 6U);
+        REQUIRE(cam::adapters::outbound::LibArgusSource::ComputeAdaptiveRingCapacity(1280, 720, Fmt::NV21) == 6U);
+        REQUIRE(cam::adapters::outbound::LibArgusSource::ComputeAdaptiveRingCapacity(1280, 720, Fmt::I420) == 6U);
+        REQUIRE(cam::adapters::outbound::LibArgusSource::ComputeAdaptiveRingCapacity(1640, 1232, Fmt::NV12) == 6U);
+        REQUIRE(cam::adapters::outbound::LibArgusSource::ComputeAdaptiveRingCapacity(1920, 1080, Fmt::NV12) == 6U);
+        // >2.1MP YUV420 (8MP 3280x2464 ~12.1MB/frame) caps ring to 3 slots (<=38MB budget/cam)
+        REQUIRE(cam::adapters::outbound::LibArgusSource::ComputeAdaptiveRingCapacity(3280, 2464, Fmt::NV12) == 3U);
+        // 4Bpp (BGRX/RGBA) & 3Bpp (BGR) adaptively scale into [3..4] slots
+        REQUIRE(cam::adapters::outbound::LibArgusSource::ComputeAdaptiveRingCapacity(1280, 720, Fmt::BGRX) == 4U);
+        REQUIRE(cam::adapters::outbound::LibArgusSource::ComputeAdaptiveRingCapacity(1280, 720, Fmt::RGBA) == 4U);
+        REQUIRE(cam::adapters::outbound::LibArgusSource::ComputeAdaptiveRingCapacity(3280, 2464, Fmt::RGBA) == 3U);
+        REQUIRE(cam::adapters::outbound::LibArgusSource::ComputeAdaptiveRingCapacity(1920, 1080, Fmt::BGR) == 4U);
+
+        // ByteBufferPool seamlessly grows and recycles buffers across NV12 -> BGRX size transitions
+        cam::core::ByteBufferPool pool(4);
+        const size_t nv12_sz = 1280U * 720U * 3U / 2U;
+        const size_t bgrx_sz = 1280U * 720U * 4U;
+        pool.Prewarm(2, nv12_sz);
+        auto b1 = pool.Acquire(nv12_sz);
+        REQUIRE(b1.size() == nv12_sz);
+        pool.Release(std::move(b1));
+        auto b2 = pool.Acquire(bgrx_sz);
+        REQUIRE(b2.size() == bgrx_sz && b2.capacity() >= bgrx_sz);
+        pool.Release(std::move(b2));
+        const auto pst = pool.GetStats();
+        REQUIRE(pst.hits == 2U && pst.returns == 2U && pst.pooled_now == 2U);
+
+        // BufferQueue drop-oldest preserves latest multi-format frame under backpressure
+        cam::core::BufferQueue<cam::domain::FrameBuffer> fmt_bq(2, "MultiFmtTestQ");
+        cam::domain::FrameBuffer qf1{}; qf1.seq = 1; qf1.format = Fmt::NV12;
+        cam::domain::FrameBuffer qf2{}; qf2.seq = 2; qf2.format = Fmt::NV21;
+        cam::domain::FrameBuffer qf3{}; qf3.seq = 3; qf3.format = Fmt::RGBA;
+        REQUIRE(CAM_SUCCEEDED(fmt_bq.PushDropOldest(std::move(qf1))));
+        REQUIRE(CAM_SUCCEEDED(fmt_bq.PushDropOldest(std::move(qf2))));
+        REQUIRE(CAM_SUCCEEDED(fmt_bq.PushDropOldest(std::move(qf3))));
+        REQUIRE(fmt_bq.DropCount() == 1U);
+        cam::domain::FrameBuffer popped{};
+        REQUIRE(CAM_SUCCEEDED(fmt_bq.PopWait(popped, 50)));
+        REQUIRE(popped.seq == 2U && popped.format == Fmt::NV21);
+        REQUIRE(CAM_SUCCEEDED(fmt_bq.PopWait(popped, 50)));
+        REQUIRE(popped.seq == 3U && popped.format == Fmt::RGBA);
+    }
+
+    // 35. apps/preview_app CLI/Config Resolution + DualCameraService::ReconfigureFormat + HTTP /format
+    {
+        // 35a. CLI parsing: defaults, explicit flags, --resolution, --format/--pixel-format aliases, errors
+        {
+            const char* argv_def[] = {"camera_preview_app"};
+            cam::app::AppCliOptions opts{};
+            std::string err;
+            REQUIRE(CAM_SUCCEEDED(cam::app::ParseAppCliArgs(1, argv_def, opts, err)));
+            REQUIRE(opts.port == 8080 && opts.width == 1280 && opts.height == 720 && opts.fps == 30);
+            REQUIRE(opts.pixel_format == cam::domain::PixelFormat::NV12);
+            REQUIRE(!opts.width_set && !opts.height_set && !opts.fps_set && !opts.pixel_format_set);
+        }
+        {
+            const char* argv_full[] = {
+                "camera_preview_app", "--port", "9090", "--resolution", "1640x1232",
+                "--fps", "30", "--format", "yuv420", "--backend", "argus", "--console-log"
+            };
+            cam::app::AppCliOptions opts{};
+            std::string err;
+            REQUIRE(CAM_SUCCEEDED(cam::app::ParseAppCliArgs(
+                static_cast<int>(sizeof(argv_full) / sizeof(argv_full[0])), argv_full, opts, err)));
+            REQUIRE(opts.port == 9090 && opts.width == 1640 && opts.height == 1232 && opts.fps == 30);
+            REQUIRE(opts.pixel_format == cam::domain::PixelFormat::I420);
+            REQUIRE(opts.width_set && opts.height_set && opts.fps_set && opts.pixel_format_set);
+            REQUIRE(opts.console_log);
+        }
+        {
+            const char* argv_pf[] = {"camera_preview_app", "--pixel-format", "bgra"};
+            cam::app::AppCliOptions opts{};
+            std::string err;
+            REQUIRE(CAM_SUCCEEDED(cam::app::ParseAppCliArgs(3, argv_pf, opts, err)));
+            REQUIRE(opts.pixel_format == cam::domain::PixelFormat::BGRX);
+            REQUIRE(opts.pixel_format_set);
+        }
+        {
+            const char* argv_help[] = {"camera_preview_app", "--help"};
+            cam::app::AppCliOptions opts{};
+            std::string err;
+            REQUIRE(CAM_SUCCEEDED(cam::app::ParseAppCliArgs(2, argv_help, opts, err)));
+            REQUIRE(opts.show_help);
+        }
+        // Invalid CLI inputs must fail with non-empty error description
+        {
+            const char* bad_raw10[] = {"camera_preview_app", "--format", "RAW10"};
+            const char* bad_fmt[]   = {"camera_preview_app", "--format", "MJPEG"};
+            const char* bad_odd[]   = {"camera_preview_app", "--width", "1281"};
+            const char* bad_res[]   = {"camera_preview_app", "--resolution", "1280"};
+            const char* bad_fps[]   = {"camera_preview_app", "--fps", "0"};
+            const char* bad_port[]  = {"camera_preview_app", "--port", "70000"};
+            const char* bad_bknd[]  = {"camera_preview_app", "--backend", "v4l2"};
+            const char* bad_flag[]  = {"camera_preview_app", "--unknown-flag"};
+            const char* miss_val[]  = {"camera_preview_app", "--format"};
+            cam::app::AppCliOptions opts{};
+            std::string err;
+            REQUIRE(cam::app::ParseAppCliArgs(3, bad_raw10, opts, err) == CAM_RESULT_E_NOT_SUPPORTED && !err.empty());
+            REQUIRE(CAM_FAILED(cam::app::ParseAppCliArgs(3, bad_fmt, opts, err)) && !err.empty());
+            REQUIRE(CAM_FAILED(cam::app::ParseAppCliArgs(3, bad_odd, opts, err)) && !err.empty());
+            REQUIRE(CAM_FAILED(cam::app::ParseAppCliArgs(3, bad_res, opts, err)) && !err.empty());
+            REQUIRE(CAM_FAILED(cam::app::ParseAppCliArgs(3, bad_fps, opts, err)) && !err.empty());
+            REQUIRE(CAM_FAILED(cam::app::ParseAppCliArgs(3, bad_port, opts, err)) && !err.empty());
+            REQUIRE(CAM_FAILED(cam::app::ParseAppCliArgs(3, bad_bknd, opts, err)) && !err.empty());
+            REQUIRE(CAM_FAILED(cam::app::ParseAppCliArgs(2, bad_flag, opts, err)) && !err.empty());
+            REQUIRE(CAM_FAILED(cam::app::ParseAppCliArgs(2, miss_val, opts, err)) && !err.empty());
+            REQUIRE(cam::app::FormatAppUsage("camera_preview_app").find("--format") != std::string::npos);
+            REQUIRE(cam::app::FormatAppUsage("camera_preview_app").find("--resolution") != std::string::npos);
+        }
+
+        // 35b. Config loading & CLI-over-Config precedence
+        {
+            cam::domain::OverrideSettings cfg{};
+            REQUIRE(CAM_SUCCEEDED(cam::adapters::outbound::TxtConfigProvider::ParseContent(
+                "captureWidth=1640;captureHeight=1232;captureFps=30;pixelFormat=NV21;", cfg)));
+            REQUIRE(cfg.capture_width == 1640 && cfg.capture_height == 1232 && cfg.capture_fps == 30);
+            REQUIRE(cfg.has_pixel_format && cfg.pixel_format == cam::domain::PixelFormat::NV21);
+
+            // Without CLI flags, config overrides take effect
+            cam::app::AppCliOptions opts_cfg{};
+            std::string err;
+            REQUIRE(CAM_SUCCEEDED(cam::app::ResolveCaptureFormatWithConfig(opts_cfg, cfg, err)));
+            REQUIRE(opts_cfg.width == 1640 && opts_cfg.height == 1232 && opts_cfg.fps == 30);
+            REQUIRE(opts_cfg.pixel_format == cam::domain::PixelFormat::NV21);
+
+            // Explicit CLI flags strictly win over config values
+            const char* argv_ovr[] = {"camera_preview_app", "--fps", "60", "--format", "RGBA"};
+            cam::app::AppCliOptions opts_cli{};
+            REQUIRE(CAM_SUCCEEDED(cam::app::ParseAppCliArgs(5, argv_ovr, opts_cli, err)));
+            REQUIRE(CAM_SUCCEEDED(cam::app::ResolveCaptureFormatWithConfig(opts_cli, cfg, err)));
+            REQUIRE(opts_cli.width == 1640 && opts_cli.height == 1232);  // From config
+            REQUIRE(opts_cli.fps == 60);                                 // CLI wins
+            REQUIRE(opts_cli.pixel_format == cam::domain::PixelFormat::RGBA);  // CLI wins
+
+            // Invalid config format (RAW10) rejected cleanly
+            cam::domain::OverrideSettings bad_cfg{};
+            bad_cfg.has_pixel_format = true;
+            bad_cfg.pixel_format = cam::domain::PixelFormat::RAW10;
+            cam::app::AppCliOptions opts_bad{};
+            REQUIRE(cam::app::ResolveCaptureFormatWithConfig(opts_bad, bad_cfg, err) ==
+                    CAM_RESULT_E_NOT_SUPPORTED);
+        }
+
+        // 35c. Socket-free HTTP /format query, full/partial/mode switch, validation errors & rollback
+        struct MockFormatSource final : public cam::ports::ICameraSource {
+            bool fail_next_open{false};
+            bool open_{false};
+            cam::domain::CameraProfile active_{};
+            size_t ring_cap_{6};
+            std::vector<cam::domain::SensorModeInfo> modes_{
+                {0, 3280, 2464, 2.0, 21.0, 10},
+                {1, 1280,  720, 2.0, 60.0, 10},
+                {2, 1640, 1232, 2.0, 30.0, 10},
+            };
+
+            MockFormatSource() {
+                active_.width = 0; active_.height = 0; active_.fps = 0;
+            }
+            CamResult Open(const cam::domain::CameraProfile& p) override {
+                if (fail_next_open) {
+                    fail_next_open = false;
+                    open_ = false;
+                    return CAM_RESULT_E_IO;
+                }
+                active_ = p;
+                ring_cap_ = cam::adapters::outbound::LibArgusSource::ComputeAdaptiveRingCapacity(
+                    p.width, p.height, p.pixel_format);
+                open_ = true;
+                return CAM_RESULT_SUCCESS;
+            }
+            CamResult ReadFrame(cam::domain::FrameBuffer& out) override {
+                if (!open_) return CAM_RESULT_E_NOT_READY;
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                out.valid = true;
+                out.camera_id = active_.id;
+                out.width = active_.width;
+                out.height = active_.height;
+                out.format = active_.pixel_format;
+                out.seq = ++seq_;
+                out.sof_ts_us = 1000000ULL + seq_ * 16667ULL;
+                out.eof_ts_us = out.sof_ts_us + 1000ULL;
+                return CAM_RESULT_SUCCESS;
+            }
+            CamResult Close() override { open_ = false; return CAM_RESULT_SUCCESS; }
+            bool IsOpen() const override { return open_; }
+            cam::domain::CameraProfile GetActiveProfile() const override { return active_; }
+            std::vector<cam::domain::SensorModeInfo> GetSupportedModes() const override { return modes_; }
+            std::vector<cam::domain::PixelFormat> GetSupportedPixelFormats() const override {
+                return {
+                    cam::domain::PixelFormat::NV12, cam::domain::PixelFormat::NV21,
+                    cam::domain::PixelFormat::I420, cam::domain::PixelFormat::BGRX,
+                    cam::domain::PixelFormat::RGBA, cam::domain::PixelFormat::BGR,
+                };
+            }
+            size_t GetActiveRingCapacity() const override { return ring_cap_; }
+            uint64_t seq_{0};
+        };
+
+        auto w_fmt = std::make_shared<MockFormatSource>();
+        auto t_fmt = std::make_shared<MockFormatSource>();
+        auto cfg_fmt = std::make_shared<cam::adapters::outbound::TxtConfigProvider>(
+            "/home/aa/Camera/config/cam_override_settings.txt");
+        cam::application::DualCameraService svc_fmt(
+            w_fmt, t_fmt, cfg_fmt, std::make_shared<MockKmdControl>(),
+            std::make_shared<MockComposer>(), "/tmp/cam_test_fmt_svc", 4);
+        cam::domain::CameraProfile wp_f{cam::domain::CameraId::WIDE, 0, 1280, 720, 60, "WIDE"};
+        cam::domain::CameraProfile tp_f{cam::domain::CameraId::TELE, 1, 1280, 720, 60, "TELE"};
+        REQUIRE(CAM_SUCCEEDED(svc_fmt.Initialize(wp_f, tp_f)));
+        REQUIRE(CAM_SUCCEEDED(svc_fmt.Start()));
+
+        int http_status = 0;
+        std::string json_body;
+
+        // Query current format + supported modes & pixel formats
+        cam::adapters::inbound::HttpMjpegServer::HandleFormatRequest(
+            svc_fmt, "/format", http_status, json_body);
+        REQUIRE(http_status == 200);
+        REQUIRE(json_body.find("\"result\":\"SUCCESS\"") != std::string::npos);
+        REQUIRE(json_body.find("\"switched\":false") != std::string::npos);
+        REQUIRE(json_body.find("\"width\":1280") != std::string::npos);
+        REQUIRE(json_body.find("\"height\":720") != std::string::npos);
+        REQUIRE(json_body.find("\"fps\":60") != std::string::npos);
+        REQUIRE(json_body.find("\"pixelFormat\":\"NV12\"") != std::string::npos);
+        REQUIRE(json_body.find("\"supportedModes\":[") != std::string::npos);
+        REQUIRE(json_body.find("\"modeIndex\":0") != std::string::npos);
+        REQUIRE(json_body.find("\"supportedPixelFormats\":[\"NV12\",\"NV21\",\"I420\",\"BGRX\",\"RGBA\",\"BGR\"]") !=
+                std::string::npos);
+
+        // Full switch: 1640x1232 @ 30fps NV21
+        cam::adapters::inbound::HttpMjpegServer::HandleFormatRequest(
+            svc_fmt, "/format?width=1640&height=1232&fps=30&fmt=NV21", http_status, json_body);
+        REQUIRE(http_status == 200);
+        REQUIRE(json_body.find("\"result\":\"SUCCESS\"") != std::string::npos);
+        REQUIRE(json_body.find("\"switched\":true") != std::string::npos);
+        REQUIRE(json_body.find("\"width\":1640") != std::string::npos);
+        REQUIRE(json_body.find("\"height\":1232") != std::string::npos);
+        REQUIRE(json_body.find("\"fps\":30") != std::string::npos);
+        REQUIRE(json_body.find("\"pixelFormat\":\"NV21\"") != std::string::npos);
+        const auto st_after = svc_fmt.GetFormatStatus();
+        REQUIRE(st_after.wide_active.width == 1640 && st_after.wide_active.height == 1232);
+        REQUIRE(st_after.wide_active.fps == 30 && st_after.wide_active.pixel_format == cam::domain::PixelFormat::NV21);
+        REQUIRE(st_after.wide_ring_capacity == 6U);
+        const auto streams_after = svc_fmt.GetStreamStatuses();
+        REQUIRE(!streams_after.empty() && streams_after[0].format == cam::domain::PixelFormat::NV21);
+
+        // Idempotent switch to identical format succeeds with switched=false
+        cam::adapters::inbound::HttpMjpegServer::HandleFormatRequest(
+            svc_fmt, "/format?width=1640&height=1232&fps=30&fmt=NV21", http_status, json_body);
+        REQUIRE(http_status == 200);
+        REQUIRE(json_body.find("\"result\":\"SUCCESS\"") != std::string::npos);
+        REQUIRE(json_body.find("\"switched\":false") != std::string::npos);
+
+        // Partial switch: pixel format only -> RGBA (preserves 1640x1232@30, ring scales to 4)
+        cam::adapters::inbound::HttpMjpegServer::HandleFormatRequest(
+            svc_fmt, "/format?fmt=rgba", http_status, json_body);
+        REQUIRE(http_status == 200);
+        REQUIRE(json_body.find("\"pixelFormat\":\"RGBA\"") != std::string::npos);
+        REQUIRE(json_body.find("\"width\":1640") != std::string::npos);
+        REQUIRE(svc_fmt.GetFormatStatus().wide_ring_capacity == 4U);
+
+        // Shorthand res= + format= switch -> 3280x2464@21 I420 (ring scales to 3)
+        cam::adapters::inbound::HttpMjpegServer::HandleFormatRequest(
+            svc_fmt, "/format?res=3280x2464&fps=21&format=I420", http_status, json_body);
+        REQUIRE(http_status == 200);
+        REQUIRE(json_body.find("\"width\":3280") != std::string::npos);
+        REQUIRE(json_body.find("\"height\":2464") != std::string::npos);
+        REQUIRE(json_body.find("\"fps\":21") != std::string::npos);
+        REQUIRE(json_body.find("\"pixelFormat\":\"I420\"") != std::string::npos);
+        REQUIRE(svc_fmt.GetFormatStatus().wide_ring_capacity == 3U);
+
+        // Mode index switch -> mode=1 (1280x720@60)
+        cam::adapters::inbound::HttpMjpegServer::HandleFormatRequest(
+            svc_fmt, "/format?mode=1&fmt=NV12", http_status, json_body);
+        REQUIRE(http_status == 200);
+        REQUIRE(json_body.find("\"width\":1280") != std::string::npos);
+        REQUIRE(json_body.find("\"height\":720") != std::string::npos);
+        REQUIRE(json_body.find("\"fps\":60") != std::string::npos);
+        REQUIRE(svc_fmt.GetFormatStatus().wide_ring_capacity == 6U);
+
+        // Invalid query params return 400 and leave active format intact
+        cam::adapters::inbound::HttpMjpegServer::HandleFormatRequest(
+            svc_fmt, "/format?fmt=RAW10", http_status, json_body);
+        REQUIRE(http_status == 400);
+        REQUIRE(json_body.find("\"result\":\"E_NOT_SUPPORTED\"") != std::string::npos);
+        cam::adapters::inbound::HttpMjpegServer::HandleFormatRequest(
+            svc_fmt, "/format?width=123", http_status, json_body);
+        REQUIRE(http_status == 400);
+        REQUIRE(json_body.find("\"result\":\"E_INVALID_PARAM\"") != std::string::npos);
+        cam::adapters::inbound::HttpMjpegServer::HandleFormatRequest(
+            svc_fmt, "/format?mode=99", http_status, json_body);
+        REQUIRE(http_status == 400);
+        cam::adapters::inbound::HttpMjpegServer::HandleFormatRequest(
+            svc_fmt, "/format?unknown=1", http_status, json_body);
+        REQUIRE(http_status == 400);
+        REQUIRE(json_body.find("\"result\":\"E_INVALID_PARAM\"") != std::string::npos);
+        REQUIRE(svc_fmt.GetFormatStatus().wide_active.width == 1280);
+        REQUIRE(svc_fmt.GetFormatStatus().wide_active.pixel_format == cam::domain::PixelFormat::NV12);
+
+        // Direct ReconfigureFormat API populates out_status and out_detail cleanly
+        {
+            cam::application::ActiveFormatStatus out_st{};
+            std::string out_detail;
+            REQUIRE(CAM_SUCCEEDED(svc_fmt.ReconfigureFormat(
+                1280, 720, 60, cam::domain::PixelFormat::BGRX, &out_st, &out_detail)));
+            REQUIRE(out_st.wide_active.pixel_format == cam::domain::PixelFormat::BGRX);
+            REQUIRE(out_st.wide_ring_capacity == 4U);
+            REQUIRE(!out_detail.empty());
+            REQUIRE(CAM_SUCCEEDED(svc_fmt.ReconfigureFormat(
+                1280, 720, 60, cam::domain::PixelFormat::NV12, &out_st, &out_detail)));
+            REQUIRE(out_st.wide_active.pixel_format == cam::domain::PixelFormat::NV12);
+            REQUIRE(out_st.wide_ring_capacity == 6U);
+        }
+
+        // Hardware Open() failure during switch MUST roll back cleanly to previous format!
+        w_fmt->fail_next_open = true;
+        t_fmt->fail_next_open = true;
+        cam::adapters::inbound::HttpMjpegServer::HandleFormatRequest(
+            svc_fmt, "/format?width=1920&height=1080&fps=30&fmt=NV21", http_status, json_body);
+        REQUIRE(http_status == 500);
+        REQUIRE(json_body.find("\"result\":\"E_IO\"") != std::string::npos);
+        REQUIRE(json_body.find("\"switched\":false") != std::string::npos);
+        REQUIRE(svc_fmt.GetFormatStatus().wide_active.width == 1280);
+        REQUIRE(svc_fmt.GetFormatStatus().wide_active.height == 720);
+        REQUIRE(svc_fmt.GetFormatStatus().wide_active.pixel_format == cam::domain::PixelFormat::NV12);
+
+        // Degraded single-camera switch (DUAL_SYNC where only Tele fails Open) returns 200 E_DEGRADED
+        w_fmt->fail_next_open = false;
+        t_fmt->fail_next_open = false;
+        REQUIRE(CAM_SUCCEEDED(svc_fmt.SetPowerMode(cam::domain::SensorPowerMode::DUAL_SYNC)));
+        t_fmt->fail_next_open = true;
+        cam::adapters::inbound::HttpMjpegServer::HandleFormatRequest(
+            svc_fmt, "/format?width=1640&height=1232&fps=30&fmt=BGR", http_status, json_body);
+        REQUIRE(http_status == 200);
+        REQUIRE(json_body.find("\"result\":\"E_DEGRADED\"") != std::string::npos);
+        REQUIRE(json_body.find("\"switched\":true") != std::string::npos);
+        REQUIRE(svc_fmt.GetFormatStatus().wide_active.width == 1640);
+        REQUIRE(svc_fmt.GetFormatStatus().wide_active.pixel_format == cam::domain::PixelFormat::BGR);
+
+        REQUIRE(CAM_SUCCEEDED(svc_fmt.Stop()));
+    }
+
+    // 36. Phase 3 P0: NEON PackBgrxToBgr Exactness & FrameBuffer/ByteBufferPool Memory Reclaim
+    {
+        // 36a. Verify PackBgrxToBgr bit-exact parity vs scalar reference across aligned & non-aligned widths + padded strides
+        struct PackCase {
+            uint32_t w;
+            uint32_t h;
+            uint32_t src_pad;
+            uint32_t dst_pad;
+        };
+        const PackCase cases[] = {
+            {1U, 3U, 0U, 0U},
+            {15U, 5U, 12U, 7U},
+            {16U, 4U, 0U, 0U},
+            {17U, 7U, 20U, 11U},
+            {31U, 4U, 4U, 5U},
+            {32U, 6U, 64U, 16U},
+            {63U, 9U, 28U, 13U},
+            {129U, 5U, 36U, 19U},
+        };
+        for (const auto& c : cases) {
+            const uint32_t src_pitch = c.w * 4U + c.src_pad;
+            const uint32_t dst_pitch = c.w * 3U + c.dst_pad;
+            std::vector<uint8_t> src(static_cast<size_t>(src_pitch) * c.h, 0xCC);
+            for (uint32_t y = 0U; y < c.h; ++y) {
+                uint8_t* row = src.data() + static_cast<size_t>(y) * src_pitch;
+                for (uint32_t x = 0U; x < c.w; ++x) {
+                    row[x * 4U + 0U] = static_cast<uint8_t>((x * 7U + y * 13U) & 0xFFU);
+                    row[x * 4U + 1U] = static_cast<uint8_t>((x * 11U + y * 5U + 41U) & 0xFFU);
+                    row[x * 4U + 2U] = static_cast<uint8_t>((x * 3U + y * 19U + 127U) & 0xFFU);
+                    row[x * 4U + 3U] = static_cast<uint8_t>((x + y) & 0xFFU);
+                }
+            }
+            std::vector<uint8_t> dst(static_cast<size_t>(dst_pitch) * c.h, 0xA5);
+            std::vector<uint8_t> ref(static_cast<size_t>(dst_pitch) * c.h, 0xA5);
+            for (uint32_t y = 0U; y < c.h; ++y) {
+                const uint8_t* sr = src.data() + static_cast<size_t>(y) * src_pitch;
+                uint8_t* rr = ref.data() + static_cast<size_t>(y) * dst_pitch;
+                for (uint32_t x = 0U; x < c.w; ++x) {
+                    rr[x * 3U + 0U] = sr[x * 4U + 0U];
+                    rr[x * 3U + 1U] = sr[x * 4U + 1U];
+                    rr[x * 3U + 2U] = sr[x * 4U + 2U];
+                }
+            }
+            cam::adapters::outbound::LibArgusSource::PackBgrxToBgr(
+                src.data(), c.w, c.h, src_pitch, dst.data(), dst_pitch);
+            REQUIRE(dst == ref);
+        }
+        // Invalid argument guards must be safe no-ops
+        uint8_t tiny[16] = {};
+        cam::adapters::outbound::LibArgusSource::PackBgrxToBgr(nullptr, 4U, 2U, 16U, tiny, 12U);
+        cam::adapters::outbound::LibArgusSource::PackBgrxToBgr(tiny, 0U, 2U, 16U, tiny, 12U);
+        cam::adapters::outbound::LibArgusSource::PackBgrxToBgr(tiny, 4U, 2U, 8U, tiny, 12U);
+
+        // 36b. Switching back to zero-copy / ReleaseFrameCpuData releases FrameBuffer::data capacity to 0
+        cam::domain::FrameBuffer bgr_fb{};
+        bgr_fb.format = cam::domain::PixelFormat::BGR;
+        bgr_fb.width = 1280;
+        bgr_fb.height = 720;
+        bgr_fb.data.resize(1280U * 720U * 3U, 0x33);
+        REQUIRE(bgr_fb.data.capacity() >= 1280U * 720U * 3U);
+        cam::adapters::outbound::LibArgusSource::ReleaseFrameCpuData(bgr_fb);
+        REQUIRE(bgr_fb.data.empty());
+        REQUIRE(bgr_fb.data.capacity() == 0U);
+
+        // 36c. Unused ByteBufferPool (zero-copy Argus mode) must immediately free released BGR buffers
+        //      instead of hoarding up to 24 x 2.76MB = ~66MB forever!
+        cam::core::ByteBufferPool zc_pool(24);
+        std::vector<uint8_t> leaked_bgr(1280U * 720U * 3U, 0x55);
+        REQUIRE(leaked_bgr.capacity() >= 1280U * 720U * 3U);
+        zc_pool.Release(std::move(leaked_bgr));
+        REQUIRE(leaked_bgr.capacity() == 0U);
+        REQUIRE(zc_pool.GetStats().pooled_now == 0U);
+
+        // Active ByteBufferPool releases overflow vector capacity & Clear() empties pool
+        cam::core::ByteBufferPool act_pool(2);
+        act_pool.Prewarm(2, 4096U);
+        std::vector<uint8_t> overflow_buf(8192U, 0x77);
+        act_pool.Release(std::move(overflow_buf));
+        REQUIRE(overflow_buf.capacity() == 0U);
+        REQUIRE(act_pool.GetStats().pooled_now == 2U);
+        act_pool.Clear();
+        REQUIRE(act_pool.GetStats().pooled_now == 0U);
+    }
+
+    // 37. Phase 3 P1: ColorShadingCorrector::ApplyShadowToeBgr Bit-Exact NEON 256-Entry LUT
+    {
+        // 37a. Arbitrary full-range [0..255] non-monotonic LUT (verifies high half [128..255] preserved!)
+        uint8_t full_lut[256];
+        for (int v = 0; v < 256; ++v) {
+            full_lut[v] = static_cast<uint8_t>(((v * 173 + 59) ^ (v >> 1)) & 0xFF);
+        }
+        uint8_t toe_55[256];
+        uint8_t toe_100[256];
+        cam::application::ColorShadingCorrector::BuildShadowToeLut(toe_55, 0.55f);
+        cam::application::ColorShadingCorrector::BuildShadowToeLut(toe_100, 1.00f);
+
+        const uint8_t* luts[] = {full_lut, toe_55, toe_100};
+        const int widths[] = {1, 3, 5, 7, 11, 15, 16, 17, 31, 32, 33, 63, 64, 640};
+        const int pads[] = {0, 13};
+
+        for (const uint8_t* lut : luts) {
+            for (int w : widths) {
+                const int h = (w >= 640) ? 4 : 5;
+                for (int pad : pads) {
+                    const int stride = w * 3 + pad;
+                    std::vector<uint8_t> img(static_cast<size_t>(stride) * static_cast<size_t>(h), 0x5A);
+                    for (int y = 0; y < h; ++y) {
+                        uint8_t* row = img.data() + static_cast<size_t>(y) * static_cast<size_t>(stride);
+                        for (int i = 0; i < w * 3; ++i) {
+                            row[i] = static_cast<uint8_t>((y * 97 + i) & 0xFF);
+                        }
+                    }
+                    std::vector<uint8_t> ref = img;
+                    for (int y = 0; y < h; ++y) {
+                        uint8_t* row = ref.data() + static_cast<size_t>(y) * static_cast<size_t>(stride);
+                        for (int i = 0; i < w * 3; ++i) {
+                            row[i] = lut[row[i]];
+                        }
+                    }
+                    cam::application::ColorShadingCorrector::ApplyShadowToeBgr(
+                        img.data(), w, h, stride, lut);
+                    REQUIRE(img == ref);
+                }
+            }
+        }
+
+        // Exact 0..255 exhaustive single-row check (256 pixels = 768 bytes covering every byte 3x)
+        {
+            std::vector<uint8_t> row_buf(256U * 3U);
+            for (size_t i = 0; i < row_buf.size(); ++i) {
+                row_buf[i] = static_cast<uint8_t>(i & 0xFFU);
+            }
+            std::vector<uint8_t> row_ref = row_buf;
+            for (uint8_t& b : row_ref) b = full_lut[b];
+            cam::application::ColorShadingCorrector::ApplyShadowToeBgr(
+                row_buf.data(), 256, 1, 256 * 3, full_lut);
+            REQUIRE(row_buf == row_ref);
+        }
+
+        // Safe guard checks
+        uint8_t dummy_px[12] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+        cam::application::ColorShadingCorrector::ApplyShadowToeBgr(nullptr, 4, 1, 12, full_lut);
+        cam::application::ColorShadingCorrector::ApplyShadowToeBgr(dummy_px, 4, 1, 12, nullptr);
+        cam::application::ColorShadingCorrector::ApplyShadowToeBgr(dummy_px, 0, 1, 12, full_lut);
+        cam::application::ColorShadingCorrector::ApplyShadowToeBgr(dummy_px, 4, 1, 6, full_lut);
+        REQUIRE(dummy_px[0] == 1 && dummy_px[11] == 12);
+    }
+
+    // 38. Phase 3 P2: On-Demand MJPEG Preview Gating + Snapshot Demand + YUV-First Zoom Preview
+    {
+        struct CountingComposer final : public cam::ports::IFrameComposer {
+            std::atomic<int> encode_calls{0};
+            CamResult ComposeDualJpeg(const cam::domain::FrameBuffer&, const cam::domain::FrameBuffer&,
+                                      double, double, int, int, std::vector<uint8_t>& out_jpeg) override {
+                encode_calls.fetch_add(1, std::memory_order_relaxed);
+                out_jpeg = {0xFF, 0xD8, 0xFF, 0xE0, 0xFF, 0xD9};
+                return CAM_RESULT_SUCCESS;
+            }
+            CamResult EncodeSingleJpeg(const cam::domain::FrameBuffer&, const std::string&, double,
+                                       int, int, std::vector<uint8_t>& out_jpeg) override {
+                encode_calls.fetch_add(1, std::memory_order_relaxed);
+                out_jpeg = {0xFF, 0xD8, 0xFF, 0xE0, 0xFF, 0xD9};
+                return CAM_RESULT_SUCCESS;
+            }
+        };
+
+        struct Nv12MockSource final : public cam::ports::ICameraSource {
+            cam::domain::CameraProfile prof_{};
+            bool open_{false};
+            uint64_t seq_{0};
+            CamResult Open(const cam::domain::CameraProfile& p) override {
+                prof_ = p;
+                open_ = true;
+                return CAM_RESULT_SUCCESS;
+            }
+            CamResult ReadFrame(cam::domain::FrameBuffer& out) override {
+                if (!open_) return CAM_RESULT_E_NOT_READY;
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                out.camera_id = prof_.id;
+                out.format = cam::domain::PixelFormat::NV12;
+                out.width = prof_.width;
+                out.height = prof_.height;
+                out.stride = prof_.width;
+                out.uv_stride = prof_.width;
+                out.channels = 1;
+                const size_t y_bytes = static_cast<size_t>(prof_.width) * static_cast<size_t>(prof_.height);
+                out.data.assign(y_bytes + y_bytes / 2U, 128U);
+                for (int y = 0; y < prof_.height; ++y) {
+                    std::memset(out.data.data() + static_cast<size_t>(y) * static_cast<size_t>(prof_.width),
+                                static_cast<int>((40 + (y & 0x7F)) & 0xFF),
+                                static_cast<size_t>(prof_.width));
+                }
+                out.seq = ++seq_;
+                out.sof_ts_us = 2000000ULL + seq_ * 16667ULL;
+                out.eof_ts_us = out.sof_ts_us + 500ULL;
+                out.valid = true;
+                return CAM_RESULT_SUCCESS;
+            }
+            CamResult Close() override { open_ = false; return CAM_RESULT_SUCCESS; }
+            bool IsOpen() const override { return open_; }
+        };
+
+        auto w_od = std::make_shared<Nv12MockSource>();
+        auto t_od = std::make_shared<Nv12MockSource>();
+        auto cfg_od = std::make_shared<cam::adapters::outbound::TxtConfigProvider>(
+            "/home/aa/Camera/config/cam_override_settings.txt");
+        auto comp_od = std::make_shared<CountingComposer>();
+        cam::application::DualCameraService svc_od(
+            w_od, t_od, cfg_od, std::make_shared<MockKmdControl>(), comp_od,
+            "/tmp/cam_test_ondemand_unused", 4);
+        cam::domain::CameraProfile wp_od{cam::domain::CameraId::WIDE, 0, 1280, 720, 60, "WIDE"};
+        cam::domain::CameraProfile tp_od{cam::domain::CameraId::TELE, 1, 1280, 720, 60, "TELE"};
+        REQUIRE(CAM_SUCCEEDED(svc_od.Initialize(wp_od, tp_od)));
+        REQUIRE(CAM_SUCCEEDED(svc_od.Start()));
+
+        // Wait briefly for first frame to land in latest_frame_
+        std::vector<uint8_t> jpg;
+        bool ready = false;
+        for (int i = 0; i < 40; ++i) {
+            if (CAM_SUCCEEDED(svc_od.GetLatestJpeg(cam::domain::PreviewMode::WIDE_ONLY, jpg, false)) &&
+                !jpg.empty()) {
+                ready = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        REQUIRE(ready);
+        const int base_calls = comp_od->encode_calls.load();
+
+        // 38a. 0 /stream subscribers + on-demand enabled -> streaming preview is skipped (0 conversion!)
+        REQUIRE(svc_od.IsOnDemandPreviewEnabled());
+        REQUIRE(svc_od.GetPreviewSubscriberCount() == 0);
+        REQUIRE(!svc_od.HasPreviewDemand());
+        jpg = {0x01, 0x02};
+        REQUIRE(CAM_IS_SCENE_NOT_MATCHED(
+            svc_od.GetLatestJpeg(cam::domain::PreviewMode::DUAL_SIDE_BY_SIDE, jpg, true)));
+        REQUIRE(jpg.empty());
+        REQUIRE(comp_od->encode_calls.load() == base_calls);
+        REQUIRE(svc_od.GetPreviewSkippedCount() == 1U);
+
+        REQUIRE(CAM_IS_SCENE_NOT_MATCHED(
+            svc_od.GetLatestJpeg(cam::domain::PreviewMode::ZOOM_SAT, jpg, true)));
+        REQUIRE(jpg.empty());
+        REQUIRE(svc_od.GetPreviewSkippedCount() == 2U);
+
+        // 38b. 0 /stream subscribers + /snapshot (streaming=false) -> on-demand render succeeds cleanly!
+        REQUIRE(CAM_SUCCEEDED(
+            svc_od.GetLatestJpeg(cam::domain::PreviewMode::DUAL_SIDE_BY_SIDE, jpg, false)));
+        REQUIRE(jpg.size() >= 4U && jpg[0] == 0xFF && jpg[1] == 0xD8);
+        REQUIRE(comp_od->encode_calls.load() == base_calls + 1);
+        REQUIRE(!svc_od.HasPreviewDemand());  // Demand automatically released after snapshot
+
+        // ZOOM_SAT /snapshot/main on 1280x720 NV12 -> exercises YUV-first downscale + valid JPEG
+        jpg.clear();
+        REQUIRE(CAM_SUCCEEDED(
+            svc_od.GetLatestJpeg(cam::domain::PreviewMode::ZOOM_SAT, jpg, false)));
+        REQUIRE(jpg.size() > 100U && jpg[0] == 0xFF && jpg[1] == 0xD8);
+        cv::Mat decoded_zoom = cv::imdecode(jpg, cv::IMREAD_COLOR);
+        REQUIRE(!decoded_zoom.empty() && decoded_zoom.cols == 960 && decoded_zoom.rows == 540);
+        REQUIRE(!svc_od.HasPreviewDemand());
+
+        // 38c. Active /stream subscriber -> preview conversion runs normally (640x360 for streaming SAT)
+        svc_od.RegisterPreviewSubscriber();
+        REQUIRE(svc_od.GetPreviewSubscriberCount() == 1);
+        REQUIRE(svc_od.HasPreviewDemand());
+        jpg.clear();
+        REQUIRE(CAM_SUCCEEDED(
+            svc_od.GetLatestJpeg(cam::domain::PreviewMode::DUAL_SIDE_BY_SIDE, jpg, true)));
+        REQUIRE(!jpg.empty());
+        REQUIRE(comp_od->encode_calls.load() == base_calls + 2);
+
+        jpg.clear();
+        REQUIRE(CAM_SUCCEEDED(
+            svc_od.GetLatestJpeg(cam::domain::PreviewMode::ZOOM_SAT, jpg, true)));
+        REQUIRE(jpg.size() > 100U && jpg[0] == 0xFF && jpg[1] == 0xD8);
+        cv::Mat decoded_stream = cv::imdecode(jpg, cv::IMREAD_COLOR);
+        REQUIRE(!decoded_stream.empty() && decoded_stream.cols == 640 && decoded_stream.rows == 360);
+
+        // 38d. Subscriber disconnects -> returns to zero-cost skip while /snapshot keeps working
+        svc_od.UnregisterPreviewSubscriber();
+        REQUIRE(svc_od.GetPreviewSubscriberCount() == 0);
+        REQUIRE(!svc_od.HasPreviewDemand());
+        const int calls_after_unsub = comp_od->encode_calls.load();
+        REQUIRE(CAM_IS_SCENE_NOT_MATCHED(
+            svc_od.GetLatestJpeg(cam::domain::PreviewMode::WIDE_ONLY, jpg, true)));
+        REQUIRE(jpg.empty());
+        REQUIRE(comp_od->encode_calls.load() == calls_after_unsub);
+        REQUIRE(CAM_SUCCEEDED(
+            svc_od.GetLatestJpeg(cam::domain::PreviewMode::WIDE_ONLY, jpg, false)));
+        REQUIRE(!jpg.empty());
+        REQUIRE(comp_od->encode_calls.load() == calls_after_unsub + 1);
+
+        // 38e. Disabling on-demand gating allows streaming conversion even at 0 subscribers
+        svc_od.SetOnDemandPreviewEnabled(false);
+        REQUIRE(!svc_od.IsOnDemandPreviewEnabled());
+        REQUIRE(svc_od.HasPreviewDemand());
+        REQUIRE(CAM_SUCCEEDED(
+            svc_od.GetLatestJpeg(cam::domain::PreviewMode::WIDE_ONLY, jpg, true)));
+        REQUIRE(!jpg.empty());
+        svc_od.SetOnDemandPreviewEnabled(true);
+        REQUIRE(!svc_od.HasPreviewDemand());
+
+        REQUIRE(CAM_SUCCEEDED(svc_od.Stop()));
     }
 
     std::cout << "[test_camera_core] ALL TESTS PASSED!\n";

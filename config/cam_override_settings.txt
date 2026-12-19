@@ -67,6 +67,10 @@
 #   satPowerSave=1            (0/1: single-cam on-demand streaming; async pre-warm standby sensor on zoom)
 #   satCooldownMs=2500        (0..30000: cooldown ms before powering off unused sensor after leaving handoff zone)
 #   lazyStillStream=1         (0/1: create Wide StillStream lazily during AEB HDR & tear down after to save ~40MB RAM)
+#   captureWidth=1280         (optional startup capture width override, even [64..8192]; CLI --width takes precedence)
+#   captureHeight=720         (optional startup capture height override, even [64..8192]; CLI --height takes precedence)
+#   captureFps=60             (optional startup capture FPS override [1..240]; CLI --fps takes precedence)
+#   pixelFormat=NV12          (optional startup format: NV12|NV21|I420|BGRX|RGBA|BGR; CLI --format takes precedence)
 # ==============================================================================
 
 traceMask=0x0000;

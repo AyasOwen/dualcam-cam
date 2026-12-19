@@ -1,5 +1,6 @@
 #include "cam_chi/dual_camera_service.hpp"
 
+#include <malloc.h>
 #include <pthread.h>
 
 #include <chrono>
@@ -7,6 +8,7 @@
 #include <cstdio>
 #include <ctime>
 
+#include "chi_pixel_utils.hpp"
 #include "cam_logger.hpp"
 
 namespace cam::application {
@@ -199,8 +201,11 @@ CamResult DualCameraService::ReloadConfig(domain::OverrideSettings* out_applied)
 CamResult DualCameraService::Initialize(const domain::CameraProfile& wide_profile,
                                         const domain::CameraProfile& tele_profile) {
     CAM_TRACE_SCOPE(TRACE_MASK_UMD_ENTRY, "DualCameraService::Initialize");
-    wide_profile_ = wide_profile;
-    tele_profile_ = tele_profile;
+    {
+        std::lock_guard<std::mutex> flock(format_mtx_);
+        wide_profile_ = wide_profile;
+        tele_profile_ = tele_profile;
+    }
 
     CamResult cfg_res = ReloadConfig();
     if (CAM_FAILED(cfg_res)) {
@@ -216,9 +221,10 @@ CamResult DualCameraService::Initialize(const domain::CameraProfile& wide_profil
         return CAM_RESULT_E_INVALID_PARAM;
     }
 
-    // Register Qualcomm CamX-style Multi-Stream topology on the pure NV12 Pipeline
+    // Register Qualcomm CamX-style Multi-Stream topology with configured pixel format
+    const domain::PixelFormat stream_fmt = wide_profile_.pixel_format;
     auto preview_stream = pipeline_.AddStream(
-        domain::StreamConfig{0, domain::StreamType::PREVIEW, domain::PixelFormat::NV12,
+        domain::StreamConfig{0, domain::StreamType::PREVIEW, stream_fmt,
                              wide_profile_.width, wide_profile_.height, wide_profile_.fps,
                              "PreviewStream"},
         true);
@@ -241,13 +247,13 @@ CamResult DualCameraService::Initialize(const domain::CameraProfile& wide_profil
     });
 
     (void)pipeline_.AddStream(
-        domain::StreamConfig{1, domain::StreamType::SNAPSHOT, domain::PixelFormat::NV12,
+        domain::StreamConfig{1, domain::StreamType::SNAPSHOT, stream_fmt,
                              wide_profile_.width, wide_profile_.height, wide_profile_.fps,
                              "SnapshotStream"},
         false);
 
     auto video_stream = pipeline_.AddStream(
-        domain::StreamConfig{2, domain::StreamType::VIDEO, domain::PixelFormat::NV12,
+        domain::StreamConfig{2, domain::StreamType::VIDEO, stream_fmt,
                              wide_profile_.width, wide_profile_.height, wide_profile_.fps,
                              "VideoStream"},
         false);
@@ -257,7 +263,7 @@ CamResult DualCameraService::Initialize(const domain::CameraProfile& wide_profil
     });
 
     (void)pipeline_.AddStream(
-        domain::StreamConfig{3, domain::StreamType::ANALYSIS, domain::PixelFormat::NV12,
+        domain::StreamConfig{3, domain::StreamType::ANALYSIS, stream_fmt,
                              wide_profile_.width, wide_profile_.height, wide_profile_.fps,
                              "AnalysisStream(Zoom/EIS/AI)"},
         false);
@@ -435,18 +441,20 @@ void DualCameraService::SubmitFeederLoop() {
         const bool in_transition =
             aeb_active_.load(std::memory_order_relaxed) ||
             (sync_engine_ && sync_engine_->IsPowerTransitionActive());
+        const uint64_t eff_period_us =
+            sync_engine_
+                ? std::max<uint64_t>(8333ULL, sync_engine_->GetEffectivePeriodUs())
+                : ((wide_profile_.fps > 0) ? (1000000ULL / static_cast<uint64_t>(wide_profile_.fps)) : 16667ULL);
+        // 3.3x effective frame period (exact 55ms @ 60fps, ~110ms @ 30fps, ~158ms @ 21fps)
+        const uint32_t steady_deadline = std::max<uint32_t>(
+            55U, static_cast<uint32_t>((33ULL * eff_period_us + 9999ULL) / 10000ULL));
         if (!first_frame_seen_.load(std::memory_order_relaxed) && in_transition) {
-            // Allow cold hardware sensor startup (~200-350ms on Argus) before enforcing steady CRM deadline
-            req.timeout_ms = 450;
+            // Allow cold hardware sensor startup (~200-350ms on Argus; scaled cleanly for <=21fps)
+            req.timeout_ms = std::max<uint32_t>(450U, steady_deadline * 4U);
         } else if (in_transition) {
-            req.timeout_ms = 110;
+            req.timeout_ms = std::max<uint32_t>(110U, steady_deadline);
         } else {
-            const int fps = (wide_profile_.fps > 0) ? wide_profile_.fps : 60;
-            // 3.3x frame period (55ms @ 60fps): absorbs rare single-frame Argus/VIC 42-44ms jitter
-            // in long-run DUAL_SYNC without triggering false CRM ripple drops, while still catching
-            // genuine >=4-frame hardware stalls.
-            const uint32_t deadline = static_cast<uint32_t>((3300 + fps - 1) / fps);
-            req.timeout_ms = std::max<uint32_t>(55U, deadline);
+            req.timeout_ms = steady_deadline;
         }
 
         (void)ProcessRequest(req);
@@ -844,28 +852,31 @@ CamResult DualCameraService::TriggerSnapshot(SnapshotReport& out_report) {
     const std::string ts = NowTimestamp();
 
     if (snap->wide.valid) {
-        out_report.wide_nv12_path = dir + "/snap_" + ts + "_cam0_wide.nv12";
+        out_report.wide_nv12_path = dir + "/snap_" + ts + "_cam0_wide" +
+                                    detail::PixelFormatFileExt(snap->wide.format);
         out_report.wide_seq = snap->wide.seq;
         CamResult r = adapters::outbound::YuvFileStorage::SaveFrameNv12(
             snap->wide, out_report.wide_nv12_path);
         if (CAM_FAILED(r)) {
-            UMD_LOG_ERR(UMD_LOG_PIPELINE, r, "failed to save Wide NV12 snapshot");
+            UMD_LOG_ERR(UMD_LOG_PIPELINE, r, "failed to save Wide raw snapshot");
         }
     }
 
     if (snap->tele.valid) {
-        out_report.tele_nv12_path = dir + "/snap_" + ts + "_cam1_tele.nv12";
+        out_report.tele_nv12_path = dir + "/snap_" + ts + "_cam1_tele" +
+                                    detail::PixelFormatFileExt(snap->tele.format);
         out_report.tele_seq = snap->tele.seq;
         domain::FrameBuffer tele_corrected;
         const domain::FrameBuffer* tele_to_save = &snap->tele;
-        if (tele_lsc_ && tele_lsc_->IsActive() &&
+        if (snap->tele.format == domain::PixelFormat::NV12 &&
+            tele_lsc_ && tele_lsc_->IsActive() &&
             CAM_SUCCEEDED(tele_lsc_->ApplyNv12ToCopy(snap->tele, tele_corrected))) {
             tele_to_save = &tele_corrected;
         }
         CamResult r = adapters::outbound::YuvFileStorage::SaveFrameNv12(
             *tele_to_save, out_report.tele_nv12_path);
         if (CAM_FAILED(r)) {
-            UMD_LOG_ERR(UMD_LOG_PIPELINE, r, "failed to save Tele NV12 snapshot");
+            UMD_LOG_ERR(UMD_LOG_PIPELINE, r, "failed to save Tele raw snapshot");
         }
     }
 
@@ -1198,7 +1209,14 @@ void DualCameraService::MaybeAdaptIspDenoise(const domain::SyncedDualFrame& fram
     if (cfg_mode == domain::IspDenoiseMode::AUTO && !hq_fps_degraded_ &&
         frame.power_mode != domain::SensorPowerMode::WARMUP_WIDE &&
         frame.power_mode != domain::SensorPowerMode::WARMUP_TELE) {
-        const double target_fps = static_cast<double>(std::max(15, wide_profile_.fps));
+        double target_fps = static_cast<double>(std::max(15, wide_profile_.fps));
+        if (sync_engine_) {
+            const uint64_t eff_p = sync_engine_->GetEffectivePeriodUs();
+            if (eff_p >= 8333ULL) {
+                target_fps = std::min(target_fps, 1e6 / static_cast<double>(eff_p));
+            }
+        }
+        target_fps = std::max(15.0, target_fps);
         const double min_ok_fps = target_fps * 0.92;
         bool fps_low = false;
         if (frame.wide.valid && frame.stats.wide_fps > 5.0 && frame.stats.wide_fps < min_ok_fps) {
@@ -1353,20 +1371,17 @@ void DualCameraService::MaybeAdaptIspDenoise(const domain::SyncedDualFrame& fram
                                         ? std::max(0.0f, std::min(1.0f, (scene_p05_y - 26.0f) / 30.0f))
                                         : 0.60f;
         float tele_p05_y = scene_p05_y;
-        if (frame.tele.HasValidPixels() && frame.tele.format == domain::PixelFormat::NV12 &&
+        if (frame.tele.HasValidPixels() && detail::IsSupportedColorFormat(frame.tele.format) &&
             frame.tele.YPlane() != nullptr && frame.tele.width >= 32 && frame.tele.height >= 32) {
-            const uint8_t* ty = frame.tele.YPlane();
             const int tw = frame.tele.width;
             const int th = frame.tele.height;
-            const int ts = frame.tele.YStride();
             uint32_t hist[256] = {0};
             uint32_t cnt = 0;
             const int sx = std::max(2, (tw * 70 / 100) / 24);
             const int sy = std::max(2, (th * 70 / 100) / 14);
             for (int y = th * 15 / 100; y < th * 85 / 100; y += sy) {
-                const uint8_t* row = ty + static_cast<size_t>(y) * static_cast<size_t>(ts);
                 for (int x = tw * 15 / 100; x < tw * 85 / 100; x += sx) {
-                    ++hist[row[x]];
+                    ++hist[detail::SamplePixelLuma(frame.tele, x, y)];
                     ++cnt;
                 }
             }
@@ -1684,20 +1699,23 @@ CamResult DualCameraService::CalibrateTeleLsc(domain::LscStatus& out_status,
     raw_frames.reserve(5);
     uint64_t last_seq = 0;
 
+    const int poll_sleep_ms =
+        sync_engine_ ? std::max(18, static_cast<int>(sync_engine_->GetEffectivePeriodUs() / 1000ULL) + 2)
+                     : 18;
     for (int attempt = 0; attempt < 25 && raw_frames.size() < 5U; ++attempt) {
         std::shared_ptr<domain::SyncedDualFrame> f;
         {
             std::lock_guard<std::mutex> lock(frame_mutex_);
             f = latest_frame_;
         }
-        if (f && f->tele.HasValidPixels() && f->tele.format == domain::PixelFormat::NV12 &&
+        if (f && f->tele.HasValidPixels() && detail::IsSupportedColorFormat(f->tele.format) &&
             (raw_frames.empty() || f->tele.seq != last_seq)) {
             last_seq = f->tele.seq;
             held_refs.push_back(f);
             raw_frames.push_back(f->tele);
         }
         if (raw_frames.size() < 5U) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(18));
+            std::this_thread::sleep_for(std::chrono::milliseconds(poll_sleep_ms));
         }
     }
 
@@ -1765,9 +1783,285 @@ domain::SyncStats DualCameraService::GetSyncStats() const {
     return sync_engine_ ? sync_engine_->GetStats() : domain::SyncStats{};
 }
 
+void DualCameraService::ComputePreviewTileSize(int src_w, int src_h, int max_w, int max_h,
+                                               int& out_w, int& out_h) noexcept {
+    detail::ComputeAspectFitSize(src_w, src_h, max_w, max_h, out_w, out_h);
+}
+
+ActiveFormatStatus DualCameraService::GetFormatStatus() const {
+    ActiveFormatStatus st{};
+    {
+        std::lock_guard<std::mutex> lock(format_mtx_);
+        st.wide_requested = wide_profile_;
+        st.tele_requested = tele_profile_;
+        st.wide_active = wide_profile_;
+        st.tele_active = tele_profile_;
+    }
+    if (wide_source_) {
+        if (wide_source_->IsOpen()) {
+            const auto ap = wide_source_->GetActiveProfile();
+            if (ap.width > 0 && ap.height > 0) st.wide_active = ap;
+        }
+        st.wide_ring_capacity = wide_source_->GetActiveRingCapacity();
+        st.supported_modes = wide_source_->GetSupportedModes();
+        st.supported_pixel_formats = wide_source_->GetSupportedPixelFormats();
+    }
+    if (tele_source_) {
+        if (tele_source_->IsOpen()) {
+            const auto ap = tele_source_->GetActiveProfile();
+            if (ap.width > 0 && ap.height > 0) st.tele_active = ap;
+        }
+        st.tele_ring_capacity = tele_source_->GetActiveRingCapacity();
+        if (st.supported_modes.empty()) st.supported_modes = tele_source_->GetSupportedModes();
+        if (st.supported_pixel_formats.empty()) {
+            st.supported_pixel_formats = tele_source_->GetSupportedPixelFormats();
+        }
+    }
+    if (st.supported_pixel_formats.empty()) {
+        st.supported_pixel_formats = {domain::PixelFormat::NV12};
+    }
+    if (sync_engine_) {
+        st.effective_period_us = sync_engine_->GetEffectivePeriodUs();
+    } else if (st.wide_requested.fps > 0) {
+        st.effective_period_us = 1000000ULL / static_cast<uint64_t>(st.wide_requested.fps);
+    }
+    return st;
+}
+
+CamResult DualCameraService::ReconfigureFormat(int width, int height, int fps,
+                                               domain::PixelFormat pixel_format,
+                                               ActiveFormatStatus* out_status,
+                                               std::string* out_detail) {
+    CAM_TRACE_SCOPE(TRACE_MASK_UMD_ENTRY, "DualCameraService::ReconfigureFormat");
+    auto finish = [this, out_status](CamResult r) -> CamResult {
+        if (out_status) {
+            *out_status = GetFormatStatus();
+        }
+        return r;
+    };
+    if (width < 64 || width > 8192 || (width & 1) != 0 ||
+        height < 64 || height > 8192 || (height & 1) != 0 ||
+        fps < 1 || fps > 240) {
+        if (out_detail) {
+            *out_detail = "invalid format parameters (width/height must be even in [64..8192], fps in [1..240])";
+        }
+        return finish(CAM_RESULT_E_INVALID_PARAM);
+    }
+
+    if (!detail::IsSupportedColorFormat(pixel_format)) {
+        if (out_detail) {
+            *out_detail = std::string("unsupported pixel format: ") + domain::PixelFormatToStr(pixel_format);
+        }
+        return finish(CAM_RESULT_E_NOT_SUPPORTED);
+    }
+
+    std::lock_guard<std::mutex> rlock(reconfig_mtx_);
+    if (!sync_engine_) {
+        if (out_detail) *out_detail = "sync_engine not initialized";
+        return finish(CAM_RESULT_E_NOT_READY);
+    }
+
+    std::vector<domain::PixelFormat> supported_fmts;
+    if (wide_source_) supported_fmts = wide_source_->GetSupportedPixelFormats();
+    if (supported_fmts.empty() && tele_source_) supported_fmts = tele_source_->GetSupportedPixelFormats();
+    if (supported_fmts.empty()) supported_fmts = {domain::PixelFormat::NV12};
+    bool fmt_ok = false;
+    for (auto f : supported_fmts) {
+        if (f == pixel_format) {
+            fmt_ok = true;
+            break;
+        }
+    }
+    if (!fmt_ok) {
+        if (out_detail) {
+            *out_detail = std::string("backend does not support pixel format: ") +
+                          domain::PixelFormatToStr(pixel_format);
+        }
+        return finish(CAM_RESULT_E_NOT_SUPPORTED);
+    }
+
+    domain::CameraProfile prev_wide{};
+    domain::CameraProfile prev_tele{};
+    {
+        std::lock_guard<std::mutex> flock(format_mtx_);
+        prev_wide = wide_profile_;
+        prev_tele = tele_profile_;
+    }
+
+    if (prev_wide.width == width && prev_wide.height == height &&
+        prev_wide.fps == fps && prev_wide.pixel_format == pixel_format) {
+        if (out_detail) *out_detail = "format unchanged";
+        return finish(CAM_RESULT_SUCCESS);
+    }
+
+    const bool was_running = running_.load(std::memory_order_relaxed);
+    domain::SensorPowerMode prev_mode = GetPowerMode();
+    if (prev_mode == domain::SensorPowerMode::WARMUP_TELE ||
+        prev_mode == domain::SensorPowerMode::WARMUP_WIDE) {
+        prev_mode = domain::SensorPowerMode::DUAL_SYNC;
+    }
+
+    domain::CameraProfile new_wide = prev_wide;
+    domain::CameraProfile new_tele = prev_tele;
+    new_wide.width = width;
+    new_wide.height = height;
+    new_wide.fps = fps;
+    new_wide.pixel_format = pixel_format;
+    new_tele.width = width;
+    new_tele.height = height;
+    new_tele.fps = fps;
+    new_tele.pixel_format = pixel_format;
+
+    (void)Stop();
+
+    if (photo_capture_) {
+        photo_capture_->ClearZsl();
+    }
+    {
+        std::lock_guard<std::mutex> fl(frame_mutex_);
+        latest_frame_.reset();
+    }
+    {
+        std::lock_guard<std::mutex> cl(jpeg_cache_mtx_);
+        cached_wide_seq_ = 0;
+        cached_tele_seq_ = 0;
+        std::vector<uint8_t>().swap(cached_jpeg_);
+    }
+    // Reclaim freed BGR / high-resolution CPU buffers back to OS immediately on format switch.
+    (void)::malloc_trim(0);
+    if (zoom_sat_ && (prev_wide.width != width || prev_wide.height != height)) {
+        zoom_sat_->ResetAlignment();
+    }
+
+    {
+        std::lock_guard<std::mutex> flock(format_mtx_);
+        wide_profile_ = new_wide;
+        tele_profile_ = new_tele;
+    }
+    pipeline_.UpdateStreamFormats(width, height, fps, pixel_format);
+
+    CamResult res = sync_engine_->Configure(new_wide, new_tele);
+    if (CAM_SUCCEEDED(res)) {
+        (void)sync_engine_->SetPowerMode(prev_mode);
+        res = sync_engine_->Start();
+        const bool wide_open = (wide_source_ && wide_source_->IsOpen());
+        const bool tele_open = (tele_source_ && tele_source_->IsOpen());
+        if (!CAM_FAILED(res) && !wide_open && !tele_open) {
+            res = CAM_RESULT_E_IO;
+        }
+    }
+
+    if (CAM_FAILED(res)) {
+        UMD_LOG_ERR(UMD_LOG_CONFIG, res,
+                    "ReconfigureFormat(%dx%d@%dfps %s) failed; rolling back to %dx%d@%dfps %s",
+                    width, height, fps, domain::PixelFormatToStr(pixel_format),
+                    prev_wide.width, prev_wide.height, prev_wide.fps,
+                    domain::PixelFormatToStr(prev_wide.pixel_format));
+        {
+            std::lock_guard<std::mutex> flock(format_mtx_);
+            wide_profile_ = prev_wide;
+            tele_profile_ = prev_tele;
+        }
+        pipeline_.UpdateStreamFormats(prev_wide.width, prev_wide.height, prev_wide.fps,
+                                      prev_wide.pixel_format);
+        (void)sync_engine_->Stop();
+        (void)sync_engine_->Configure(prev_wide, prev_tele);
+        (void)sync_engine_->SetPowerMode(prev_mode);
+        CamResult rb_res = sync_engine_->Start();
+        degraded_.store(CAM_IS_DEGRADED(rb_res), std::memory_order_relaxed);
+        if (was_running && !CAM_FAILED(rb_res)) {
+            (void)Start();
+        }
+        if (out_detail) *out_detail = "reconfigure failed; rolled back to previous format";
+        return finish(res);
+    }
+
+    degraded_.store(CAM_IS_DEGRADED(res), std::memory_order_relaxed);
+    last_isp_adapt_us_.store(0, std::memory_order_relaxed);
+    hq_fps_degraded_ = false;
+    hq_low_fps_streak_ = 0;
+    if (wide_source_ && has_wide_isp_tuning_) {
+        (void)wide_source_->SetIspTuning(last_wide_isp_tuning_);
+    }
+    if (tele_source_ && has_tele_isp_tuning_) {
+        (void)tele_source_->SetIspTuning(last_tele_isp_tuning_);
+    }
+
+    if (was_running) {
+        (void)Start();
+    }
+
+    UMD_LOG(UMD_LOG_CONFIG, "reconfigured capture format -> %dx%d@%dfps fmt=%s (%s)",
+            width, height, fps, domain::PixelFormatToStr(pixel_format), CamResultToStr(res));
+    if (out_detail) {
+        char buf[128];
+        std::snprintf(buf, sizeof(buf), "applied %dx%d@%dfps %s",
+                      width, height, fps, domain::PixelFormatToStr(pixel_format));
+        *out_detail = buf;
+    }
+    return finish(res);
+}
+
+void DualCameraService::SetOnDemandPreviewEnabled(bool enable) noexcept {
+    on_demand_preview_enabled_.store(enable, std::memory_order_relaxed);
+}
+
+bool DualCameraService::IsOnDemandPreviewEnabled() const noexcept {
+    return on_demand_preview_enabled_.load(std::memory_order_relaxed);
+}
+
+void DualCameraService::RegisterPreviewSubscriber() noexcept {
+    preview_subscribers_.fetch_add(1, std::memory_order_acq_rel);
+}
+
+void DualCameraService::UnregisterPreviewSubscriber() noexcept {
+    int cur = preview_subscribers_.load(std::memory_order_acquire);
+    while (cur > 0 && !preview_subscribers_.compare_exchange_weak(
+                          cur, cur - 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
+    }
+    if (cur <= 1 && pending_preview_snapshots_.load(std::memory_order_acquire) == 0U) {
+        std::lock_guard<std::mutex> lock(jpeg_cache_mtx_);
+        cached_wide_seq_ = 0;
+        cached_tele_seq_ = 0;
+        std::vector<uint8_t>().swap(cached_jpeg_);
+    }
+}
+
+int DualCameraService::GetPreviewSubscriberCount() const noexcept {
+    return preview_subscribers_.load(std::memory_order_acquire);
+}
+
+bool DualCameraService::HasPreviewDemand() const noexcept {
+    if (!on_demand_preview_enabled_.load(std::memory_order_relaxed)) {
+        return true;
+    }
+    return preview_subscribers_.load(std::memory_order_acquire) > 0 ||
+           pending_preview_snapshots_.load(std::memory_order_acquire) > 0U;
+}
+
+uint64_t DualCameraService::GetPreviewSkippedCount() const noexcept {
+    return preview_skipped_count_.load(std::memory_order_relaxed);
+}
+
 CamResult DualCameraService::GetLatestJpeg(domain::PreviewMode mode,
                                            std::vector<uint8_t>& out_jpeg,
                                            bool streaming) const {
+    if (streaming && !HasPreviewDemand()) {
+        out_jpeg.clear();
+        preview_skipped_count_.fetch_add(1, std::memory_order_relaxed);
+        return CAM_RESULT_SCENE_NOT_MATCHED;
+    }
+
+    struct ScopedSnapshotDemand {
+        std::atomic<uint32_t>* cnt{nullptr};
+        explicit ScopedSnapshotDemand(std::atomic<uint32_t>* c) noexcept : cnt(c) {
+            if (cnt) cnt->fetch_add(1U, std::memory_order_acq_rel);
+        }
+        ~ScopedSnapshotDemand() {
+            if (cnt) cnt->fetch_sub(1U, std::memory_order_acq_rel);
+        }
+    } snap_demand{streaming ? nullptr : &pending_preview_snapshots_};
+
     std::shared_ptr<domain::SyncedDualFrame> frame;
     {
         std::lock_guard<std::mutex> lock(frame_mutex_);
@@ -1827,8 +2121,15 @@ CamResult DualCameraService::GetLatestJpeg(domain::PreviewMode mode,
     }
 
     CAM_TRACE_SCOPE(TRACE_MASK_HTTP_IO, "Preview::EncodeJpegOnDemand");
-    const int tile_w = 640;
-    const int tile_h = 360;
+    const int src_w = frame->wide.HasValidPixels()
+                          ? frame->wide.width
+                          : (frame->tele.HasValidPixels() ? frame->tele.width : wide_profile_.width);
+    const int src_h = frame->wide.HasValidPixels()
+                          ? frame->wide.height
+                          : (frame->tele.HasValidPixels() ? frame->tele.height : wide_profile_.height);
+    int tile_w = 640;
+    int tile_h = 360;
+    ComputePreviewTileSize(src_w, src_h, 640, 360, tile_w, tile_h);
     const auto& st = frame->stats;
 
     ports::IFrameComposer::BgrTileHook glare_hook = nullptr;
@@ -1884,9 +2185,11 @@ CamResult DualCameraService::GetLatestJpeg(domain::PreviewMode mode,
 
     CamResult enc_res = CAM_RESULT_SUCCESS;
     if (mode == domain::PreviewMode::ZOOM_SAT && zoom_sat_) {
-        // Lightweight 640x360 Q72 for live MJPEG debug stream; crisp 960x540 Q80 for on-demand /snapshot/zoom
-        const int zw = streaming ? 640 : 960;
-        const int zh = streaming ? 360 : 540;
+        // Lightweight <=640x360 Q72 for live MJPEG debug stream; <=960x540 Q80 for /snapshot/zoom
+        // Preserves source aspect ratio (16:9 -> 640x360, 4:3 -> 480x360) without inflating bitrate!
+        int zw = streaming ? 640 : 960;
+        int zh = streaming ? 360 : 540;
+        ComputePreviewTileSize(src_w, src_h, zw, zh, zw, zh);
         const int zq = streaming ? 72 : 80;
         enc_res = zoom_sat_->RenderZoomJpeg(*frame, zw, zh, zq, out_jpeg, glare_hook, tele_lsc_.get());
     } else if (mode == domain::PreviewMode::WIDE_ONLY) {
@@ -1917,7 +2220,9 @@ CamResult DualCameraService::GetLatestJpeg(domain::PreviewMode mode,
             glare_hook, out_jpeg, tele_lsc_hook);
     }
 
-    if (CAM_SUCCEEDED(enc_res) && !out_jpeg.empty()) {
+    if (CAM_SUCCEEDED(enc_res) && !out_jpeg.empty() &&
+        (preview_subscribers_.load(std::memory_order_relaxed) > 0 ||
+         !on_demand_preview_enabled_.load(std::memory_order_relaxed))) {
         std::lock_guard<std::mutex> lock(jpeg_cache_mtx_);
         cached_mode_ = mode;
         cached_wide_seq_ = w_seq;

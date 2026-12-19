@@ -7,6 +7,9 @@
 #include <EGLStream/NV/ImageNativeBuffer.h>
 #include <nvbufsurface.h>
 #include <malloc.h>
+#if defined(__ARM_NEON) || defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 #include <chrono>
 #include <cmath>
@@ -48,8 +51,10 @@ struct NvBufSlot {
     bool mapped{false};
     const uint8_t* y_ptr{nullptr};
     const uint8_t* uv_ptr{nullptr};
+    const uint8_t* v_ptr{nullptr};
     uint32_t y_pitch{0};
     uint32_t uv_pitch{0};
+    uint32_t v_pitch{0};
 
     ~NvBufSlot() {
         if (surf) {
@@ -68,6 +73,11 @@ struct LibArgusSource::Impl {
     static constexpr size_t kNvBufRingSize = 6;  // 6-slot zero-copy ring (2 ZSL + 2 VideoQ + 1 VideoWriter + 1 in-flight = 0 overflow!)
 
     domain::CameraProfile profile{};
+    domain::PixelFormat output_format{domain::PixelFormat::NV12};
+    bool format_override_set{false};
+    int effective_fps{0};
+    size_t active_ring_capacity{kNvBufRingSize};
+    std::vector<domain::SensorModeInfo> supported_modes;
     mutable std::mutex ctrl_mtx;
     mutable std::mutex meta_mtx;
     Argus::UniqueObj<Argus::CaptureSession> capture_session;
@@ -124,7 +134,7 @@ struct LibArgusSource::Impl {
     uint64_t ring_busy_allocs{0};
 
     void ReleaseBuffers() {
-        ring_pool.clear();
+        std::vector<std::shared_ptr<NvBufSlot>>().swap(ring_pool);
         ring_cursor = 0;
     }
 
@@ -158,6 +168,219 @@ struct LibArgusSource::Impl {
     }
 };
 
+int LibArgusSource::SelectBestSensorModeIndex(const std::vector<SensorModeCandidate>& modes,
+                                              int req_w, int req_h, int req_fps) noexcept {
+    if (modes.empty() || req_w <= 0 || req_h <= 0) {
+        return -1;
+    }
+    const uint64_t target_dur_ns =
+        req_fps > 0 ? (1000000000ULL / static_cast<uint64_t>(req_fps)) : 33333333ULL;
+    const double req_ar = static_cast<double>(req_w) / static_cast<double>(req_h);
+
+    int best_idx = -1;
+    int best_tier = 99;
+    double best_ar_diff = 1e9;
+    uint64_t best_area = UINT64_MAX;
+    uint64_t best_min_dur = UINT64_MAX;
+
+    for (size_t i = 0; i < modes.size(); ++i) {
+        const auto& m = modes[i];
+        if (m.width == 0U || m.height == 0U) continue;
+        const bool exact_res = (static_cast<int>(m.width) == req_w && static_cast<int>(m.height) == req_h);
+        const bool covers = (static_cast<int>(m.width) >= req_w && static_cast<int>(m.height) >= req_h);
+        const bool meets_fps = (m.min_frame_duration_ns == 0ULL ||
+                                m.min_frame_duration_ns <= target_dur_ns + 500000ULL);
+        int tier = 4;
+        if (exact_res && meets_fps) {
+            tier = 0;
+        } else if (exact_res) {
+            tier = 1;
+        } else if (covers && meets_fps) {
+            tier = 2;
+        } else if (covers) {
+            tier = 3;
+        }
+
+        const double mode_ar = static_cast<double>(m.width) / static_cast<double>(m.height);
+        const double ar_diff = std::fabs(mode_ar - req_ar);
+        const uint64_t area = static_cast<uint64_t>(m.width) * static_cast<uint64_t>(m.height);
+        const uint64_t min_dur = m.min_frame_duration_ns;
+
+        bool better = false;
+        if (best_idx < 0 || tier < best_tier) {
+            better = true;
+        } else if (tier == best_tier) {
+            if (tier == 0 || tier == 1) {
+                better = (min_dur < best_min_dur);
+            } else if (tier == 2) {
+                // Prefer matching aspect ratio (e.g. 4:3 -> 1640x1232 instead of 16:9 1280x720),
+                // then smallest covering sensor area to minimize bandwidth & RAM.
+                if (std::fabs(ar_diff - best_ar_diff) > 0.02) {
+                    better = (ar_diff < best_ar_diff);
+                } else if (area != best_area) {
+                    better = (area < best_area);
+                } else {
+                    better = (min_dur < best_min_dur);
+                }
+            } else if (tier == 3) {
+                if (std::fabs(ar_diff - best_ar_diff) > 0.05) {
+                    better = (ar_diff < best_ar_diff);
+                } else if (min_dur != best_min_dur) {
+                    better = (min_dur < best_min_dur);
+                } else {
+                    better = (area < best_area);
+                }
+            } else {
+                if (area != best_area) {
+                    better = (area > best_area);
+                } else {
+                    better = (ar_diff < best_ar_diff);
+                }
+            }
+        }
+        if (better) {
+            best_idx = static_cast<int>(i);
+            best_tier = tier;
+            best_ar_diff = ar_diff;
+            best_area = area;
+            best_min_dur = min_dur;
+        }
+    }
+    return best_idx;
+}
+
+size_t LibArgusSource::ComputeAdaptiveRingCapacity(int width, int height,
+                                                   domain::PixelFormat fmt) noexcept {
+    if (width <= 0 || height <= 0) {
+        return Impl::kNvBufRingSize;
+    }
+    const uint64_t pixels = static_cast<uint64_t>(width) * static_cast<uint64_t>(height);
+    const bool is_4bpp = (fmt == domain::PixelFormat::BGRX || fmt == domain::PixelFormat::RGBA);
+    const bool is_3bpp = (fmt == domain::PixelFormat::BGR);
+    // Keep exact kNvBufRingSize=6 for <=2.1MP YUV420 (720p, 1640x1232, 1080p) -> 0% regression!
+    if (pixels <= 2100000ULL && !is_4bpp && !is_3bpp) {
+        return Impl::kNvBufRingSize;
+    }
+    const size_t frame_bytes = is_4bpp
+        ? static_cast<size_t>(pixels * 4ULL)
+        : (is_3bpp ? static_cast<size_t>(pixels * 3ULL)
+                   : static_cast<size_t>((pixels * 3ULL) / 2ULL));
+    // Cap per-camera DMA-BUF ring around ~38MB on 4GB Orin Nano (floor 3 slots, ceiling 4 slots)
+    constexpr size_t kMaxHighMemRingBytesPerCam = 38U * 1024U * 1024U;
+    size_t cap = (frame_bytes > 0U) ? (kMaxHighMemRingBytesPerCam / frame_bytes) : 4U;
+    if (cap > 4U) cap = 4U;
+    if (cap < 3U) cap = 3U;
+    return cap;
+}
+
+void LibArgusSource::PackBgrxToBgr(const uint8_t* src_bgrx,
+                                   uint32_t width,
+                                   uint32_t height,
+                                   uint32_t src_pitch,
+                                   uint8_t* dst_bgr,
+                                   uint32_t dst_pitch) noexcept {
+    if (!src_bgrx || !dst_bgr || width == 0U || height == 0U ||
+        src_pitch < width * 4U || dst_pitch < width * 3U) {
+        return;
+    }
+    const uint32_t simd_end = width & ~15U;
+    for (uint32_t y = 0U; y < height; ++y) {
+        const uint8_t* src = src_bgrx + static_cast<size_t>(y) * static_cast<size_t>(src_pitch);
+        uint8_t* dst = dst_bgr + static_cast<size_t>(y) * static_cast<size_t>(dst_pitch);
+        uint32_t x = 0U;
+#if defined(__ARM_NEON) || defined(__aarch64__)
+        for (; x < simd_end; x += 16U) {
+            const uint8x16x4_t px4 = vld4q_u8(src);
+            uint8x16x3_t px3;
+            px3.val[0] = px4.val[0];
+            px3.val[1] = px4.val[1];
+            px3.val[2] = px4.val[2];
+            vst3q_u8(dst, px3);
+            src += 64;
+            dst += 48;
+        }
+#else
+        (void)simd_end;
+#endif
+        for (; x < width; ++x) {
+            dst[0] = src[0];
+            dst[1] = src[1];
+            dst[2] = src[2];
+            src += 4;
+            dst += 3;
+        }
+    }
+}
+
+void LibArgusSource::ReleaseFrameCpuData(domain::FrameBuffer& frame) noexcept {
+    if (frame.data.capacity() > 0U) {
+        std::vector<uint8_t>().swap(frame.data);
+    }
+}
+
+CamResult LibArgusSource::SetOutputFormat(domain::PixelFormat fmt) {
+    if (fmt != domain::PixelFormat::NV12 &&
+        fmt != domain::PixelFormat::NV21 &&
+        fmt != domain::PixelFormat::I420 &&
+        fmt != domain::PixelFormat::BGRX &&
+        fmt != domain::PixelFormat::RGBA &&
+        fmt != domain::PixelFormat::BGR) {
+        UMD_LOG_ERR(UMD_LOG_STREAM, CAM_RESULT_E_NOT_SUPPORTED,
+                    "LibArgusSource unsupported output PixelFormat=%s (supported: NV12, NV21, I420, BGRX, RGBA, BGR)",
+                    domain::PixelFormatToStr(fmt));
+        return CAM_RESULT_E_NOT_SUPPORTED;
+    }
+    std::lock_guard<std::mutex> lock(impl_->ctrl_mtx);
+    impl_->output_format = fmt;
+    impl_->format_override_set = true;
+    return CAM_RESULT_SUCCESS;
+}
+
+domain::PixelFormat LibArgusSource::GetOutputFormat() const noexcept {
+    std::lock_guard<std::mutex> lock(impl_->ctrl_mtx);
+    return impl_->output_format;
+}
+
+int LibArgusSource::GetEffectiveFps() const noexcept {
+    std::lock_guard<std::mutex> lock(impl_->ctrl_mtx);
+    return impl_->effective_fps;
+}
+
+domain::CameraProfile LibArgusSource::GetActiveProfile() const {
+    std::lock_guard<std::mutex> lock(impl_->ctrl_mtx);
+    domain::CameraProfile p = impl_->profile;
+    if (!impl_->is_open) {
+        p.width = 0;
+        p.height = 0;
+        p.fps = 0;
+        return p;
+    }
+    p.fps = (impl_->effective_fps > 0) ? impl_->effective_fps : p.fps;
+    p.pixel_format = impl_->output_format;
+    return p;
+}
+
+std::vector<domain::SensorModeInfo> LibArgusSource::GetSupportedModes() const {
+    std::lock_guard<std::mutex> lock(impl_->ctrl_mtx);
+    return impl_->supported_modes;
+}
+
+std::vector<domain::PixelFormat> LibArgusSource::GetSupportedPixelFormats() const {
+    return {
+        domain::PixelFormat::NV12,
+        domain::PixelFormat::NV21,
+        domain::PixelFormat::I420,
+        domain::PixelFormat::BGRX,
+        domain::PixelFormat::RGBA,
+        domain::PixelFormat::BGR,
+    };
+}
+
+size_t LibArgusSource::GetActiveRingCapacity() const {
+    std::lock_guard<std::mutex> lock(impl_->ctrl_mtx);
+    return impl_->active_ring_capacity;
+}
+
 LibArgusSource::LibArgusSource() : impl_(std::make_unique<Impl>()) {}
 
 LibArgusSource::~LibArgusSource() {
@@ -166,11 +389,35 @@ LibArgusSource::~LibArgusSource() {
 
 CamResult LibArgusSource::Open(const domain::CameraProfile& profile) {
     CAM_TRACE_SCOPE(TRACE_MASK_UMD_ENTRY, "LibArgusSource::Open");
+    if (profile.width < 64 || profile.height < 64 ||
+        (profile.width & 1) != 0 || (profile.height & 1) != 0) {
+        UMD_LOG_ERR(UMD_LOG_STREAM, CAM_RESULT_E_INVALID_PARAM,
+                    "LibArgus invalid capture resolution %dx%d (must be even >= 64x64)",
+                    profile.width, profile.height);
+        return CAM_RESULT_E_INVALID_PARAM;
+    }
+    const domain::PixelFormat req_fmt =
+        impl_->format_override_set ? impl_->output_format : profile.pixel_format;
+    if (req_fmt != domain::PixelFormat::NV12 &&
+        req_fmt != domain::PixelFormat::NV21 &&
+        req_fmt != domain::PixelFormat::I420 &&
+        req_fmt != domain::PixelFormat::BGRX &&
+        req_fmt != domain::PixelFormat::RGBA &&
+        req_fmt != domain::PixelFormat::BGR) {
+        UMD_LOG_ERR(UMD_LOG_STREAM, CAM_RESULT_E_NOT_SUPPORTED,
+                    "LibArgus unsupported pixel_format=%s",
+                    domain::PixelFormatToStr(req_fmt));
+        return CAM_RESULT_E_NOT_SUPPORTED;
+    }
     if (impl_->is_open) {
         (void)Close();
     }
 
     impl_->profile = profile;
+    impl_->profile.pixel_format = req_fmt;
+    impl_->output_format = req_fmt;
+    impl_->active_ring_capacity = ComputeAdaptiveRingCapacity(profile.width, profile.height, req_fmt);
+    impl_->effective_fps = profile.fps;
     impl_->seq = 0;
     impl_->last_frame_eof_us = 0;
 
@@ -203,7 +450,7 @@ CamResult LibArgusSource::Open(const domain::CameraProfile& profile) {
         return CAM_RESULT_E_IO;
     }
 
-    // Pick best matching sensor mode for requested preview/still resolution & FPS BEFORE creating streams
+    // Pick best matching sensor mode for requested preview/still resolution, aspect ratio & FPS
     std::vector<Argus::SensorMode*> modes;
     iCamProps->getBasicSensorModes(&modes);
     Argus::SensorMode* chosen_mode = nullptr;
@@ -212,30 +459,39 @@ CamResult LibArgusSource::Open(const domain::CameraProfile& profile) {
     const int req_mode_w = (profile.still_width > profile.width) ? profile.still_width : profile.width;
     const int req_mode_h = (profile.still_height > profile.height) ? profile.still_height : profile.height;
 
-    for (auto* m : modes) {
-        auto* iMode = Argus::interface_cast<Argus::ISensorMode>(m);
-        if (!iMode) continue;
-        const auto res = iMode->getResolution();
-        const auto dur = iMode->getFrameDurationRange();
-        if (static_cast<int>(res.width()) == req_mode_w &&
-            static_cast<int>(res.height()) == req_mode_h &&
-            dur.min() <= target_dur_ns + 500000ULL) {
-            chosen_mode = m;
-            break;
-        }
-    }
-    if (!chosen_mode && !modes.empty()) {
-        // Fallback: pick fastest mode supporting >= requested resolution
-        for (auto* m : modes) {
-            auto* iMode = Argus::interface_cast<Argus::ISensorMode>(m);
-            if (!iMode) continue;
+    std::vector<SensorModeCandidate> candidates;
+    std::vector<domain::SensorModeInfo> mode_infos;
+    candidates.reserve(modes.size());
+    mode_infos.reserve(modes.size());
+    for (size_t idx = 0; idx < modes.size(); ++idx) {
+        SensorModeCandidate cand{};
+        auto* iMode = Argus::interface_cast<Argus::ISensorMode>(modes[idx]);
+        if (iMode) {
             const auto res = iMode->getResolution();
-            if (static_cast<int>(res.width()) >= req_mode_w &&
-                static_cast<int>(res.height()) >= req_mode_h) {
-                chosen_mode = m;
-            }
+            const auto dur = iMode->getFrameDurationRange();
+            cand.width = res.width();
+            cand.height = res.height();
+            cand.min_frame_duration_ns = dur.min();
+            cand.max_frame_duration_ns = dur.max();
+
+            domain::SensorModeInfo info{};
+            info.mode_index = static_cast<int>(idx);
+            info.width = res.width();
+            info.height = res.height();
+            info.max_fps = (dur.min() > 0ULL) ? (1e9 / static_cast<double>(dur.min())) : 0.0;
+            info.min_fps = (dur.max() > 0ULL) ? (1e9 / static_cast<double>(dur.max())) : 0.0;
+            info.raw_bit_depth = iMode->getInputBitDepth() > 0 ? iMode->getInputBitDepth() : 10U;
+            mode_infos.push_back(info);
         }
-        if (!chosen_mode) chosen_mode = modes.back();
+        candidates.push_back(cand);
+    }
+    {
+        std::lock_guard<std::mutex> lock(impl_->ctrl_mtx);
+        impl_->supported_modes = std::move(mode_infos);
+    }
+    const int best_mode_idx = SelectBestSensorModeIndex(candidates, req_mode_w, req_mode_h, profile.fps);
+    if (best_mode_idx >= 0 && static_cast<size_t>(best_mode_idx) < modes.size()) {
+        chosen_mode = modes[static_cast<size_t>(best_mode_idx)];
     }
     impl_->active_sensor_mode = chosen_mode;
 
@@ -302,10 +558,11 @@ CamResult LibArgusSource::Open(const domain::CameraProfile& profile) {
             }
         }
     }
-    UMD_LOG(UMD_LOG_MEM, "LibArgus sensor-id=%d StillStream policy=%s (ringCap=%zu)",
+    UMD_LOG(UMD_LOG_MEM, "LibArgus sensor-id=%d StillStream policy=%s (fmt=%s ringCap=%zu)",
             profile.sensor_id,
             !profile.enable_still_stream ? "DISABLED" : (eager_still ? "EAGER" : "LAZY_ON_DEMAND"),
-            Impl::kNvBufRingSize);
+            domain::PixelFormatToStr(impl_->output_format),
+            impl_->active_ring_capacity);
 
     impl_->request.reset(iSession->createRequest(Argus::CAPTURE_INTENT_PREVIEW));
     auto* iRequest = Argus::interface_cast<Argus::IRequest>(impl_->request);
@@ -324,6 +581,9 @@ CamResult LibArgusSource::Open(const domain::CameraProfile& profile) {
         if (clamped_dur < dur_range.min()) clamped_dur = dur_range.min();
         if (clamped_dur > dur_range.max()) clamped_dur = dur_range.max();
         impl_->frame_dur_ns = clamped_dur;
+        impl_->effective_fps = (clamped_dur > 0ULL)
+                                   ? std::max(1, static_cast<int>(std::lround(1e9 / static_cast<double>(clamped_dur))))
+                                   : profile.fps;
         impl_->sensor_mode_w = iMode->getResolution().width();
         impl_->sensor_mode_h = iMode->getResolution().height();
         impl_->max_ae_regions = iCamProps->getMaxAeRegions();
@@ -349,9 +609,10 @@ CamResult LibArgusSource::Open(const domain::CameraProfile& profile) {
         }
         iSrcSettings->setFrameDurationRange(Argus::Range<uint64_t>(clamped_dur, clamped_dur));
         UMD_LOG(UMD_LOG_STREAM,
-                "LibArgus sensor-id=%d selected mode %ux%u (preview=%dx%d still=%ux%u, RAW%u), frame_dur=%llu ns (%.2f fps), exp=[%llu..%llu]ns gain=[%.2f..%.2f] ispGain=[%.2f..%.2f] defog=%d nativeOB=(%.4f,%.4f,%.4f,%.4f valid=%d)",
+                "LibArgus sensor-id=%d selected mode %ux%u (preview=%dx%d still=%ux%u fmt=%s RAW%u), frame_dur=%llu ns (%.2f fps), exp=[%llu..%llu]ns gain=[%.2f..%.2f] ispGain=[%.2f..%.2f] defog=%d nativeOB=(%.4f,%.4f,%.4f,%.4f valid=%d)",
                 profile.sensor_id, iMode->getResolution().width(), iMode->getResolution().height(),
                 profile.width, profile.height, impl_->still_w, impl_->still_h,
+                domain::PixelFormatToStr(impl_->output_format),
                 impl_->raw_bit_depth,
                 static_cast<unsigned long long>(clamped_dur),
                 1e9 / static_cast<double>(clamped_dur),
@@ -581,15 +842,27 @@ CamResult LibArgusSource::ReadFrame(domain::FrameBuffer& out_frame) {
 
     const uint32_t w = static_cast<uint32_t>(impl_->profile.width);
     const uint32_t h = static_cast<uint32_t>(impl_->profile.height);
+    const domain::PixelFormat out_fmt = impl_->output_format;
+    NvBufSurfaceColorFormat nv_fmt = NVBUF_COLOR_FORMAT_NV12;
+    switch (out_fmt) {
+    case domain::PixelFormat::NV12: nv_fmt = NVBUF_COLOR_FORMAT_NV12; break;
+    case domain::PixelFormat::NV21: nv_fmt = NVBUF_COLOR_FORMAT_NV21; break;
+    case domain::PixelFormat::I420: nv_fmt = NVBUF_COLOR_FORMAT_YUV420; break;
+    case domain::PixelFormat::RGBA: nv_fmt = NVBUF_COLOR_FORMAT_RGBA; break;
+    case domain::PixelFormat::BGRX:
+    case domain::PixelFormat::BGR:
+    default:                        nv_fmt = NVBUF_COLOR_FORMAT_BGRx; break;
+    }
 
     auto create_slot = [&]() -> std::shared_ptr<NvBufSlot> {
         auto slot = std::make_shared<NvBufSlot>();
         slot->dmabuf_fd = iNativeBuf->createNvBuffer(
             Argus::Size2D<uint32_t>(w, h),
-            NVBUF_COLOR_FORMAT_NV12,
+            nv_fmt,
             NVBUF_LAYOUT_PITCH);
         if (slot->dmabuf_fd == -1) {
-            UMD_LOG_ERR(UMD_LOG_STREAM, CAM_RESULT_E_IO, "createNvBuffer(NV12_PITCH) failed");
+            UMD_LOG_ERR(UMD_LOG_STREAM, CAM_RESULT_E_IO, "createNvBuffer(fmt=%s) failed",
+                        domain::PixelFormatToStr(out_fmt));
             return nullptr;
         }
         if (NvBufSurfaceFromFd(slot->dmabuf_fd, reinterpret_cast<void**>(&slot->surf)) != 0 ||
@@ -604,10 +877,26 @@ CamResult LibArgusSource::ReadFrame(domain::FrameBuffer& out_frame) {
         slot->mapped = true;
         const auto& p = slot->surf->surfaceList[0];
         slot->y_ptr = static_cast<const uint8_t*>(p.mappedAddr.addr[0]);
-        slot->uv_ptr = static_cast<const uint8_t*>(p.mappedAddr.addr[1]);
         slot->y_pitch = p.planeParams.pitch[0];
-        slot->uv_pitch = p.planeParams.pitch[1];
-        if (!slot->y_ptr || !slot->uv_ptr) return nullptr;
+        if (out_fmt == domain::PixelFormat::NV12 || out_fmt == domain::PixelFormat::NV21) {
+            slot->uv_ptr = static_cast<const uint8_t*>(p.mappedAddr.addr[1]);
+            slot->uv_pitch = p.planeParams.pitch[1];
+            slot->v_ptr = nullptr;
+            slot->v_pitch = 0;
+            if (!slot->y_ptr || !slot->uv_ptr) return nullptr;
+        } else if (out_fmt == domain::PixelFormat::I420) {
+            slot->uv_ptr = static_cast<const uint8_t*>(p.mappedAddr.addr[1]);
+            slot->uv_pitch = p.planeParams.pitch[1];
+            slot->v_ptr = static_cast<const uint8_t*>(p.mappedAddr.addr[2]);
+            slot->v_pitch = p.planeParams.pitch[2];
+            if (!slot->y_ptr || !slot->uv_ptr || !slot->v_ptr) return nullptr;
+        } else {
+            slot->uv_ptr = nullptr;
+            slot->uv_pitch = 0;
+            slot->v_ptr = nullptr;
+            slot->v_pitch = 0;
+            if (!slot->y_ptr) return nullptr;
+        }
         return slot;
     };
 
@@ -627,13 +916,13 @@ CamResult LibArgusSource::ReadFrame(domain::FrameBuffer& out_frame) {
             }
         }
         if (!chosen) {
-            if (impl_->ring_pool.size() < Impl::kNvBufRingSize) {
+            if (impl_->ring_pool.size() < impl_->active_ring_capacity) {
                 chosen = create_slot();
                 if (!chosen) return CAM_RESULT_E_IO;
                 impl_->ring_pool.push_back(chosen);
                 fresh_created = true;
             } else {
-                // Downstream consumers hold all 8 ring slots: allocate temporary overflow slot safely
+                // Downstream consumers hold all ring slots: allocate temporary overflow slot safely
                 chosen = create_slot();
                 if (!chosen) return CAM_RESULT_E_IO;
                 fresh_created = true;
@@ -682,7 +971,7 @@ CamResult LibArgusSource::ReadFrame(domain::FrameBuffer& out_frame) {
                 static_cast<double>(impl_->sum_meta_us) / (n * 1000.0),
                 static_cast<double>(impl_->sum_copy_nvbuf_us) / (n * 1000.0),
                 static_cast<double>(impl_->sum_sync_cpu_us) / (n * 1000.0),
-                impl_->ring_pool.size(), Impl::kNvBufRingSize,
+                impl_->ring_pool.size(), impl_->active_ring_capacity,
                 static_cast<unsigned long long>(impl_->ring_busy_allocs),
                 chosen->y_pitch, chosen->uv_pitch);
         impl_->perf_frames = 0;
@@ -698,21 +987,41 @@ CamResult LibArgusSource::ReadFrame(domain::FrameBuffer& out_frame) {
     }
 
     out_frame.camera_id = impl_->profile.id;
-    out_frame.format = domain::PixelFormat::NV12;
+    out_frame.format = out_fmt;
     out_frame.width = static_cast<int>(w);
     out_frame.height = static_cast<int>(h);
-    out_frame.stride = static_cast<int>(chosen->y_pitch);
-    out_frame.uv_stride = static_cast<int>(chosen->uv_pitch);
-    out_frame.channels = 1;
     out_frame.seq = ++impl_->seq;
     out_frame.sof_ts_us = hw_sof_us;
     out_frame.eof_ts_us = eof_us;
     out_frame.meta = meta;
-    out_frame.ext_y_ptr = chosen->y_ptr;
-    out_frame.ext_uv_ptr = chosen->uv_ptr;
-    out_frame.dmabuf_fd = chosen->dmabuf_fd;
-    out_frame.native_owner = std::move(chosen);
-    out_frame.data.clear();  // ZERO CPU pixel copy!
+    if (out_fmt == domain::PixelFormat::BGR) {
+        // Pack hardware-converted Pitch-Linear BGRx -> tight 24-bit BGR via NEON vld4q/vst3q
+        // and immediately release the DMA-BUF ring slot back to the pool.
+        const size_t row_bgr = static_cast<size_t>(w) * 3U;
+        out_frame.data.resize(row_bgr * static_cast<size_t>(h));
+        PackBgrxToBgr(chosen->y_ptr, w, h, chosen->y_pitch,
+                      out_frame.data.data(), static_cast<uint32_t>(row_bgr));
+        out_frame.stride = static_cast<int>(row_bgr);
+        out_frame.uv_stride = 0;
+        out_frame.v_stride = 0;
+        out_frame.channels = 3;
+        out_frame.ext_y_ptr = nullptr;
+        out_frame.ext_uv_ptr = nullptr;
+        out_frame.ext_v_ptr = nullptr;
+        out_frame.dmabuf_fd = -1;
+        out_frame.native_owner.reset();
+    } else {
+        out_frame.stride = static_cast<int>(chosen->y_pitch);
+        out_frame.uv_stride = static_cast<int>(chosen->uv_pitch);
+        out_frame.v_stride = static_cast<int>(chosen->v_pitch);
+        out_frame.channels = (out_fmt == domain::PixelFormat::BGRX || out_fmt == domain::PixelFormat::RGBA) ? 4 : 1;
+        out_frame.ext_y_ptr = chosen->y_ptr;
+        out_frame.ext_uv_ptr = chosen->uv_ptr;
+        out_frame.ext_v_ptr = chosen->v_ptr;
+        out_frame.dmabuf_fd = chosen->dmabuf_fd;
+        out_frame.native_owner = std::move(chosen);
+        ReleaseFrameCpuData(out_frame);  // ZERO CPU pixel copy & release residual BGR capacity!
+    }
     out_frame.valid = true;
     return CAM_RESULT_SUCCESS;
 }

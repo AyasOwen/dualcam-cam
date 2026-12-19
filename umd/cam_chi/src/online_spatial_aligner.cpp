@@ -8,6 +8,7 @@
 #include <opencv2/features2d.hpp>
 #include <opencv2/imgproc.hpp>
 
+#include "chi_pixel_utils.hpp"
 #include "cam_logger.hpp"
 
 namespace cam::application {
@@ -192,8 +193,8 @@ CamResult OnlineSpatialAligner::Update(const domain::FrameBuffer& wide,
                                        bool force_now,
                                        bool zoom_active) {
     if (!wide.HasValidPixels() || !tele.HasValidPixels() ||
-        wide.format != domain::PixelFormat::NV12 ||
-        tele.format != domain::PixelFormat::NV12) {
+        !detail::IsSupportedColorFormat(wide.format) ||
+        !detail::IsSupportedColorFormat(tele.format)) {
         return CAM_RESULT_E_NOT_READY;
     }
 
@@ -227,14 +228,7 @@ CamResult OnlineSpatialAligner::Update(const domain::FrameBuffer& wide,
     CAM_TRACE_SCOPE(TRACE_MASK_ZOOM, "SAT::OnlineSpatialAlign");
     const uint64_t t0 = SteadyNowUs();
 
-    // 1. Build zero-copy Y-plane views (ZERO RGB conversion!)
-    cv::Mat wide_y_full(wide.height, wide.width, CV_8UC1,
-                        const_cast<uint8_t*>(wide.YPlane()),
-                        static_cast<size_t>(wide.YStride()));
-    cv::Mat tele_y_full(tele.height, tele.width, CV_8UC1,
-                        const_cast<uint8_t*>(tele.YPlane()),
-                        static_cast<size_t>(tele.YStride()));
-
+    // 1. Multi-format zero-copy ROI grayscale extraction (supports NV12/NV21/I420/BGRX/RGBA/BGR)
     // 3-tier Wide ROI crop: 22% (12mm Tele 6x-9x), 38% (3.6mm/6mm Tele 2.2x-5.5x), 75% (1.4x-2.5x)
     static constexpr int kCropPcts[3] = {22, 38, 75};
     std::vector<int> tiers_to_try;
@@ -257,14 +251,16 @@ CamResult OnlineSpatialAligner::Update(const domain::FrameBuffer& wide,
         const int roi_h = (wide.height * crop_pct) / 100;
         const int roi_x = (wide.width - roi_w) / 2;
         const int roi_y = (wide.height - roi_h) / 2;
-        cv::Mat wide_roi = wide_y_full(cv::Rect(roi_x, roi_y, roi_w, roi_h));
 
         const int work_w = (t_idx == 0) ? 320 : kWorkW;
         const int work_h = (t_idx == 0) ? 180 : kWorkH;
         cv::Mat wide_small, tele_small;
-        cv::resize(wide_roi, wide_small, cv::Size(work_w, work_h), 0, 0,
-                   (roi_w < work_w) ? cv::INTER_LINEAR : cv::INTER_AREA);
-        cv::resize(tele_y_full, tele_small, cv::Size(work_w, work_h), 0, 0, cv::INTER_AREA);
+        if (!detail::FrameToGrayRoiSmall(wide, cv::Rect(roi_x, roi_y, roi_w, roi_h),
+                                         cv::Size(work_w, work_h), wide_small) ||
+            !detail::FrameToGrayRoiSmall(tele, cv::Rect(0, 0, tele.width, tele.height),
+                                         cv::Size(work_w, work_h), tele_small)) {
+            continue;
+        }
 
         // 2. Extract ORB features & descriptors
         std::vector<cv::KeyPoint> kp_w, kp_t;
