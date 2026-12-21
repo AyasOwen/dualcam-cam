@@ -1,6 +1,6 @@
 # Jetson Orin Nano 双 IMX219（Wide + Tele）开发环境基线
 
-本文档记录双摄项目已验证的硬件平台、系统内核、相机拓扑、工具链及阶段路线图。
+本文档记录双摄项目已验证的硬件平台、系统内核、相机拓扑与工具链基线（项目演进路线图见 [README.md](README.md)）。
 
 ## 1. 硬件平台
 
@@ -28,16 +28,9 @@
 
 ## 4. 工具链与多媒体栈
 
-- **编译与构建**：`gcc`、`g++ 11.4.0`、`cmake 3.22.1`、`make`、`dtc`、`pkg-config`
+- **编译与构建**：`gcc`、`g++ 11.4.0`、`cmake 3.22.1`、`ninja 1.10.1`（UMD/App/Tests）、`make`（仅 `driver/` Kbuild）、`dtc`、`pkg-config`
 - **V4L2 / GStreamer**：`v4l2-ctl`、`gst-launch-1.0`（含 `nvarguscamerasrc`、`nvvidconv`、`jpegenc`）
 - **OpenCV**：
   - C++：`4.8.0`（通过 `pkg-config opencv4` 检索）
   - Python：`4.5.4 (GStreamer: YES)`
 - **其他视觉与多媒体接口**：`PyGObject`、`/usr/src/jetson_multimedia_api`
-
-## 5. 项目路线图概览
-
-1. **Phase 1（已完成）**：双 IMX219 KMD 驱动 + 自定义 DTBO + C++17 六边形架构 + 零拷贝 `NvBufSurface` + 远程轻量 HTTP 调试界面
-2. **Phase 2（已完成）**：双摄 3A Sync、Scene/Glare、Lazy-StillStream ZSL/HDR、CAM1 逆 LSC、镜头无关 SAT `1x–8x` 连续变焦（高频防重影融合 + TNR + Shadow-Toe）、DRQ 2.0 `ICamNode`、FrameSync PLL + CRM 零丢帧与 5 核 `<205 MB` 内存优化
-3. **Phase 3（待实施）**：IMU 集成与硬件时间戳电子防抖（`EisNode` / `OisNode` on `ICamNode` + `PropertyBus`）
-4. **Phase 4（待实施）**：按需热重载的 TensorRT AI 推理节点（`AiNode`）
