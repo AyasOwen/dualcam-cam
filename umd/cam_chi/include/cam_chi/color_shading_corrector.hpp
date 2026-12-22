@@ -46,6 +46,7 @@ public:
         bool do_sat{false};
         float black_floor{6.0f};
         float sat_gain{1.12f};
+        uint64_t version{0};
         bool valid{false};
     };
 
@@ -109,8 +110,22 @@ public:
                                   const uint8_t lut[256]) noexcept;
 
     domain::LscStatus GetStatus() const;
+    uint64_t GetGainCacheHits() const noexcept { return gain_cache_hits_.load(std::memory_order_relaxed); }
+    uint64_t GetGainCacheMisses() const noexcept { return gain_cache_misses_.load(std::memory_order_relaxed); }
 
 private:
+    struct ExpandedGainMap {
+        int width{0};
+        int height{0};
+        float u0{0.0f};
+        float v0{0.0f};
+        float uw{0.0f};
+        float vh{0.0f};
+        uint64_t lut_ver{0};
+        std::vector<uint16_t> gr_q8;
+        std::vector<uint16_t> gb_q8;
+    };
+
     static void BuildDerivedTables(LutData& d) noexcept;
     static void SmoothGrid(float* grid, int w, int h, int iterations);
 
@@ -119,6 +134,11 @@ private:
     std::atomic<bool> chroma_smooth_{true};
     std::atomic<bool> calibrated_{false};
     mutable std::atomic<uint64_t> last_exec_us_{0};
+    mutable std::atomic<uint64_t> gain_cache_hits_{0};
+    mutable std::atomic<uint64_t> gain_cache_misses_{0};
+
+    mutable std::mutex gain_cache_mtx_;
+    mutable std::shared_ptr<const ExpandedGainMap> expanded_gain_cache_;
 
     mutable std::mutex mtx_;
     std::shared_ptr<const LutData> active_lut_;

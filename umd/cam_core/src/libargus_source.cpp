@@ -1500,7 +1500,6 @@ CamResult LibArgusSource::CaptureAebBurst(const std::vector<float>& ev_offsets,
                 impl->still_frame_consumer.reset();
                 impl->still_output_stream.reset();
             }
-            (void)::malloc_trim(0);
             CAM_TRACE_COUNTER(TRACE_MASK_MEM, "StillStream_Active", 0);
             UMD_LOG(UMD_LOG_MEM, "LibArgus sensor-id=%d destroyed lazy StillStream after AEB burst",
                     impl->profile.sensor_id);

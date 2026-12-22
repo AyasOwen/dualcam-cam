@@ -303,8 +303,14 @@ void PhotoCaptureService::WorkerLoop() {
         }
 
         domain::PhotoCaptureStatus result = ExecuteJob(job);
-        // Release temporary Mertens HDR / ZSL scratch buffers back to OS immediately (4GB Orin Nano!)
-        (void)::malloc_trim(0);
+        // Gently reclaim temporary Mertens HDR / AEB scratch buffers (2MB pad) ONLY after HDR/AEB
+        // captures; skipping ZSL avoids frequent mmap_lock contention stalling CAM0_Wide_KMD!
+        const bool is_hdr_capture =
+            (result.aeb_frames_used > 0) ||
+            (result.executed_mode.rfind("HDR", 0) == 0);
+        if (is_hdr_capture) {
+            (void)::malloc_trim(2 * 1024 * 1024);
+        }
 
         {
             std::lock_guard<std::mutex> lock(job_mtx_);

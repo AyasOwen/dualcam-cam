@@ -434,12 +434,15 @@ void DualCameraService::SubmitFeederLoop() {
         req.request_id = next_request_id_.fetch_add(1, std::memory_order_relaxed);
         req.desired_mode = GetPowerMode();
         // Adaptive CRM frame-drop deadline:
-        //  - Steady-state: 2.5x frame period (42ms @ 60fps, 84ms @ 30fps) -> catches genuine >=3-frame
-        //    stalls cleanly without false-dropping on 2-frame OS/Argus jitter under 3-core CPU storm.
-        //  - Transition-aware: relaxed to 110ms during StillStream AEB bursts or sensor Open/Close
-        //    power transitions (Tegra VI capture-control kernel teardown).
+        //  - Steady-state: 3.3x frame period (55ms @ 60fps, 110ms @ 30fps) -> catches genuine stalls
+        //    cleanly without false-dropping on OS/Argus jitter under CPU storm.
+        //  - Transition-aware: relaxed to 120ms during StillStream AEB bursts, the 180ms post-AEB
+        //    preview hold window, or sensor Open/Close power transitions.
+        const uint64_t aeb_hold_until =
+            aeb_preview_hold_until_us_.load(std::memory_order_relaxed);
         const bool in_transition =
             aeb_active_.load(std::memory_order_relaxed) ||
+            (aeb_hold_until > 0ULL && NowUs() < aeb_hold_until) ||
             (sync_engine_ && sync_engine_->IsPowerTransitionActive());
         const uint64_t eff_period_us =
             sync_engine_
@@ -452,7 +455,7 @@ void DualCameraService::SubmitFeederLoop() {
             // Allow cold hardware sensor startup (~200-350ms on Argus; scaled cleanly for <=21fps)
             req.timeout_ms = std::max<uint32_t>(450U, steady_deadline * 4U);
         } else if (in_transition) {
-            req.timeout_ms = std::max<uint32_t>(110U, steady_deadline);
+            req.timeout_ms = std::max<uint32_t>(120U, steady_deadline);
         } else {
             req.timeout_ms = steady_deadline;
         }
@@ -729,10 +732,21 @@ void DualCameraService::ResultDispatchLoop() {
             inflight = inflight_q_.front();
         }
 
-        // 2. Sleep cleanly until event-driven FrameSync::Evaluate pushes a matched pair
+        // 2. Sleep cleanly until event-driven FrameSync::Evaluate pushes a matched pair.
+        //    Re-evaluate transition state dynamically so pre-queued depth=4 requests do not remain
+        //    frozen at steady-state 55ms when AEB, its 180ms hold window, or power transition starts.
+        const uint64_t aeb_hold_until =
+            aeb_preview_hold_until_us_.load(std::memory_order_relaxed);
+        const bool in_transition_now =
+            aeb_active_.load(std::memory_order_relaxed) ||
+            (aeb_hold_until > 0ULL && NowUs() < aeb_hold_until) ||
+            (sync_engine_ && sync_engine_->IsPowerTransitionActive());
+        const uint32_t eff_timeout_ms =
+            in_transition_now ? std::max<uint32_t>(120U, inflight.req.timeout_ms)
+                              : inflight.req.timeout_ms;
         std::shared_ptr<domain::SyncedDualFrame> frame_ptr;
         CamResult sync_res = sync_engine_->PopReadySyncedFrame(
-            inflight.req.timeout_ms, frame_ptr);
+            eff_timeout_ms, frame_ptr);
 
         // 3. Pop completed InFlightRequest & wake submitter immediately to keep depth=4
         size_t depth_after = 0;
@@ -768,7 +782,7 @@ void DualCameraService::ResultDispatchLoop() {
             UMD_LOG_WARN(UMD_LOG_HAL3,
                          "req#%llu frame=-1 [DROP] reason=DEADLINE_EXCEEDED(%ums, last_frame_age=%.1fms, ptrans=%d) -> skip DRQ, next_req=#%llu",
                     static_cast<unsigned long long>(req_id),
-                    inflight.req.timeout_ms,
+                    eff_timeout_ms,
                     last_age_ms,
                     ptrans,
                     static_cast<unsigned long long>(req_id + 1));
