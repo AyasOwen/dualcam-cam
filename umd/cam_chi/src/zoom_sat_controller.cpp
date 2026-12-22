@@ -1,5 +1,9 @@
 #include "cam_chi/zoom_sat_controller.hpp"
 
+#if defined(__ARM_NEON) || defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -104,13 +108,13 @@ void CropZoomNv12ToBgr(const domain::FrameBuffer& fb, float zoom, int out_w, int
     if (roi_bgr.cols == out_w && roi_bgr.rows == out_h) {
         roi_bgr.copyTo(dst);
     } else {
-        // Use INTER_LANCZOS4 on small digital-zoom upscales (<720px wide, <0.6ms) for natural crisp
-        // edges without stair-stepping or oil-painting blur!
+        // Use INTER_LANCZOS4 on high-res digital-zoom upscales (>640px wide) for crisp edges,
+        // and INTER_CUBIC on <=640px debug MJPEG previews to cut CPU cost cleanly.
         int interp = cv::INTER_LINEAR;
         if (roi_bgr.cols > out_w) {
             interp = cv::INTER_AREA;
         } else if (z >= 1.75f && roi_bgr.cols <= 720) {
-            interp = cv::INTER_LANCZOS4;
+            interp = (out_w <= 640) ? cv::INTER_CUBIC : cv::INTER_LANCZOS4;
         } else if (enable_denoise && z >= denoise_start) {
             interp = cv::INTER_CUBIC;
         }
@@ -145,6 +149,601 @@ void ApplyNoiseGatedSharpen(cv::Mat& img, float digital_zoom, float min_start_zo
             }
         }
     }
+}
+
+struct QuarterResPair {
+    cv::Mat ws;
+    cv::Mat ts;
+    cv::Scalar mw;
+    cv::Scalar mt;
+    bool valid{false};
+};
+
+void ApplyBgrLut3(cv::Mat& img, const uint8_t lut[3][256]) {
+    const int rows = img.rows;
+    const int cols = img.cols;
+    for (int y = 0; y < rows; ++y) {
+        uint8_t* p = img.ptr<uint8_t>(y);
+        for (int x = 0; x < cols; ++x) {
+            p[0] = lut[0][p[0]];
+            p[1] = lut[1][p[1]];
+            p[2] = lut[2][p[2]];
+            p += 3;
+        }
+    }
+}
+
+std::vector<cv::Point2d> ClipConvexPolyToRect(const std::vector<cv::Point2d>& in_poly,
+                                              double x_max,
+                                              double y_max) {
+    auto clip_edge = [](const std::vector<cv::Point2d>& poly, auto inside, auto intersect) {
+        std::vector<cv::Point2d> out;
+        if (poly.empty()) return out;
+        out.reserve(poly.size() + 2U);
+        cv::Point2d prev = poly.back();
+        bool prev_in = inside(prev);
+        for (const auto& cur : poly) {
+            const bool cur_in = inside(cur);
+            if (cur_in) {
+                if (!prev_in) out.push_back(intersect(prev, cur));
+                out.push_back(cur);
+            } else if (prev_in) {
+                out.push_back(intersect(prev, cur));
+            }
+            prev = cur;
+            prev_in = cur_in;
+        }
+        return out;
+    };
+
+    std::vector<cv::Point2d> poly = in_poly;
+    poly = clip_edge(
+        poly,
+        [](const cv::Point2d& p) { return p.x >= 0.0; },
+        [](const cv::Point2d& a, const cv::Point2d& b) {
+            const double t = (0.0 - a.x) / (b.x - a.x);
+            return cv::Point2d(0.0, a.y + t * (b.y - a.y));
+        });
+    poly = clip_edge(
+        poly,
+        [x_max](const cv::Point2d& p) { return p.x <= x_max; },
+        [x_max](const cv::Point2d& a, const cv::Point2d& b) {
+            const double t = (x_max - a.x) / (b.x - a.x);
+            return cv::Point2d(x_max, a.y + t * (b.y - a.y));
+        });
+    poly = clip_edge(
+        poly,
+        [](const cv::Point2d& p) { return p.y >= 0.0; },
+        [](const cv::Point2d& a, const cv::Point2d& b) {
+            const double t = (0.0 - a.y) / (b.y - a.y);
+            return cv::Point2d(a.x + t * (b.x - a.x), 0.0);
+        });
+    poly = clip_edge(
+        poly,
+        [y_max](const cv::Point2d& p) { return p.y <= y_max; },
+        [y_max](const cv::Point2d& a, const cv::Point2d& b) {
+            const double t = (y_max - a.y) / (b.y - a.y);
+            return cv::Point2d(a.x + t * (b.x - a.x), y_max);
+        });
+    return poly;
+}
+
+// Rasterize valid Tele FOV mask in quarter-res (sw x sh) via fillConvexPoly (eliminates full-res
+// ones_mask allocation + 2nd warpAffine!) and optionally compute 4px-aligned valid overlap bbox.
+bool BuildTeleValidMaskAndBbox(const cv::Mat& M,
+                               int tele_w,
+                               int tele_h,
+                               int out_w,
+                               int out_h,
+                               int sw,
+                               int sh,
+                               cv::Mat& out_mask_small,
+                               cv::Rect* out_roi_full = nullptr) {
+    out_mask_small = cv::Mat::zeros(sh, sw, CV_8UC1);
+    if (out_roi_full) *out_roi_full = cv::Rect();
+    if (tele_w <= 1 || tele_h <= 1 || out_w <= 0 || out_h <= 0 || sw <= 0 || sh <= 0) {
+        return false;
+    }
+
+    const double m00 = M.at<double>(0, 0);
+    const double m01 = M.at<double>(0, 1);
+    const double m02 = M.at<double>(0, 2);
+    const double m10 = M.at<double>(1, 0);
+    const double m11 = M.at<double>(1, 1);
+    const double m12 = M.at<double>(1, 2);
+    const double det = m00 * m11 - m01 * m10;
+    if (std::fabs(det) <= 1e-9) {
+        return false;
+    }
+
+    const double inv_det = 1.0 / det;
+    const double src_x[4] = {0.0, static_cast<double>(tele_w - 1),
+                             static_cast<double>(tele_w - 1), 0.0};
+    const double src_y[4] = {0.0, 0.0, static_cast<double>(tele_h - 1),
+                             static_cast<double>(tele_h - 1)};
+    const double scale_u = static_cast<double>(sw) / static_cast<double>(out_w);
+    const double scale_v = static_cast<double>(sh) / static_cast<double>(out_h);
+
+    double min_u = 1e12, max_u = -1e12;
+    double min_v = 1e12, max_v = -1e12;
+    std::vector<cv::Point2d> poly_s(4);
+    for (int i = 0; i < 4; ++i) {
+        const double dx = src_x[i] - m02;
+        const double dy = src_y[i] - m12;
+        const double u = (m11 * dx - m01 * dy) * inv_det;
+        const double v = (-m10 * dx + m00 * dy) * inv_det;
+        min_u = std::min(min_u, u);
+        max_u = std::max(max_u, u);
+        min_v = std::min(min_v, v);
+        max_v = std::max(max_v, v);
+        poly_s[static_cast<size_t>(i)] = cv::Point2d(u * scale_u, v * scale_v);
+    }
+
+    const auto clipped = ClipConvexPolyToRect(
+        poly_s, static_cast<double>(sw - 1), static_cast<double>(sh - 1));
+    if (clipped.size() < 3U) {
+        return false;
+    }
+
+    std::vector<cv::Point> pts;
+    pts.reserve(clipped.size());
+    for (const auto& p : clipped) {
+        pts.emplace_back(
+            std::max(0, std::min(sw - 1, static_cast<int>(std::lround(p.x)))),
+            std::max(0, std::min(sh - 1, static_cast<int>(std::lround(p.y)))));
+    }
+    cv::fillConvexPoly(out_mask_small, pts, cv::Scalar(255));
+
+    if (out_roi_full) {
+        if (max_u <= 0.0 || min_u >= static_cast<double>(out_w) ||
+            max_v <= 0.0 || min_v >= static_cast<double>(out_h)) {
+            return false;
+        }
+        if (out_w == sw * 4 && out_h == sh * 4) {
+            // Pad 8 full pixels (2 small pixels) around mapped Tele FOV and align to 4px grid
+            // so quarter-res roi_s aligns bit-exact and outer guard band feathers cleanly to 0.
+            const int rx0 = std::max(0, (static_cast<int>(std::floor(min_u)) - 8) & ~3);
+            const int ry0 = std::max(0, (static_cast<int>(std::floor(min_v)) - 8) & ~3);
+            const int rx1 = std::min(out_w, (static_cast<int>(std::ceil(max_u)) + 8 + 3) & ~3);
+            const int ry1 = std::min(out_h, (static_cast<int>(std::ceil(max_v)) + 8 + 3) & ~3);
+            if (rx1 <= rx0 || ry1 <= ry0) {
+                return false;
+            }
+            *out_roi_full = cv::Rect(rx0, ry0, rx1 - rx0, ry1 - ry0);
+        } else {
+            *out_roi_full = cv::Rect(0, 0, out_w, out_h);
+        }
+    }
+    return true;
+}
+
+CamResult MatchTransitionToneImpl(cv::Mat& wide_view,
+                                  cv::Mat& tele_view,
+                                  const cv::Mat& tele_valid_small,
+                                  float alpha,
+                                  QuarterResPair* qr = nullptr,
+                                  const cv::Rect* tele_roi_s = nullptr) {
+    if (wide_view.empty() || tele_view.empty() ||
+        wide_view.type() != CV_8UC3 || tele_view.type() != CV_8UC3) {
+        return CAM_RESULT_E_INVALID_PARAM;
+    }
+    const bool use_qr = (qr && qr->valid);
+    if (!use_qr && wide_view.size() != tele_view.size()) {
+        return CAM_RESULT_E_INVALID_PARAM;
+    }
+    const float a = std::max(0.0f, std::min(1.0f, alpha));
+    if (a <= 0.001f || a >= 0.999f) {
+        return CAM_RESULT_SCENE_NOT_MATCHED;
+    }
+
+    cv::Scalar mw, mt;
+    if (use_qr) {
+        mw = qr->mw;
+        mt = qr->mt;
+    } else {
+        const int sw = std::max(32, wide_view.cols / 4);
+        const int sh = std::max(18, wide_view.rows / 4);
+        cv::Mat ws, ts;
+        cv::resize(wide_view, ws, cv::Size(sw, sh), 0, 0, cv::INTER_AREA);
+        cv::resize(tele_view, ts, cv::Size(sw, sh), 0, 0, cv::INTER_AREA);
+        cv::Mat mask;
+        if (!tele_valid_small.empty() && tele_valid_small.size() == cv::Size(sw, sh)) {
+            mask = tele_valid_small;
+        }
+        mw = cv::mean(ws, mask);
+        mt = cv::mean(ts, mask);
+    }
+
+    auto build_lut = [](const double src_m[3], const double tgt_m[3],
+                        uint8_t lut[3][256], double out_g[3]) -> bool {
+        bool any = false;
+        for (int c = 0; c < 3; ++c) {
+            double g = 1.0;
+            if (src_m[c] >= 12.0 && tgt_m[c] >= 12.0) {
+                g = std::max(0.75, std::min(1.32, tgt_m[c] / src_m[c]));
+            }
+            out_g[c] = g;
+            if (std::fabs(g - 1.0) >= 0.012) any = true;
+            for (int v = 0; v < 256; ++v) {
+                const int out = static_cast<int>(std::lround(static_cast<double>(v) * g));
+                lut[c][v] = static_cast<uint8_t>(std::max(0, std::min(255, out)));
+            }
+        }
+        return any;
+    };
+
+    const double w_arr[3] = {mw[0], mw[1], mw[2]};
+    const double t_arr[3] = {mt[0], mt[1], mt[2]};
+    double tgt[3];
+    for (int c = 0; c < 3; ++c) {
+        tgt[c] = (1.0 - static_cast<double>(a)) * w_arr[c] + static_cast<double>(a) * t_arr[c];
+    }
+
+    uint8_t lut_w[3][256];
+    uint8_t lut_t[3][256];
+    double gw[3] = {1.0, 1.0, 1.0};
+    double gt[3] = {1.0, 1.0, 1.0};
+    const bool apply_w = build_lut(w_arr, tgt, lut_w, gw);
+    const bool apply_t = build_lut(t_arr, tgt, lut_t, gt);
+
+    if (apply_w) {
+        ApplyBgrLut3(wide_view, lut_w);
+        if (use_qr && !qr->ws.empty()) {
+            ApplyBgrLut3(qr->ws, lut_w);
+            for (int c = 0; c < 3; ++c) {
+                qr->mw[c] = std::min(255.0, qr->mw[c] * gw[c]);
+            }
+        }
+    }
+    if (apply_t) {
+        ApplyBgrLut3(tele_view, lut_t);
+        if (use_qr && !qr->ts.empty()) {
+            if (tele_roi_s && tele_roi_s->width > 0 && tele_roi_s->height > 0) {
+                cv::Mat ts_sub = qr->ts(*tele_roi_s);
+                ApplyBgrLut3(ts_sub, lut_t);
+            } else {
+                ApplyBgrLut3(qr->ts, lut_t);
+            }
+            for (int c = 0; c < 3; ++c) {
+                qr->mt[c] = std::min(255.0, qr->mt[c] * gt[c]);
+            }
+        }
+    }
+    return CAM_RESULT_SUCCESS;
+}
+
+CamResult BlendCenterFeatheredFusionImpl(const cv::Mat& wide_view,
+                                         const cv::Mat& tele_roi,
+                                         const cv::Rect& roi,
+                                         const cv::Mat& tele_valid_small,
+                                         float peak_weight,
+                                         const QuarterResPair* qr,
+                                         cv::Mat& out_canvas) {
+    if (wide_view.empty() || tele_roi.empty() ||
+        wide_view.type() != CV_8UC3 || tele_roi.type() != CV_8UC3 ||
+        roi.x < 0 || roi.y < 0 || roi.width <= 0 || roi.height <= 0 ||
+        roi.x + roi.width > wide_view.cols || roi.y + roi.height > wide_view.rows ||
+        tele_roi.cols != roi.width || tele_roi.rows != roi.height) {
+        return CAM_RESULT_E_INVALID_PARAM;
+    }
+    const float pw = std::max(0.0f, std::min(0.85f, peak_weight));
+    if (pw <= 0.01f || tele_valid_small.empty()) {
+        if (&out_canvas != &wide_view) {
+            wide_view.copyTo(out_canvas);
+        }
+        return CAM_RESULT_SCENE_NOT_MATCHED;
+    }
+
+    const int W = wide_view.cols;
+    const int H = wide_view.rows;
+    const int sw = tele_valid_small.cols;
+    const int sh = tele_valid_small.rows;
+    const bool is_full_roi = (roi.x == 0 && roi.y == 0 && roi.width == W && roi.height == H);
+
+    // 1. Erode outer border (~10% of valid width) + wide Gaussian feather for zero outer-box seam
+    const int k_er = std::max(3, (sw / 12) | 1);
+    cv::Mat eroded;
+    cv::erode(tele_valid_small, eroded,
+              cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(k_er, k_er)));
+    const int k_bl = std::max(9, (sw / 5) | 1);
+    cv::Mat feather_u8;
+    cv::GaussianBlur(eroded, feather_u8, cv::Size(k_bl, k_bl), static_cast<double>(k_bl) * 0.35);
+
+    // 2. Strict color + Sobel gradient parallax hard-rejection (reuse shared quarter-res pair if given)
+    cv::Mat w_s, t_s;
+    cv::Scalar mw, mt;
+    if (qr && qr->valid && qr->ws.size() == cv::Size(sw, sh) && qr->ts.size() == cv::Size(sw, sh)) {
+        w_s = qr->ws;
+        t_s = qr->ts;
+        mw = qr->mw;
+        mt = qr->mt;
+    } else {
+        cv::resize(wide_view, w_s, cv::Size(sw, sh), 0, 0, cv::INTER_AREA);
+        if (is_full_roi) {
+            cv::resize(tele_roi, t_s, cv::Size(sw, sh), 0, 0, cv::INTER_AREA);
+        } else if (W == sw * 4 && H == sh * 4) {
+            w_s.copyTo(t_s);
+            const cv::Rect roi_s(roi.x / 4, roi.y / 4, roi.width / 4, roi.height / 4);
+            cv::Mat ts_sub;
+            cv::resize(tele_roi, ts_sub, roi_s.size(), 0, 0, cv::INTER_AREA);
+            ts_sub.copyTo(t_s(roi_s));
+        } else {
+            return CAM_RESULT_E_INVALID_PARAM;
+        }
+        mw = cv::mean(w_s, tele_valid_small);
+        mt = cv::mean(t_s, tele_valid_small);
+    }
+
+    cv::Mat w_gray, t_gray;
+    cv::cvtColor(w_s, w_gray, cv::COLOR_BGR2GRAY);
+    cv::cvtColor(t_s, t_gray, cv::COLOR_BGR2GRAY);
+
+    // Mean-aligned per-channel absdiff so minor exposure/tint difference never false-triggers
+    cv::Mat wf3, tf3, bgr_abs, color_diff;
+    w_s.convertTo(wf3, CV_32FC3, 1.0 / 255.0);
+    t_s.convertTo(tf3, CV_32FC3, 1.0 / 255.0);
+    tf3 += cv::Scalar((mw[0] - mt[0]) / 255.0, (mw[1] - mt[1]) / 255.0, (mw[2] - mt[2]) / 255.0);
+    cv::absdiff(wf3, tf3, bgr_abs);
+    std::vector<cv::Mat> chs(3);
+    cv::split(bgr_abs, chs);
+    cv::max(chs[0], chs[1], color_diff);
+    cv::max(color_diff, chs[2], color_diff);
+
+    cv::Mat wf, tf, wgx, wgy, tgx, tgy, wmag, tmag, gdiff, disc;
+    w_gray.convertTo(wf, CV_32F, 1.0 / 255.0);
+    t_gray.convertTo(tf, CV_32F, 1.0 / 255.0);
+    cv::Sobel(wf, wgx, CV_32F, 1, 0, 3);
+    cv::Sobel(wf, wgy, CV_32F, 0, 1, 3);
+    cv::Sobel(tf, tgx, CV_32F, 1, 0, 3);
+    cv::Sobel(tf, tgy, CV_32F, 0, 1, 3);
+    cv::magnitude(wgx, wgy, wmag);
+    cv::magnitude(tgx, tgy, tmag);
+    cv::absdiff(wmag, tmag, gdiff);
+
+    cv::addWeighted(color_diff, 0.55, gdiff, 0.45, 0.0, disc);
+    static const cv::Mat k_dil = cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(5, 5));
+    cv::dilate(disc, disc, k_dil);
+    cv::GaussianBlur(disc, disc, cv::Size(5, 5), 1.0);
+
+    cv::Mat mask_s(sh, sw, CV_8UC1);
+    for (int y = 0; y < sh; ++y) {
+        const uint8_t* f_row = feather_u8.ptr<uint8_t>(y);
+        const float* d_row = disc.ptr<float>(y);
+        uint8_t* m_row = mask_s.ptr<uint8_t>(y);
+        for (int x = 0; x < sw; ++x) {
+            const float fv = static_cast<float>(f_row[x]) * (1.0f / 255.0f);
+            if (fv <= 0.005f) {
+                m_row[x] = 0;
+                continue;
+            }
+            const float dv = d_row[x];
+            float ghost_keep = 1.0f;
+            if (dv > 0.06f) {
+                ghost_keep = std::max(0.0f, 1.0f - (dv - 0.06f) / 0.08f);
+            }
+            const int w_u8 = static_cast<int>(std::lround(fv * ghost_keep * pw * 255.0f));
+            m_row[x] = static_cast<uint8_t>(std::max(0, std::min(255, w_u8)));
+        }
+    }
+
+    cv::Mat mask_roi;
+    if (is_full_roi) {
+        cv::resize(mask_s, mask_roi, cv::Size(W, H), 0, 0, cv::INTER_LINEAR);
+    } else {
+        const cv::Rect roi_s(roi.x / 4, roi.y / 4, roi.width / 4, roi.height / 4);
+        cv::Mat mask_sub = mask_s(roi_s).clone();
+        // Smoothly zero the 2-small-pixel outer guard band (already outside Tele FOV) on
+        // interior ROI edges so ROI-scoped blending has zero boundary discontinuity.
+        if (roi_s.y > 0 && mask_sub.rows >= 2) {
+            mask_sub.row(0).setTo(0);
+            mask_sub.row(1) *= 0.5;
+        }
+        if (roi_s.y + roi_s.height < sh && mask_sub.rows >= 2) {
+            mask_sub.row(mask_sub.rows - 1).setTo(0);
+            mask_sub.row(mask_sub.rows - 2) *= 0.5;
+        }
+        if (roi_s.x > 0 && mask_sub.cols >= 2) {
+            mask_sub.col(0).setTo(0);
+            mask_sub.col(1) *= 0.5;
+        }
+        if (roi_s.x + roi_s.width < sw && mask_sub.cols >= 2) {
+            mask_sub.col(mask_sub.cols - 1).setTo(0);
+            mask_sub.col(mask_sub.cols - 2) *= 0.5;
+        }
+        cv::resize(mask_sub, mask_roi, roi.size(), 0, 0, cv::INTER_LINEAR);
+    }
+
+    // 3. High-Frequency Optical Detail Transfer via 2x downscale + 3x3 GaussianBlur + 2x upscale
+    //    (equivalent cutoff to full-res 7x7 sigma=1.8 at ~1/6 the CPU cost, scoped strictly to roi).
+    cv::Mat tele_lp;
+    if (roi.width >= 8 && roi.height >= 8) {
+        cv::Mat tele_half, tele_half_blur;
+        cv::resize(tele_roi, tele_half, cv::Size(roi.width / 2, roi.height / 2), 0, 0, cv::INTER_AREA);
+        cv::GaussianBlur(tele_half, tele_half_blur, cv::Size(3, 3), 0.9);
+        cv::resize(tele_half_blur, tele_lp, roi.size(), 0, 0, cv::INTER_LINEAR);
+    } else {
+        cv::GaussianBlur(tele_roi, tele_lp, cv::Size(3, 3), 0.9);
+    }
+
+    const bool in_place = (&out_canvas == &wide_view);
+    if (!in_place) {
+        if (is_full_roi) {
+            out_canvas.create(H, W, CV_8UC3);
+        } else {
+            wide_view.copyTo(out_canvas);
+        }
+    }
+
+    const int rw = roi.width;
+    const int rh = roi.height;
+    for (int y = 0; y < rh; ++y) {
+        const uint8_t* w_row = wide_view.ptr<uint8_t>(roi.y + y) + roi.x * 3;
+        const uint8_t* t_row = tele_roi.ptr<uint8_t>(y);
+        const uint8_t* lp_row = tele_lp.ptr<uint8_t>(y);
+        const uint8_t* m_row = mask_roi.ptr<uint8_t>(y);
+        uint8_t* o_row = out_canvas.ptr<uint8_t>(roi.y + y) + roi.x * 3;
+        for (int x = 0; x < rw; ++x) {
+            const int au = static_cast<int>(m_row[x]);
+            const int c = x * 3;
+            if (au == 0) {
+                if (!in_place) {
+                    o_row[c + 0] = w_row[c + 0];
+                    o_row[c + 1] = w_row[c + 1];
+                    o_row[c + 2] = w_row[c + 2];
+                }
+            } else {
+                const int a = au + (au >> 7);  // 0..256
+                const int db = static_cast<int>(t_row[c + 0]) - static_cast<int>(lp_row[c + 0]);
+                const int dg = static_cast<int>(t_row[c + 1]) - static_cast<int>(lp_row[c + 1]);
+                const int dr = static_cast<int>(t_row[c + 2]) - static_cast<int>(lp_row[c + 2]);
+                const int ob = static_cast<int>(w_row[c + 0]) + ((db * a) >> 8);
+                const int og = static_cast<int>(w_row[c + 1]) + ((dg * a) >> 8);
+                const int or_ = static_cast<int>(w_row[c + 2]) + ((dr * a) >> 8);
+                o_row[c + 0] = static_cast<uint8_t>(std::max(0, std::min(255, ob)));
+                o_row[c + 1] = static_cast<uint8_t>(std::max(0, std::min(255, og)));
+                o_row[c + 2] = static_cast<uint8_t>(std::max(0, std::min(255, or_)));
+            }
+        }
+    }
+    return CAM_RESULT_SUCCESS;
+}
+
+CamResult BlendTransitionAntiGhostImpl(const cv::Mat& wide_view,
+                                       const cv::Mat& tele_view,
+                                       const cv::Mat& tele_valid_small,
+                                       float global_alpha,
+                                       const QuarterResPair* qr,
+                                       cv::Mat& out_canvas,
+                                       float* out_ghost_ratio) {
+    if (wide_view.empty() || tele_view.empty() || wide_view.size() != tele_view.size() ||
+        wide_view.type() != CV_8UC3 || tele_view.type() != CV_8UC3) {
+        return CAM_RESULT_E_INVALID_PARAM;
+    }
+
+    CAM_TRACE_SCOPE(TRACE_MASK_ZOOM, "SAT::AntiGhostBlend");
+    const int W = wide_view.cols;
+    const int H = wide_view.rows;
+    const int sw = std::max(32, W / 4);
+    const int sh = std::max(18, H / 4);
+
+    // 1. Quarter-res color + Sobel structure discrepancy map (reuse shared quarter-res pair if given)
+    cv::Mat w_small, t_small, w_gray, t_gray;
+    cv::Scalar mean_wb, mean_tb;
+    if (qr && qr->valid && qr->ws.size() == cv::Size(sw, sh) && qr->ts.size() == cv::Size(sw, sh)) {
+        w_small = qr->ws;
+        t_small = qr->ts;
+        mean_wb = qr->mw;
+        mean_tb = qr->mt;
+    } else {
+        cv::resize(wide_view, w_small, cv::Size(sw, sh), 0, 0, cv::INTER_AREA);
+        cv::resize(tele_view, t_small, cv::Size(sw, sh), 0, 0, cv::INTER_AREA);
+        mean_wb = cv::mean(w_small);
+        mean_tb = cv::mean(t_small);
+    }
+    cv::cvtColor(w_small, w_gray, cv::COLOR_BGR2GRAY);
+    cv::cvtColor(t_small, t_gray, cv::COLOR_BGR2GRAY);
+
+    // Mean-shift equalize global exposure/tint so only local parallax & occlusion trigger
+    cv::Mat w_bgr_f, t_bgr_f, bgr_abs, color_diff;
+    w_small.convertTo(w_bgr_f, CV_32FC3, 1.0 / 255.0);
+    t_small.convertTo(t_bgr_f, CV_32FC3, 1.0 / 255.0);
+    t_bgr_f += cv::Scalar((mean_wb[0] - mean_tb[0]) / 255.0,
+                          (mean_wb[1] - mean_tb[1]) / 255.0,
+                          (mean_wb[2] - mean_tb[2]) / 255.0);
+    cv::absdiff(w_bgr_f, t_bgr_f, bgr_abs);
+    std::vector<cv::Mat> chs(3);
+    cv::split(bgr_abs, chs);
+    cv::max(chs[0], chs[1], color_diff);
+    cv::max(color_diff, chs[2], color_diff);
+
+    cv::Mat w_f, t_f, wgx, wgy, tgx, tgy, w_mag, t_mag, grad_diff, disc;
+    w_gray.convertTo(w_f, CV_32F, 1.0 / 255.0);
+    t_gray.convertTo(t_f, CV_32F, 1.0 / 255.0);
+
+    cv::Sobel(w_f, wgx, CV_32F, 1, 0, 3);
+    cv::Sobel(w_f, wgy, CV_32F, 0, 1, 3);
+    cv::Sobel(t_f, tgx, CV_32F, 1, 0, 3);
+    cv::Sobel(t_f, tgy, CV_32F, 0, 1, 3);
+    cv::magnitude(wgx, wgy, w_mag);
+    cv::magnitude(tgx, tgy, t_mag);
+    cv::absdiff(w_mag, t_mag, grad_diff);
+
+    cv::addWeighted(color_diff, 0.70, grad_diff, 0.30, 0.0, disc);
+    cv::GaussianBlur(disc, disc, cv::Size(5, 5), 1.2);
+
+    cv::Mat eroded_valid, valid_f;
+    const bool has_valid_mask = (!tele_valid_small.empty() && tele_valid_small.size() == cv::Size(sw, sh));
+    if (has_valid_mask) {
+        static const cv::Mat k5 = cv::getStructuringElement(cv::MORPH_RECT, cv::Size(5, 5));
+        cv::erode(tele_valid_small, eroded_valid, k5);
+        eroded_valid.convertTo(valid_f, CV_32F, 1.0 / 255.0);
+        cv::GaussianBlur(valid_f, valid_f, cv::Size(7, 7), 1.6);
+        for (int y = 0; y < sh; ++y) {
+            const uint8_t* raw_v = tele_valid_small.ptr<uint8_t>(y);
+            float* vf = valid_f.ptr<float>(y);
+            for (int x = 0; x < sw; ++x) {
+                if (raw_v[x] == 0U) vf[x] = 0.0f;
+            }
+        }
+    } else {
+        valid_f.create(sh, sw, CV_32F);
+        valid_f.setTo(cv::Scalar(1.0f));
+    }
+
+    // 2. Center-priority radial feather + parallax ghost suppression snap toward dominant lens
+    cv::Mat alpha_small_u8(sh, sw, CV_8UC1);
+    cv::Mat alpha_full_u8;
+    const float cx = (sw - 1) * 0.5f;
+    const float cy = (sh - 1) * 0.5f;
+    const float inv_cx = 1.0f / std::max(1.0f, cx);
+    const float inv_cy = 1.0f / std::max(1.0f, cy);
+    const float dom_tele = (global_alpha >= 0.5f) ? 1.0f : 0.0f;
+
+    int ghost_cells = 0;
+    for (int y = 0; y < sh; ++y) {
+        const float dy = (static_cast<float>(y) - cy) * inv_cy;
+        const float* d_row = disc.ptr<float>(y);
+        const float* v_row = valid_f.ptr<float>(y);
+        uint8_t* a_row = alpha_small_u8.ptr<uint8_t>(y);
+        for (int x = 0; x < sw; ++x) {
+            const float dx = (static_cast<float>(x) - cx) * inv_cx;
+            const float r = std::min(1.25f, std::sqrt(dx * dx + dy * dy));
+            const float a_rad = std::min(1.0f, std::max(0.0f, global_alpha + 0.22f * (0.55f - r)));
+
+            const float d = d_row[x];
+            const float gt = std::min(1.0f, std::max(0.0f, (d - 0.10f) / 0.20f));
+            const float g = gt * gt * (3.0f - 2.0f * gt);
+            if (g > 0.35f) ++ghost_cells;
+
+            const float a_anti = a_rad * (1.0f - g) + dom_tele * g;
+            const float a_final = std::min(1.0f, std::max(0.0f, a_anti * v_row[x]));
+            a_row[x] = static_cast<uint8_t>(a_final * 255.0f + 0.5f);
+        }
+    }
+
+    const float ghost_ratio = static_cast<float>(ghost_cells) / static_cast<float>(sw * sh);
+    if (out_ghost_ratio) *out_ghost_ratio = ghost_ratio;
+
+    // 3. Fast uint8 bilinear upsample (4x lower bandwidth) & integer fixed-point blend
+    cv::resize(alpha_small_u8, alpha_full_u8, cv::Size(W, H), 0, 0, cv::INTER_LINEAR);
+
+    out_canvas.create(H, W, CV_8UC3);
+    for (int y = 0; y < H; ++y) {
+        const uint8_t* w_row = wide_view.ptr<uint8_t>(y);
+        const uint8_t* t_row = tele_view.ptr<uint8_t>(y);
+        const uint8_t* a_row = alpha_full_u8.ptr<uint8_t>(y);
+        uint8_t* o_row = out_canvas.ptr<uint8_t>(y);
+        for (int x = 0; x < W; ++x) {
+            const uint32_t au = a_row[x];
+            const uint32_t a = au + (au >> 7);  // exact 0->0, 255->256 fixed-point scale
+            const uint32_t ia = 256U - a;
+            const int c = x * 3;
+            o_row[c + 0] = static_cast<uint8_t>((w_row[c + 0] * ia + t_row[c + 0] * a + 128U) >> 8);
+            o_row[c + 1] = static_cast<uint8_t>((w_row[c + 1] * ia + t_row[c + 1] * a + 128U) >> 8);
+            o_row[c + 2] = static_cast<uint8_t>((w_row[c + 2] * ia + t_row[c + 2] * a + 128U) >> 8);
+        }
+    }
+    return CAM_RESULT_SUCCESS;
 }
 
 }  // namespace
@@ -281,124 +880,9 @@ CamResult ZoomSatController::BlendCenterFeatheredFusion(const cv::Mat& wide_view
         wide_view.type() != CV_8UC3 || tele_view.type() != CV_8UC3) {
         return CAM_RESULT_E_INVALID_PARAM;
     }
-    const float pw = std::max(0.0f, std::min(0.85f, peak_weight));
-    if (pw <= 0.01f || tele_valid_small.empty()) {
-        wide_view.copyTo(out_canvas);
-        return CAM_RESULT_SCENE_NOT_MATCHED;
-    }
-
-    const int W = wide_view.cols;
-    const int H = wide_view.rows;
-    const int sw = tele_valid_small.cols;
-    const int sh = tele_valid_small.rows;
-
-    // 1. Erode outer border (~10% of valid width) + wide Gaussian feather for zero outer-box seam
-    const int k_er = std::max(3, (sw / 12) | 1);
-    cv::Mat eroded;
-    cv::erode(tele_valid_small, eroded,
-              cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(k_er, k_er)));
-    const int k_bl = std::max(9, (sw / 5) | 1);
-    cv::Mat feather_u8;
-    cv::GaussianBlur(eroded, feather_u8, cv::Size(k_bl, k_bl), static_cast<double>(k_bl) * 0.35);
-
-    // 2. Strict color + Sobel gradient parallax hard-rejection (eliminates dark foreground chair
-    //    double-edge ghosting even when |Wide - Tele| intensity diff is subtle!)
-    cv::Mat w_s, t_s, w_gray, t_gray, diff_s;
-    cv::resize(wide_view, w_s, cv::Size(sw, sh), 0, 0, cv::INTER_AREA);
-    cv::resize(tele_view, t_s, cv::Size(sw, sh), 0, 0, cv::INTER_AREA);
-    cv::cvtColor(w_s, w_gray, cv::COLOR_BGR2GRAY);
-    cv::cvtColor(t_s, t_gray, cv::COLOR_BGR2GRAY);
-
-    // Mean-aligned per-channel absdiff so minor exposure/tint difference never false-triggers
-    const cv::Scalar mw = cv::mean(w_s, tele_valid_small);
-    const cv::Scalar mt = cv::mean(t_s, tele_valid_small);
-    cv::Mat wf3, tf3, bgr_abs, color_diff;
-    w_s.convertTo(wf3, CV_32FC3, 1.0 / 255.0);
-    t_s.convertTo(tf3, CV_32FC3, 1.0 / 255.0);
-    tf3 += cv::Scalar((mw[0] - mt[0]) / 255.0, (mw[1] - mt[1]) / 255.0, (mw[2] - mt[2]) / 255.0);
-    cv::absdiff(wf3, tf3, bgr_abs);
-    std::vector<cv::Mat> chs(3);
-    cv::split(bgr_abs, chs);
-    cv::max(chs[0], chs[1], color_diff);
-    cv::max(color_diff, chs[2], color_diff);
-
-    cv::Mat wf, tf, wgx, wgy, tgx, tgy, wmag, tmag, gdiff, disc;
-    w_gray.convertTo(wf, CV_32F, 1.0 / 255.0);
-    t_gray.convertTo(tf, CV_32F, 1.0 / 255.0);
-    cv::Sobel(wf, wgx, CV_32F, 1, 0, 3);
-    cv::Sobel(wf, wgy, CV_32F, 0, 1, 3);
-    cv::Sobel(tf, tgx, CV_32F, 1, 0, 3);
-    cv::Sobel(tf, tgy, CV_32F, 0, 1, 3);
-    cv::magnitude(wgx, wgy, wmag);
-    cv::magnitude(tgx, tgy, tmag);
-    cv::absdiff(wmag, tmag, gdiff);
-
-    cv::addWeighted(color_diff, 0.55, gdiff, 0.45, 0.0, disc);
-    // Dilate discrepancy slightly so the entire shifted foreground silhouette halo is rejected
-    static const cv::Mat k_dil = cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(5, 5));
-    cv::dilate(disc, disc, k_dil);
-    cv::GaussianBlur(disc, disc, cv::Size(5, 5), 1.0);
-
-    cv::Mat mask_s(sh, sw, CV_8UC1);
-    for (int y = 0; y < sh; ++y) {
-        const uint8_t* f_row = feather_u8.ptr<uint8_t>(y);
-        const float* d_row = disc.ptr<float>(y);
-        uint8_t* m_row = mask_s.ptr<uint8_t>(y);
-        for (int x = 0; x < sw; ++x) {
-            const float fv = static_cast<float>(f_row[x]) * (1.0f / 255.0f);
-            if (fv <= 0.005f) {
-                m_row[x] = 0;
-                continue;
-            }
-            const float dv = d_row[x];
-            // Tight parallax hard-reject gate: [0.06 .. 0.14] -> 0.0 (zero foreground ghosting!)
-            float ghost_keep = 1.0f;
-            if (dv > 0.06f) {
-                ghost_keep = std::max(0.0f, 1.0f - (dv - 0.06f) / 0.08f);
-            }
-            const int w_u8 = static_cast<int>(std::lround(fv * ghost_keep * pw * 255.0f));
-            m_row[x] = static_cast<uint8_t>(std::max(0, std::min(255, w_u8)));
-        }
-    }
-
-    cv::Mat mask_full;
-    cv::resize(mask_s, mask_full, cv::Size(W, H), 0, 0, cv::INTER_LINEAR);
-
-    // 3. High-Frequency Optical Detail Transfer (zero base-color/p05 shift & zero 80%->8% cliff!):
-    //    Inject Tele's high-pass optical detail (Tele - LowPass(Tele)) onto Wide's base tone so
-    //    Wide's color/black-floor stay 100% continuous right across h_start while center sharpness rises!
-    cv::Mat tele_lp;
-    cv::GaussianBlur(tele_view, tele_lp, cv::Size(7, 7), 1.8);
-
-    out_canvas.create(H, W, CV_8UC3);
-    for (int y = 0; y < H; ++y) {
-        const uint8_t* w_row = wide_view.ptr<uint8_t>(y);
-        const uint8_t* t_row = tele_view.ptr<uint8_t>(y);
-        const uint8_t* lp_row = tele_lp.ptr<uint8_t>(y);
-        const uint8_t* m_row = mask_full.ptr<uint8_t>(y);
-        uint8_t* o_row = out_canvas.ptr<uint8_t>(y);
-        for (int x = 0; x < W; ++x) {
-            const int au = static_cast<int>(m_row[x]);
-            const int c = x * 3;
-            if (au == 0) {
-                o_row[c + 0] = w_row[c + 0];
-                o_row[c + 1] = w_row[c + 1];
-                o_row[c + 2] = w_row[c + 2];
-            } else {
-                const int a = au + (au >> 7);  // 0..256
-                const int db = static_cast<int>(t_row[c + 0]) - static_cast<int>(lp_row[c + 0]);
-                const int dg = static_cast<int>(t_row[c + 1]) - static_cast<int>(lp_row[c + 1]);
-                const int dr = static_cast<int>(t_row[c + 2]) - static_cast<int>(lp_row[c + 2]);
-                const int ob = static_cast<int>(w_row[c + 0]) + ((db * a) >> 8);
-                const int og = static_cast<int>(w_row[c + 1]) + ((dg * a) >> 8);
-                const int or_ = static_cast<int>(w_row[c + 2]) + ((dr * a) >> 8);
-                o_row[c + 0] = static_cast<uint8_t>(std::max(0, std::min(255, ob)));
-                o_row[c + 1] = static_cast<uint8_t>(std::max(0, std::min(255, og)));
-                o_row[c + 2] = static_cast<uint8_t>(std::max(0, std::min(255, or_)));
-            }
-        }
-    }
-    return CAM_RESULT_SUCCESS;
+    return BlendCenterFeatheredFusionImpl(
+        wide_view, tele_view, cv::Rect(0, 0, wide_view.cols, wide_view.rows),
+        tele_valid_small, peak_weight, nullptr, out_canvas);
 }
 
 CamResult ZoomSatController::ApplyMotionAdaptiveTnrStep(cv::Mat& cur_bgr,
@@ -441,7 +925,7 @@ CamResult ZoomSatController::ApplyMotionAdaptiveTnrStep(cv::Mat& cur_bgr,
         return CAM_RESULT_SCENE_NOT_MATCHED;
     }
 
-    // 2. Per-pixel motion-adaptive recursive TNR (<0.35ms @ 640x360):
+    // 2. Per-pixel motion-adaptive recursive TNR (256-entry LUT + AArch64 NEON, bit-exact to scalar):
     //    - Static pixels (d <= t_lo): recursive temporal average kills shimmering pixel dance!
     //    - Moving pixels (d >= t_hi): 100% current frame -> ZERO motion ghosting!
     const float ns = std::max(0.0f, std::min(1.0f, noise_stress));
@@ -451,22 +935,84 @@ CamResult ZoomSatController::ApplyMotionAdaptiveTnrStep(cv::Mat& cur_bgr,
     const int k_static = std::max(38, std::min(240, static_cast<int>(std::lround((1.0f - str) * 256.0f))));
     const int k_range = 256 - k_static;
 
+    uint16_t k_lut[256];
+    uint8_t ik_lut[256];
+    for (int d = 0; d < 256; ++d) {
+        int k = 256;
+        if (d <= t_lo) {
+            k = k_static;
+        } else if (d < t_hi) {
+            k = k_static + ((d - t_lo) * k_range) / t_span;
+        }
+        k_lut[d] = static_cast<uint16_t>(k);
+        ik_lut[d] = static_cast<uint8_t>(256 - k);
+    }
+
+#if defined(__aarch64__)
+    const bool use_neon = (t_hi <= 64);
+    uint8x16x4_t ik_tbl{};
+    const uint16x8_t v_256 = vdupq_n_u16(256);
+    if (use_neon) {
+        ik_tbl.val[0] = vld1q_u8(ik_lut + 0);
+        ik_tbl.val[1] = vld1q_u8(ik_lut + 16);
+        ik_tbl.val[2] = vld1q_u8(ik_lut + 32);
+        ik_tbl.val[3] = vld1q_u8(ik_lut + 48);
+    }
+#endif
+
     for (int y = 0; y < H; ++y) {
         uint8_t* __restrict__ cr = cur_bgr.ptr<uint8_t>(y);
         uint8_t* __restrict__ pr = prev_bgr.ptr<uint8_t>(y);
-        for (int x = 0; x < W; ++x) {
+        int x = 0;
+#if defined(__aarch64__)
+        if (use_neon) {
+            for (; x + 16 <= W; x += 16) {
+                uint8_t* cp = cr + x * 3;
+                uint8_t* pp = pr + x * 3;
+                const uint8x16x3_t cpx = vld3q_u8(cp);
+                const uint8x16x3_t ppx = vld3q_u8(pp);
+                const uint8x16_t db = vabdq_u8(cpx.val[0], ppx.val[0]);
+                const uint8x16_t dg = vabdq_u8(cpx.val[1], ppx.val[1]);
+                const uint8x16_t dr = vabdq_u8(cpx.val[2], ppx.val[2]);
+                const uint8x16_t d = vmaxq_u8(db, vmaxq_u8(dg, dr));
+                // vqtbl4q_u8 returns ik_lut[d] for d in [0..63] and 0 for d >= 64 (exact since t_hi <= 64)
+                const uint8x16_t ik = vqtbl4q_u8(ik_tbl, d);
+
+                const uint8x8_t ik_lo = vget_low_u8(ik);
+                const uint8x8_t ik_hi = vget_high_u8(ik);
+                const uint16x8_t k_lo = vsubq_u16(v_256, vmovl_u8(ik_lo));
+                const uint16x8_t k_hi = vsubq_u16(v_256, vmovl_u8(ik_hi));
+
+                auto blend_ch = [&](uint8x16_t c16, uint8x16_t p16) -> uint8x16_t {
+                    const uint16x8_t lo = vmlaq_u16(
+                        vmull_u8(vget_low_u8(p16), ik_lo), vmovl_u8(vget_low_u8(c16)), k_lo);
+                    const uint16x8_t hi = vmlaq_u16(
+                        vmull_u8(vget_high_u8(p16), ik_hi), vmovl_u8(vget_high_u8(c16)), k_hi);
+                    return vcombine_u8(vrshrn_n_u16(lo, 8), vrshrn_n_u16(hi, 8));
+                };
+
+                uint8x16x3_t out;
+                out.val[0] = blend_ch(cpx.val[0], ppx.val[0]);
+                out.val[1] = blend_ch(cpx.val[1], ppx.val[1]);
+                out.val[2] = blend_ch(cpx.val[2], ppx.val[2]);
+                vst3q_u8(cp, out);
+                vst3q_u8(pp, out);
+            }
+        }
+#endif
+        for (; x < W; ++x) {
             const int c = x * 3;
             const int db = std::abs(static_cast<int>(cr[c + 0]) - static_cast<int>(pr[c + 0]));
             const int dg = std::abs(static_cast<int>(cr[c + 1]) - static_cast<int>(pr[c + 1]));
             const int dr = std::abs(static_cast<int>(cr[c + 2]) - static_cast<int>(pr[c + 2]));
             const int d = std::max(db, std::max(dg, dr));
-            if (d >= t_hi) {
+            const int k = static_cast<int>(k_lut[d]);
+            const int ik = static_cast<int>(ik_lut[d]);
+            if (ik == 0) {
                 pr[c + 0] = cr[c + 0];
                 pr[c + 1] = cr[c + 1];
                 pr[c + 2] = cr[c + 2];
             } else {
-                const int k = (d <= t_lo) ? k_static : (k_static + ((d - t_lo) * k_range) / t_span);
-                const int ik = 256 - k;
                 const uint8_t nb = static_cast<uint8_t>((pr[c + 0] * ik + cr[c + 0] * k + 128) >> 8);
                 const uint8_t ng = static_cast<uint8_t>((pr[c + 1] * ik + cr[c + 1] * k + 128) >> 8);
                 const uint8_t nr = static_cast<uint8_t>((pr[c + 2] * ik + cr[c + 2] * k + 128) >> 8);
@@ -705,79 +1251,7 @@ CamResult ZoomSatController::MatchTransitionTone(cv::Mat& wide_view,
                                                  cv::Mat& tele_view,
                                                  const cv::Mat& tele_valid_small,
                                                  float alpha) {
-    if (wide_view.empty() || tele_view.empty() ||
-        wide_view.size() != tele_view.size() ||
-        wide_view.type() != CV_8UC3 || tele_view.type() != CV_8UC3) {
-        return CAM_RESULT_E_INVALID_PARAM;
-    }
-    const float a = std::max(0.0f, std::min(1.0f, alpha));
-    if (a <= 0.001f || a >= 0.999f) {
-        return CAM_RESULT_SCENE_NOT_MATCHED;
-    }
-
-    // Fast quarter-res statistics over overlapped valid pixels (<0.15ms on 640x360)
-    const int sw = std::max(32, wide_view.cols / 4);
-    const int sh = std::max(18, wide_view.rows / 4);
-    cv::Mat ws, ts;
-    cv::resize(wide_view, ws, cv::Size(sw, sh), 0, 0, cv::INTER_AREA);
-    cv::resize(tele_view, ts, cv::Size(sw, sh), 0, 0, cv::INTER_AREA);
-
-    cv::Mat mask;
-    if (!tele_valid_small.empty() && tele_valid_small.size() == cv::Size(sw, sh)) {
-        mask = tele_valid_small;
-    }
-    const cv::Scalar mw = cv::mean(ws, mask);
-    const cv::Scalar mt = cv::mean(ts, mask);
-
-    // Bi-directional target mean:
-    //   a->0: target = mw -> Wide gain=1.0 (exact raw Wide), Tele matches Wide
-    //   a=0.5: both converge to exact midpoint (mw+mt)/2 -> zero cross-fade tone seam
-    //   a->1: target = mt -> Tele gain=1.0 (exact raw Tele), Wide matches Tele
-    auto build_lut = [](const double src_m[3], const double tgt_m[3], uint8_t lut[3][256]) -> bool {
-        bool any = false;
-        for (int c = 0; c < 3; ++c) {
-            double g = 1.0;
-            if (src_m[c] >= 12.0 && tgt_m[c] >= 12.0) {
-                g = std::max(0.75, std::min(1.32, tgt_m[c] / src_m[c]));
-            }
-            if (std::fabs(g - 1.0) >= 0.012) any = true;
-            for (int v = 0; v < 256; ++v) {
-                const int out = static_cast<int>(std::lround(static_cast<double>(v) * g));
-                lut[c][v] = static_cast<uint8_t>(std::max(0, std::min(255, out)));
-            }
-        }
-        return any;
-    };
-
-    const double w_arr[3] = {mw[0], mw[1], mw[2]};
-    const double t_arr[3] = {mt[0], mt[1], mt[2]};
-    double tgt[3];
-    for (int c = 0; c < 3; ++c) {
-        tgt[c] = (1.0 - static_cast<double>(a)) * w_arr[c] + static_cast<double>(a) * t_arr[c];
-    }
-
-    uint8_t lut_w[3][256];
-    uint8_t lut_t[3][256];
-    const bool apply_w = build_lut(w_arr, tgt, lut_w);
-    const bool apply_t = build_lut(t_arr, tgt, lut_t);
-
-    auto apply_lut_bgr = [](cv::Mat& img, const uint8_t lut[3][256]) {
-        const int rows = img.rows;
-        const int cols = img.cols;
-        for (int y = 0; y < rows; ++y) {
-            uint8_t* p = img.ptr<uint8_t>(y);
-            for (int x = 0; x < cols; ++x) {
-                p[0] = lut[0][p[0]];
-                p[1] = lut[1][p[1]];
-                p[2] = lut[2][p[2]];
-                p += 3;
-            }
-        }
-    };
-
-    if (apply_w) apply_lut_bgr(wide_view, lut_w);
-    if (apply_t) apply_lut_bgr(tele_view, lut_t);
-    return CAM_RESULT_SUCCESS;
+    return MatchTransitionToneImpl(wide_view, tele_view, tele_valid_small, alpha, nullptr, nullptr);
 }
 
 CamResult ZoomSatController::BlendTransitionAntiGhost(const cv::Mat& wide_view,
@@ -786,133 +1260,8 @@ CamResult ZoomSatController::BlendTransitionAntiGhost(const cv::Mat& wide_view,
                                                       float global_alpha,
                                                       cv::Mat& out_canvas,
                                                       float* out_ghost_ratio) {
-    if (wide_view.empty() || tele_view.empty() || wide_view.size() != tele_view.size() ||
-        wide_view.type() != CV_8UC3 || tele_view.type() != CV_8UC3) {
-        return CAM_RESULT_E_INVALID_PARAM;
-    }
-
-    CAM_TRACE_SCOPE(TRACE_MASK_ZOOM, "SAT::AntiGhostBlend");
-    const int W = wide_view.cols;
-    const int H = wide_view.rows;
-    const int sw = std::max(32, W / 4);
-    const int sh = std::max(18, H / 4);
-
-    // 1. Quarter-res color + Sobel structure discrepancy map (<0.4ms; local Mats avoid
-    //    permanent per-thread Private_Dirty RSS retention across HTTP/worker threads)
-    cv::Mat w_small, t_small, w_gray, t_gray;
-    cv::resize(wide_view, w_small, cv::Size(sw, sh), 0, 0, cv::INTER_AREA);
-    cv::resize(tele_view, t_small, cv::Size(sw, sh), 0, 0, cv::INTER_AREA);
-    cv::cvtColor(w_small, w_gray, cv::COLOR_BGR2GRAY);
-    cv::cvtColor(t_small, t_gray, cv::COLOR_BGR2GRAY);
-
-    // Mean-shift equalize global exposure/tint so only local parallax & occlusion trigger
-    const cv::Scalar mean_wb = cv::mean(w_small);
-    const cv::Scalar mean_tb = cv::mean(t_small);
-    cv::Mat w_bgr_f, t_bgr_f, bgr_abs, color_diff;
-    w_small.convertTo(w_bgr_f, CV_32FC3, 1.0 / 255.0);
-    t_small.convertTo(t_bgr_f, CV_32FC3, 1.0 / 255.0);
-    t_bgr_f += cv::Scalar((mean_wb[0] - mean_tb[0]) / 255.0,
-                          (mean_wb[1] - mean_tb[1]) / 255.0,
-                          (mean_wb[2] - mean_tb[2]) / 255.0);
-    cv::absdiff(w_bgr_f, t_bgr_f, bgr_abs);
-    std::vector<cv::Mat> chs(3);
-    cv::split(bgr_abs, chs);
-    cv::max(chs[0], chs[1], color_diff);
-    cv::max(color_diff, chs[2], color_diff);
-
-    cv::Mat w_f, t_f, wgx, wgy, tgx, tgy, w_mag, t_mag, grad_diff, disc;
-    w_gray.convertTo(w_f, CV_32F, 1.0 / 255.0);
-    t_gray.convertTo(t_f, CV_32F, 1.0 / 255.0);
-
-    cv::Sobel(w_f, wgx, CV_32F, 1, 0, 3);
-    cv::Sobel(w_f, wgy, CV_32F, 0, 1, 3);
-    cv::Sobel(t_f, tgx, CV_32F, 1, 0, 3);
-    cv::Sobel(t_f, tgy, CV_32F, 0, 1, 3);
-    cv::magnitude(wgx, wgy, w_mag);
-    cv::magnitude(tgx, tgy, t_mag);
-    cv::absdiff(w_mag, t_mag, grad_diff);
-
-    cv::addWeighted(color_diff, 0.70, grad_diff, 0.30, 0.0, disc);
-    cv::GaussianBlur(disc, disc, cv::Size(5, 5), 1.2);
-
-    cv::Mat eroded_valid, valid_f;
-    const bool has_valid_mask = (!tele_valid_small.empty() && tele_valid_small.size() == cv::Size(sw, sh));
-    if (has_valid_mask) {
-        // Erode inward before feathering AND hard-zero outside raw Tele FOV so warp boundary
-        // BORDER_REPLICATE pixels never bleed into the fused canvas (eliminates corner wedges!)
-        static const cv::Mat k5 = cv::getStructuringElement(cv::MORPH_RECT, cv::Size(5, 5));
-        cv::erode(tele_valid_small, eroded_valid, k5);
-        eroded_valid.convertTo(valid_f, CV_32F, 1.0 / 255.0);
-        cv::GaussianBlur(valid_f, valid_f, cv::Size(7, 7), 1.6);
-        for (int y = 0; y < sh; ++y) {
-            const uint8_t* raw_v = tele_valid_small.ptr<uint8_t>(y);
-            float* vf = valid_f.ptr<float>(y);
-            for (int x = 0; x < sw; ++x) {
-                if (raw_v[x] == 0U) vf[x] = 0.0f;
-            }
-        }
-    } else {
-        valid_f.create(sh, sw, CV_32F);
-        valid_f.setTo(cv::Scalar(1.0f));
-    }
-
-    // 2. Center-priority radial feather + parallax ghost suppression snap toward dominant lens
-    cv::Mat alpha_small_u8(sh, sw, CV_8UC1);
-    cv::Mat alpha_full_u8;
-    const float cx = (sw - 1) * 0.5f;
-    const float cy = (sh - 1) * 0.5f;
-    const float inv_cx = 1.0f / std::max(1.0f, cx);
-    const float inv_cy = 1.0f / std::max(1.0f, cy);
-    const float dom_tele = (global_alpha >= 0.5f) ? 1.0f : 0.0f;
-
-    int ghost_cells = 0;
-    for (int y = 0; y < sh; ++y) {
-        const float dy = (static_cast<float>(y) - cy) * inv_cy;
-        const float* d_row = disc.ptr<float>(y);
-        const float* v_row = valid_f.ptr<float>(y);
-        uint8_t* a_row = alpha_small_u8.ptr<uint8_t>(y);
-        for (int x = 0; x < sw; ++x) {
-            const float dx = (static_cast<float>(x) - cx) * inv_cx;
-            const float r = std::min(1.25f, std::sqrt(dx * dx + dy * dy));
-            // Center favors Tele slightly earlier; outer periphery feathers smoothly to Wide
-            const float a_rad = std::min(1.0f, std::max(0.0f, global_alpha + 0.22f * (0.55f - r)));
-
-            // Smoothstep ghost suppression weight from discrepancy [0.10 .. 0.30]
-            const float d = d_row[x];
-            const float gt = std::min(1.0f, std::max(0.0f, (d - 0.10f) / 0.20f));
-            const float g = gt * gt * (3.0f - 2.0f * gt);
-            if (g > 0.35f) ++ghost_cells;
-
-            // High-discrepancy near-field parallax pixels snap to ONE crisp lens instead of 50/50 ghosting!
-            const float a_anti = a_rad * (1.0f - g) + dom_tele * g;
-            const float a_final = std::min(1.0f, std::max(0.0f, a_anti * v_row[x]));
-            a_row[x] = static_cast<uint8_t>(a_final * 255.0f + 0.5f);
-        }
-    }
-
-    const float ghost_ratio = static_cast<float>(ghost_cells) / static_cast<float>(sw * sh);
-    if (out_ghost_ratio) *out_ghost_ratio = ghost_ratio;
-
-    // 3. Fast uint8 bilinear upsample (4x lower bandwidth) & integer fixed-point blend
-    cv::resize(alpha_small_u8, alpha_full_u8, cv::Size(W, H), 0, 0, cv::INTER_LINEAR);
-
-    out_canvas.create(H, W, CV_8UC3);
-    for (int y = 0; y < H; ++y) {
-        const uint8_t* w_row = wide_view.ptr<uint8_t>(y);
-        const uint8_t* t_row = tele_view.ptr<uint8_t>(y);
-        const uint8_t* a_row = alpha_full_u8.ptr<uint8_t>(y);
-        uint8_t* o_row = out_canvas.ptr<uint8_t>(y);
-        for (int x = 0; x < W; ++x) {
-            const uint32_t au = a_row[x];
-            const uint32_t a = au + (au >> 7);  // exact 0->0, 255->256 fixed-point scale
-            const uint32_t ia = 256U - a;
-            const int c = x * 3;
-            o_row[c + 0] = static_cast<uint8_t>((w_row[c + 0] * ia + t_row[c + 0] * a + 128U) >> 8);
-            o_row[c + 1] = static_cast<uint8_t>((w_row[c + 1] * ia + t_row[c + 1] * a + 128U) >> 8);
-            o_row[c + 2] = static_cast<uint8_t>((w_row[c + 2] * ia + t_row[c + 2] * a + 128U) >> 8);
-        }
-    }
-    return CAM_RESULT_SUCCESS;
+    return BlendTransitionAntiGhostImpl(
+        wide_view, tele_view, tele_valid_small, global_alpha, nullptr, out_canvas, out_ghost_ratio);
 }
 
 CamResult ZoomSatController::RenderZoomJpeg(const domain::SyncedDualFrame& frame,
@@ -1094,46 +1443,77 @@ CamResult ZoomSatController::RenderZoomJpeg(const domain::SyncedDualFrame& frame
                                       static_cast<double>(al.affine_w2t[4]) * y0 +
                                       static_cast<double>(al.affine_w2t[5])) * tele_scale_inv;
 
-                cv::Mat tele_view;
-                cv::warpAffine(tele_bgr, tele_view, M, cv::Size(out_width, out_height),
-                               cv::INTER_LINEAR | cv::WARP_INVERSE_MAP, cv::BORDER_REPLICATE);
-
                 const int sw = std::max(32, out_width / 4);
                 const int sh = std::max(18, out_height / 4);
-                cv::Mat Ms = M.clone();
-                Ms.at<double>(0, 0) *= static_cast<double>(out_width) / static_cast<double>(sw);
-                Ms.at<double>(0, 1) *= static_cast<double>(out_height) / static_cast<double>(sh);
-                Ms.at<double>(1, 0) *= static_cast<double>(out_width) / static_cast<double>(sw);
-                Ms.at<double>(1, 1) *= static_cast<double>(out_height) / static_cast<double>(sh);
-                cv::Mat ones_mask(tele_bgr.rows, tele_bgr.cols, CV_8UC1, cv::Scalar(255));
                 cv::Mat tele_valid_small;
-                cv::warpAffine(ones_mask, tele_valid_small, Ms, cv::Size(sw, sh),
-                               cv::INTER_NEAREST | cv::WARP_INVERSE_MAP, cv::BORDER_CONSTANT, cv::Scalar(0));
+                cv::Rect cf_roi;
+                if (BuildTeleValidMaskAndBbox(M, tele_bgr.cols, tele_bgr.rows,
+                                              out_width, out_height, sw, sh,
+                                              tele_valid_small, &cf_roi) &&
+                    cf_roi.width >= 16 && cf_roi.height >= 16) {
+                    // Warp ONLY the valid overlap bounding box (saves ~45-55% warpAffine + ShadowToe
+                    // + tone-LUT + low-pass blur work during pre-handoff Center Fusion!)
+                    cv::Mat M_roi = M.clone();
+                    M_roi.at<double>(0, 2) +=
+                        M.at<double>(0, 0) * static_cast<double>(cf_roi.x) +
+                        M.at<double>(0, 1) * static_cast<double>(cf_roi.y);
+                    M_roi.at<double>(1, 2) +=
+                        M.at<double>(1, 0) * static_cast<double>(cf_roi.x) +
+                        M.at<double>(1, 1) * static_cast<double>(cf_roi.y);
 
-                if (apply_tele_toe && !tele_view.empty()) {
-                    ColorShadingCorrector::ApplyShadowToeBgr(
-                        tele_view.data, tele_view.cols, tele_view.rows, static_cast<int>(tele_view.step), tele_toe_lut);
-                }
-                if (color_match_.load(std::memory_order_relaxed)) {
-                    // Learn Tele->Wide RGB ratio on aligned overlap so pure-Tele handoff decays smoothly!
-                    const cv::Scalar mw = cv::mean(canvas, tele_valid_small.empty() ? cv::noArray() : cv::Mat());
-                    const cv::Scalar mt = cv::mean(tele_view);
-                    if (mw[0] > 15.0 && mw[1] > 15.0 && mw[2] > 15.0 &&
-                        mt[0] > 15.0 && mt[1] > 15.0 && mt[2] > 15.0) {
-                        std::lock_guard<std::mutex> tlock(tone_mtx_);
-                        for (int c = 0; c < 3; ++c) {
-                            const float raw_g = static_cast<float>(std::max(0.80, std::min(1.25, mw[c] / mt[c])));
-                            tele_tone_gain_[c] = 0.75f * tele_tone_gain_[c] + 0.25f * raw_g;
-                        }
-                        tele_tone_ts_us_ = SteadyNowUs();
+                    cv::Mat tele_roi;
+                    cv::warpAffine(tele_bgr, tele_roi, M_roi, cf_roi.size(),
+                                   cv::INTER_LINEAR | cv::WARP_INVERSE_MAP, cv::BORDER_REPLICATE);
+
+                    if (apply_tele_toe && !tele_roi.empty()) {
+                        ColorShadingCorrector::ApplyShadowToeBgr(
+                            tele_roi.data, tele_roi.cols, tele_roi.rows,
+                            static_cast<int>(tele_roi.step), tele_toe_lut);
                     }
-                    // Align Tele tone closely onto Wide (alpha=0.05) before high-pass detail extraction
-                    (void)MatchTransitionTone(canvas, tele_view, tele_valid_small, 0.05f);
-                }
-                cv::Mat fused;
-                if (CAM_SUCCEEDED(BlendCenterFeatheredFusion(canvas, tele_view, tele_valid_small, peak_w, fused))) {
-                    canvas = std::move(fused);
-                    cf_weight_applied = peak_w;
+
+                    // Single shared quarter-res (ws, ts) + overlap means reused across tone-ratio
+                    // learning, MatchTransitionTone, and BlendCenterFeatheredFusion!
+                    QuarterResPair qr{};
+                    cv::resize(canvas, qr.ws, cv::Size(sw, sh), 0, 0, cv::INTER_AREA);
+                    cv::Rect cf_roi_s(0, 0, sw, sh);
+                    const bool is_full_cf =
+                        (cf_roi.x == 0 && cf_roi.y == 0 &&
+                         cf_roi.width == out_width && cf_roi.height == out_height);
+                    if (is_full_cf) {
+                        cv::resize(tele_roi, qr.ts, cv::Size(sw, sh), 0, 0, cv::INTER_AREA);
+                    } else {
+                        cf_roi_s = cv::Rect(cf_roi.x / 4, cf_roi.y / 4,
+                                            cf_roi.width / 4, cf_roi.height / 4);
+                        qr.ws.copyTo(qr.ts);
+                        cv::Mat ts_sub;
+                        cv::resize(tele_roi, ts_sub, cf_roi_s.size(), 0, 0, cv::INTER_AREA);
+                        ts_sub.copyTo(qr.ts(cf_roi_s));
+                    }
+                    qr.mw = cv::mean(qr.ws, tele_valid_small);
+                    qr.mt = cv::mean(qr.ts, tele_valid_small);
+                    qr.valid = true;
+
+                    if (color_match_.load(std::memory_order_relaxed)) {
+                        // Learn Tele->Wide RGB ratio on aligned overlap so pure-Tele handoff decays smoothly!
+                        if (qr.mw[0] > 15.0 && qr.mw[1] > 15.0 && qr.mw[2] > 15.0 &&
+                            qr.mt[0] > 15.0 && qr.mt[1] > 15.0 && qr.mt[2] > 15.0) {
+                            std::lock_guard<std::mutex> tlock(tone_mtx_);
+                            for (int c = 0; c < 3; ++c) {
+                                const float raw_g =
+                                    static_cast<float>(std::max(0.80, std::min(1.25, qr.mw[c] / qr.mt[c])));
+                                tele_tone_gain_[c] = 0.75f * tele_tone_gain_[c] + 0.25f * raw_g;
+                            }
+                            tele_tone_ts_us_ = SteadyNowUs();
+                        }
+                        // Align Tele tone closely onto Wide (alpha=0.05) before high-pass detail extraction
+                        (void)MatchTransitionToneImpl(
+                            canvas, tele_roi, tele_valid_small, 0.05f, &qr,
+                            is_full_cf ? nullptr : &cf_roi_s);
+                    }
+                    if (CAM_SUCCEEDED(BlendCenterFeatheredFusionImpl(
+                            canvas, tele_roi, cf_roi, tele_valid_small, peak_w, &qr, canvas))) {
+                        cf_weight_applied = peak_w;
+                    }
                 }
             }
         }
@@ -1299,14 +1679,9 @@ CamResult ZoomSatController::RenderZoomJpeg(const domain::SyncedDualFrame& frame
                 corner_inside(0.0, static_cast<double>(out_height - 1)) &&
                 corner_inside(static_cast<double>(out_width - 1), static_cast<double>(out_height - 1));
             if (!full_coverage) {
-                cv::Mat Ms = M.clone();
-                Ms.at<double>(0, 0) *= static_cast<double>(out_width) / static_cast<double>(sw);
-                Ms.at<double>(0, 1) *= static_cast<double>(out_height) / static_cast<double>(sh);
-                Ms.at<double>(1, 0) *= static_cast<double>(out_width) / static_cast<double>(sw);
-                Ms.at<double>(1, 1) *= static_cast<double>(out_height) / static_cast<double>(sh);
-                cv::Mat ones_mask(tele_bgr.rows, tele_bgr.cols, CV_8UC1, cv::Scalar(255));
-                cv::warpAffine(ones_mask, tele_valid_small, Ms, cv::Size(sw, sh),
-                               cv::INTER_NEAREST | cv::WARP_INVERSE_MAP, cv::BORDER_CONSTANT, cv::Scalar(0));
+                (void)BuildTeleValidMaskAndBbox(M, tele_bgr.cols, tele_bgr.rows,
+                                                out_width, out_height, sw, sh,
+                                                tele_valid_small, nullptr);
             }
         } else {
             const float tele_z = std::max(1.0f, z / s);
@@ -1333,26 +1708,40 @@ CamResult ZoomSatController::RenderZoomJpeg(const domain::SyncedDualFrame& frame
                 tele_view.data, tele_view.cols, tele_view.rows, static_cast<int>(tele_view.step), tele_toe_lut);
         }
 
+        // Shared quarter-res (ws, ts) + means reused across tone-bridge learning,
+        // MatchTransitionTone, and BlendTransitionAntiGhost (saves 2x resize + 2x full-res mean!).
+        const bool do_cm = color_match_.load(std::memory_order_relaxed);
+        const bool do_ag = anti_ghost_.load(std::memory_order_relaxed);
+        QuarterResPair qr{};
+        if ((do_cm || do_ag) && !wide_view.empty() && !tele_view.empty()) {
+            cv::resize(wide_view, qr.ws, cv::Size(sw, sh), 0, 0, cv::INTER_AREA);
+            cv::resize(tele_view, qr.ts, cv::Size(sw, sh), 0, 0, cv::INTER_AREA);
+            cv::Mat mask;
+            if (!tele_valid_small.empty() && tele_valid_small.size() == cv::Size(sw, sh)) {
+                mask = tele_valid_small;
+            }
+            qr.mw = cv::mean(qr.ws, mask);
+            qr.mt = cv::mean(qr.ts, mask);
+            qr.valid = true;
+        }
+
         // Lens-agnostic real-time bi-directional color/luma alignment across handoff zone
-        if (color_match_.load(std::memory_order_relaxed)) {
-            // Update learned Tele->Wide tone bridge ratio from aligned overlap
-            const cv::Scalar mw = cv::mean(wide_view);
-            const cv::Scalar mt = cv::mean(tele_view);
-            if (mw[0] > 15.0 && mw[1] > 15.0 && mw[2] > 15.0 &&
-                mt[0] > 15.0 && mt[1] > 15.0 && mt[2] > 15.0) {
+        if (do_cm && qr.valid) {
+            if (qr.mw[0] > 15.0 && qr.mw[1] > 15.0 && qr.mw[2] > 15.0 &&
+                qr.mt[0] > 15.0 && qr.mt[1] > 15.0 && qr.mt[2] > 15.0) {
                 std::lock_guard<std::mutex> tlock(tone_mtx_);
                 for (int c = 0; c < 3; ++c) {
-                    const float raw_g = static_cast<float>(std::max(0.80, std::min(1.25, mw[c] / mt[c])));
+                    const float raw_g = static_cast<float>(std::max(0.80, std::min(1.25, qr.mw[c] / qr.mt[c])));
                     tele_tone_gain_[c] = 0.70f * tele_tone_gain_[c] + 0.30f * raw_g;
                 }
                 tele_tone_ts_us_ = SteadyNowUs();
             }
-            (void)MatchTransitionTone(wide_view, tele_view, tele_valid_small, alpha);
+            (void)MatchTransitionToneImpl(wide_view, tele_view, tele_valid_small, alpha, &qr, nullptr);
         }
 
-        if (anti_ghost_.load(std::memory_order_relaxed)) {
-            (void)BlendTransitionAntiGhost(wide_view, tele_view, tele_valid_small,
-                                           alpha, canvas, &ghost_ratio);
+        if (do_ag) {
+            (void)BlendTransitionAntiGhostImpl(wide_view, tele_view, tele_valid_small,
+                                               alpha, qr.valid ? &qr : nullptr, canvas, &ghost_ratio);
             last_ghost_ratio_.store(ghost_ratio, std::memory_order_relaxed);
             CAM_TRACE_COUNTER(TRACE_MASK_ZOOM, "SAT_GhostRatio_Pct10",
                               static_cast<int64_t>(ghost_ratio * 1000.0f));

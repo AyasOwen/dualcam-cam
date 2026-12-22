@@ -3422,6 +3422,264 @@ int main() {
         REQUIRE(CAM_SUCCEEDED(svc_od.Stop()));
     }
 
+    // 39. P0/P1 Performance Regressions: TNR NEON Bit-Exactness, LSC 2D Gain Cache Hit/Invalidation
+    {
+        // 39a. ApplyMotionAdaptiveTnrStep NEON + k_lut[256] bit-exactness vs scalar reference across widths & params
+        auto scalar_tnr_ref = [](cv::Mat& cur_bgr, cv::Mat& prev_bgr, float str_in, float ns_in) {
+            const float str = std::max(0.0f, std::min(0.85f, str_in));
+            const float ns = std::max(0.0f, std::min(1.0f, ns_in));
+            const int t_lo = std::max(5, static_cast<int>(std::lround(6.0f + 10.0f * ns)));
+            const int t_hi = std::max(t_lo + 8, static_cast<int>(std::lround(static_cast<float>(t_lo) * 2.4f)));
+            const int t_span = t_hi - t_lo;
+            const int k_static = std::max(38, std::min(240, static_cast<int>(std::lround((1.0f - str) * 256.0f))));
+            const int k_range = 256 - k_static;
+            for (int y = 0; y < cur_bgr.rows; ++y) {
+                uint8_t* cr = cur_bgr.ptr<uint8_t>(y);
+                uint8_t* pr = prev_bgr.ptr<uint8_t>(y);
+                for (int x = 0; x < cur_bgr.cols; ++x) {
+                    const int c = x * 3;
+                    const int db = std::abs(static_cast<int>(cr[c + 0]) - static_cast<int>(pr[c + 0]));
+                    const int dg = std::abs(static_cast<int>(cr[c + 1]) - static_cast<int>(pr[c + 1]));
+                    const int dr = std::abs(static_cast<int>(cr[c + 2]) - static_cast<int>(pr[c + 2]));
+                    const int d = std::max(db, std::max(dg, dr));
+                    if (d >= t_hi) {
+                        pr[c + 0] = cr[c + 0];
+                        pr[c + 1] = cr[c + 1];
+                        pr[c + 2] = cr[c + 2];
+                    } else {
+                        const int k = (d <= t_lo) ? k_static : (k_static + ((d - t_lo) * k_range) / t_span);
+                        const int ik = 256 - k;
+                        const uint8_t nb = static_cast<uint8_t>((pr[c + 0] * ik + cr[c + 0] * k + 128) >> 8);
+                        const uint8_t ng = static_cast<uint8_t>((pr[c + 1] * ik + cr[c + 1] * k + 128) >> 8);
+                        const uint8_t nr = static_cast<uint8_t>((pr[c + 2] * ik + cr[c + 2] * k + 128) >> 8);
+                        cr[c + 0] = pr[c + 0] = nb;
+                        cr[c + 1] = pr[c + 1] = ng;
+                        cr[c + 2] = pr[c + 2] = nr;
+                    }
+                }
+            }
+        };
+
+        const int tnr_widths[] = {1, 3, 15, 16, 17, 31, 32, 33, 64, 640};
+        const float tnr_strs[] = {0.25f, 0.65f, 0.85f};
+        const float tnr_nss[] = {0.0f, 0.50f, 1.0f};
+        for (float s_val : tnr_strs) {
+            for (float ns_val : tnr_nss) {
+                for (int w : tnr_widths) {
+                    const int h = (w >= 640) ? 18 : 12;
+                    cv::Mat prev(h, w, CV_8UC3);
+                    cv::Mat cur(h, w, CV_8UC3);
+                    for (int y = 0; y < h; ++y) {
+                        uint8_t* pr = prev.ptr<uint8_t>(y);
+                        uint8_t* cr = cur.ptr<uint8_t>(y);
+                        for (int x = 0; x < w; ++x) {
+                            const int idx = y * w + x;
+                            // Mix small static diffs (0..t_lo), transition diffs (t_lo..t_hi), and
+                            // sparse high-motion spikes (up to 255) while keeping global MAD < 14!
+                            const int base_b = (idx * 37 + 19) & 0xFF;
+                            const int base_g = (idx * 73 + 41) & 0xFF;
+                            const int base_r = (idx * 109 + 83) & 0xFF;
+                            int delta = (idx % 23 == 0) ? ((idx * 17) % 180)
+                                                        : ((idx % 11 == 0) ? (12 + (idx % 28)) : (idx % 9));
+                            if (idx == 0) delta = 255;  // Boundary check for d=255
+                            const int sign = ((idx & 1) ? 1 : -1);
+                            pr[x * 3 + 0] = static_cast<uint8_t>(base_b);
+                            pr[x * 3 + 1] = static_cast<uint8_t>(base_g);
+                            pr[x * 3 + 2] = static_cast<uint8_t>(base_r);
+                            cr[x * 3 + 0] = static_cast<uint8_t>(std::max(0, std::min(255, base_b + sign * delta)));
+                            cr[x * 3 + 1] = static_cast<uint8_t>(std::max(0, std::min(255, base_g + sign * (delta / 2))));
+                            cr[x * 3 + 2] = static_cast<uint8_t>(std::max(0, std::min(255, base_r - sign * (delta / 3))));
+                        }
+                    }
+                    // Ensure corner extremes (0->255, 255->0, 255->255, 0->0) are tested on wide rows
+                    if (w >= 32) {
+                        prev.at<cv::Vec3b>(0, 0) = cv::Vec3b(0, 255, 255);
+                        cur.at<cv::Vec3b>(0, 0) = cv::Vec3b(255, 0, 255);
+                        prev.at<cv::Vec3b>(0, 1) = cv::Vec3b(0, 0, 255);
+                        cur.at<cv::Vec3b>(0, 1) = cv::Vec3b(0, 1, 254);
+                    }
+                    cv::Mat ref_cur = cur.clone();
+                    cv::Mat ref_prev = prev.clone();
+                    const CamResult tr = cam::application::ZoomSatController::ApplyMotionAdaptiveTnrStep(
+                        cur, prev, s_val, ns_val);
+                    if (tr == CAM_RESULT_SUCCESS) {
+                        scalar_tnr_ref(ref_cur, ref_prev, s_val, ns_val);
+                        REQUIRE(cv::countNonZero(cur.reshape(1) != ref_cur.reshape(1)) == 0);
+                        REQUIRE(cv::countNonZero(prev.reshape(1) != ref_prev.reshape(1)) == 0);
+                    }
+                }
+            }
+        }
+
+        // 39b. ColorShadingCorrector::ApplyBgr 2D gain table cache hit, tone-param preservation & invalidation
+        const std::string cache_lut_a = "/tmp/cam_test_lsc_cache_a.txt";
+        const std::string cache_lut_b = "/tmp/cam_test_lsc_cache_b.txt";
+        auto write_test_lut = [](const std::string& path, float corner_gr, float corner_gb) {
+            std::ofstream ofs(path);
+            ofs << "version=2\ngrid_w=32\ngrid_h=18\ncenter_rg=1.0\ncenter_bg=1.0\n"
+                << "edge_rg_before=1.3\nblack_floor=0.0\nsat_gain=1.0\n";
+            for (int gy = 0; gy < 18; ++gy) {
+                const float dy = (static_cast<float>(gy) - 8.5f) / 8.5f;
+                for (int gx = 0; gx < 32; ++gx) {
+                    const float dx = (static_cast<float>(gx) - 15.5f) / 15.5f;
+                    const float r2 = std::min(1.0f, 0.5f * (dx * dx + dy * dy));
+                    const float gr = 1.0f + (corner_gr - 1.0f) * r2;
+                    const float gb = 1.0f + (corner_gb - 1.0f) * r2;
+                    if (gx > 0) ofs << ' ';
+                    ofs << gr << ',' << gb;
+                }
+                ofs << '\n';
+            }
+        };
+        write_test_lut(cache_lut_a, 0.72f, 0.86f);
+        write_test_lut(cache_lut_b, 1.28f, 1.12f);
+
+        cam::application::ColorShadingCorrector lsc_cache(cache_lut_a);
+        REQUIRE(CAM_SUCCEEDED(lsc_cache.LoadFromFile()));
+        REQUIRE(lsc_cache.GetGainCacheHits() == 0U);
+        REQUIRE(lsc_cache.GetGainCacheMisses() == 0U);
+
+        cv::Mat bgr1(360, 640, CV_8UC3, cv::Scalar(160, 150, 180));
+        cv::Mat bgr2 = bgr1.clone();
+        // 1st call: cold miss builds 2D gain map
+        REQUIRE(CAM_SUCCEEDED(lsc_cache.ApplyBgr(bgr1.data, bgr1.cols, bgr1.rows, static_cast<int>(bgr1.step))));
+        REQUIRE(lsc_cache.GetGainCacheMisses() == 1U);
+        REQUIRE(lsc_cache.GetGainCacheHits() == 0U);
+        // 2nd call with same (w,h,u0,v0,uw,vh,lut_ver): cache hit & bit-exact output
+        REQUIRE(CAM_SUCCEEDED(lsc_cache.ApplyBgr(bgr2.data, bgr2.cols, bgr2.rows, static_cast<int>(bgr2.step))));
+        REQUIRE(lsc_cache.GetGainCacheMisses() == 1U);
+        REQUIRE(lsc_cache.GetGainCacheHits() == 1U);
+        REQUIRE(cv::countNonZero(bgr1.reshape(1) != bgr2.reshape(1)) == 0);
+
+        // Runtime SetToneParams does not alter 2D gain grid -> cache still hits while tone updates
+        lsc_cache.SetToneParams(8.0f, 1.15f, false);
+        cv::Mat bgr_tone(360, 640, CV_8UC3, cv::Scalar(160, 150, 180));
+        REQUIRE(CAM_SUCCEEDED(lsc_cache.ApplyBgr(bgr_tone.data, bgr_tone.cols, bgr_tone.rows, static_cast<int>(bgr_tone.step))));
+        REQUIRE(lsc_cache.GetGainCacheMisses() == 1U);
+        REQUIRE(lsc_cache.GetGainCacheHits() == 2U);
+
+        // Digital zoom ROI change (u0/v0/uw/vh) -> cache miss, then subsequent call hits
+        cv::Mat bgr_roi1(360, 640, CV_8UC3, cv::Scalar(160, 150, 180));
+        cv::Mat bgr_roi2 = bgr_roi1.clone();
+        REQUIRE(CAM_SUCCEEDED(lsc_cache.ApplyBgr(bgr_roi1.data, bgr_roi1.cols, bgr_roi1.rows,
+                                                 static_cast<int>(bgr_roi1.step), 0.25f, 0.25f, 0.50f, 0.50f)));
+        REQUIRE(lsc_cache.GetGainCacheMisses() == 2U);
+        REQUIRE(CAM_SUCCEEDED(lsc_cache.ApplyBgr(bgr_roi2.data, bgr_roi2.cols, bgr_roi2.rows,
+                                                 static_cast<int>(bgr_roi2.step), 0.25f, 0.25f, 0.50f, 0.50f)));
+        REQUIRE(lsc_cache.GetGainCacheHits() == 3U);
+        REQUIRE(cv::countNonZero(bgr_roi1.reshape(1) != bgr_roi2.reshape(1)) == 0);
+
+        // Resolution change -> cache miss, then subsequent call hits
+        cv::Mat bgr_small(180, 320, CV_8UC3, cv::Scalar(160, 150, 180));
+        REQUIRE(CAM_SUCCEEDED(lsc_cache.ApplyBgr(bgr_small.data, bgr_small.cols, bgr_small.rows,
+                                                 static_cast<int>(bgr_small.step))));
+        REQUIRE(lsc_cache.GetGainCacheMisses() == 3U);
+
+        // Reloading a different LUT bumps lut_ver -> cache invalidates and applies new gains!
+        lsc_cache.SetToneParams(0.0f, 1.0f, false);
+        cv::Mat bgr_before(360, 640, CV_8UC3, cv::Scalar(160, 150, 160));
+        REQUIRE(CAM_SUCCEEDED(lsc_cache.ApplyBgr(bgr_before.data, bgr_before.cols, bgr_before.rows,
+                                                 static_cast<int>(bgr_before.step))));
+        const uint64_t misses_before_reload = lsc_cache.GetGainCacheMisses();
+        REQUIRE(CAM_SUCCEEDED(lsc_cache.SetLutPathAndReload(cache_lut_b)));
+        cv::Mat bgr_after(360, 640, CV_8UC3, cv::Scalar(160, 150, 160));
+        REQUIRE(CAM_SUCCEEDED(lsc_cache.ApplyBgr(bgr_after.data, bgr_after.cols, bgr_after.rows,
+                                                 static_cast<int>(bgr_after.step))));
+        REQUIRE(lsc_cache.GetGainCacheMisses() == misses_before_reload + 1U);
+        // Corner R channel should drop under LUT A (0.72) and rise under LUT B (1.28)
+        REQUIRE(bgr_before.at<cv::Vec3b>(4, 4)[2] < 130);
+        REQUIRE(bgr_after.at<cv::Vec3b>(4, 4)[2] > 180);
+
+        // 39c. RenderZoomJpeg Center Fusion (ROI-scoped warpAffine + fillConvexPoly + shared 1/4-res)
+        //      and Cross-Fade end-to-end with Tele LSC 2D cache reuse
+        {
+            const int W = 1280, H = 720;
+            cv::Mat wide_y(H, W, CV_8UC1, cv::Scalar(48));
+            uint32_t seed = 9876543U;
+            auto next_rng = [&]() -> uint32_t {
+                seed = seed * 1664525U + 1013904223U;
+                return seed;
+            };
+            for (int i = 0; i < 120; ++i) {
+                const int x = 200 + static_cast<int>(next_rng() % (W - 400));
+                const int y = 120 + static_cast<int>(next_rng() % (H - 240));
+                const int rw = 16 + static_cast<int>(next_rng() % 48);
+                const int rh = 14 + static_cast<int>(next_rng() % 38);
+                const int lum = 120 + static_cast<int>(next_rng() % 130);
+                if (i % 2 == 0) {
+                    cv::rectangle(wide_y, cv::Point(x, y), cv::Point(x + rw, y + rh), cv::Scalar(lum), -1);
+                    cv::line(wide_y, cv::Point(x, y), cv::Point(x + rw, y + rh), cv::Scalar(20), 2);
+                } else {
+                    char txt[8];
+                    std::snprintf(txt, sizeof(txt), "T%02d", i);
+                    cv::putText(wide_y, txt, cv::Point(x, y), cv::FONT_HERSHEY_SIMPLEX,
+                                0.7, cv::Scalar(lum), 2);
+                }
+            }
+            cv::Mat M_w2t = cv::getRotationMatrix2D(cv::Point2f(W * 0.5f, H * 0.5f), -1.2f, 2.45f);
+            M_w2t.at<double>(0, 2) += 12.0;
+            M_w2t.at<double>(1, 2) -= 8.0;
+            cv::Mat tele_y;
+            cv::warpAffine(wide_y, tele_y, M_w2t, cv::Size(W, H), cv::INTER_LINEAR);
+
+            auto make_nv12_fb = [&](cam::domain::CameraId cid, const cv::Mat& ym, uint64_t seq) {
+                cam::domain::FrameBuffer fb{};
+                fb.valid = true;
+                fb.camera_id = cid;
+                fb.format = cam::domain::PixelFormat::NV12;
+                fb.width = W;
+                fb.height = H;
+                fb.stride = W;
+                fb.uv_stride = W;
+                fb.seq = seq;
+                fb.data.resize(static_cast<size_t>(W) * H * 3U / 2U, 128U);
+                std::memcpy(fb.data.data(), ym.data, static_cast<size_t>(W) * H);
+                return fb;
+            };
+
+            cam::domain::SyncedDualFrame df{};
+            df.wide = make_nv12_fb(cam::domain::CameraId::WIDE, wide_y, 1);
+            df.tele = make_nv12_fb(cam::domain::CameraId::TELE, tele_y, 1);
+
+            cam::application::ZoomSatController sat_opt;
+            sat_opt.SetSmoothDurationMs(0U);
+            sat_opt.SetDefaultOpticalScale(2.45f);
+            REQUIRE(CAM_SUCCEEDED(sat_opt.OnSyncedFrame(df, true)));
+            const auto al_opt = sat_opt.GetAlignment();
+            REQUIRE(al_opt.valid && al_opt.inliers >= 25);
+
+            // Center Fusion zone (z=1.90x < h_start~2.50x): exercises ROI-scoped warpAffine + fillConvexPoly
+            REQUIRE(CAM_SUCCEEDED(sat_opt.SetZoomRatio(1.90f)));
+            std::vector<uint8_t> jpg_cf1, jpg_cf2, jpg_cf_hi;
+            const uint64_t lsc_hits_before = lsc_cache.GetGainCacheHits();
+            REQUIRE(CAM_SUCCEEDED(sat_opt.RenderZoomJpeg(df, 640, 360, 72, jpg_cf1, nullptr, &lsc_cache)));
+            df.wide.seq = 2;
+            df.tele.seq = 2;
+            REQUIRE(CAM_SUCCEEDED(sat_opt.RenderZoomJpeg(df, 640, 360, 72, jpg_cf2, nullptr, &lsc_cache)));
+            // Both 640x360 Center Fusion renders use 640x360 full-FOV Tele LSC -> at least 1 cache hit!
+            REQUIRE(lsc_cache.GetGainCacheHits() > lsc_hits_before);
+            cv::Mat dec_cf = cv::imdecode(jpg_cf2, cv::IMREAD_COLOR);
+            REQUIRE(!dec_cf.empty() && dec_cf.cols == 640 && dec_cf.rows == 360);
+
+            // Also verify >640px (960x540 snapshot) path with LANCZOS4 + ROI-scoped Center Fusion
+            REQUIRE(CAM_SUCCEEDED(sat_opt.RenderZoomJpeg(df, 960, 540, 72, jpg_cf_hi, nullptr, &lsc_cache)));
+            cv::Mat dec_hi = cv::imdecode(jpg_cf_hi, cv::IMREAD_COLOR);
+            REQUIRE(!dec_hi.empty() && dec_hi.cols == 960 && dec_hi.rows == 540);
+
+            // Cross-Fade zone (z=2.65x in [h_start..h_end]): exercises shared 1/4-res + AntiGhost + ToneMatch
+            REQUIRE(CAM_SUCCEEDED(sat_opt.SetZoomRatio(2.65f)));
+            std::vector<uint8_t> jpg_xf;
+            df.wide.seq = 3;
+            df.tele.seq = 3;
+            REQUIRE(CAM_SUCCEEDED(sat_opt.RenderZoomJpeg(df, 640, 360, 72, jpg_xf, nullptr, &lsc_cache)));
+            cv::Mat dec_xf = cv::imdecode(jpg_xf, cv::IMREAD_COLOR);
+            REQUIRE(!dec_xf.empty() && dec_xf.cols == 640 && dec_xf.rows == 360);
+        }
+
+        (void)std::remove(cache_lut_a.c_str());
+        (void)std::remove(cache_lut_b.c_str());
+    }
+
     std::cout << "[test_camera_core] ALL TESTS PASSED!\n";
     return 0;
 }

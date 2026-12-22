@@ -1,4 +1,6 @@
 #include <malloc.h>
+#include <pthread.h>
+#include <sched.h>
 
 #include <atomic>
 #include <csignal>
@@ -58,6 +60,19 @@ int main(int argc, char** argv) {
     // Prevent SSH X11 forwarding (e.g. DISPLAY=localhost:10.0) from breaking headless Tegra
     // EGLStream::FrameConsumer::create() with BadParameter!
     (void)::unsetenv("DISPLAY");
+
+    // Pin main thread away from dedicated 60fps sensor cores (Core 2=CAM0, Core 3=CAM1) BEFORE
+    // creating LibArgusSource / DualCameraService so main thread and implicitly spawned Argus
+    // client helper threads inherit {0, 1, 4, 5} affinity naturally.
+    {
+        cpu_set_t cpuset;
+        CPU_ZERO(&cpuset);
+        CPU_SET(0, &cpuset);
+        CPU_SET(1, &cpuset);
+        CPU_SET(4, &cpuset);
+        CPU_SET(5, &cpuset);
+        (void)::pthread_setaffinity_np(::pthread_self(), sizeof(cpuset), &cpuset);
+    }
 
     (void)cam::LogManager::Instance().InitFileLogging(opts.log_dir, opts.console_log);
 

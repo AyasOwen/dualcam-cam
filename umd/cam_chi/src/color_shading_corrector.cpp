@@ -22,6 +22,13 @@ namespace {
 
 constexpr float kMinGain = 0.45f;
 constexpr float kMaxGain = 2.00f;
+constexpr int64_t kMaxCachedGainPixels = 1280LL * 720LL;
+
+std::atomic<uint64_t> g_next_lsc_lut_version{1};
+
+inline uint64_t AllocateLutVersion() noexcept {
+    return g_next_lsc_lut_version.fetch_add(1, std::memory_order_relaxed);
+}
 
 inline int ClampU8(int v) noexcept {
     return (v < 0) ? 0 : ((v > 255) ? 255 : v);
@@ -306,6 +313,7 @@ CamResult ColorShadingCorrector::CalibrateFromNv12Frames(
     const float ref_bg = static_cast<float>(c_bg / std::max(1, c_cnt));
 
     auto next_lut = std::make_shared<LutData>();
+    next_lut->version = AllocateLutVersion();
     next_lut->valid = true;
     float min_gr = 10.0f, max_gr = 0.0f;
     float min_gb = 10.0f, max_gb = 0.0f;
@@ -473,6 +481,7 @@ CamResult ColorShadingCorrector::CalibrateRadialFromSceneNv12(
     const float a_b = ClampF(static_cast<float>((sbg - b_b * su) / n), 0.75f, 1.20f);
 
     auto next_lut = std::make_shared<LutData>();
+    next_lut->version = AllocateLutVersion();
     next_lut->valid = true;
     float min_gr = 10.0f, max_gr = 0.0f, min_gb = 10.0f, max_gb = 0.0f;
     float max_edge_rg = 0.0f;
@@ -606,6 +615,10 @@ CamResult ColorShadingCorrector::SetLutPathAndReload(const std::string& path) {
             min_gain_b_ = 1.0f;
             max_gain_b_ = 1.0f;
         }
+        {
+            std::lock_guard<std::mutex> glock(gain_cache_mtx_);
+            expanded_gain_cache_.reset();
+        }
         calibrated_.store(false, std::memory_order_relaxed);
         UMD_LOG(UMD_LOG_LSC,
                 "CAM1 LSC LUT not found at %s (pass-through until /lsc?cal=1 or /lsc?auto=1)",
@@ -628,6 +641,7 @@ CamResult ColorShadingCorrector::LoadFromFile(const std::string& path) {
     }
 
     auto loaded = std::make_shared<LutData>();
+    loaded->version = AllocateLutVersion();
     loaded->valid = true;
     float c_rg = 1.0f, c_bg = 1.0f, e_rg = 1.0f, bf = 6.0f, sg = 1.12f;
     int file_version = 1;
@@ -720,6 +734,10 @@ CamResult ColorShadingCorrector::Reset() {
         min_gain_r_ = max_gain_r_ = 1.0f;
         min_gain_b_ = max_gain_b_ = 1.0f;
     }
+    {
+        std::lock_guard<std::mutex> glock(gain_cache_mtx_);
+        expanded_gain_cache_.reset();
+    }
     calibrated_.store(false, std::memory_order_relaxed);
     if (!lut_path_.empty()) {
         std::error_code ec;
@@ -810,41 +828,115 @@ CamResult ColorShadingCorrector::ApplyBgr(uint8_t* bgr, int width, int height, i
     CAM_TRACE_SCOPE(TRACE_MASK_LSC, "LSC::ApplyBgr");
     const uint64_t t0 = SteadyNowUs();
 
-    // Thread-local cached horizontal Q8 interpolation indices (zero heap allocs per frame!)
-    thread_local int cached_w = -1;
-    thread_local float cached_u0 = -1.0f, cached_uw = -1.0f;
-    thread_local std::vector<uint8_t> x0_arr;
-    thread_local std::vector<uint8_t> x1_arr;
-    thread_local std::vector<uint16_t> tx_q8_arr;
-    thread_local std::vector<uint16_t> pix_gr_q8;
-    thread_local std::vector<uint16_t> pix_gb_q8;
+    const bool use_2d_cache =
+        (static_cast<int64_t>(width) * static_cast<int64_t>(height)) <= kMaxCachedGainPixels;
+    std::shared_ptr<const ExpandedGainMap> gain_map;
+    if (use_2d_cache) {
+        {
+            std::lock_guard<std::mutex> glock(gain_cache_mtx_);
+            const auto& cur = expanded_gain_cache_;
+            if (cur && cur->width == width && cur->height == height &&
+                cur->lut_ver == snap->version &&
+                std::fabs(cur->u0 - u0) <= 1e-5f && std::fabs(cur->v0 - v0) <= 1e-5f &&
+                std::fabs(cur->uw - uw) <= 1e-5f && std::fabs(cur->vh - vh) <= 1e-5f) {
+                gain_map = cur;
+            }
+        }
+        if (gain_map) {
+            gain_cache_hits_.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            gain_cache_misses_.fetch_add(1, std::memory_order_relaxed);
+            auto built = std::make_shared<ExpandedGainMap>();
+            built->width = width;
+            built->height = height;
+            built->u0 = u0;
+            built->v0 = v0;
+            built->uw = uw;
+            built->vh = vh;
+            built->lut_ver = snap->version;
+            const size_t total_px = static_cast<size_t>(width) * static_cast<size_t>(height);
+            built->gr_q8.resize(total_px);
+            built->gb_q8.resize(total_px);
 
-    if (cached_w != width || std::fabs(cached_u0 - u0) > 1e-5f || std::fabs(cached_uw - uw) > 1e-5f) {
-        x0_arr.resize(static_cast<size_t>(width));
-        x1_arr.resize(static_cast<size_t>(width));
-        tx_q8_arr.resize(static_cast<size_t>(width));
-        pix_gr_q8.resize(static_cast<size_t>(width));
-        pix_gb_q8.resize(static_cast<size_t>(width));
+            std::vector<uint8_t> x0_arr(static_cast<size_t>(width));
+            std::vector<uint8_t> x1_arr(static_cast<size_t>(width));
+            std::vector<uint16_t> tx_q8_arr(static_cast<size_t>(width));
+            const float inv_w = (width > 1) ? (uw / static_cast<float>(width - 1)) : 0.0f;
+            for (int x = 0; x < width; ++x) {
+                const float nx = ClampF(u0 + static_cast<float>(x) * inv_w, 0.0f, 1.0f);
+                const float fx = ClampF(nx * static_cast<float>(kGridW) - 0.5f, 0.0f,
+                                        static_cast<float>(kGridW - 1));
+                const int x0 = static_cast<int>(fx);
+                x0_arr[x] = static_cast<uint8_t>(x0);
+                x1_arr[x] = static_cast<uint8_t>(std::min(kGridW - 1, x0 + 1));
+                tx_q8_arr[x] = static_cast<uint16_t>(std::lround((fx - static_cast<float>(x0)) * 256.0f));
+            }
+            const uint8_t* __restrict__ x0_p = x0_arr.data();
+            const uint8_t* __restrict__ x1_p = x1_arr.data();
+            const uint16_t* __restrict__ tx_p = tx_q8_arr.data();
+            int row_gr[kGridW];
+            int row_gb[kGridW];
+            const float inv_h = (height > 1) ? (vh / static_cast<float>(height - 1)) : 0.0f;
+            for (int y = 0; y < height; ++y) {
+                const float ny = ClampF(v0 + static_cast<float>(y) * inv_h, 0.0f, 1.0f);
+                const float fy = ClampF(ny * static_cast<float>(kGridH) - 0.5f, 0.0f,
+                                        static_cast<float>(kGridH - 1));
+                const int y0 = static_cast<int>(fy);
+                const int y1 = std::min(kGridH - 1, y0 + 1);
+                const int ty_q8 = static_cast<int>((fy - static_cast<float>(y0)) * 256.0f);
+                const uint16_t* gr0 = snap->gain_r_q8 + y0 * kGridW;
+                const uint16_t* gr1 = snap->gain_r_q8 + y1 * kGridW;
+                const uint16_t* gb0 = snap->gain_b_q8 + y0 * kGridW;
+                const uint16_t* gb1 = snap->gain_b_q8 + y1 * kGridW;
+                for (int gx = 0; gx < kGridW; ++gx) {
+                    row_gr[gx] = static_cast<int>(gr0[gx]) +
+                                 (((static_cast<int>(gr1[gx]) - static_cast<int>(gr0[gx])) * ty_q8) >> 8);
+                    row_gb[gx] = static_cast<int>(gb0[gx]) +
+                                 (((static_cast<int>(gb1[gx]) - static_cast<int>(gb0[gx])) * ty_q8) >> 8);
+                }
+                uint16_t* __restrict__ dst_gr =
+                    built->gr_q8.data() + static_cast<size_t>(y) * static_cast<size_t>(width);
+                uint16_t* __restrict__ dst_gb =
+                    built->gb_q8.data() + static_cast<size_t>(y) * static_cast<size_t>(width);
+                for (int x = 0; x < width; ++x) {
+                    const int i0 = x0_p[x];
+                    const int i1 = x1_p[x];
+                    const int tx = tx_p[x];
+                    dst_gr[x] = static_cast<uint16_t>(row_gr[i0] + (((row_gr[i1] - row_gr[i0]) * tx) >> 8));
+                    dst_gb[x] = static_cast<uint16_t>(row_gb[i0] + (((row_gb[i1] - row_gb[i0]) * tx) >> 8));
+                }
+            }
+            {
+                std::lock_guard<std::mutex> glock(gain_cache_mtx_);
+                expanded_gain_cache_ = built;
+            }
+            gain_map = std::move(built);
+        }
+    }
+
+    // Fallback per-row expansion buffers only for oversized still frames (>1280x720)
+    std::vector<uint8_t> fb_x0;
+    std::vector<uint8_t> fb_x1;
+    std::vector<uint16_t> fb_tx_q8;
+    std::vector<uint16_t> fb_gr_q8;
+    std::vector<uint16_t> fb_gb_q8;
+    if (!gain_map) {
+        fb_x0.resize(static_cast<size_t>(width));
+        fb_x1.resize(static_cast<size_t>(width));
+        fb_tx_q8.resize(static_cast<size_t>(width));
+        fb_gr_q8.resize(static_cast<size_t>(width));
+        fb_gb_q8.resize(static_cast<size_t>(width));
         const float inv_w = (width > 1) ? (uw / static_cast<float>(width - 1)) : 0.0f;
         for (int x = 0; x < width; ++x) {
             const float nx = ClampF(u0 + static_cast<float>(x) * inv_w, 0.0f, 1.0f);
             const float fx = ClampF(nx * static_cast<float>(kGridW) - 0.5f, 0.0f,
                                     static_cast<float>(kGridW - 1));
             const int x0 = static_cast<int>(fx);
-            x0_arr[x] = static_cast<uint8_t>(x0);
-            x1_arr[x] = static_cast<uint8_t>(std::min(kGridW - 1, x0 + 1));
-            tx_q8_arr[x] = static_cast<uint16_t>(std::lround((fx - static_cast<float>(x0)) * 256.0f));
+            fb_x0[x] = static_cast<uint8_t>(x0);
+            fb_x1[x] = static_cast<uint8_t>(std::min(kGridW - 1, x0 + 1));
+            fb_tx_q8[x] = static_cast<uint16_t>(std::lround((fx - static_cast<float>(x0)) * 256.0f));
         }
-        cached_w = width;
-        cached_u0 = u0;
-        cached_uw = uw;
     }
-
-    const uint8_t* __restrict__ x0_p = x0_arr.data();
-    const uint8_t* __restrict__ x1_p = x1_arr.data();
-    const uint16_t* __restrict__ tx_p = tx_q8_arr.data();
-    uint16_t* __restrict__ gr_row_pix = pix_gr_q8.data();
-    uint16_t* __restrict__ gb_row_pix = pix_gb_q8.data();
 
     const uint8_t* __restrict__ dehaze_lut = snap->dehaze_lut;
     const int16_t* __restrict__ sat_lut = snap->sat_extra_q8_lut;
@@ -857,29 +949,44 @@ CamResult ColorShadingCorrector::ApplyBgr(uint8_t* bgr, int width, int height, i
     const float inv_h = (height > 1) ? (vh / static_cast<float>(height - 1)) : 0.0f;
 
     for (int y = 0; y < height; ++y) {
-        const float ny = ClampF(v0 + static_cast<float>(y) * inv_h, 0.0f, 1.0f);
-        const float fy = ClampF(ny * static_cast<float>(kGridH) - 0.5f, 0.0f,
-                                static_cast<float>(kGridH - 1));
-        const int y0 = static_cast<int>(fy);
-        const int y1 = std::min(kGridH - 1, y0 + 1);
-        const int ty_q8 = static_cast<int>((fy - static_cast<float>(y0)) * 256.0f);
+        const uint16_t* __restrict__ gr_row_pix = nullptr;
+        const uint16_t* __restrict__ gb_row_pix = nullptr;
+        if (gain_map) {
+            const size_t row_off = static_cast<size_t>(y) * static_cast<size_t>(width);
+            gr_row_pix = gain_map->gr_q8.data() + row_off;
+            gb_row_pix = gain_map->gb_q8.data() + row_off;
+        } else {
+            const float ny = ClampF(v0 + static_cast<float>(y) * inv_h, 0.0f, 1.0f);
+            const float fy = ClampF(ny * static_cast<float>(kGridH) - 0.5f, 0.0f,
+                                    static_cast<float>(kGridH - 1));
+            const int y0 = static_cast<int>(fy);
+            const int y1 = std::min(kGridH - 1, y0 + 1);
+            const int ty_q8 = static_cast<int>((fy - static_cast<float>(y0)) * 256.0f);
 
-        const uint16_t* gr0 = snap->gain_r_q8 + y0 * kGridW;
-        const uint16_t* gr1 = snap->gain_r_q8 + y1 * kGridW;
-        const uint16_t* gb0 = snap->gain_b_q8 + y0 * kGridW;
-        const uint16_t* gb1 = snap->gain_b_q8 + y1 * kGridW;
-        for (int gx = 0; gx < kGridW; ++gx) {
-            row_gr[gx] = static_cast<int>(gr0[gx]) + (((static_cast<int>(gr1[gx]) - static_cast<int>(gr0[gx])) * ty_q8) >> 8);
-            row_gb[gx] = static_cast<int>(gb0[gx]) + (((static_cast<int>(gb1[gx]) - static_cast<int>(gb0[gx])) * ty_q8) >> 8);
-        }
-
-        // Pure integer horizontal row expansion (auto-vectorizable, zero float in pixel loop!)
-        for (int x = 0; x < width; ++x) {
-            const int i0 = x0_p[x];
-            const int i1 = x1_p[x];
-            const int tx = tx_p[x];
-            gr_row_pix[x] = static_cast<uint16_t>(row_gr[i0] + (((row_gr[i1] - row_gr[i0]) * tx) >> 8));
-            gb_row_pix[x] = static_cast<uint16_t>(row_gb[i0] + (((row_gb[i1] - row_gb[i0]) * tx) >> 8));
+            const uint16_t* gr0 = snap->gain_r_q8 + y0 * kGridW;
+            const uint16_t* gr1 = snap->gain_r_q8 + y1 * kGridW;
+            const uint16_t* gb0 = snap->gain_b_q8 + y0 * kGridW;
+            const uint16_t* gb1 = snap->gain_b_q8 + y1 * kGridW;
+            for (int gx = 0; gx < kGridW; ++gx) {
+                row_gr[gx] = static_cast<int>(gr0[gx]) +
+                             (((static_cast<int>(gr1[gx]) - static_cast<int>(gr0[gx])) * ty_q8) >> 8);
+                row_gb[gx] = static_cast<int>(gb0[gx]) +
+                             (((static_cast<int>(gb1[gx]) - static_cast<int>(gb0[gx])) * ty_q8) >> 8);
+            }
+            const uint8_t* __restrict__ x0_p = fb_x0.data();
+            const uint8_t* __restrict__ x1_p = fb_x1.data();
+            const uint16_t* __restrict__ tx_p = fb_tx_q8.data();
+            uint16_t* __restrict__ dst_gr = fb_gr_q8.data();
+            uint16_t* __restrict__ dst_gb = fb_gb_q8.data();
+            for (int x = 0; x < width; ++x) {
+                const int i0 = x0_p[x];
+                const int i1 = x1_p[x];
+                const int tx = tx_p[x];
+                dst_gr[x] = static_cast<uint16_t>(row_gr[i0] + (((row_gr[i1] - row_gr[i0]) * tx) >> 8));
+                dst_gb[x] = static_cast<uint16_t>(row_gb[i0] + (((row_gb[i1] - row_gb[i0]) * tx) >> 8));
+            }
+            gr_row_pix = dst_gr;
+            gb_row_pix = dst_gb;
         }
 
         uint8_t* __restrict__ p = bgr + static_cast<size_t>(y) * static_cast<size_t>(stride);
