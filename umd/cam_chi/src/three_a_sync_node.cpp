@@ -18,12 +18,22 @@ constexpr uint64_t kExpDeadbandNs = 150000ULL;          // 0.15 ms exposure dead
 constexpr double kExpDeadbandRel = 0.025;               // 2.5% relative exposure deadband
 constexpr float kGainDeadband = 0.12f;                  // Analog gain deadband
 constexpr float kAwbDeadband = 0.020f;                  // Tighter Bayer WB gain deadband for zero cyan/pink drift
-constexpr float kLumaDeadband = 3.5f;                   // Y mean deadband (0..255)
+constexpr float kCcmDeadband = 0.015f;                  // 3x3 CCM element change threshold to trigger HW update
+constexpr float kLumaDeadband = 2.5f;                   // Unaligned Y mean deadband (0..255)
+constexpr float kAlignedLumaDeadband = 1.5f;            // Aligned-overlap Y mean deadband (keeps |y_mean_diff| well <= 5.0)
 constexpr float kChromaDeadband = 0.8f;                 // Tighter Cb/Cr mean deadband (0..255) to eliminate residual tint
+constexpr float kWbTrimMin = 0.45f;                     // Allows Tele 3.6mm lower native R/B gains without ceiling/floor clipping
+constexpr float kWbTrimMax = 1.35f;                     // Bounded upper trim to prevent chromatic runaway
+constexpr uint64_t kUnlockAutoAwbSettleUs = 50000ULL;   // Ignore first ~3 frames after unlock before sampling Auto-AWB ratio
 
 template <typename T>
 T ClampVal(T v, T lo, T hi) {
     return (v < lo) ? lo : ((v > hi) ? hi : v);
+}
+
+inline float SafeGreenGain(const float awb[4]) noexcept {
+    const float g = 0.5f * (awb[1] + awb[2]);
+    return (g > 0.1f) ? g : 1.0f;
 }
 
 struct CenterYuvStats {
@@ -83,8 +93,13 @@ CenterYuvStats SampleCenterYuv(const domain::FrameBuffer& fb,
             if (use_lsc) {
                 if (apply_chroma_lsc) {
                     ColorShadingCorrector::CorrectYuvSampleFast(*lsc_lut, nx, ny, yv, cbv, crv);
-                } else if (lsc_lut->do_dehaze) {
-                    yv = static_cast<int>(lsc_lut->dehaze_lut[ClampVal(yv, 0, 255)]);
+                } else {
+                    // Always evaluate true post-LSC rendered luminance (including LSC R/B gain & dehaze
+                    // luma attenuation matching ApplyNv12ToCopy) while keeping Cb/Cr raw inside the
+                    // central low-CRA core [25%..75%] so LSC center gain never skews 3A-Sync WB trim.
+                    int lsc_y = yv, lsc_cb = cbv, lsc_cr = crv;
+                    ColorShadingCorrector::CorrectYuvSampleFast(*lsc_lut, nx, ny, lsc_y, lsc_cb, lsc_cr);
+                    yv = lsc_y;
                 }
             }
             sum_y += static_cast<double>(yv);
@@ -213,8 +228,10 @@ bool SampleAlignedOverlapYuv(const domain::FrameBuffer& wide,
             if (use_lsc) {
                 if (apply_chroma_lsc) {
                     ColorShadingCorrector::CorrectYuvSampleFast(*tele_lsc_lut, nxt, nyt, tyv_c, tcb, tcr);
-                } else if (tele_lsc_lut->do_dehaze) {
-                    tyv_c = static_cast<int>(tele_lsc_lut->dehaze_lut[ClampVal(tyv_c, 0, 255)]);
+                } else {
+                    int lsc_y = tyv, lsc_cb = tcb, lsc_cr = tcr;
+                    ColorShadingCorrector::CorrectYuvSampleFast(*tele_lsc_lut, nxt, nyt, lsc_y, lsc_cb, lsc_cr);
+                    tyv_c = lsc_y;
                 }
             }
 
@@ -226,10 +243,12 @@ bool SampleAlignedOverlapYuv(const domain::FrameBuffer& wide,
             sum_tcr += static_cast<double>(tcr);
             ++pairs;
 
+            // Judge physical surface neutrality strictly from Master (Wide), which is already
+            // white-balanced; rejecting Tele pixels with |tcb-128|>24 would blind 3A-Sync to the
+            // exact neutral surfaces when Tele has a strong initial color cast!
             const bool is_neutral =
                 (wyv >= 45 && wyv <= 230 &&
-                 std::abs(wcb - 128) <= 24 && std::abs(wcr - 128) <= 24 &&
-                 std::abs(tcb - 128) <= 24 && std::abs(tcr - 128) <= 24);
+                 std::abs(wcb - 128) <= 24 && std::abs(wcr - 128) <= 24);
             if (is_neutral) {
                 sum_nwcb += static_cast<double>(wcb);
                 sum_nwcr += static_cast<double>(wcr);
@@ -418,8 +437,8 @@ bool ThreeASyncController::BuildCrossCameraSeed(domain::CameraId target_cam,
         b_scale = wb_trim_b_;
     } else if (target_cam == domain::CameraId::WIDE && last_valid_3a_.source_cam == domain::CameraId::TELE) {
         tgt_et = src_et / static_cast<double>(ClampVal(sens_ratio_, 0.25f, 4.0f));
-        r_scale = 1.0f / std::max(0.5f, wb_trim_r_);
-        b_scale = 1.0f / std::max(0.5f, wb_trim_b_);
+        r_scale = 1.0f / std::max(kWbTrimMin, wb_trim_r_);
+        b_scale = 1.0f / std::max(kWbTrimMin, wb_trim_b_);
     }
 
     uint64_t tgt_exp = 10000000ULL;
@@ -449,12 +468,14 @@ bool ThreeASyncController::BuildCrossCameraSeed(domain::CameraId target_cam,
             if (has_tele_cal_ccm_) {
                 out_seed.apply_ccm = true;
                 ApplySaturationToCcm(tele_cal_ccm_, sat_gain, out_seed.ccm);
+            } else if (last_valid_3a_.ccm_valid) {
+                out_seed.apply_ccm = true;
+                ApplySaturationToCcm(last_valid_3a_.ccm, sat_gain, out_seed.ccm);
             } else if (tele_self_ccm_initialized_) {
                 out_seed.apply_ccm = true;
                 ApplySaturationToCcm(tele_self_ccm_, sat_gain, out_seed.ccm);
             } else {
-                out_seed.apply_ccm = last_valid_3a_.ccm_valid;
-                ApplySaturationToCcm(last_valid_3a_.ccm, sat_gain, out_seed.ccm);
+                out_seed.apply_ccm = false;
             }
         } else {
             out_seed.apply_ccm = last_valid_3a_.ccm_valid;
@@ -584,38 +605,61 @@ CamResult ThreeASyncController::SetMode(domain::ThreeASyncMode mode) {
         std::lock_guard<std::mutex> lock(mtx_);
         stats_.mode = mode;
         if (prev != mode) {
-            // Thoroughly reset EMA, CCM & WB trim history on every mode switch (OFF <-> MASTER_SLAVE_*)
+            // Thoroughly reset EMA & CCM history on every mode switch (OFF <-> MASTER_SLAVE_*)
             // so stale pre-toggle state never causes R/B overshoot or tint drift while preserving
             // the learned physical sensitivity ratio (sens_ratio_) to avoid a dark flash.
             ema_initialized_ = false;
             ccm_initialized_ = false;
-            tele_self_ccm_initialized_ = false;
-            wb_trim_r_ = 1.0f;
-            wb_trim_b_ = 1.0f;
-            wb_trim_learned_ = false;
-            stats_.wb_trim_r = 1.0f;
-            stats_.wb_trim_b = 1.0f;
             last_apply_ts_us_ = 0;
             last_feedback_ts_us_ = 0;
             unconverged_frames_ = 0;
             if (mode == domain::ThreeASyncMode::OFF) {
+                tele_self_ccm_initialized_ = false;
+                auto_wb_ratio_valid_ = false;
+                wb_trim_r_ = has_initial_wb_trim_ ? initial_wb_trim_r_ : 1.0f;
+                wb_trim_b_ = has_initial_wb_trim_ ? initial_wb_trim_b_ : 1.0f;
+                wb_trim_learned_ = false;
+                stats_.wb_trim_r = wb_trim_r_;
+                stats_.wb_trim_b = wb_trim_b_;
                 awb_ramp_active_ = false;
                 awb_ramp_step_ = 0;
                 awb_ramp_start_valid_ = false;
+                ccm_ramp_start_valid_ = false;
                 if (standalone_tele_relay_ && hw_locked_) {
                     unlock_standalone = true;
                     standalone_tele_relay_ = false;
                     hw_locked_ = false;
                 }
             } else if (mode == domain::ThreeASyncMode::MASTER_SLAVE_ALL) {
-                // Arm 3-stage smooth AWB/CCM takeover ramp (eliminates Tegra ISP 1-2 frame purple flash)
+                // Seed wb_trim from live Tele neutral-center Auto-AWB calibration (if observed in OFF/AE)
+                // or explicit initial prior so OFF -> ON ramps cleanly with ZERO purple/green flash!
+                if (auto_wb_ratio_valid_) {
+                    wb_trim_r_ = ClampVal(auto_wb_ratio_r_, kWbTrimMin, kWbTrimMax);
+                    wb_trim_b_ = ClampVal(auto_wb_ratio_b_, kWbTrimMin, kWbTrimMax);
+                } else {
+                    wb_trim_r_ = has_initial_wb_trim_ ? initial_wb_trim_r_ : 1.0f;
+                    wb_trim_b_ = has_initial_wb_trim_ ? initial_wb_trim_b_ : 1.0f;
+                }
+                wb_trim_learned_ = false;
+                stats_.wb_trim_r = wb_trim_r_;
+                stats_.wb_trim_b = wb_trim_b_;
+                // Arm 3-stage smooth AWB+CCM takeover ramp (eliminates Tegra ISP 1-2 frame purple flash)
                 awb_ramp_active_ = true;
                 awb_ramp_step_ = 0;
                 awb_ramp_start_valid_ = false;
+                ccm_ramp_start_valid_ = false;
             } else {
+                tele_self_ccm_initialized_ = false;
+                auto_wb_ratio_valid_ = false;
+                wb_trim_r_ = has_initial_wb_trim_ ? initial_wb_trim_r_ : 1.0f;
+                wb_trim_b_ = has_initial_wb_trim_ ? initial_wb_trim_b_ : 1.0f;
+                wb_trim_learned_ = false;
+                stats_.wb_trim_r = wb_trim_r_;
+                stats_.wb_trim_b = wb_trim_b_;
                 awb_ramp_active_ = false;
                 awb_ramp_step_ = 0;
                 awb_ramp_start_valid_ = false;
+                ccm_ramp_start_valid_ = false;
             }
         }
     }
@@ -652,6 +696,24 @@ void ThreeASyncController::SetInitialSensRatio(float ratio) {
         stats_.sens_ratio = sens_ratio_;
         UMD_LOG(UMD_LOG_3A_SYNC, "3A Sync pre-seeded initial sens_ratio=%.2f",
                 static_cast<double>(sens_ratio_));
+    }
+}
+
+void ThreeASyncController::SetInitialWbTrim(float r_trim, float b_trim) {
+    if (r_trim < kWbTrimMin || r_trim > kWbTrimMax || b_trim < kWbTrimMin || b_trim > kWbTrimMax) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(mtx_);
+    initial_wb_trim_r_ = ClampVal(r_trim, kWbTrimMin, kWbTrimMax);
+    initial_wb_trim_b_ = ClampVal(b_trim, kWbTrimMin, kWbTrimMax);
+    has_initial_wb_trim_ = true;
+    if (!wb_trim_learned_) {
+        wb_trim_r_ = initial_wb_trim_r_;
+        wb_trim_b_ = initial_wb_trim_b_;
+        stats_.wb_trim_r = wb_trim_r_;
+        stats_.wb_trim_b = wb_trim_b_;
+        UMD_LOG(UMD_LOG_3A_SYNC, "3A Sync pre-seeded initial wb_trim=(R=%.3f, B=%.3f)",
+                static_cast<double>(wb_trim_r_), static_cast<double>(wb_trim_b_));
     }
 }
 
@@ -769,10 +831,12 @@ float ThreeASyncController::ComputeCeilingIspGainComp(float current_isp_gain,
     const float safe_min_isp = std::max(1.0f, cap.min_isp_gain);
     const float safe_max_isp = std::max(safe_min_isp, cap.max_isp_gain);
     const float base_isp = ClampVal(current_isp_gain, safe_min_isp, safe_max_isp);
-    if (wide_mean_y <= 15.0f || tele_mean_y <= 15.0f || (wide_mean_y - tele_mean_y) <= 2.0f) {
+    if (wide_mean_y <= 15.0f || tele_mean_y <= 15.0f || (wide_mean_y - tele_mean_y) <= 1.5f) {
         return base_isp;
     }
-    const float y_ratio = ClampVal(wide_mean_y / tele_mean_y, 1.0f, 1.80f);
+    const float wy_lin = std::max(8.0f, wide_mean_y - 16.0f);
+    const float ty_lin = std::max(8.0f, tele_mean_y - 16.0f);
+    const float y_ratio = ClampVal(wy_lin / ty_lin, 1.0f, 1.90f);
     // Gamma-aware linear exposure ratio (effective ISP tone curve gamma ~1.6)
     const float linear_boost = std::pow(y_ratio, 1.6f);
     const float max_step = static_cast<float>(
@@ -913,9 +977,12 @@ void ThreeASyncController::OnPowerModeChanged(domain::SensorPowerMode new_mode) 
 
 void ThreeASyncController::ResetWbTrims() {
     std::lock_guard<std::mutex> lock(mtx_);
-    wb_trim_r_ = 1.0f;
-    wb_trim_b_ = 1.0f;
+    wb_trim_r_ = has_initial_wb_trim_ ? initial_wb_trim_r_ : 1.0f;
+    wb_trim_b_ = has_initial_wb_trim_ ? initial_wb_trim_b_ : 1.0f;
     wb_trim_learned_ = false;
+    auto_wb_ratio_valid_ = false;
+    stats_.wb_trim_r = wb_trim_r_;
+    stats_.wb_trim_b = wb_trim_b_;
     last_feedback_ts_us_ = 0;
 }
 
@@ -954,7 +1021,7 @@ CamResult ThreeASyncController::ComputeMasterDecision(const domain::SyncedDualFr
         ty = SampleCenterYuv(frame.tele, lsc_lut.get(), /*apply_chroma_lsc=*/false);
     }
     const bool yuv_valid = wy.valid && ty.valid;
-    const float luma_deadband = aligned_overlap ? 2.0f : kLumaDeadband;
+    const float luma_deadband = aligned_overlap ? kAlignedLumaDeadband : kLumaDeadband;
     const float y_delta = yuv_valid ? (ty.mean_y - wy.mean_y) : 0.0f;
     const float cb_delta = yuv_valid ? (ty.mean_cb - wy.mean_cb) : 0.0f;
     const float cr_delta = yuv_valid ? (ty.mean_cr - wy.mean_cr) : 0.0f;
@@ -1026,6 +1093,50 @@ CamResult ThreeASyncController::ComputeMasterDecision(const domain::SyncedDualFr
                             wy.valid ? wy.mean_y : -1.0f);
     }
 
+    // Track Tele's live native Auto-AWB ratio & CCM whenever Tele is NOT under manual AWB/CCM lock
+    // (including OFF & MASTER_SLAVE_AE modes and pre-lock frames), so OFF -> MASTER_SLAVE_ALL
+    // initializes wb_trim to Tele's true neutral-center white balance instead of 1.00!
+    constexpr double kEmaAlpha = 0.40;
+    const bool tele_in_auto_awb = (!hw_locked_ || !last_applied_.manual_awb);
+    const bool unlock_settled =
+        (last_unlock_ts_us_ == 0ULL) || (now_us >= last_unlock_ts_us_ + kUnlockAutoAwbSettleUs);
+    if (tele_in_auto_awb && unlock_settled) {
+        if (tm.ccm_valid) {
+            if (!tele_self_ccm_initialized_) {
+                for (int i = 0; i < 9; ++i) tele_self_ccm_[i] = tm.ccm[i];
+                tele_self_ccm_initialized_ = true;
+            } else {
+                for (int i = 0; i < 9; ++i) {
+                    tele_self_ccm_[i] = static_cast<float>(
+                        (1.0 - kEmaAlpha) * tele_self_ccm_[i] + kEmaAlpha * tm.ccm[i]);
+                }
+            }
+        }
+        if (wm.awb_valid && tm.awb_valid) {
+            const float wg = SafeGreenGain(wm.awb_gains);
+            const float tg = SafeGreenGain(tm.awb_gains);
+            const float wr = wm.awb_gains[0] / wg;
+            const float wb = wm.awb_gains[3] / wg;
+            const float tr = tm.awb_gains[0] / tg;
+            const float tb = tm.awb_gains[3] / tg;
+            if (wr > 0.1f && wb > 0.1f && tr > 0.1f && tb > 0.1f) {
+                const float r_corr = yuv_valid ? ClampVal(1.0f - 0.008f * cr_delta, 0.85f, 1.15f) : 1.0f;
+                const float b_corr = yuv_valid ? ClampVal(1.0f - 0.008f * cb_delta, 0.85f, 1.15f) : 1.0f;
+                const float meas_r = ClampVal((tr / wr) * r_corr, kWbTrimMin, kWbTrimMax);
+                const float meas_b = ClampVal((tb / wb) * b_corr, kWbTrimMin, kWbTrimMax);
+                if (!auto_wb_ratio_valid_) {
+                    auto_wb_ratio_r_ = meas_r;
+                    auto_wb_ratio_b_ = meas_b;
+                    auto_wb_ratio_valid_ = true;
+                } else {
+                    constexpr float kAutoRatioAlpha = 0.30f;
+                    auto_wb_ratio_r_ = (1.0f - kAutoRatioAlpha) * auto_wb_ratio_r_ + kAutoRatioAlpha * meas_r;
+                    auto_wb_ratio_b_ = (1.0f - kAutoRatioAlpha) * auto_wb_ratio_b_ + kAutoRatioAlpha * meas_b;
+                }
+            }
+        }
+    }
+
     // Mode OFF: unlock Slave back to independent AUTO once
     if (mode == domain::ThreeASyncMode::OFF) {
         if (hw_locked_) {
@@ -1039,7 +1150,6 @@ CamResult ThreeASyncController::ComputeMasterDecision(const domain::SyncedDualFr
     }
 
     // 2. Smooth Master 3A & CCM with damped EMA (alpha = 0.40) for crisp 2.5s Tap-to-AE convergence
-    constexpr double kEmaAlpha = 0.40;
     if (!ema_initialized_) {
         ema_exp_ns_ = wm.exposure_ns;
         ema_gain_ = wm.analog_gain;
@@ -1068,16 +1178,30 @@ CamResult ThreeASyncController::ComputeMasterDecision(const domain::SyncedDualFr
             }
         }
     }
-    // Track Tele's own native ISP CCM whenever Tele is not under manual CCM override,
-    // so spectrally different Tele lenses are NEVER forced onto Wide's ema_ccm_!
-    if (tm.ccm_valid && (!hw_locked_ || !last_applied_.apply_ccm)) {
-        if (!tele_self_ccm_initialized_) {
-            for (int i = 0; i < 9; ++i) tele_self_ccm_[i] = tm.ccm[i];
-            tele_self_ccm_initialized_ = true;
-        } else {
-            for (int i = 0; i < 9; ++i) {
-                tele_self_ccm_[i] = static_cast<float>(
-                    (1.0 - kEmaAlpha) * tele_self_ccm_[i] + kEmaAlpha * tm.ccm[i]);
+    if (tm.ccm_valid && (!hw_locked_ || !last_applied_.apply_ccm) && !tele_self_ccm_initialized_) {
+        for (int i = 0; i < 9; ++i) tele_self_ccm_[i] = tm.ccm[i];
+        tele_self_ccm_initialized_ = true;
+    }
+
+    // Seed initial wb_trim from Tele's live neutral-center calibration on first AWB lock or
+    // OFF -> MASTER_SLAVE_ALL Step 0 so Tele immediately targets Wide-matched neutrality!
+    if (mode == domain::ThreeASyncMode::MASTER_SLAVE_ALL && !hw_locked_ && !wb_trim_learned_ &&
+        wm.awb_valid && tm.awb_valid && (!awb_ramp_active_ || awb_ramp_step_ == 0U)) {
+        if (auto_wb_ratio_valid_) {
+            wb_trim_r_ = ClampVal(auto_wb_ratio_r_, kWbTrimMin, kWbTrimMax);
+            wb_trim_b_ = ClampVal(auto_wb_ratio_b_, kWbTrimMin, kWbTrimMax);
+        } else if (!has_initial_wb_trim_) {
+            const float wg = SafeGreenGain(wm.awb_gains);
+            const float tg = SafeGreenGain(tm.awb_gains);
+            const float wr = wm.awb_gains[0] / wg;
+            const float wb = wm.awb_gains[3] / wg;
+            const float tr = tm.awb_gains[0] / tg;
+            const float tb = tm.awb_gains[3] / tg;
+            if (wr > 0.1f && wb > 0.1f && tr > 0.1f && tb > 0.1f) {
+                const float r_corr = yuv_valid ? ClampVal(1.0f - 0.008f * cr_delta, 0.85f, 1.15f) : 1.0f;
+                const float b_corr = yuv_valid ? ClampVal(1.0f - 0.008f * cb_delta, 0.85f, 1.15f) : 1.0f;
+                wb_trim_r_ = ClampVal((tr / wr) * r_corr, kWbTrimMin, kWbTrimMax);
+                wb_trim_b_ = ClampVal((tb / wb) * b_corr, kWbTrimMin, kWbTrimMax);
             }
         }
     }
@@ -1092,13 +1216,17 @@ CamResult ThreeASyncController::ComputeMasterDecision(const domain::SyncedDualFr
     bool trim_adjusted = false;
     const bool freeze_sens = last_slew_clamped_;
     stats_.sens_ratio_frozen = freeze_sens;
-    if (hw_locked_ && yuv_valid &&
-        (last_feedback_ts_us_ == 0 || (now_us - last_feedback_ts_us_) >= kFeedbackSettleUs)) {
+    const bool feedback_settled =
+        (last_feedback_ts_us_ == 0 || (now_us - last_feedback_ts_us_) >= kFeedbackSettleUs);
+    if (hw_locked_ && yuv_valid && feedback_settled) {
         // 3a. Luma ratio feedback -> adapts sensitivity ratio between Master & Slave
+        //     Uses black-subtracted BT.601 studio-range luma (Y-16) for accurate physical EV ratio.
         if (!freeze_sens && wy.mean_y > 15.0f && ty.mean_y > 15.0f && std::fabs(y_delta) > luma_deadband) {
-            const float ratio_meas = ClampVal(wy.mean_y / ty.mean_y, 0.78f, 1.28f);
-            const float gamma_ratio = ClampVal(std::pow(ratio_meas, 1.6f), 0.72f, 1.42f);
-            const float gain_k = (std::fabs(y_delta) > 6.0f) ? 0.50f : 0.35f;
+            const float wy_lin = std::max(8.0f, wy.mean_y - 16.0f);
+            const float ty_lin = std::max(8.0f, ty.mean_y - 16.0f);
+            const float ratio_meas = ClampVal(wy_lin / ty_lin, 0.75f, 1.35f);
+            const float gamma_ratio = ClampVal(std::pow(ratio_meas, 1.6f), 0.68f, 1.55f);
+            const float gain_k = (std::fabs(y_delta) > 5.0f) ? 0.55f : 0.40f;
             const float next_sens = ClampVal(sens_ratio_ * (1.0f + gain_k * (gamma_ratio - 1.0f)), 0.25f, 4.0f);
             if (std::fabs(next_sens - sens_ratio_) > 0.004f) {
                 sens_ratio_ = next_sens;
@@ -1108,37 +1236,38 @@ CamResult ThreeASyncController::ComputeMasterDecision(const domain::SyncedDualFr
         }
         // 3b. Neutral-pixel chromaticity feedback -> adapts R/B WB trim across lenses/sensors.
         //     Paused during AWB takeover ramp so intermediate ramp frames never skew wb_trim.
-        //     Bounded tightly to [0.88, 1.15] so cross-lens trim can never run away into green/cyan.
+        //     Range [0.45, 1.35] accommodates Tele 3.6mm's significantly lower native R/B gains
+        //     without clamping while staying bounded against runaway. When unaligned with LSC active,
+        //     uses a slightly wider deadband (2.0) on central low-CRA core pixels so severe color
+        //     cast still converges without chasing minor unaligned FOV differences.
         if (mode == domain::ThreeASyncMode::MASTER_SLAVE_ALL && !awb_ramp_active_) {
-            if (lsc_lut && !aligned_overlap) {
-                if (!wb_trim_learned_ &&
-                    (std::fabs(wb_trim_r_ - 1.0f) > 0.005f || std::fabs(wb_trim_b_ - 1.0f) > 0.005f)) {
-                    wb_trim_r_ = 1.0f;
-                    wb_trim_b_ = 1.0f;
+            const float chroma_db = (lsc_lut && !aligned_overlap) ? 2.0f : kChromaDeadband;
+            if (std::fabs(cb_delta) > chroma_db) {
+                const bool large_cb = (std::fabs(cb_delta) > 8.0f);
+                const float k_cb = large_cb ? 0.014f : 0.009f;
+                const float step_lo = large_cb ? 0.82f : 0.93f;
+                const float step_hi = large_cb ? 1.20f : 1.07f;
+                const float b_step = ClampVal(1.0f - k_cb * cb_delta, step_lo, step_hi);
+                const float next_b = ClampVal(wb_trim_b_ * b_step, kWbTrimMin, kWbTrimMax);
+                if (std::fabs(next_b - wb_trim_b_) > 0.004f) {
+                    wb_trim_b_ = next_b;
                     trim_adjusted = true;
                 }
-            } else {
-                constexpr float wb_min = 0.88f;
-                constexpr float wb_max = 1.15f;
-                if (std::fabs(cb_delta) > kChromaDeadband) {
-                    const float b_step = ClampVal(1.0f - 0.008f * cb_delta, 0.93f, 1.07f);
-                    const float next_b = ClampVal(wb_trim_b_ * b_step, wb_min, wb_max);
-                    if (std::fabs(next_b - wb_trim_b_) > 0.004f) {
-                        wb_trim_b_ = next_b;
-                        trim_adjusted = true;
-                    }
+            }
+            if (std::fabs(cr_delta) > chroma_db) {
+                const bool large_cr = (std::fabs(cr_delta) > 8.0f);
+                const float k_cr = large_cr ? 0.014f : 0.009f;
+                const float step_lo = large_cr ? 0.82f : 0.93f;
+                const float step_hi = large_cr ? 1.20f : 1.07f;
+                const float r_step = ClampVal(1.0f - k_cr * cr_delta, step_lo, step_hi);
+                const float next_r = ClampVal(wb_trim_r_ * r_step, kWbTrimMin, kWbTrimMax);
+                if (std::fabs(next_r - wb_trim_r_) > 0.004f) {
+                    wb_trim_r_ = next_r;
+                    trim_adjusted = true;
                 }
-                if (std::fabs(cr_delta) > kChromaDeadband) {
-                    const float r_step = ClampVal(1.0f - 0.008f * cr_delta, 0.93f, 1.07f);
-                    const float next_r = ClampVal(wb_trim_r_ * r_step, wb_min, wb_max);
-                    if (std::fabs(next_r - wb_trim_r_) > 0.004f) {
-                        wb_trim_r_ = next_r;
-                        trim_adjusted = true;
-                    }
-                }
-                if (aligned_overlap) {
-                    wb_trim_learned_ = true;
-                }
+            }
+            if (aligned_overlap) {
+                wb_trim_learned_ = true;
             }
         }
         if (trim_adjusted) {
@@ -1212,7 +1341,8 @@ CamResult ThreeASyncController::ComputeMasterDecision(const domain::SyncedDualFr
     const bool at_analog_ceiling =
         (tgt_exp >= (cap.max_exp_ns * 98ULL) / 100ULL) &&
         (tgt_gain >= cap.max_gain * 0.98f);
-    if (at_analog_ceiling && yuv_valid && wy.mean_y > 15.0f && ty.mean_y > 15.0f &&
+    if (at_analog_ceiling && (!hw_locked_ || feedback_settled) &&
+        yuv_valid && wy.mean_y > 15.0f && ty.mean_y > 15.0f &&
         y_delta < -luma_deadband && cap.max_isp_gain > cap.min_isp_gain + 0.01f) {
         const float cur_isp = std::max(tm.isp_digital_gain,
                                        hw_locked_ ? last_applied_.isp_digital_gain : 1.0f);
@@ -1227,6 +1357,7 @@ CamResult ThreeASyncController::ComputeMasterDecision(const domain::SyncedDualFr
                 sens_ratio_ = ClampVal(static_cast<float>(ceiling_et / master_et), 0.25f, 4.0f);
                 sens_ratio_learned_ = true;
             }
+            last_feedback_ts_us_ = now_us;
             trim_adjusted = true;
         }
     }
@@ -1240,10 +1371,10 @@ CamResult ThreeASyncController::ComputeMasterDecision(const domain::SyncedDualFr
                     static_cast<double>(y_delta), static_cast<double>(cb_delta), static_cast<double>(cr_delta));
 
     float tgt_awb[4] = {
-        ema_awb_[0] * wb_trim_r_,
+        ClampVal(ema_awb_[0] * wb_trim_r_, 0.5f, 8.0f),
         ema_awb_[1],
         ema_awb_[2],
-        ema_awb_[3] * wb_trim_b_
+        ClampVal(ema_awb_[3] * wb_trim_b_, 0.5f, 8.0f)
     };
 
     stats_.target_exp_ns = tgt_exp;
@@ -1253,34 +1384,49 @@ CamResult ThreeASyncController::ComputeMasterDecision(const domain::SyncedDualFr
     stats_.wb_trim_b = wb_trim_b_;
 
     const bool want_awb = (mode == domain::ThreeASyncMode::MASTER_SLAVE_ALL) && wm.awb_valid;
-    // Decoupled Tele CCM policy: NEVER force Wide's ema_ccm_ onto spectrally different Tele.
-    // Use Tele's explicitly calibrated CCM if provided, or Tele's own captured ISP CCM when a
-    // non-unity saturation gain is requested; otherwise leave apply_ccm=false so Tegra ISP
-    // applies Tele's native calibrated CCM dynamically.
+    // Matched-illuminant Tele CCM policy:
+    //   1) Explicit Tele calibrated CCM (if configured for a spectrally distinct sensor),
+    //   2) Master (Wide)'s clean scene-illuminant CCM (same IMX219 CFA without Tele's CRA edge bias;
+    //      avoids LibArgus AWB_MODE_MANUAL + setColorCorrectionMatrixEnable(false) amplifying color cast),
+    //   3) Tele's own captured CCM only as fallback when Master CCM is unavailable.
     const float sat_gain = slave_sat_gain_.load(std::memory_order_relaxed);
-    const bool non_unity_sat = (std::fabs(sat_gain - 1.0f) >= 0.005f);
     bool want_ccm = false;
     float chosen_ccm[9]{1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f};
     if (want_awb && cap.supports_hw_ccm) {
         if (has_tele_cal_ccm_) {
             ApplySaturationToCcm(tele_cal_ccm_, sat_gain, chosen_ccm);
             want_ccm = true;
-        } else if (tele_self_ccm_initialized_ && non_unity_sat) {
+        } else if (ccm_initialized_) {
+            ApplySaturationToCcm(ema_ccm_, sat_gain, chosen_ccm);
+            want_ccm = true;
+        } else if (tele_self_ccm_initialized_) {
             ApplySaturationToCcm(tele_self_ccm_, sat_gain, chosen_ccm);
             want_ccm = true;
         }
     }
 
     // Staged 3-step takeover ramp on OFF -> MASTER_SLAVE_ALL:
-    // avoids switching AWB_MODE_MANUAL + wbGains jump + CCM in a single repeat() call,
-    // which otherwise causes a 1-2 frame Tegra ISP pipeline R/B overshoot purple flash.
+    // smoothly interpolates BOTH WB gains (from live Tele WB -> calibrated target WB) and 3x3 CCM
+    // (from live Tele CCM -> target CCM, preserving row-sum=1 neutral-gray invariance) across 3 steps,
+    // preventing Tegra ISP 1-2 frame R/B overshoot purple flash.
     bool applied_manual_awb = want_awb;
     bool applied_ccm = want_ccm;
     float applied_awb[4] = {tgt_awb[0], tgt_awb[1], tgt_awb[2], tgt_awb[3]};
+    float applied_ccm_mat[9];
+    for (int i = 0; i < 9; ++i) applied_ccm_mat[i] = chosen_ccm[i];
     if (awb_ramp_active_ && mode == domain::ThreeASyncMode::MASTER_SLAVE_ALL) {
         if (awb_ramp_step_ == 0U && !awb_ramp_start_valid_ && tm.awb_valid) {
             for (int i = 0; i < 4; ++i) awb_ramp_start_[i] = tm.awb_gains[i];
             awb_ramp_start_valid_ = true;
+        }
+        if (awb_ramp_step_ == 0U && !ccm_ramp_start_valid_) {
+            if (tm.ccm_valid) {
+                for (int i = 0; i < 9; ++i) ccm_ramp_start_[i] = tm.ccm[i];
+                ccm_ramp_start_valid_ = true;
+            } else if (tele_self_ccm_initialized_) {
+                for (int i = 0; i < 9; ++i) ccm_ramp_start_[i] = tele_self_ccm_[i];
+                ccm_ramp_start_valid_ = true;
+            }
         }
         if (want_awb) {
             if (awb_ramp_start_valid_) {
@@ -1288,9 +1434,18 @@ CamResult ThreeASyncController::ComputeMasterDecision(const domain::SyncedDualFr
                                        ? 0.0f
                                        : ((awb_ramp_step_ == 1U) ? 0.50f : 1.0f);
                 for (int i = 0; i < 4; ++i) {
-                    applied_awb[i] = awb_ramp_start_[i] + frac * (tgt_awb[i] - awb_ramp_start_[i]);
+                    applied_awb[i] = ClampVal(
+                        awb_ramp_start_[i] + frac * (tgt_awb[i] - awb_ramp_start_[i]), 0.5f, 8.0f);
                 }
-                applied_ccm = (awb_ramp_step_ >= (kAwbRampTotalSteps - 1U)) ? want_ccm : false;
+                if (want_ccm && ccm_ramp_start_valid_) {
+                    for (int i = 0; i < 9; ++i) {
+                        applied_ccm_mat[i] =
+                            ccm_ramp_start_[i] + frac * (chosen_ccm[i] - ccm_ramp_start_[i]);
+                    }
+                    applied_ccm = true;
+                } else {
+                    applied_ccm = (awb_ramp_step_ >= (kAwbRampTotalSteps - 1U)) ? want_ccm : false;
+                }
             } else {
                 if (awb_ramp_step_ == 0U) {
                     applied_manual_awb = false;
@@ -1333,6 +1488,14 @@ CamResult ThreeASyncController::ComputeMasterDecision(const domain::SyncedDualFr
                 }
             }
         }
+        if (!need_update && applied_ccm) {
+            for (int i = 0; i < 9; ++i) {
+                if (std::fabs(applied_ccm_mat[i] - last_applied_.ccm[i]) > kCcmDeadband) {
+                    need_update = true;
+                    break;
+                }
+            }
+        }
     }
 
     if (!converged) {
@@ -1358,7 +1521,7 @@ CamResult ThreeASyncController::ComputeMasterDecision(const domain::SyncedDualFr
     out_decision.target_ctrl.analog_gain = tgt_gain;
     out_decision.target_ctrl.isp_digital_gain = tgt_isp;
     for (int i = 0; i < 4; ++i) out_decision.target_ctrl.awb_gains[i] = applied_awb[i];
-    for (int i = 0; i < 9; ++i) out_decision.target_ctrl.ccm[i] = chosen_ccm[i];
+    for (int i = 0; i < 9; ++i) out_decision.target_ctrl.ccm[i] = applied_ccm_mat[i];
     out_decision.target_ctrl.seq_id = ++ctrl_seq_;
     return CAM_RESULT_SUCCESS;
 }
@@ -1379,15 +1542,21 @@ CamResult ThreeASyncController::ApplySlaveControl(const ThreeASyncDecision& deci
 
     if (CAM_SUCCEEDED(res)) {
         std::lock_guard<std::mutex> lock(mtx_);
+        const bool was_manual_awb = hw_locked_ && last_applied_.manual_awb;
+        const bool now_manual_awb = decision.target_ctrl.manual_ae && decision.target_ctrl.manual_awb;
         hw_locked_ = decision.target_ctrl.manual_ae;
         last_applied_ = decision.target_ctrl;
         const uint64_t applied_now_us = SteadyNowUs();
         last_apply_ts_us_ = applied_now_us;
+        if (was_manual_awb && !now_manual_awb) {
+            last_unlock_ts_us_ = applied_now_us;
+        }
         if (decision.target_ctrl.manual_ae && awb_ramp_active_) {
             ++awb_ramp_step_;
             if (awb_ramp_step_ >= kAwbRampTotalSteps) {
                 awb_ramp_active_ = false;
                 awb_ramp_start_valid_ = false;
+                ccm_ramp_start_valid_ = false;
                 last_feedback_ts_us_ = applied_now_us;
             }
         }

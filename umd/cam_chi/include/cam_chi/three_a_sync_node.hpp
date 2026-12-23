@@ -48,6 +48,7 @@ public:
     domain::ThreeASyncMode GetMode() const noexcept;
     void SetMaxSlewEvPerStep(float max_ev);
     void SetInitialSensRatio(float ratio);
+    void SetInitialWbTrim(float r_trim, float b_trim);
     void SetPreferExposureOverIspGain(bool enable);
     bool IsPreferExposureOverIspGain() const noexcept {
         return prefer_exp_over_isp_gain_.load(std::memory_order_relaxed);
@@ -57,9 +58,10 @@ public:
     float GetSlaveSaturationGain() const noexcept {
         return slave_sat_gain_.load(std::memory_order_relaxed);
     }
-    // Optional Tele-specific calibrated 3x3 CCM (decoupled from Wide's spectrally different CCM).
-    // When disabled (default), 3A-Sync leaves Tele's native Tegra ISP CCM active unless a custom
-    // non-unity saturation gain is requested on Tele's own captured CCM.
+    // Optional Tele-specific calibrated 3x3 CCM override for spectrally different sensors.
+    // When disabled (default), 3A-Sync applies Master (Wide)'s clean scene-illuminant CCM
+    // (same-CFA IMX219 pairing) so LibArgus AWB_MODE_MANUAL never leaves Tele on a CRA-skewed
+    // or uncoupled native CCM, falling back to Tele's own captured CCM only if Wide has none.
     void SetTeleCalibratedCcm(const float ccm[9], bool enable = true);
     bool HasTeleCalibratedCcm() const noexcept;
     bool IsAwbRampActive() const noexcept;
@@ -165,6 +167,19 @@ private:
     uint32_t awb_ramp_step_{0};
     bool awb_ramp_start_valid_{false};
     float awb_ramp_start_[4]{1.0f, 1.0f, 1.0f, 1.0f};
+    bool ccm_ramp_start_valid_{false};
+    float ccm_ramp_start_[9]{1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f};
+
+    // Live Tele/Wide Auto-AWB neutral-center calibration ratio (tracked whenever Tele runs Auto-AWB)
+    bool auto_wb_ratio_valid_{false};
+    float auto_wb_ratio_r_{1.0f};
+    float auto_wb_ratio_b_{1.0f};
+    uint64_t last_unlock_ts_us_{0};
+
+    // Optional calibrated initial WB trim prior (0 = auto-seed from live center-neutral ratio)
+    bool has_initial_wb_trim_{false};
+    float initial_wb_trim_r_{1.0f};
+    float initial_wb_trim_b_{1.0f};
 
     // Sensor-agnostic closed-loop adaptation factors (handle lens F-stop / IR-cut / sensor swap)
     float sens_ratio_{1.0f};

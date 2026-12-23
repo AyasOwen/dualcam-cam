@@ -4652,30 +4652,37 @@ int main() {
             REQUIRE(CAM_SUCCEEDED(ctrl.ComputeMasterDecision(pair, dec, &al, &lsc)));
             REQUIRE(std::fabs(dec.cb_delta) < 1.0f);
             REQUIRE(std::fabs(dec.cr_delta) < 1.0f);
-            // Decoupled CCM: MUST NOT force Wide's CCM onto Tele!
-            REQUIRE(!dec.target_ctrl.apply_ccm);
+            // Post-LSC luminance tracking: cam1_lsc_3.6mm outer gain_r<1 & dehaze darken post-LSC Y,
+            // so 3A-Sync MUST see negative y_delta (< -1.5Y) rather than ignoring LSC luma attenuation!
+            REQUIRE(dec.y_delta < -1.5f);
+            // Matched-illuminant CCM: MUST apply Master (Wide)'s clean CCM in AWB_MODE_MANUAL
+            // (leaving apply_ccm=false in LibArgus AWB_MODE_MANUAL amplifies magenta color cast!).
+            REQUIRE(dec.target_ctrl.apply_ccm);
+            REQUIRE(std::fabs(dec.target_ctrl.ccm[0] - wide_ccm[0]) < 0.01f);
             REQUIRE(CAM_SUCCEEDED(ctrl.ApplySlaveControl(dec)));
 
-            // After settle window, wb_trim_r_/b_ MUST stay ~1.00 (NEVER crushed to 0.83/0.80 by center LSC gain!)
+            // After settle window, wb_trim_r_/b_ MUST stay ~1.00 (NEVER crushed by center LSC gain!)
             std::this_thread::sleep_for(std::chrono::milliseconds(85));
             cam::application::ThreeASyncDecision dec2{};
             REQUIRE(CAM_SUCCEEDED(ctrl.ComputeMasterDecision(pair, dec2, &al, &lsc)));
             const auto st = ctrl.GetStats();
             REQUIRE(std::fabs(st.wb_trim_r - 1.0f) < 0.01f);
             REQUIRE(std::fabs(st.wb_trim_b - 1.0f) < 0.01f);
+            REQUIRE(CAM_SUCCEEDED(ctrl.ApplySlaveControl(dec2)));
 
-            // 43b. Tele CCM decoupling: non-unity sat_gain uses Tele's OWN captured CCM, NOT Wide's CCM;
-            //      explicit SetTeleCalibratedCcm overrides cleanly.
+            // 43b. Matched-illuminant Tele CCM: non-unity sat_gain composes onto Wide's clean CCM,
+            //      explicit SetTeleCalibratedCcm overrides cleanly, and missing Wide CCM falls back
+            //      to Tele's own captured CCM.
             ctrl.SetSlaveSaturationGain(1.10f);
             std::this_thread::sleep_for(std::chrono::milliseconds(55));
-            cam::application::ThreeASyncDecision dec_self_ccm{};
-            REQUIRE(CAM_SUCCEEDED(ctrl.ComputeMasterDecision(pair, dec_self_ccm, &al, &lsc)));
-            REQUIRE(dec_self_ccm.should_apply_hw);
-            REQUIRE(dec_self_ccm.target_ctrl.apply_ccm);
-            float expected_tele_sat[9]{};
-            cam::application::ThreeASyncController::ApplySaturationToCcm(tele_native_ccm, 1.10f, expected_tele_sat);
-            REQUIRE(std::fabs(dec_self_ccm.target_ctrl.ccm[0] - expected_tele_sat[0]) < 0.02f);
-            REQUIRE(std::fabs(dec_self_ccm.target_ctrl.ccm[0] - wide_ccm[0]) > 0.20f);
+            cam::application::ThreeASyncDecision dec_wide_sat{};
+            REQUIRE(CAM_SUCCEEDED(ctrl.ComputeMasterDecision(pair, dec_wide_sat, &al, &lsc)));
+            REQUIRE(dec_wide_sat.should_apply_hw);
+            REQUIRE(dec_wide_sat.target_ctrl.apply_ccm);
+            float expected_wide_sat[9]{};
+            cam::application::ThreeASyncController::ApplySaturationToCcm(wide_ccm, 1.10f, expected_wide_sat);
+            REQUIRE(std::fabs(dec_wide_sat.target_ctrl.ccm[0] - expected_wide_sat[0]) < 0.02f);
+            REQUIRE(CAM_SUCCEEDED(ctrl.ApplySlaveControl(dec_wide_sat)));
 
             const float cal_ccm[9] = {1.30f, -0.20f, -0.10f, -0.10f, 1.20f, -0.10f, 0.0f, -0.15f, 1.15f};
             ctrl.SetSlaveSaturationGain(1.00f);
@@ -4684,22 +4691,93 @@ int main() {
             std::this_thread::sleep_for(std::chrono::milliseconds(55));
             cam::application::ThreeASyncDecision dec_cal{};
             REQUIRE(CAM_SUCCEEDED(ctrl.ComputeMasterDecision(pair, dec_cal, &al, &lsc)));
+            REQUIRE(dec_cal.should_apply_hw);
             REQUIRE(dec_cal.target_ctrl.apply_ccm);
             REQUIRE(std::fabs(dec_cal.target_ctrl.ccm[0] - 1.30f) < 0.005f);
+            REQUIRE(CAM_SUCCEEDED(ctrl.ApplySlaveControl(dec_cal)));
 
-            // 43c. SetMode(OFF) -> SetMode(MASTER_SLAVE_ALL): complete WB trim/EMA/CCM reset + 3-step smooth ramp
-            // First perturb wb_trim via tinted Tele frames while locked
-            cam::domain::SyncedDualFrame tinted = pair;
-            tinted.tele = make_nv12_core_edge(320, 180, 128, 150, 152, 150, 152);
-            tinted.tele.meta = pair.tele.meta;
-            std::this_thread::sleep_for(std::chrono::milliseconds(85));
-            cam::application::ThreeASyncDecision dtint{};
-            REQUIRE(CAM_SUCCEEDED(ctrl.ComputeMasterDecision(tinted, dtint, &al, &lsc)));
-            REQUIRE(ctrl.GetStats().wb_trim_r < 0.99f);
-            REQUIRE(ctrl.GetStats().wb_trim_r >= 0.88f);  // Tight lower clamp prevents green/cyan runaway
-            REQUIRE(ctrl.GetStats().wb_trim_b >= 0.88f);
+            // Fallback when Master has no CCM: uses Tele's own captured CCM cleanly
+            {
+                auto fb_slave = std::make_shared<Mock3ACcmSource>();
+                cam::application::ThreeASyncController fb_ctrl(
+                    fb_slave, cam::domain::ThreeASyncMode::MASTER_SLAVE_ALL);
+                cam::domain::SyncedDualFrame no_wccm = pair;
+                no_wccm.wide.meta.ccm_valid = false;
+                cam::application::ThreeASyncDecision dec_fb{};
+                REQUIRE(CAM_SUCCEEDED(fb_ctrl.ComputeMasterDecision(no_wccm, dec_fb, &al, &lsc)));
+                REQUIRE(dec_fb.target_ctrl.apply_ccm);
+                REQUIRE(std::fabs(dec_fb.target_ctrl.ccm[0] - tele_native_ccm[0]) < 0.01f);
+            }
 
-            // Toggle OFF -> wb_trim resets to 1.00 immediately
+            // 43c. Relaxed wb_trim bounds [0.45, 1.35], Wide-only neutral filter on heavy magenta,
+            //      unaligned LSC convergence, and zero-purple OFF -> MASTER_SLAVE_ALL AWB+CCM ramp
+            // Heavy magenta Tele (cb=162, cr=166 -> |tcb-128|>24!) MUST drive wb_trim BELOW 0.88f
+            // and clamp safely at >= 0.45f (no longer pinned at 0.88f!).
+            cam::domain::SyncedDualFrame magenta = pair;
+            magenta.tele = make_nv12_core_edge(320, 180, 128, 162, 166, 162, 166);
+            magenta.tele.meta = pair.tele.meta;
+            for (int iter = 0; iter < 5; ++iter) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(80));
+                cam::application::ThreeASyncDecision dmag{};
+                REQUIRE(CAM_SUCCEEDED(ctrl.ComputeMasterDecision(magenta, dmag, &al, &lsc)));
+                REQUIRE(dmag.cb_delta > 25.0f);
+                REQUIRE(dmag.cr_delta > 25.0f);
+                if (dmag.should_apply_hw) {
+                    REQUIRE(CAM_SUCCEEDED(ctrl.ApplySlaveControl(dmag)));
+                }
+            }
+            REQUIRE(ctrl.GetStats().wb_trim_r < 0.70f);
+            REQUIRE(ctrl.GetStats().wb_trim_b < 0.70f);
+            REQUIRE(ctrl.GetStats().wb_trim_r >= 0.45f);
+            REQUIRE(ctrl.GetStats().wb_trim_b >= 0.45f);
+
+            // Unaligned + LSC active with strong magenta MUST ALSO converge wb_trim below 0.88f
+            {
+                auto unal_slave = std::make_shared<Mock3ACcmSource>();
+                cam::application::ThreeASyncController unal_ctrl(
+                    unal_slave, cam::domain::ThreeASyncMode::MASTER_SLAVE_ALL);
+                cam::application::ThreeASyncDecision du0{};
+                REQUIRE(CAM_SUCCEEDED(unal_ctrl.ComputeMasterDecision(magenta, du0, nullptr, &lsc)));
+                REQUIRE(CAM_SUCCEEDED(unal_ctrl.ApplySlaveControl(du0)));
+                for (int iter = 0; iter < 3; ++iter) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(80));
+                    cam::application::ThreeASyncDecision du{};
+                    REQUIRE(CAM_SUCCEEDED(unal_ctrl.ComputeMasterDecision(magenta, du, nullptr, &lsc)));
+                    if (du.should_apply_hw) {
+                        REQUIRE(CAM_SUCCEEDED(unal_ctrl.ApplySlaveControl(du)));
+                    }
+                }
+                REQUIRE(unal_ctrl.GetStats().wb_trim_r < 0.80f);
+                REQUIRE(unal_ctrl.GetStats().wb_trim_b < 0.80f);
+                REQUIRE(unal_ctrl.GetStats().wb_trim_r >= 0.45f);
+            }
+
+            // Green-cast upper bound check: wb_trim never exceeds 1.35f
+            {
+                auto grn_slave = std::make_shared<Mock3ACcmSource>();
+                cam::application::ThreeASyncController grn_ctrl(
+                    grn_slave, cam::domain::ThreeASyncMode::MASTER_SLAVE_ALL);
+                cam::domain::SyncedDualFrame green_f = pair;
+                green_f.tele = make_nv12_core_edge(320, 180, 128, 92, 92, 92, 92);
+                green_f.tele.meta = pair.tele.meta;
+                cam::application::ThreeASyncDecision dg0{};
+                REQUIRE(CAM_SUCCEEDED(grn_ctrl.ComputeMasterDecision(green_f, dg0, &al, &lsc)));
+                REQUIRE(CAM_SUCCEEDED(grn_ctrl.ApplySlaveControl(dg0)));
+                for (int iter = 0; iter < 5; ++iter) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(80));
+                    cam::application::ThreeASyncDecision dg{};
+                    REQUIRE(CAM_SUCCEEDED(grn_ctrl.ComputeMasterDecision(green_f, dg, &al, &lsc)));
+                    if (dg.should_apply_hw) {
+                        REQUIRE(CAM_SUCCEEDED(grn_ctrl.ApplySlaveControl(dg)));
+                    }
+                }
+                REQUIRE(grn_ctrl.GetStats().wb_trim_r > 1.15f);
+                REQUIRE(grn_ctrl.GetStats().wb_trim_r <= 1.3501f);
+                REQUIRE(grn_ctrl.GetStats().wb_trim_b > 1.15f);
+                REQUIRE(grn_ctrl.GetStats().wb_trim_b <= 1.3501f);
+            }
+
+            // Toggle OFF -> wb_trim resets cleanly and unlocks Tele to Auto-AWB
             REQUIRE(CAM_SUCCEEDED(ctrl.SetMode(cam::domain::ThreeASyncMode::OFF)));
             REQUIRE(std::fabs(ctrl.GetStats().wb_trim_r - 1.0f) < 0.001f);
             REQUIRE(std::fabs(ctrl.GetStats().wb_trim_b - 1.0f) < 0.001f);
@@ -4709,45 +4787,116 @@ int main() {
             REQUIRE(dunlock.should_apply_hw && !dunlock.target_ctrl.manual_ae);
             REQUIRE(CAM_SUCCEEDED(ctrl.ApplySlaveControl(dunlock)));
 
-            // Toggle back to MASTER_SLAVE_ALL -> arms 3-step smooth AWB/CCM takeover ramp
+            // Observe settled Tele Auto-AWB during OFF: Tele 3.6mm native R/B gains (1.30, 1.20)
+            // are much lower than Wide (2.00, 1.80), with slightly green center (cb=118, cr=118)
+            std::this_thread::sleep_for(std::chrono::milliseconds(55));
+            cam::domain::SyncedDualFrame off_f = pair;
+            off_f.wide.meta.awb_gains[0] = 2.00f;
+            off_f.wide.meta.awb_gains[3] = 1.80f;
+            off_f.tele.meta.awb_gains[0] = 1.30f;
+            off_f.tele.meta.awb_gains[3] = 1.20f;
+            off_f.tele = make_nv12_core_edge(320, 180, 128, 118, 118, 134, 166);
+            off_f.tele.meta = pair.tele.meta;
+            off_f.tele.meta.awb_gains[0] = 1.30f;
+            off_f.tele.meta.awb_gains[3] = 1.20f;
+            cam::application::ThreeASyncDecision doff{};
+            REQUIRE(CAM_SUCCEEDED(ctrl.ComputeMasterDecision(off_f, doff, &al, &lsc)));
+            REQUIRE(!doff.should_apply_hw);
+
+            // Toggle back to MASTER_SLAVE_ALL -> seeds wb_trim from Tele's live neutral-center
+            // Auto-AWB ratio (~0.70, NOT 1.00!) and arms 3-step smooth AWB+CCM ramp!
             REQUIRE(CAM_SUCCEEDED(ctrl.SetMode(cam::domain::ThreeASyncMode::MASTER_SLAVE_ALL)));
             REQUIRE(ctrl.IsAwbRampActive());
-            cam::domain::SyncedDualFrame ramp_f = pair;
-            ramp_f.wide.meta.awb_gains[0] = 2.00f;
-            ramp_f.wide.meta.awb_gains[3] = 1.80f;
-            ramp_f.tele.meta.awb_gains[0] = 1.30f;
-            ramp_f.tele.meta.awb_gains[3] = 1.20f;
+            const auto seeded_st = ctrl.GetStats();
+            // Expected seed: (1.30/2.00)*(1 + 0.008*10) = 0.702, (1.20/1.80)*(1 + 0.008*10) = 0.720
+            REQUIRE(seeded_st.wb_trim_r > 0.65f && seeded_st.wb_trim_r < 0.76f);
+            REQUIRE(seeded_st.wb_trim_b > 0.67f && seeded_st.wb_trim_b < 0.78f);
 
-            // Step 0: AWB_MANUAL seeded at exact live Tele WB (0% jump) and apply_ccm == false!
+            // Step 0: AWB_MANUAL seeded at exact live Tele WB (1.30, 1.20) & Tele CCM (0% jump!)
             cam::application::ThreeASyncDecision r0{};
-            REQUIRE(CAM_SUCCEEDED(ctrl.ComputeMasterDecision(ramp_f, r0, &al, &lsc)));
+            REQUIRE(CAM_SUCCEEDED(ctrl.ComputeMasterDecision(off_f, r0, &al, &lsc)));
             REQUIRE(r0.should_apply_hw && r0.target_ctrl.manual_ae && r0.target_ctrl.manual_awb);
-            REQUIRE(!r0.target_ctrl.apply_ccm);
+            REQUIRE(r0.target_ctrl.apply_ccm);
             REQUIRE(std::fabs(r0.target_ctrl.awb_gains[0] - 1.30f) < 0.01f);
             REQUIRE(std::fabs(r0.target_ctrl.awb_gains[3] - 1.20f) < 0.01f);
+            REQUIRE(std::fabs(r0.target_ctrl.ccm[0] - tele_native_ccm[0]) < 0.01f);
             REQUIRE(CAM_SUCCEEDED(ctrl.ApplySlaveControl(r0)));
             REQUIRE(ctrl.IsAwbRampActive());
 
-            // Step 1: 50% midpoint WB ramp, still apply_ccm == false!
+            // Step 1: 50% midpoint WB & CCM ramp (ZERO overshoot toward Wide's 2.00/1.80!)
             std::this_thread::sleep_for(std::chrono::milliseconds(55));
             cam::application::ThreeASyncDecision r1{};
-            REQUIRE(CAM_SUCCEEDED(ctrl.ComputeMasterDecision(ramp_f, r1, &al, &lsc)));
-            REQUIRE(r1.should_apply_hw && r1.target_ctrl.manual_awb);
-            REQUIRE(!r1.target_ctrl.apply_ccm);
-            REQUIRE(std::fabs(r1.target_ctrl.awb_gains[0] - 1.65f) < 0.02f);
-            REQUIRE(std::fabs(r1.target_ctrl.awb_gains[3] - 1.50f) < 0.02f);
+            REQUIRE(CAM_SUCCEEDED(ctrl.ComputeMasterDecision(off_f, r1, &al, &lsc)));
+            REQUIRE(r1.should_apply_hw && r1.target_ctrl.manual_awb && r1.target_ctrl.apply_ccm);
+            REQUIRE(r1.target_ctrl.awb_gains[0] > 1.31f && r1.target_ctrl.awb_gains[0] < 1.50f);
+            REQUIRE(r1.target_ctrl.awb_gains[3] > 1.21f && r1.target_ctrl.awb_gains[3] < 1.40f);
+            REQUIRE(std::fabs(r1.target_ctrl.ccm[0] - 0.5f * (tele_native_ccm[0] + cal_ccm[0])) < 0.015f);
             REQUIRE(CAM_SUCCEEDED(ctrl.ApplySlaveControl(r1)));
             REQUIRE(ctrl.IsAwbRampActive());
 
-            // Step 2: 100% converged Master WB + calibrated Tele CCM enabled, ramp completes!
+            // Step 2: 100% converged neutral-center target WB & target CCM, ramp completes!
             std::this_thread::sleep_for(std::chrono::milliseconds(55));
             cam::application::ThreeASyncDecision r2{};
-            REQUIRE(CAM_SUCCEEDED(ctrl.ComputeMasterDecision(ramp_f, r2, &al, &lsc)));
+            REQUIRE(CAM_SUCCEEDED(ctrl.ComputeMasterDecision(off_f, r2, &al, &lsc)));
             REQUIRE(r2.should_apply_hw && r2.target_ctrl.manual_awb && r2.target_ctrl.apply_ccm);
-            REQUIRE(std::fabs(r2.target_ctrl.awb_gains[0] - 2.00f) < 0.02f);
-            REQUIRE(std::fabs(r2.target_ctrl.awb_gains[3] - 1.80f) < 0.02f);
+            REQUIRE(r2.target_ctrl.awb_gains[0] > 1.34f && r2.target_ctrl.awb_gains[0] < 1.50f);
+            REQUIRE(r2.target_ctrl.awb_gains[3] > 1.24f && r2.target_ctrl.awb_gains[3] < 1.40f);
+            REQUIRE(std::fabs(r2.target_ctrl.ccm[0] - cal_ccm[0]) < 0.01f);
             REQUIRE(CAM_SUCCEEDED(ctrl.ApplySlaveControl(r2)));
             REQUIRE(!ctrl.IsAwbRampActive());
+
+            // SetInitialWbTrim prior validation & cold-start seeding
+            {
+                auto p_slave = std::make_shared<Mock3ACcmSource>();
+                cam::application::ThreeASyncController p_ctrl(
+                    p_slave, cam::domain::ThreeASyncMode::MASTER_SLAVE_ALL);
+                p_ctrl.SetInitialWbTrim(0.30f, 1.00f);  // Out-of-range (<0.45) rejected
+                REQUIRE(std::fabs(p_ctrl.GetStats().wb_trim_r - 1.0f) < 0.001f);
+                p_ctrl.SetInitialWbTrim(0.62f, 0.65f);
+                REQUIRE(std::fabs(p_ctrl.GetStats().wb_trim_r - 0.62f) < 0.001f);
+                REQUIRE(std::fabs(p_ctrl.GetStats().wb_trim_b - 0.65f) < 0.001f);
+            }
+
+            // 43e. Closed-loop brightness convergence (dY=-11.33 -> |y_mean_diff| <= 5.0) with LSC active
+            {
+                auto lum_slave = std::make_shared<Mock3ACcmSource>();
+                cam::application::ThreeASyncController lum_ctrl(
+                    lum_slave, cam::domain::ThreeASyncMode::MASTER_SLAVE_ALL);
+                lum_ctrl.SetInitialSensRatio(1.81f);
+                // Simulate physical plant: Wide meanY=128, Tele starts at raw Y=120 (post-LSC ~114, dY~-14)
+                // and scales studio-range luma proportionally to applied exposure^(1/1.6).
+                double tele_et_ref = 10000000.0 * 4.0 * 1.81;
+                auto make_luma_pair = [&](double applied_et) {
+                    cam::domain::SyncedDualFrame lf = pair;
+                    lf.wide = make_nv12_core_edge(320, 180, 128, 128, 128, 128, 128);
+                    const double scale = std::pow(std::max(0.25, applied_et / tele_et_ref), 1.0 / 1.6);
+                    const int raw_ty = std::max(24, std::min(230, static_cast<int>(std::lround(16.0 + (120.0 - 16.0) * scale))));
+                    lf.tele = make_nv12_core_edge(320, 180, static_cast<uint8_t>(raw_ty), 128, 128, 128, 128);
+                    lf.wide.meta = pair.wide.meta;
+                    lf.tele.meta = pair.tele.meta;
+                    return lf;
+                };
+                double cur_et = tele_et_ref;
+                cam::application::ThreeASyncDecision dl{};
+                for (int step = 0; step < 6; ++step) {
+                    if (step > 0) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(80));
+                    }
+                    auto lf = make_luma_pair(cur_et);
+                    REQUIRE(CAM_SUCCEEDED(lum_ctrl.ComputeMasterDecision(lf, dl, &al, &lsc)));
+                    if (dl.should_apply_hw) {
+                        REQUIRE(CAM_SUCCEEDED(lum_ctrl.ApplySlaveControl(dl)));
+                        cur_et = static_cast<double>(dl.target_ctrl.exposure_ns) *
+                                 static_cast<double>(dl.target_ctrl.analog_gain) *
+                                 static_cast<double>(dl.target_ctrl.isp_digital_gain);
+                    }
+                }
+                auto lf_final = make_luma_pair(cur_et);
+                cam::application::ThreeASyncDecision dl_final{};
+                REQUIRE(CAM_SUCCEEDED(lum_ctrl.ComputeMasterDecision(lf_final, dl_final, &al, &lsc)));
+                REQUIRE(std::fabs(dl_final.y_delta) <= 5.0f);
+                REQUIRE(std::fabs(dl_final.y_delta) <= 2.5f);
+            }
 
             // ZoomSatController::ResetToneMatch() resets learned tele_tone_gain_ & tele_p05_gamma_ to 1.0
             cam::application::ZoomSatController ztone;
