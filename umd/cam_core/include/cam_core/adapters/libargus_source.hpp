@@ -45,6 +45,12 @@ public:
     // Release residual CPU heap capacity on a FrameBuffer when switching to zero-copy DMA-BUF
     static void ReleaseFrameCpuData(domain::FrameBuffer& frame) noexcept;
 
+    // Detect abnormal consecutive frame EOF interval gaps (>threshold_us, default 25ms @ 60fps)
+    static bool CheckFrameIntervalGapMs(uint64_t prev_eof_us,
+                                        uint64_t cur_eof_us,
+                                        double& out_dt_ms,
+                                        uint64_t threshold_us = 25000ULL) noexcept;
+
     // Clamp pre-seeded 3A exposure/gain/isp_gain to real sensor hardware limits while preserving
     // total exposure product (spills clipped analog gain into exposure headroom & isp_digital_gain).
     static void ClampSeedPreservingExposure(uint64_t seed_exp_ns,

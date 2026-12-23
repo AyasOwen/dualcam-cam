@@ -317,6 +317,8 @@ void DeferredRequestQueue::WorkerLoop(size_t worker_idx) {
     std::snprintf(tname, sizeof(tname), "DRQ_Worker%zu", worker_idx);
     // Isolate DRQ workers off dedicated 60fps sensor cores (Core 2=CAM0, Core 3=CAM1)
     (void)PinCurrentThreadToNonSensorCores(tname);
+    // Elevate DRQ workers above SCHED_OTHER CPU stress (below KMD=20 and CHI_ResultPipe=15)
+    (void)ElevateCurrentThreadPriority(tname, 12, -20);
 
     while (running_.load(std::memory_order_relaxed)) {
         std::shared_ptr<PendingEntry> entry;

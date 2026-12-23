@@ -1,8 +1,8 @@
 #include "cam_kmd_sync/frame_sync_engine.hpp"
+#include "cam_core/thread_affinity.hpp"
 
 #include <pthread.h>
 #include <sched.h>
-#include <sys/resource.h>
 #include <unistd.h>
 
 #include <chrono>
@@ -195,8 +195,13 @@ void FrameSyncEngine::StartSensorThread(bool is_wide, bool wait_warmup) {
 
     {
         std::lock_guard<std::mutex> lock(sync_mtx_);
-        if (is_wide) wide_q_.clear();
-        else tele_q_.clear();
+        if (is_wide) {
+            wide_q_.clear();
+            last_wide_eof_us_ = 0ULL;
+        } else {
+            tele_q_.clear();
+            last_tele_eof_us_ = 0ULL;
+        }
     }
 
     warmup_timed_out.store(false, std::memory_order_relaxed);
@@ -273,9 +278,11 @@ void FrameSyncEngine::StopSensorThread(bool is_wide) {
         std::lock_guard<std::mutex> lock(sync_mtx_);
         if (is_wide) {
             wide_q_.clear();
+            last_wide_eof_us_ = 0ULL;
             stats_.wide_fps = 0.0;
         } else {
             tele_q_.clear();
+            last_tele_eof_us_ = 0ULL;
             stats_.tele_fps = 0.0;
         }
     }
@@ -506,8 +513,8 @@ void FrameSyncEngine::ProducerLoop(bool is_wide) {
         CPU_SET(is_wide ? 2 : 3, &cpuset);
         (void)::pthread_setaffinity_np(::pthread_self(), sizeof(cpu_set_t), &cpuset);
     }
-    // Opportunistic nice -5 boost for 60fps KMD sensor capture threads (succeeds if CAP_SYS_NICE/root)
-    (void)::setpriority(PRIO_PROCESS, 0, -5);
+    // Elevate 60fps KMD sensor capture threads above SCHED_OTHER CPU stress (graceful nice fallback)
+    (void)core::ElevateCurrentThreadPriority(is_wide ? "CAM0_Wide_KMD" : "CAM1_Tele_KMD", 20, -20);
 
     auto& running = is_wide ? wide_running_ : tele_running_;
     auto& warmed = is_wide ? wide_warmed_ : tele_warmed_;
@@ -604,8 +611,11 @@ void FrameSyncEngine::OnSensorFrame(bool is_wide, std::shared_ptr<domain::FrameB
                 is_wide ? "WIDE" : "TELE");
     }
     size_t q_depth = 0;
+    const uint64_t frame_eof_us = (frame->eof_ts_us > 0ULL) ? frame->eof_ts_us : SteadyNowUs();
     {
         std::lock_guard<std::mutex> lock(sync_mtx_);
+        if (is_wide) last_wide_eof_us_ = frame_eof_us;
+        else last_tele_eof_us_ = frame_eof_us;
         auto& q = is_wide ? wide_q_ : tele_q_;
         if (q.size() >= cfg_.queue_depth) {
             q.pop_front();
@@ -885,8 +895,28 @@ uint64_t FrameSyncEngine::NotifyUmdFrameDrop(uint64_t req_id, const char* reason
     };
 
     uint64_t flushed = 0;
+    FrameDropDiag diag{};
     {
         std::lock_guard<std::mutex> sl(sync_mtx_);
+        diag.wide_q_size = wide_q_.size();
+        diag.tele_q_size = tele_q_.size();
+        diag.last_wide_age_ms =
+            (last_wide_eof_us_ > 0ULL && now_us >= last_wide_eof_us_)
+                ? (static_cast<double>(now_us - last_wide_eof_us_) / 1000.0)
+                : -1.0;
+        diag.last_tele_age_ms =
+            (last_tele_eof_us_ > 0ULL && now_us >= last_tele_eof_us_)
+                ? (static_cast<double>(now_us - last_tele_eof_us_) / 1000.0)
+                : -1.0;
+        if (!wide_q_.empty() && !tele_q_.empty() && wide_q_.front() && tele_q_.front()) {
+            const uint64_t w_ts =
+                (wide_q_.front()->sof_ts_us > 0ULL) ? wide_q_.front()->sof_ts_us : wide_q_.front()->eof_ts_us;
+            const uint64_t t_ts =
+                (tele_q_.front()->sof_ts_us > 0ULL) ? tele_q_.front()->sof_ts_us : tele_q_.front()->eof_ts_us;
+            diag.skew_ms = static_cast<double>(static_cast<int64_t>(t_ts) - static_cast<int64_t>(w_ts)) / 1000.0;
+        } else {
+            diag.skew_ms = static_cast<double>(stats_.last_phase_delta_us) / 1000.0;
+        }
         while (!wide_q_.empty() && is_stale_fb(wide_q_.front())) {
             wide_q_.pop_front();
             ++flushed;
@@ -897,6 +927,8 @@ uint64_t FrameSyncEngine::NotifyUmdFrameDrop(uint64_t req_id, const char* reason
         }
         ++stats_.umd_frame_drops;
         stats_.burst_flushed_frames += flushed;
+        diag.flushed_stale = flushed;
+        last_drop_diag_ = diag;
     }
     {
         std::lock_guard<std::mutex> rl(ready_mtx_);
@@ -914,16 +946,23 @@ uint64_t FrameSyncEngine::NotifyUmdFrameDrop(uint64_t req_id, const char* reason
             flushed += r_flushed;
             std::lock_guard<std::mutex> sl(sync_mtx_);
             stats_.burst_flushed_frames += r_flushed;
+            last_drop_diag_.flushed_stale = flushed;
         }
     }
     if (flushed > 0) {
         CAM_TRACE_COUNTER(TRACE_MASK_SYNC, "Burst_Flushed", flushed);
     }
     UMD_LOG_WARN(UMD_LOG_SYNC,
-                 "KMD-Sync drop_ack req=#%llu frame=-1 reason=%s flushed_stale=%llu",
-            static_cast<unsigned long long>(req_id),
-            reason ? reason : "UNKNOWN",
-            static_cast<unsigned long long>(flushed));
+                 "KMD-Sync drop_ack req=#%llu frame=-1 reason=%s flushed_stale=%llu "
+                 "wide_q=%zu tele_q=%zu last_wide_age_ms=%.1f last_tele_age_ms=%.1f skew_ms=%+.2f",
+                 static_cast<unsigned long long>(req_id),
+                 reason ? reason : "UNKNOWN",
+                 static_cast<unsigned long long>(flushed),
+                 diag.wide_q_size,
+                 diag.tele_q_size,
+                 diag.last_wide_age_ms,
+                 diag.last_tele_age_ms,
+                 diag.skew_ms);
     return flushed;
 }
 
@@ -938,6 +977,11 @@ CamResult FrameSyncEngine::AcquireSyncedFrame(uint32_t timeout_ms,
 domain::SyncStats FrameSyncEngine::GetStats() const {
     std::lock_guard<std::mutex> lock(sync_mtx_);
     return stats_;
+}
+
+FrameDropDiag FrameSyncEngine::GetLastDropDiag() const {
+    std::lock_guard<std::mutex> lock(sync_mtx_);
+    return last_drop_diag_;
 }
 
 }  // namespace cam::kmd_sync

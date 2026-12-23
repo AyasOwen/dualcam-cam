@@ -166,7 +166,12 @@ CamResult ZoomSatAlignNode::Execute(core::NodeExecContext& ctx) {
     if (!zoom_sat_ || !frame_ || !frame_->wide.HasValidPixels() || !frame_->tele.HasValidPixels()) {
         return CAM_RESULT_SCENE_NOT_MATCHED;
     }
-    CamResult r = zoom_sat_->OnSyncedFrame(*frame_);
+    // Release SyncedDualFrame (and Wide/Tele NvBuf DMA-BUF ring slots!) immediately once
+    // OnlineSpatialAligner copies the tiny 36KB gray ROIs (<0.25ms), well before ORB runs.
+    auto local_frame = std::move(frame_);
+    CamResult r = zoom_sat_->OnSyncedFrame(
+        *local_frame, false, [&local_frame]() { local_frame.reset(); });
+    local_frame.reset();
     if (ctx.sticky_props) {
         const auto al = zoom_sat_->GetAlignment();
         if (al.valid) {

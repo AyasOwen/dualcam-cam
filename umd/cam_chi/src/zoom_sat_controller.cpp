@@ -1312,13 +1312,21 @@ domain::SensorPowerMode ZoomSatController::ComputeDesiredPowerMode(
     return current_mode;
 }
 
-CamResult ZoomSatController::OnSyncedFrame(const domain::SyncedDualFrame& frame, bool force_align) {
+bool ZoomSatController::NeedsSpatialAlignNow() const noexcept {
+    const bool zoom_active =
+        (target_zoom_.load(std::memory_order_relaxed) > 1.05f) || (GetZoomRatio() > 1.05f);
+    return aligner_.ShouldRunNow(zoom_active);
+}
+
+CamResult ZoomSatController::OnSyncedFrame(const domain::SyncedDualFrame& frame,
+                                           bool force_align,
+                                           const std::function<void()>& on_frames_consumed) {
     if (!frame.wide.HasValidPixels() || !frame.tele.HasValidPixels()) {
         return CAM_RESULT_SUCCESS;
     }
     const bool zoom_active =
         (target_zoom_.load(std::memory_order_relaxed) > 1.05f) || (GetZoomRatio() > 1.05f);
-    CamResult r = aligner_.Update(frame.wide, frame.tele, force_align, zoom_active);
+    CamResult r = aligner_.Update(frame.wide, frame.tele, force_align, zoom_active, on_frames_consumed);
     const auto al = aligner_.GetAlignment();
     if (al.valid && al.scale >= 1.15f && al.scale <= 9.5f) {
         std::lock_guard<std::mutex> lock(state_mtx_);

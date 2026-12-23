@@ -3,11 +3,15 @@
 #include <dirent.h>
 #include <pthread.h>
 #include <sched.h>
+#include <sys/resource.h>
 #include <unistd.h>
 
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+
+#include "cam_logger.hpp"
 
 namespace cam::core {
 
@@ -46,6 +50,50 @@ bool PinCurrentThreadToNonSensorCores(const char* thread_name) noexcept {
         return false;
     }
     return (::pthread_setaffinity_np(::pthread_self(), sizeof(cpuset), &cpuset) == 0);
+}
+
+ThreadSchedResult ElevateCurrentThreadPriority(const char* thread_name,
+                                               int fifo_priority,
+                                               int fallback_nice) noexcept {
+    const char* name = (thread_name && thread_name[0] != '\0') ? thread_name : "CAM_Thread";
+    // Clamp to moderate low-RT range [1..30] so camera threads outrank SCHED_OTHER CPU stress
+    // without ever preempting kernel IRQ/migration/watchdog threads or pinning CPU clocks.
+    const int clamped_prio = (fifo_priority < 1) ? 1 : ((fifo_priority > 30) ? 30 : fifo_priority);
+    struct sched_param sp{};
+    sp.sched_priority = clamped_prio;
+    const int rt_rc = ::pthread_setschedparam(::pthread_self(), SCHED_FIFO, &sp);
+    if (rt_rc == 0) {
+        UMD_LOG(UMD_LOG_PERF, "thread=%s sched=SCHED_FIFO prio=%d", name, clamped_prio);
+        return ThreadSchedResult::kRtFifoApplied;
+    }
+
+    int target_nice = (fallback_nice < -20) ? -20 : ((fallback_nice > 0) ? 0 : fallback_nice);
+    errno = 0;
+    if (::setpriority(PRIO_PROCESS, 0, target_nice) == 0) {
+        UMD_LOG(UMD_LOG_PERF,
+                "thread=%s sched=SCHED_OTHER nice=%d (SCHED_FIFO prio=%d unavailable: %s)",
+                name, target_nice, clamped_prio, std::strerror(rt_rc));
+        return ThreadSchedResult::kNiceFallbackApplied;
+    }
+
+    const int nice_err = errno;
+    struct rlimit rl{};
+    if ((nice_err == EPERM || nice_err == EACCES) &&
+        ::getrlimit(RLIMIT_NICE, &rl) == 0 && rl.rlim_cur > 20U) {
+        const int best_nice = 20 - static_cast<int>(rl.rlim_cur);
+        const int try_nice = (best_nice < target_nice) ? target_nice : best_nice;
+        if (try_nice < 0 && ::setpriority(PRIO_PROCESS, 0, try_nice) == 0) {
+            UMD_LOG(UMD_LOG_PERF,
+                    "thread=%s sched=SCHED_OTHER nice=%d (SCHED_FIFO prio=%d fallback via RLIMIT_NICE)",
+                    name, try_nice, clamped_prio);
+            return ThreadSchedResult::kNiceFallbackApplied;
+        }
+    }
+
+    UMD_LOG(UMD_LOG_PERF,
+            "thread=%s sched=unchanged (SCHED_FIFO prio=%d & nice=%d unavailable: %s)",
+            name, clamped_prio, target_nice, std::strerror(nice_err != 0 ? nice_err : rt_rc));
+    return ThreadSchedResult::kUnchangedNoPermission;
 }
 
 size_t EnforceProcessNonKmdAffinity() noexcept {

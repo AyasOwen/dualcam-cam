@@ -440,14 +440,13 @@ void DualCameraService::SubmitFeederLoop() {
             aeb_active_.load(std::memory_order_relaxed) ||
             (aeb_hold_until > 0ULL && NowUs() < aeb_hold_until) ||
             (sync_engine_ && sync_engine_->IsPowerTransitionActive());
-        const bool zoom_changing = zoom_sat_ && zoom_sat_->IsZoomActivelyChanging(500U);
         const uint64_t eff_period_us =
             sync_engine_
                 ? std::max<uint64_t>(8333ULL, sync_engine_->GetEffectivePeriodUs())
                 : ((wide_profile_.fps > 0) ? (1000000ULL / static_cast<uint64_t>(wide_profile_.fps)) : 16667ULL);
         req.timeout_ms = ComputeEffectiveDeadlineMs(
             eff_period_us, first_frame_seen_.load(std::memory_order_relaxed),
-            in_transition, zoom_changing);
+            in_transition, false);
 
         (void)ProcessRequest(req);
     }
@@ -611,8 +610,10 @@ void DualCameraService::ProcessResult(const InFlightRequest& inflight,
         (void)drq_.Submit(make_node_item(
             ipc_node, {f_awb, f_scene_done}, {}, nullptr, f_ipc_done, true));
 
-        // Detached BACKGROUND Side-Branch: never blocks Hal3ResultJoin (eliminates 20ms HAL3 stalls!)
+        // Detached BACKGROUND Side-Branch: never blocks Hal3ResultJoin and skips DRQ submission
+        // + DMA-BUF pinning on the 58-59 frames/sec where OnlineSpatialAligner is rate-throttled!
         if (zoom_sat_ && drq_.ActiveBackgroundCount() == 0 &&
+            zoom_sat_->NeedsSpatialAlignNow() &&
             !(InFlightCount() >= pipeline_depth_ && zoom_sat_->GetTargetZoomRatio() <= 1.05f)) {
             auto align_node = std::make_shared<ZoomSatAlignNode>(zoom_sat_.get(), ctx->frame);
             (void)drq_.Submit(make_node_item(
@@ -698,8 +699,9 @@ void DualCameraService::ProcessResult(const InFlightRequest& inflight,
 }
 
 void DualCameraService::ResultDispatchLoop() {
-    // Pin off dedicated 60fps sensor cores (Core 2=CAM0, Core 3=CAM1)
+    // Pin off dedicated 60fps sensor cores (Core 2=CAM0, Core 3=CAM1) and elevate above SCHED_OTHER stress
     (void)core::PinCurrentThreadToNonSensorCores("CHI_ResultPipe");
+    (void)core::ElevateCurrentThreadPriority("CHI_ResultPipe", 15, -20);
     uint64_t loop_cnt = 0;
     uint64_t last_valid_frame_us = NowUs();
 
@@ -724,13 +726,9 @@ void DualCameraService::ResultDispatchLoop() {
             aeb_active_.load(std::memory_order_relaxed) ||
             (aeb_hold_until > 0ULL && NowUs() < aeb_hold_until) ||
             (sync_engine_ && sync_engine_->IsPowerTransitionActive());
-        const bool zoom_changing_now = zoom_sat_ && zoom_sat_->IsZoomActivelyChanging(500U);
-        uint32_t eff_timeout_ms = inflight.req.timeout_ms;
-        if (in_transition_now) {
-            eff_timeout_ms = std::max<uint32_t>(120U, eff_timeout_ms);
-        } else if (zoom_changing_now) {
-            eff_timeout_ms = std::max<uint32_t>(95U, eff_timeout_ms);
-        }
+        const uint32_t eff_timeout_ms =
+            in_transition_now ? std::max<uint32_t>(120U, inflight.req.timeout_ms)
+                              : inflight.req.timeout_ms;
         std::shared_ptr<domain::SyncedDualFrame> frame_ptr;
         CamResult sync_res = sync_engine_->PopReadySyncedFrame(
             eff_timeout_ms, frame_ptr);
@@ -1183,6 +1181,9 @@ uint32_t DualCameraService::ComputeEffectiveDeadlineMs(uint64_t eff_period_us,
                                                        bool first_frame_seen,
                                                        bool in_transition,
                                                        bool zoom_changing) noexcept {
+    // Strict guardrail: NEVER relax steady-state 55ms deadline during zoom/CPU load.
+    // Load tests must expose real drops so scheduler & hot-path fixes are genuinely verified.
+    (void)zoom_changing;
     const uint64_t safe_p = std::max<uint64_t>(8333ULL, eff_period_us);
     const uint32_t steady = std::max<uint32_t>(
         55U, static_cast<uint32_t>((33ULL * safe_p + 5000ULL) / 10000ULL));
@@ -1191,10 +1192,6 @@ uint32_t DualCameraService::ComputeEffectiveDeadlineMs(uint64_t eff_period_us,
     }
     if (in_transition) {
         return std::max<uint32_t>(120U, steady);
-    }
-    if (zoom_changing) {
-        // Rapid SAT zoom transition under heavy CPU load: absorb transient VI/Argus jitter (>55ms)
-        return std::max<uint32_t>(95U, steady);
     }
     return steady;
 }

@@ -20,6 +20,15 @@ struct FrameSyncConfig {
     size_t queue_depth{4};         // Bounded pointer queue depth per sensor
 };
 
+struct FrameDropDiag {
+    size_t wide_q_size{0};
+    size_t tele_q_size{0};
+    double last_wide_age_ms{-1.0};
+    double last_tele_age_ms{-1.0};
+    double skew_ms{0.0};
+    uint64_t flushed_stale{0};
+};
+
 /**
  * @brief Event-Driven Non-Blocking Frame Sync Engine (libcam_kmd_sync.so).
  *
@@ -71,6 +80,7 @@ public:
     CamResult AcquireSyncedFrame(uint32_t timeout_ms, domain::SyncedDualFrame& out_frame);
 
     domain::SyncStats GetStats() const;
+    FrameDropDiag GetLastDropDiag() const;
     core::ByteBufferPool::Stats GetBufferPoolStats() const;
     uint64_t GetEffectivePeriodUs() const noexcept {
         return effective_period_us_.load(std::memory_order_relaxed);
@@ -125,6 +135,9 @@ private:
     std::thread tele_thread_;
 
     domain::SyncStats stats_{};
+    uint64_t last_wide_eof_us_{0};
+    uint64_t last_tele_eof_us_{0};
+    FrameDropDiag last_drop_diag_{};
     std::shared_ptr<core::ByteBufferPool> buf_pool_;
 
     struct ObjectPool {

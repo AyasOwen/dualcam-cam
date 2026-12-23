@@ -144,6 +144,7 @@ struct LibArgusSource::Impl {
         std::lock_guard<std::mutex> still_lock(still_mtx);
         std::lock_guard<std::mutex> lock(ctrl_mtx);
         is_open = false;
+        last_frame_eof_us = 0ULL;
         if (capture_session) {
             auto* iSession = Argus::interface_cast<Argus::ICaptureSession>(capture_session);
             if (iSession) {
@@ -319,6 +320,19 @@ void LibArgusSource::ReleaseFrameCpuData(domain::FrameBuffer& frame) noexcept {
     if (frame.data.capacity() > 0U) {
         std::vector<uint8_t>().swap(frame.data);
     }
+}
+
+bool LibArgusSource::CheckFrameIntervalGapMs(uint64_t prev_eof_us,
+                                             uint64_t cur_eof_us,
+                                             double& out_dt_ms,
+                                             uint64_t threshold_us) noexcept {
+    if (prev_eof_us == 0ULL || cur_eof_us <= prev_eof_us) {
+        out_dt_ms = 0.0;
+        return false;
+    }
+    const uint64_t dt_us = cur_eof_us - prev_eof_us;
+    out_dt_ms = static_cast<double>(dt_us) / 1000.0;
+    return dt_us > threshold_us;
 }
 
 void LibArgusSource::ClampSeedPreservingExposure(uint64_t seed_exp_ns,
@@ -803,6 +817,7 @@ CamResult LibArgusSource::Open(const domain::CameraProfile& profile) {
         (void)iEglOut->waitUntilConnected(3000000000ULL);
     }
 
+    impl_->last_frame_eof_us = 0ULL;
     impl_->is_open = true;
     (void)core::EnforceProcessNonKmdAffinity();
     return CAM_RESULT_SUCCESS;
@@ -831,6 +846,14 @@ CamResult LibArgusSource::ReadFrame(domain::FrameBuffer& out_frame) {
                               ? "CAM0_Interval_us"
                               : "CAM1_Interval_us",
                           interval_us);
+        double gap_dt_ms = 0.0;
+        if (CheckFrameIntervalGapMs(impl_->last_frame_eof_us, eof_us, gap_dt_ms, 25000ULL)) {
+            UMD_LOG_WARN(UMD_LOG_STREAM,
+                         "LibArgus frame gap >25ms: sensor_id=%d dt_ms=%.2f (seq=%llu)",
+                         impl_->profile.sensor_id,
+                         gap_dt_ms,
+                         static_cast<unsigned long long>(impl_->seq + 1ULL));
+        }
     }
     impl_->last_frame_eof_us = eof_us;
     auto* iFrame = Argus::interface_cast<EGLStream::IFrame>(frame);

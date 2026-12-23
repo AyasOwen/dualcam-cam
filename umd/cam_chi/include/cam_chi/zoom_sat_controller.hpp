@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <vector>
@@ -144,8 +145,13 @@ public:
     // Compute desired SensorPowerMode given current zoom_ratio + hysteresis (when power_save=true)
     domain::SensorPowerMode ComputeDesiredPowerMode(domain::SensorPowerMode current_mode) const;
 
+    // Fast lock-free check before submitting DRQ ZoomSatAlignNode (avoids 60Hz churn & DMA-BUF pinning)
+    bool NeedsSpatialAlignNow() const noexcept;
+
     // Called inside DRQ Node: ZoomSatAlign (runs async ORB+RANSAC when both sensors active)
-    CamResult OnSyncedFrame(const domain::SyncedDualFrame& frame, bool force_align = false);
+    CamResult OnSyncedFrame(const domain::SyncedDualFrame& frame,
+                            bool force_align = false,
+                            const std::function<void()>& on_frames_consumed = nullptr);
 
     // Render continuous aligned Zoom frame (Wide -> aligned cross-fade -> Tele) as JPEG
     CamResult RenderZoomJpeg(const domain::SyncedDualFrame& frame,

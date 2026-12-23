@@ -4220,11 +4220,13 @@ int main() {
             REQUIRE(std::fabs(p05_tele - p05_wide) <= 10.0);
         }
 
-        // 41c. Issue 3: S3 rapid SAT zoom & post-transition CRM deadline protection (no 55.5ms false drop!)
+        // 41c. Issue 3 & Strict 55ms Steady-State Guardrail:
+        // Steady-state 60fps deadline MUST stay strictly 55ms even during active SAT zoom;
+        // only genuine sensor power-mode / AEB transitions relax to >=120ms.
         {
-            // Steady 60fps stays 55ms; active SAT zoom relaxes to >=95ms; transition relaxes to >=120ms
             REQUIRE(cam::application::DualCameraService::ComputeEffectiveDeadlineMs(16667ULL, true, false, false) == 55U);
-            REQUIRE(cam::application::DualCameraService::ComputeEffectiveDeadlineMs(16667ULL, true, false, true) >= 95U);
+            REQUIRE(cam::application::DualCameraService::ComputeEffectiveDeadlineMs(16667ULL, true, false, true) == 55U);
+            REQUIRE(cam::application::DualCameraService::ComputeEffectiveDeadlineMs(33333ULL, true, false, true) == 110U);
             REQUIRE(cam::application::DualCameraService::ComputeEffectiveDeadlineMs(16667ULL, true, true, false) >= 120U);
 
             // FrameSyncEngine::IsPowerTransitionActive() remains true past 150ms post-switch (covers dual_grace!)
@@ -4238,6 +4240,105 @@ int main() {
             std::this_thread::sleep_for(std::chrono::milliseconds(140));
             REQUIRE(tr_eng.IsPowerTransitionActive());
             REQUIRE(CAM_SUCCEEDED(tr_eng.Stop()));
+        }
+
+        // 42. Diagnostic logs (NotifyUmdFrameDrop queue/age/skew, LibArgus >25ms gap),
+        //     graceful RT/nice priority elevation, and zero-pin ZoomSatAlign / LSC reuse
+        {
+            // 42a. FrameSyncEngine::NotifyUmdFrameDrop captures wide_q/tele_q/ages/skew
+            class SilentMockSource final : public cam::ports::ICameraSource {
+            public:
+                CamResult Open(const cam::domain::CameraProfile&) override { open_ = true; return CAM_RESULT_SUCCESS; }
+                CamResult ReadFrame(cam::domain::FrameBuffer&) override {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                    return CAM_RESULT_E_TIMEOUT;
+                }
+                CamResult Close() override { open_ = false; return CAM_RESULT_SUCCESS; }
+                bool IsOpen() const override { return open_; }
+            private:
+                std::atomic<bool> open_{false};
+            };
+            auto w_diag = std::make_shared<SilentMockSource>();
+            auto t_diag = std::make_shared<SilentMockSource>();
+            cam::kmd_sync::FrameSyncEngine diag_eng(w_diag, t_diag);
+            REQUIRE(CAM_SUCCEEDED(diag_eng.Configure(wp, tp)));
+            REQUIRE(CAM_SUCCEEDED(diag_eng.SetPowerMode(cam::domain::SensorPowerMode::DUAL_SYNC)));
+            REQUIRE(CAM_SUCCEEDED(diag_eng.Start()));
+            const uint64_t now_us = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch())
+                    .count());
+            auto w_fb = std::make_shared<cam::domain::FrameBuffer>();
+            w_fb->valid = true;
+            w_fb->camera_id = cam::domain::CameraId::WIDE;
+            w_fb->seq = 101;
+            w_fb->sof_ts_us = now_us - 10000ULL;
+            w_fb->eof_ts_us = now_us - 5000ULL;
+            diag_eng.OnSensorFrame(true, w_fb);
+            // Single-camera stall: wide_q=1, tele_q=0 -> last_wide_age_ms >= 0, last_tele_age_ms == -1
+            (void)diag_eng.NotifyUmdFrameDrop(901ULL, "TEST_SINGLE_STALL");
+            const auto d1 = diag_eng.GetLastDropDiag();
+            REQUIRE(d1.wide_q_size == 1U);
+            REQUIRE(d1.tele_q_size == 0U);
+            REQUIRE(d1.last_wide_age_ms >= 0.0 && d1.last_wide_age_ms < 500.0);
+            REQUIRE(d1.last_tele_age_ms < 0.0);
+
+            // Skewed pair: feed matching Tele +6.0ms SOF so last_phase_delta_us = +6000us, then verify skew_ms
+            auto t_fb = std::make_shared<cam::domain::FrameBuffer>();
+            t_fb->valid = true;
+            t_fb->camera_id = cam::domain::CameraId::TELE;
+            t_fb->seq = 201;
+            t_fb->sof_ts_us = w_fb->sof_ts_us + 6000ULL;
+            t_fb->eof_ts_us = now_us - 2000ULL;
+            diag_eng.OnSensorFrame(false, t_fb);
+            (void)diag_eng.NotifyUmdFrameDrop(902ULL, "TEST_SKEW_DIAG");
+            const auto d2 = diag_eng.GetLastDropDiag();
+            REQUIRE(d2.last_wide_age_ms >= 0.0);
+            REQUIRE(d2.last_tele_age_ms >= 0.0);
+            REQUIRE(std::fabs(d2.skew_ms - 6.0) < 0.1);
+            REQUIRE(CAM_SUCCEEDED(diag_eng.Stop()));
+
+            // 42b. LibArgusSource::CheckFrameIntervalGapMs (>25ms warning trigger)
+            double dt_ms = 0.0;
+            REQUIRE(!cam::adapters::outbound::LibArgusSource::CheckFrameIntervalGapMs(0ULL, 100000ULL, dt_ms));
+            REQUIRE(!cam::adapters::outbound::LibArgusSource::CheckFrameIntervalGapMs(100000ULL, 116667ULL, dt_ms));
+            REQUIRE(dt_ms > 16.0 && dt_ms < 17.0);
+            REQUIRE(!cam::adapters::outbound::LibArgusSource::CheckFrameIntervalGapMs(100000ULL, 125000ULL, dt_ms));
+            REQUIRE(cam::adapters::outbound::LibArgusSource::CheckFrameIntervalGapMs(100000ULL, 128500ULL, dt_ms));
+            REQUIRE(std::fabs(dt_ms - 28.5) < 1e-3);
+
+            // 42c. Graceful RT/nice elevation helper never fails/crashes under any privilege level
+            std::atomic<int> sched_res{-1};
+            std::thread prio_thr([&]() {
+                const auto r = cam::core::ElevateCurrentThreadPriority("TEST_RT_PRIO", 15, -20);
+                sched_res.store(static_cast<int>(r), std::memory_order_relaxed);
+            });
+            prio_thr.join();
+            const int sr = sched_res.load(std::memory_order_relaxed);
+            REQUIRE(sr == static_cast<int>(cam::core::ThreadSchedResult::kRtFifoApplied) ||
+                    sr == static_cast<int>(cam::core::ThreadSchedResult::kNiceFallbackApplied) ||
+                    sr == static_cast<int>(cam::core::ThreadSchedResult::kUnchangedNoPermission));
+
+            // 42d. OnlineSpatialAligner::ShouldRunNow lock-free throttle & early DMA-BUF release callback
+            cam::application::OnlineSpatialAligner fast_al;
+            REQUIRE(fast_al.ShouldRunNow(false));
+            cam::domain::FrameBuffer wf_al{};
+            cam::domain::FrameBuffer tf_al{};
+            wf_al.valid = tf_al.valid = true;
+            wf_al.format = tf_al.format = cam::domain::PixelFormat::NV12;
+            wf_al.width = tf_al.width = 640;
+            wf_al.height = tf_al.height = 360;
+            wf_al.stride = tf_al.stride = 640;
+            wf_al.uv_stride = tf_al.uv_stride = 640;
+            wf_al.data.assign(640U * 360U * 3U / 2U, 128U);
+            tf_al.data.assign(640U * 360U * 3U / 2U, 128U);
+            bool released_early = false;
+            (void)fast_al.Update(wf_al, tf_al, false, false, [&]() { released_early = true; });
+            REQUIRE(released_early);
+            // Immediately after Update(), lock-free throttle skips redundant DRQ submission!
+            REQUIRE(!fast_al.ShouldRunNow(false));
+            fast_al.Reset();
+            REQUIRE(fast_al.ShouldRunNow(false));
         }
     }
 
