@@ -137,6 +137,7 @@ private:
     domain::SyncStats stats_{};
     uint64_t last_wide_eof_us_{0};
     uint64_t last_tele_eof_us_{0};
+    uint32_t transient_jitter_streak_{0};
     FrameDropDiag last_drop_diag_{};
     std::shared_ptr<core::ByteBufferPool> buf_pool_;
 

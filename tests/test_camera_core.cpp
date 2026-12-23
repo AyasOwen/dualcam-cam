@@ -4340,6 +4340,101 @@ int main() {
             fast_al.Reset();
             REQUIRE(fast_al.ShouldRunNow(false));
         }
+
+        // 43. FrameSyncEngine transient 12.5-20ms SOF jitter tolerance vs true cross-frame eviction
+        //     & BoostProcessNiceByName graceful fallback
+        {
+            class SilentJitSource final : public cam::ports::ICameraSource {
+            public:
+                CamResult Open(const cam::domain::CameraProfile&) override { open_ = true; return CAM_RESULT_SUCCESS; }
+                CamResult ReadFrame(cam::domain::FrameBuffer&) override {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                    return CAM_RESULT_E_TIMEOUT;
+                }
+                CamResult Close() override { open_ = false; return CAM_RESULT_SUCCESS; }
+                bool IsOpen() const override { return open_; }
+            private:
+                std::atomic<bool> open_{false};
+            };
+
+            auto make_fb = [](cam::domain::CameraId id, uint64_t seq, uint64_t sof_us) {
+                auto fb = std::make_shared<cam::domain::FrameBuffer>();
+                fb->valid = true;
+                fb->camera_id = id;
+                fb->seq = seq;
+                fb->sof_ts_us = sof_us;
+                fb->eof_ts_us = sof_us + 2000ULL;
+                fb->meta.frame_duration_ns = 16666667ULL;
+                return fb;
+            };
+
+            // 43a. Locked transient jitter (+12.56ms, -13.90ms, single-shot +19.96ms) with q=1/1 -> 0 drops!
+            {
+                auto w_s = std::make_shared<SilentJitSource>();
+                auto t_s = std::make_shared<SilentJitSource>();
+                cam::kmd_sync::FrameSyncEngine jeng(w_s, t_s);
+                REQUIRE(CAM_SUCCEEDED(jeng.Configure(wp, tp)));
+                REQUIRE(CAM_SUCCEEDED(jeng.SetPowerMode(cam::domain::SensorPowerMode::DUAL_SYNC)));
+                REQUIRE(CAM_SUCCEEDED(jeng.Start()));
+                const uint64_t P = 16667ULL;
+                const uint64_t base = 50000000ULL;
+                const int64_t deltas[6] = {3020LL, 12560LL, 3020LL, -13900LL, 3020LL, 19960LL};
+                for (int i = 0; i < 6; ++i) {
+                    const uint64_t ws = base + static_cast<uint64_t>(i) * P;
+                    const uint64_t ts = static_cast<uint64_t>(static_cast<int64_t>(ws) + deltas[i]);
+                    jeng.OnSensorFrame(true, make_fb(cam::domain::CameraId::WIDE, static_cast<uint64_t>(i + 1), ws));
+                    jeng.OnSensorFrame(false, make_fb(cam::domain::CameraId::TELE, static_cast<uint64_t>(i + 1), ts));
+                    std::shared_ptr<cam::domain::SyncedDualFrame> sf;
+                    REQUIRE(CAM_SUCCEEDED(jeng.PopReadySyncedFrame(100, sf)));
+                    REQUIRE(sf && !sf->degraded);
+                }
+                const auto st = jeng.GetStats();
+                REQUIRE(CAM_SUCCEEDED(jeng.Stop()));
+                REQUIRE(st.matched_pairs == 6U);
+                REQUIRE(st.wide_queue_drops == 0U);
+                REQUIRE(st.tele_queue_drops == 0U);
+                // PLL anchor must remain pinned to steady-state +3.02ms, NOT +19.96ms!
+                REQUIRE(st.last_phase_delta_us == 3020LL);
+            }
+
+            // 43b. Persistent 2-frame +19.96ms slip MUST evict on 2nd frame (no permanent 1-frame mis-pair)
+            //      and true cross-frame stale (>25ms) MUST evict immediately on 1st frame!
+            {
+                auto w_s = std::make_shared<SilentJitSource>();
+                auto t_s = std::make_shared<SilentJitSource>();
+                cam::kmd_sync::FrameSyncEngine seng(w_s, t_s);
+                REQUIRE(CAM_SUCCEEDED(seng.Configure(wp, tp)));
+                REQUIRE(CAM_SUCCEEDED(seng.SetPowerMode(cam::domain::SensorPowerMode::DUAL_SYNC)));
+                REQUIRE(CAM_SUCCEEDED(seng.Start()));
+                const uint64_t P = 16667ULL;
+                const uint64_t base = 60000000ULL;
+                // Lock at +3.00ms
+                seng.OnSensorFrame(true, make_fb(cam::domain::CameraId::WIDE, 1, base));
+                seng.OnSensorFrame(false, make_fb(cam::domain::CameraId::TELE, 1, base + 3000ULL));
+                std::shared_ptr<cam::domain::SyncedDualFrame> sf;
+                REQUIRE(CAM_SUCCEEDED(seng.PopReadySyncedFrame(100, sf)));
+                // Frame 2: single-shot +19.96ms absorbed (streak=1)
+                seng.OnSensorFrame(true, make_fb(cam::domain::CameraId::WIDE, 2, base + P));
+                seng.OnSensorFrame(false, make_fb(cam::domain::CameraId::TELE, 2, base + P + 19960ULL));
+                REQUIRE(CAM_SUCCEEDED(seng.PopReadySyncedFrame(100, sf)));
+                REQUIRE(seng.GetStats().wide_queue_drops == 0U);
+                // Frame 3: 2nd consecutive +19.96ms -> MUST drop stale WIDE #3 and re-lock WIDE #4 to TELE #3!
+                seng.OnSensorFrame(true, make_fb(cam::domain::CameraId::WIDE, 3, base + 2 * P));
+                seng.OnSensorFrame(false, make_fb(cam::domain::CameraId::TELE, 3, base + 2 * P + 19960ULL));
+                REQUIRE(seng.GetStats().wide_queue_drops == 1U);
+                seng.OnSensorFrame(true, make_fb(cam::domain::CameraId::WIDE, 4, base + 3 * P));
+                REQUIRE(CAM_SUCCEEDED(seng.PopReadySyncedFrame(100, sf)));
+                REQUIRE(sf && std::llabs(sf->phase_delta_us - 3293LL) <= 50LL);
+                // Frame 5: true cross-frame stale (+26.0ms > 24.17ms) -> dropped immediately on 1st frame!
+                seng.OnSensorFrame(true, make_fb(cam::domain::CameraId::WIDE, 5, base + 4 * P));
+                seng.OnSensorFrame(false, make_fb(cam::domain::CameraId::TELE, 4, base + 4 * P + 26000ULL));
+                REQUIRE(seng.GetStats().wide_queue_drops == 2U);
+                REQUIRE(CAM_SUCCEEDED(seng.Stop()));
+            }
+
+            // 43c. BoostProcessNiceByName handles nonexistent process gracefully (0 boosted, no error)
+            REQUIRE(cam::core::BoostProcessNiceByName("__nonexistent_cam_daemon_xyz__", -10) == 0U);
+        }
     }
 
     std::cout << "[test_camera_core] ALL TESTS PASSED!\n";

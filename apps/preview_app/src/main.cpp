@@ -68,6 +68,9 @@ int main(int argc, char** argv) {
     (void)cam::core::EnforceProcessNonKmdAffinity();
 
     (void)cam::LogManager::Instance().InitFileLogging(opts.log_dir, opts.console_log);
+    // Opportunistically protect nvargus-daemon (moderate CFS nice -10, zero clock locking) so
+    // background CPU stress cannot starve Argus capture/ISP threads into 25-35ms frame gaps.
+    (void)cam::core::BoostProcessNiceByName("nvargus-daemon", -10);
 
     auto cfg_provider = std::make_shared<cam::adapters::outbound::TxtConfigProvider>(opts.config_path);
     {

@@ -26,4 +26,9 @@ ThreadSchedResult ElevateCurrentThreadPriority(const char* thread_name,
 // spill onto Core 2/3 under heavy CPU stress. Returns count of threads pinned.
 size_t EnforceProcessNonKmdAffinity() noexcept;
 
+// Opportunistically boost all threads of a co-operating camera daemon (e.g. "nvargus-daemon")
+// to a moderate CFS nice priority (clamped [-15..0], default -10) without RT throttling or clock
+// pinning. Gracefully logs one info line and returns 0 when lacking permission (never errors).
+size_t BoostProcessNiceByName(const char* process_name, int nice_val = -10) noexcept;
+
 }  // namespace cam::core

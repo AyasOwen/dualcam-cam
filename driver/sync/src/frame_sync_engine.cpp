@@ -202,6 +202,7 @@ void FrameSyncEngine::StartSensorThread(bool is_wide, bool wait_warmup) {
             tele_q_.clear();
             last_tele_eof_us_ = 0ULL;
         }
+        transient_jitter_streak_ = 0U;
     }
 
     warmup_timed_out.store(false, std::memory_order_relaxed);
@@ -762,24 +763,51 @@ void FrameSyncEngine::EvaluateSyncInstant() {
             //  - During initial post-warmup acquisition (in_grace), lock tightly within
             //    half_period+0.5ms (8.83ms @ 60fps) so we ALWAYS latch onto the true nearest
             //    neighbor (|dt|<=half_period) instead of an unstable far neighbor.
-            //  - Once locked (!in_grace && sync_locked), track within eff_window_us (12ms @ 60fps) OR
-            //    absorb single-frame sub-period VI/Argus timestamp jitter when |delta - last_dt|
-            //    <= half_period_us AND |delta| < period_us - 1.5ms (strictly <1 full frame; true
-            //    1-frame slips always have |delta - last_dt| ~ period_us > half_period_us!).
+            //  - Once locked (!in_grace && sync_locked), distinguish:
+            //      1) Clean steady match: |delta| <= eff_window_us (12.0ms @ 60fps) -> anchor PLL.
+            //      2) Sub-period jitter (12..15.67ms @ 60fps, <1 frame period, q==1 on older side,
+            //         no better queued candidate): absorb up to 2 consecutive frames (covers S5 3A
+            //         exposure-step SOF shifts like +12.56ms / -13.90ms with ZERO drops!).
+            //      3) Single-shot mild arrival/SOF jitter (15.67..22.17ms @ 60fps, <=1.35*period,
+            //         q==1/1, streak==0): absorb at most 1 transient frame without shifting PLL
+            //         anchor; if a 2nd consecutive frame slips or a newer candidate exists or
+            //         |delta| > 22.17ms (true cross-frame >23-25ms), evict stale immediately!
             const int64_t eff_window_us =
                 in_grace ? std::min<int64_t>(window_us, half_period_us + 500LL)
                          : std::min<int64_t>(eff_cap_us, half_period_us + 4500LL);
+            const int64_t sub_period_cap_us = std::max<int64_t>(eff_window_us, period_us - 1000LL);
+            const int64_t mild_jitter_cap_us = std::max<int64_t>(
+                sub_period_cap_us,
+                std::min<int64_t>((period_us * 135LL) / 100LL, period_us + 5500LL));
             while (!wide_q_.empty() && !tele_q_.empty()) {
                 const int64_t w_sof = static_cast<int64_t>(wide_q_.front()->sof_ts_us);
                 const int64_t t_sof = static_cast<int64_t>(tele_q_.front()->sof_ts_us);
                 const int64_t delta_us = t_sof - w_sof;
-                const bool within_abs = (std::llabs(delta_us) <= eff_window_us);
-                const bool pll_same_pair =
-                    !in_grace && stats_.sync_locked &&
-                    (std::llabs(delta_us - stats_.last_phase_delta_us) <= half_period_us) &&
-                    (std::llabs(delta_us) < (period_us - 1500LL));
+                const int64_t abs_delta_us = std::llabs(delta_us);
+                const bool wide_is_older = (w_sof < t_sof);
+                const auto& older_q = wide_is_older ? wide_q_ : tele_q_;
+                const auto& newer_q = wide_is_older ? tele_q_ : wide_q_;
 
-                if (within_abs || pll_same_pair) {
+                bool has_better_candidate = false;
+                if (older_q.size() >= 2U) {
+                    const int64_t next_older_sof = static_cast<int64_t>(older_q[1]->sof_ts_us);
+                    const int64_t newer_sof = static_cast<int64_t>(newer_q.front()->sof_ts_us);
+                    has_better_candidate = (std::llabs(newer_sof - next_older_sof) < abs_delta_us);
+                }
+
+                const bool within_abs = (abs_delta_us <= eff_window_us);
+                const bool sub_period_jitter =
+                    !in_grace && stats_.sync_locked && !has_better_candidate &&
+                    (older_q.size() == 1U) && (abs_delta_us <= sub_period_cap_us) &&
+                    (transient_jitter_streak_ < 2U);
+                const bool mild_single_shot_jitter =
+                    !in_grace && stats_.sync_locked && !has_better_candidate &&
+                    (older_q.size() == 1U) && (newer_q.size() == 1U) &&
+                    (abs_delta_us <= mild_jitter_cap_us) &&
+                    (transient_jitter_streak_ == 0U) &&
+                    (std::llabs(stats_.last_phase_delta_us) <= eff_window_us);
+
+                if (within_abs || sub_period_jitter || mild_single_shot_jitter) {
                     auto out = AllocatePooledSyncedFrame();
                     out->power_mode = mode;
                     out->wide = std::move(*wide_q_.front());
@@ -788,9 +816,18 @@ void FrameSyncEngine::EvaluateSyncInstant() {
                     tele_q_.pop_front();
                     out->phase_delta_us = delta_us;
                     out->degraded = false;
-                    // Keep PLL anchor pinned to clean steady-state phase during 1-frame jitter spikes
+                    // Keep PLL anchor pinned to clean steady-state phase during transient jitter spikes
                     if (within_abs) {
                         stats_.last_phase_delta_us = delta_us;
+                        transient_jitter_streak_ = 0U;
+                    } else {
+                        ++transient_jitter_streak_;
+                        UMD_LOG(UMD_LOG_SYNC,
+                                "transient jitter absorb (sof_delta=%+.2fms, prev_dt=%+.2fms, streak=%u, cap=%.2fms)",
+                                static_cast<double>(delta_us) / 1000.0,
+                                static_cast<double>(stats_.last_phase_delta_us) / 1000.0,
+                                transient_jitter_streak_,
+                                static_cast<double>(mild_jitter_cap_us) / 1000.0);
                     }
                     stats_.sync_locked = true;
                     stats_.wide_meta = out->wide.meta;
@@ -798,11 +835,12 @@ void FrameSyncEngine::EvaluateSyncInstant() {
                     ++stats_.matched_pairs;
                     out->stats = stats_;
                     emitted.emplace_back(CAM_RESULT_SUCCESS, std::move(out));
-                } else if (w_sof < t_sof) {
+                } else if (wide_is_older) {
                     // Stale WIDE frame -> discard & realign on next; during initial 150ms post-warmup
                     // phase-lock window this is expected 1-frame phase alignment, not a consumer drop!
                     const uint64_t seq = wide_q_.front()->seq;
                     wide_q_.pop_front();
+                    transient_jitter_streak_ = 0U;
                     if (!in_grace) ++stats_.wide_queue_drops;
                     UMD_LOG(UMD_LOG_SYNC,
                             "%s WIDE #%llu (sof_delta=+%.2fms > %.2fms, prev_dt=%+.2fms, q=%zu/%zu)",
@@ -816,6 +854,7 @@ void FrameSyncEngine::EvaluateSyncInstant() {
                     // Stale TELE frame -> discard & realign on next
                     const uint64_t seq = tele_q_.front()->seq;
                     tele_q_.pop_front();
+                    transient_jitter_streak_ = 0U;
                     if (!in_grace) ++stats_.tele_queue_drops;
                     UMD_LOG(UMD_LOG_SYNC,
                             "%s TELE #%llu (sof_delta=%.2fms < -%.2fms, prev_dt=%+.2fms, q=%zu/%zu)",

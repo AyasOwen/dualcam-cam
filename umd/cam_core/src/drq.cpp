@@ -317,8 +317,12 @@ void DeferredRequestQueue::WorkerLoop(size_t worker_idx) {
     std::snprintf(tname, sizeof(tname), "DRQ_Worker%zu", worker_idx);
     // Isolate DRQ workers off dedicated 60fps sensor cores (Core 2=CAM0, Core 3=CAM1)
     (void)PinCurrentThreadToNonSensorCores(tname);
-    // Elevate DRQ workers above SCHED_OTHER CPU stress (below KMD=20 and CHI_ResultPipe=15)
-    (void)ElevateCurrentThreadPriority(tname, 12, -20);
+    // Elevate DRQ workers above SCHED_OTHER CPU stress (below KMD=20 and CHI_ResultPipe=15).
+    // Heavy BACKGROUND jobs (e.g. ZoomSatAlign ORB) temporarily yield out of SCHED_FIFO so they
+    // NEVER preempt nvargus-daemon or delay capture/ISP delivery!
+    constexpr int kDrqFifoPrio = 10;
+    const bool is_rt_worker =
+        (ElevateCurrentThreadPriority(tname, kDrqFifoPrio, -15) == ThreadSchedResult::kRtFifoApplied);
 
     while (running_.load(std::memory_order_relaxed)) {
         std::shared_ptr<PendingEntry> entry;
@@ -357,6 +361,24 @@ void DeferredRequestQueue::WorkerLoop(size_t worker_idx) {
 
         {
             CAM_TRACE_SCOPE_FMT(TRACE_MASK_DRQ, "DRQ::Exec[%s]", entry->item.node_name.c_str());
+            struct ScopedBgSchedYield {
+                bool active{false};
+                int restore_prio{0};
+                ScopedBgSchedYield(bool enable, int prio) : active(enable), restore_prio(prio) {
+                    if (active) {
+                        struct sched_param sp{};
+                        sp.sched_priority = 0;
+                        (void)::pthread_setschedparam(::pthread_self(), SCHED_OTHER, &sp);
+                    }
+                }
+                ~ScopedBgSchedYield() {
+                    if (active) {
+                        struct sched_param sp{};
+                        sp.sched_priority = restore_prio;
+                        (void)::pthread_setschedparam(::pthread_self(), SCHED_FIFO, &sp);
+                    }
+                }
+            } bg_yield(is_bg && is_rt_worker, kDrqFifoPrio);
             if (CAM_FAILED(entry->dep_error) && !entry->item.run_on_dep_error) {
                 res = entry->dep_error;
             } else if (entry->item.work_fn) {

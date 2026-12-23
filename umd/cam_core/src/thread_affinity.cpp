@@ -136,4 +136,86 @@ size_t EnforceProcessNonKmdAffinity() noexcept {
     return pinned;
 }
 
+size_t BoostProcessNiceByName(const char* process_name, int nice_val) noexcept {
+    if (!process_name || process_name[0] == '\0') {
+        return 0U;
+    }
+    // Keep nice in moderate CFS range [-15..0] so the daemon beats SCHED_OTHER CPU stress
+    // (~9x weight at -10) without RT starvation or forced high-CLK locking.
+    const int target_nice = (nice_val < -15) ? -15 : ((nice_val > 0) ? 0 : nice_val);
+    DIR* proc_dir = ::opendir("/proc");
+    if (!proc_dir) {
+        return 0U;
+    }
+    size_t boosted_threads = 0U;
+    long matched_pid = -1;
+    int last_err = 0;
+    struct dirent* pent = nullptr;
+    while ((pent = ::readdir(proc_dir)) != nullptr) {
+        if (pent->d_name[0] < '0' || pent->d_name[0] > '9') continue;
+        char* endp = nullptr;
+        const long pid_l = std::strtol(pent->d_name, &endp, 10);
+        if (!endp || *endp != '\0' || pid_l <= 0) continue;
+
+        char comm_path[64];
+        std::snprintf(comm_path, sizeof(comm_path), "/proc/%ld/comm", pid_l);
+        char comm[32] = {};
+        if (FILE* f = std::fopen(comm_path, "r")) {
+            if (std::fgets(comm, sizeof(comm), f) != nullptr) {
+                const size_t len = std::strlen(comm);
+                if (len > 0 && comm[len - 1] == '\n') {
+                    comm[len - 1] = '\0';
+                }
+            }
+            std::fclose(f);
+        }
+        if (std::strcmp(comm, process_name) != 0) {
+            continue;
+        }
+        matched_pid = pid_l;
+
+        char task_dir_path[64];
+        std::snprintf(task_dir_path, sizeof(task_dir_path), "/proc/%ld/task", pid_l);
+        DIR* tdir = ::opendir(task_dir_path);
+        if (!tdir) {
+            errno = 0;
+            if (::setpriority(PRIO_PROCESS, static_cast<id_t>(pid_l), target_nice) == 0) {
+                ++boosted_threads;
+            } else {
+                last_err = errno;
+            }
+            break;
+        }
+        struct dirent* tent = nullptr;
+        while ((tent = ::readdir(tdir)) != nullptr) {
+            if (tent->d_name[0] < '0' || tent->d_name[0] > '9') continue;
+            char* tend = nullptr;
+            const long tid_l = std::strtol(tent->d_name, &tend, 10);
+            if (!tend || *tend != '\0' || tid_l <= 0) continue;
+            errno = 0;
+            if (::setpriority(PRIO_PROCESS, static_cast<id_t>(tid_l), target_nice) == 0) {
+                ++boosted_threads;
+            } else {
+                last_err = errno;
+                if (last_err == EPERM || last_err == EACCES) {
+                    break;
+                }
+            }
+        }
+        ::closedir(tdir);
+        break;
+    }
+    ::closedir(proc_dir);
+
+    if (boosted_threads > 0U) {
+        UMD_LOG(UMD_LOG_PERF, "boosted process=%s pid=%ld threads=%zu nice=%d",
+                process_name, matched_pid, boosted_threads, target_nice);
+    } else if (matched_pid > 0) {
+        UMD_LOG(UMD_LOG_PERF, "process=%s pid=%ld nice=%d skipped (%s)",
+                process_name, matched_pid, target_nice,
+                std::strerror(last_err != 0 ? last_err : EPERM));
+    }
+    return boosted_threads;
+}
+
 }  // namespace cam::core
