@@ -529,6 +529,12 @@ CamResult ThreeASyncController::UpdateStandaloneTele3A(const domain::FrameBuffer
             cap.min_isp_gain = 1.0f;
             cap.max_isp_gain = 8.0f;
         }
+        if (tele_frame.meta.frame_duration_ns > 500000ULL) {
+            const uint64_t period_cap = tele_frame.meta.frame_duration_ns - 500000ULL;
+            if (cap.max_exp_ns > period_cap) {
+                cap.max_exp_ns = std::max(cap.min_exp_ns, period_cap);
+            }
+        }
 
         // 1. Smooth Frame(N-1)->Frame(N) AE relay tracking target brightness without dropping EV
         y_err = standalone_target_y_ - ty.mean_y;
@@ -605,9 +611,10 @@ CamResult ThreeASyncController::SetMode(domain::ThreeASyncMode mode) {
         std::lock_guard<std::mutex> lock(mtx_);
         stats_.mode = mode;
         if (prev != mode) {
-            // Thoroughly reset EMA & CCM history on every mode switch (OFF <-> MASTER_SLAVE_*)
-            // so stale pre-toggle state never causes R/B overshoot or tint drift while preserving
-            // the learned physical sensitivity ratio (sens_ratio_) to avoid a dark flash.
+            // Reset EMA & CCM history on every mode switch (OFF <-> MASTER_SLAVE_*) so stale
+            // illuminant state never causes drift, while PRESERVING learned physical optical-path
+            // ratios (sens_ratio_ AND wb_trim_r_/b_) so OFF -> MASTER_SLAVE_ALL re-engages on
+            // Frame 0 with zero brightness flash and zero purple overshoot!
             ema_initialized_ = false;
             ccm_initialized_ = false;
             last_apply_ts_us_ = 0;
@@ -616,50 +623,34 @@ CamResult ThreeASyncController::SetMode(domain::ThreeASyncMode mode) {
             if (mode == domain::ThreeASyncMode::OFF) {
                 tele_self_ccm_initialized_ = false;
                 auto_wb_ratio_valid_ = false;
-                wb_trim_r_ = has_initial_wb_trim_ ? initial_wb_trim_r_ : 1.0f;
-                wb_trim_b_ = has_initial_wb_trim_ ? initial_wb_trim_b_ : 1.0f;
-                wb_trim_learned_ = false;
-                stats_.wb_trim_r = wb_trim_r_;
-                stats_.wb_trim_b = wb_trim_b_;
-                awb_ramp_active_ = false;
-                awb_ramp_step_ = 0;
-                awb_ramp_start_valid_ = false;
-                ccm_ramp_start_valid_ = false;
                 if (standalone_tele_relay_ && hw_locked_) {
                     unlock_standalone = true;
                     standalone_tele_relay_ = false;
                     hw_locked_ = false;
                 }
             } else if (mode == domain::ThreeASyncMode::MASTER_SLAVE_ALL) {
-                // Seed wb_trim from live Tele neutral-center Auto-AWB calibration (if observed in OFF/AE)
-                // or explicit initial prior so OFF -> ON ramps cleanly with ZERO purple/green flash!
-                if (auto_wb_ratio_valid_) {
-                    wb_trim_r_ = ClampVal(auto_wb_ratio_r_, kWbTrimMin, kWbTrimMax);
-                    wb_trim_b_ = ClampVal(auto_wb_ratio_b_, kWbTrimMin, kWbTrimMax);
-                } else {
-                    wb_trim_r_ = has_initial_wb_trim_ ? initial_wb_trim_r_ : 1.0f;
-                    wb_trim_b_ = has_initial_wb_trim_ ? initial_wb_trim_b_ : 1.0f;
+                // First-frame wb_trim priority:
+                //   1) Already-converged physical wb_trim (wb_trim_learned_),
+                //   2) Explicit calibrated prior (has_initial_wb_trim_),
+                //   3) Live Tele/Wide Auto-AWB ratio observed in OFF/AE (auto_wb_ratio_valid_),
+                //   4) Immediate Frame-0 live ratio computation in ComputeMasterDecision().
+                if (!wb_trim_learned_) {
+                    if (has_initial_wb_trim_) {
+                        wb_trim_r_ = ClampVal(initial_wb_trim_r_, kWbTrimMin, kWbTrimMax);
+                        wb_trim_b_ = ClampVal(initial_wb_trim_b_, kWbTrimMin, kWbTrimMax);
+                    } else if (auto_wb_ratio_valid_) {
+                        wb_trim_r_ = ClampVal(auto_wb_ratio_r_, kWbTrimMin, kWbTrimMax);
+                        wb_trim_b_ = ClampVal(auto_wb_ratio_b_, kWbTrimMin, kWbTrimMax);
+                    } else {
+                        wb_trim_r_ = 1.0f;
+                        wb_trim_b_ = 1.0f;
+                    }
                 }
-                wb_trim_learned_ = false;
                 stats_.wb_trim_r = wb_trim_r_;
                 stats_.wb_trim_b = wb_trim_b_;
-                // Arm 3-stage smooth AWB+CCM takeover ramp (eliminates Tegra ISP 1-2 frame purple flash)
-                awb_ramp_active_ = true;
-                awb_ramp_step_ = 0;
-                awb_ramp_start_valid_ = false;
-                ccm_ramp_start_valid_ = false;
             } else {
                 tele_self_ccm_initialized_ = false;
                 auto_wb_ratio_valid_ = false;
-                wb_trim_r_ = has_initial_wb_trim_ ? initial_wb_trim_r_ : 1.0f;
-                wb_trim_b_ = has_initial_wb_trim_ ? initial_wb_trim_b_ : 1.0f;
-                wb_trim_learned_ = false;
-                stats_.wb_trim_r = wb_trim_r_;
-                stats_.wb_trim_b = wb_trim_b_;
-                awb_ramp_active_ = false;
-                awb_ramp_step_ = 0;
-                awb_ramp_start_valid_ = false;
-                ccm_ramp_start_valid_ = false;
             }
         }
     }
@@ -750,8 +741,7 @@ bool ThreeASyncController::HasTeleCalibratedCcm() const noexcept {
 }
 
 bool ThreeASyncController::IsAwbRampActive() const noexcept {
-    std::lock_guard<std::mutex> lock(mtx_);
-    return awb_ramp_active_;
+    return false;
 }
 
 void ThreeASyncController::ApplySaturationToCcm(const float in_ccm[9],
@@ -1183,14 +1173,15 @@ CamResult ThreeASyncController::ComputeMasterDecision(const domain::SyncedDualFr
         tele_self_ccm_initialized_ = true;
     }
 
-    // Seed initial wb_trim from Tele's live neutral-center calibration on first AWB lock or
-    // OFF -> MASTER_SLAVE_ALL Step 0 so Tele immediately targets Wide-matched neutrality!
-    if (mode == domain::ThreeASyncMode::MASTER_SLAVE_ALL && !hw_locked_ && !wb_trim_learned_ &&
-        wm.awb_valid && tm.awb_valid && (!awb_ramp_active_ || awb_ramp_step_ == 0U)) {
+    // Seed initial wb_trim on first AWB lock (cold start or OFF/AE -> MASTER_SLAVE_ALL when no
+    // learned trim or calibrated prior exists) so Frame 0 NEVER commits an uncalibrated wb_trim=1.0!
+    const bool entering_manual_awb = (!hw_locked_ || !last_applied_.manual_awb);
+    if (mode == domain::ThreeASyncMode::MASTER_SLAVE_ALL && entering_manual_awb &&
+        !wb_trim_learned_ && !has_initial_wb_trim_ && wm.awb_valid && tm.awb_valid) {
         if (auto_wb_ratio_valid_) {
             wb_trim_r_ = ClampVal(auto_wb_ratio_r_, kWbTrimMin, kWbTrimMax);
             wb_trim_b_ = ClampVal(auto_wb_ratio_b_, kWbTrimMin, kWbTrimMax);
-        } else if (!has_initial_wb_trim_) {
+        } else {
             const float wg = SafeGreenGain(wm.awb_gains);
             const float tg = SafeGreenGain(tm.awb_gains);
             const float wr = wm.awb_gains[0] / wg;
@@ -1235,13 +1226,13 @@ CamResult ThreeASyncController::ComputeMasterDecision(const domain::SyncedDualFr
             }
         }
         // 3b. Neutral-pixel chromaticity feedback -> adapts R/B WB trim across lenses/sensors.
-        //     Paused during AWB takeover ramp so intermediate ramp frames never skew wb_trim.
         //     Range [0.45, 1.35] accommodates Tele 3.6mm's significantly lower native R/B gains
         //     without clamping while staying bounded against runaway. When unaligned with LSC active,
         //     uses a slightly wider deadband (2.0) on central low-CRA core pixels so severe color
         //     cast still converges without chasing minor unaligned FOV differences.
-        if (mode == domain::ThreeASyncMode::MASTER_SLAVE_ALL && !awb_ramp_active_) {
+        if (mode == domain::ThreeASyncMode::MASTER_SLAVE_ALL && last_applied_.manual_awb) {
             const float chroma_db = (lsc_lut && !aligned_overlap) ? 2.0f : kChromaDeadband;
+            bool wb_trim_changed = false;
             if (std::fabs(cb_delta) > chroma_db) {
                 const bool large_cb = (std::fabs(cb_delta) > 8.0f);
                 const float k_cb = large_cb ? 0.014f : 0.009f;
@@ -1252,6 +1243,7 @@ CamResult ThreeASyncController::ComputeMasterDecision(const domain::SyncedDualFr
                 if (std::fabs(next_b - wb_trim_b_) > 0.004f) {
                     wb_trim_b_ = next_b;
                     trim_adjusted = true;
+                    wb_trim_changed = true;
                 }
             }
             if (std::fabs(cr_delta) > chroma_db) {
@@ -1264,9 +1256,11 @@ CamResult ThreeASyncController::ComputeMasterDecision(const domain::SyncedDualFr
                 if (std::fabs(next_r - wb_trim_r_) > 0.004f) {
                     wb_trim_r_ = next_r;
                     trim_adjusted = true;
+                    wb_trim_changed = true;
                 }
             }
-            if (aligned_overlap) {
+            if (aligned_overlap || wb_trim_changed ||
+                (std::fabs(cb_delta) <= chroma_db && std::fabs(cr_delta) <= chroma_db)) {
                 wb_trim_learned_ = true;
             }
         }
@@ -1287,6 +1281,16 @@ CamResult ThreeASyncController::ComputeMasterDecision(const domain::SyncedDualFr
         cap.max_gain = 16.0f;
         cap.min_isp_gain = 1.0f;
         cap.max_isp_gain = 8.0f;
+    }
+    // Strictly clamp Slave exposure ceiling within active frame period (~16.17ms at 60fps)
+    // so 3A-Sync can NEVER extend exposure to 30ms and break 60fps even if capability is loose.
+    const uint64_t active_frame_dur_ns =
+        (tm.frame_duration_ns > 500000ULL) ? tm.frame_duration_ns : wm.frame_duration_ns;
+    if (active_frame_dur_ns > 500000ULL) {
+        const uint64_t period_exp_cap = active_frame_dur_ns - 500000ULL;
+        if (cap.max_exp_ns > period_exp_cap) {
+            cap.max_exp_ns = std::max(cap.min_exp_ns, period_exp_cap);
+        }
     }
 
     const double master_et = static_cast<double>(ema_exp_ns_) *
@@ -1372,8 +1376,8 @@ CamResult ThreeASyncController::ComputeMasterDecision(const domain::SyncedDualFr
 
     float tgt_awb[4] = {
         ClampVal(ema_awb_[0] * wb_trim_r_, 0.5f, 8.0f),
-        ema_awb_[1],
-        ema_awb_[2],
+        ClampVal(ema_awb_[1], 0.5f, 8.0f),
+        ClampVal(ema_awb_[2], 0.5f, 8.0f),
         ClampVal(ema_awb_[3] * wb_trim_b_, 0.5f, 8.0f)
     };
 
@@ -1388,7 +1392,7 @@ CamResult ThreeASyncController::ComputeMasterDecision(const domain::SyncedDualFr
     //   1) Explicit Tele calibrated CCM (if configured for a spectrally distinct sensor),
     //   2) Master (Wide)'s clean scene-illuminant CCM (same IMX219 CFA without Tele's CRA edge bias;
     //      avoids LibArgus AWB_MODE_MANUAL + setColorCorrectionMatrixEnable(false) amplifying color cast),
-    //   3) Tele's own captured CCM only as fallback when Master CCM is unavailable.
+    //   3) Tele's own captured CCM (smoothed or live frame) as fallback when Master CCM is unavailable.
     const float sat_gain = slave_sat_gain_.load(std::memory_order_relaxed);
     bool want_ccm = false;
     float chosen_ccm[9]{1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f};
@@ -1402,66 +1406,28 @@ CamResult ThreeASyncController::ComputeMasterDecision(const domain::SyncedDualFr
         } else if (tele_self_ccm_initialized_) {
             ApplySaturationToCcm(tele_self_ccm_, sat_gain, chosen_ccm);
             want_ccm = true;
+        } else if (tm.ccm_valid) {
+            ApplySaturationToCcm(tm.ccm, sat_gain, chosen_ccm);
+            want_ccm = true;
         }
     }
 
-    // Staged 3-step takeover ramp on OFF -> MASTER_SLAVE_ALL:
-    // smoothly interpolates BOTH WB gains (from live Tele WB -> calibrated target WB) and 3x3 CCM
-    // (from live Tele CCM -> target CCM, preserving row-sum=1 neutral-gray invariance) across 3 steps,
-    // preventing Tegra ISP 1-2 frame R/B overshoot purple flash.
+    // Atomic First-Frame Calibrated AWB+CCM Takeover:
+    // On OFF/AE -> MASTER_SLAVE_ALL, NEVER submit uncalibrated wb_trim=1.0, Auto-AWB gains into
+    // AWB_MODE_MANUAL, or manual_awb=true without a matching CCM. Commit the calibrated tgt_awb
+    // (seeded from learned wb_trim, calibrated prior, or tele/wide ratio) together with chosen_ccm
+    // in a single atomic Apply3AControl() call on Frame 0!
     bool applied_manual_awb = want_awb;
     bool applied_ccm = want_ccm;
+    if (cap.supports_hw_ccm && applied_manual_awb && !applied_ccm) {
+        // Hold AWB in AUTO until a valid CCM is available so Argus never runs AWB_MODE_MANUAL + CCM=OFF.
+        applied_manual_awb = false;
+    }
     float applied_awb[4] = {tgt_awb[0], tgt_awb[1], tgt_awb[2], tgt_awb[3]};
     float applied_ccm_mat[9];
     for (int i = 0; i < 9; ++i) applied_ccm_mat[i] = chosen_ccm[i];
-    if (awb_ramp_active_ && mode == domain::ThreeASyncMode::MASTER_SLAVE_ALL) {
-        if (awb_ramp_step_ == 0U && !awb_ramp_start_valid_ && tm.awb_valid) {
-            for (int i = 0; i < 4; ++i) awb_ramp_start_[i] = tm.awb_gains[i];
-            awb_ramp_start_valid_ = true;
-        }
-        if (awb_ramp_step_ == 0U && !ccm_ramp_start_valid_) {
-            if (tm.ccm_valid) {
-                for (int i = 0; i < 9; ++i) ccm_ramp_start_[i] = tm.ccm[i];
-                ccm_ramp_start_valid_ = true;
-            } else if (tele_self_ccm_initialized_) {
-                for (int i = 0; i < 9; ++i) ccm_ramp_start_[i] = tele_self_ccm_[i];
-                ccm_ramp_start_valid_ = true;
-            }
-        }
-        if (want_awb) {
-            if (awb_ramp_start_valid_) {
-                const float frac = (awb_ramp_step_ == 0U)
-                                       ? 0.0f
-                                       : ((awb_ramp_step_ == 1U) ? 0.50f : 1.0f);
-                for (int i = 0; i < 4; ++i) {
-                    applied_awb[i] = ClampVal(
-                        awb_ramp_start_[i] + frac * (tgt_awb[i] - awb_ramp_start_[i]), 0.5f, 8.0f);
-                }
-                if (want_ccm && ccm_ramp_start_valid_) {
-                    for (int i = 0; i < 9; ++i) {
-                        applied_ccm_mat[i] =
-                            ccm_ramp_start_[i] + frac * (chosen_ccm[i] - ccm_ramp_start_[i]);
-                    }
-                    applied_ccm = true;
-                } else {
-                    applied_ccm = (awb_ramp_step_ >= (kAwbRampTotalSteps - 1U)) ? want_ccm : false;
-                }
-            } else {
-                if (awb_ramp_step_ == 0U) {
-                    applied_manual_awb = false;
-                    applied_ccm = false;
-                } else if (awb_ramp_step_ == 1U) {
-                    applied_manual_awb = true;
-                    applied_ccm = false;
-                } else {
-                    applied_manual_awb = true;
-                    applied_ccm = want_ccm;
-                }
-            }
-        }
-    }
 
-    bool need_update = !hw_locked_ || trim_adjusted || awb_ramp_active_ ||
+    bool need_update = !hw_locked_ || trim_adjusted ||
                        (last_applied_.manual_awb != applied_manual_awb) ||
                        (last_applied_.apply_ccm != applied_ccm);
 
@@ -1550,15 +1516,10 @@ CamResult ThreeASyncController::ApplySlaveControl(const ThreeASyncDecision& deci
         last_apply_ts_us_ = applied_now_us;
         if (was_manual_awb && !now_manual_awb) {
             last_unlock_ts_us_ = applied_now_us;
-        }
-        if (decision.target_ctrl.manual_ae && awb_ramp_active_) {
-            ++awb_ramp_step_;
-            if (awb_ramp_step_ >= kAwbRampTotalSteps) {
-                awb_ramp_active_ = false;
-                awb_ramp_start_valid_ = false;
-                ccm_ramp_start_valid_ = false;
-                last_feedback_ts_us_ = applied_now_us;
-            }
+        } else if (!was_manual_awb && now_manual_awb) {
+            // Wait one sensor/ISP settle interval before closed-loop samples pixels from the new
+            // manual AWB+CCM state so stale pre-lock OFF frames never cause double-correction bounce.
+            last_feedback_ts_us_ = applied_now_us;
         }
         ++stats_.sync_updates;
         stats_.last_apply_us = apply_us;

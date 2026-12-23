@@ -345,8 +345,13 @@ uint64_t LibArgusSource::ComputeAutoAeMaxExposureNs(uint64_t min_exp_ns,
                                                     uint64_t max_exp_ns,
                                                     uint64_t frame_dur_ns) noexcept {
     uint64_t max_e = max_exp_ns;
-    if (frame_dur_ns > 500000ULL && max_e > frame_dur_ns - 500000ULL) {
-        max_e = frame_dur_ns - 500000ULL;
+    if (frame_dur_ns > 500000ULL) {
+        const uint64_t period_cap = frame_dur_ns - 500000ULL;
+        if (max_e > period_cap) {
+            max_e = period_cap;
+        }
+    } else if (frame_dur_ns > 0ULL && max_e > frame_dur_ns) {
+        max_e = frame_dur_ns;
     }
     if (max_e < min_exp_ns) {
         max_e = min_exp_ns;
@@ -653,6 +658,7 @@ CamResult LibArgusSource::Open(const domain::CameraProfile& profile) {
     }
     iRequest->enableOutputStream(impl_->output_stream.get());
 
+    impl_->frame_dur_ns = target_dur_ns;
     auto* iSrcSettings = Argus::interface_cast<Argus::ISourceSettings>(iRequest->getSourceSettings());
     if (iSrcSettings && chosen_mode) {
         auto* iMode = Argus::interface_cast<Argus::ISensorMode>(chosen_mode);
@@ -793,10 +799,8 @@ CamResult LibArgusSource::Open(const domain::CameraProfile& profile) {
                 iRequest->getAutoControlSettings());
             const auto& seed = impl_->initial_seed;
             if (iSrcSettings && iAuto && seed.manual_ae) {
-                uint64_t max_exp = impl_->exp_range.max();
-                if (impl_->frame_dur_ns > 500000ULL && max_exp > impl_->frame_dur_ns - 500000ULL) {
-                    max_exp = impl_->frame_dur_ns - 500000ULL;
-                }
+                const uint64_t max_exp = ComputeAutoAeMaxExposureNs(
+                    impl_->exp_range.min(), impl_->exp_range.max(), impl_->frame_dur_ns);
                 uint64_t exp = seed.exposure_ns;
                 float gain = seed.analog_gain;
                 float isp_g = seed.isp_digital_gain;
@@ -1177,11 +1181,8 @@ domain::Sensor3ACapability LibArgusSource::Get3ACapability() const {
     }
     cap.raw_bit_depth = impl_->raw_bit_depth;
     cap.min_exp_ns = impl_->exp_range.min();
-    uint64_t max_e = impl_->exp_range.max();
-    if (impl_->frame_dur_ns > 500000ULL && max_e > impl_->frame_dur_ns - 500000ULL) {
-        max_e = impl_->frame_dur_ns - 500000ULL;
-    }
-    cap.max_exp_ns = max_e;
+    cap.max_exp_ns = ComputeAutoAeMaxExposureNs(
+        impl_->exp_range.min(), impl_->exp_range.max(), impl_->frame_dur_ns);
     cap.min_gain = impl_->gain_range.min();
     cap.max_gain = impl_->gain_range.max();
     cap.min_isp_gain = impl_->isp_gain_range.min();
@@ -1204,11 +1205,14 @@ CamResult LibArgusSource::Apply3AControl(const domain::Sensor3AControl& ctrl) {
     auto* iAuto = Argus::interface_cast<Argus::IAutoControlSettings>(iRequest->getAutoControlSettings());
     if (!iSrc || !iAuto) return CAM_RESULT_E_FAILED;
 
+    if (impl_->frame_dur_ns > 0ULL) {
+        (void)iSrc->setFrameDurationRange(
+            Argus::Range<uint64_t>(impl_->frame_dur_ns, impl_->frame_dur_ns));
+    }
+
     if (ctrl.manual_ae) {
-        uint64_t max_exp = impl_->exp_range.max();
-        if (impl_->frame_dur_ns > 500000ULL && max_exp > impl_->frame_dur_ns - 500000ULL) {
-            max_exp = impl_->frame_dur_ns - 500000ULL;
-        }
+        const uint64_t max_exp = ComputeAutoAeMaxExposureNs(
+            impl_->exp_range.min(), impl_->exp_range.max(), impl_->frame_dur_ns);
         uint64_t exp = ctrl.exposure_ns;
         if (exp < impl_->exp_range.min()) exp = impl_->exp_range.min();
         if (exp > max_exp) exp = max_exp;

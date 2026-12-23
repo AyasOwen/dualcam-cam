@@ -64,6 +64,8 @@ public:
     // or uncoupled native CCM, falling back to Tele's own captured CCM only if Wide has none.
     void SetTeleCalibratedCcm(const float ccm[9], bool enable = true);
     bool HasTeleCalibratedCcm() const noexcept;
+    // Legacy query kept for API compatibility (OFF -> MASTER_SLAVE_ALL now commits calibrated
+    // AWB + CCM atomically on Frame 0 with zero multi-step purple ramp).
     bool IsAwbRampActive() const noexcept;
     static void ApplySaturationToCcm(const float in_ccm[9], float sat_gain, float out_ccm[9]) noexcept;
 
@@ -160,17 +162,8 @@ private:
     float tele_cal_ccm_[9]{1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f};
     bool has_tele_cal_ccm_{false};
 
-    // Staged 3-step AWB/CCM takeover ramp on OFF -> MASTER_SLAVE_ALL re-engagement
-    // (eliminates 1-2 frame Tegra ISP pipeline R/B overshoot purple flash)
-    static constexpr uint32_t kAwbRampTotalSteps = 3U;
-    bool awb_ramp_active_{false};
-    uint32_t awb_ramp_step_{0};
-    bool awb_ramp_start_valid_{false};
-    float awb_ramp_start_[4]{1.0f, 1.0f, 1.0f, 1.0f};
-    bool ccm_ramp_start_valid_{false};
-    float ccm_ramp_start_[9]{1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f};
-
-    // Live Tele/Wide Auto-AWB neutral-center calibration ratio (tracked whenever Tele runs Auto-AWB)
+    // Live Tele/Wide Auto-AWB neutral-center calibration ratio (tracked whenever Tele runs Auto-AWB,
+    // used to seed cold-start OFF/AE -> MASTER_SLAVE_ALL before closed-loop wb_trim has been learned)
     bool auto_wb_ratio_valid_{false};
     float auto_wb_ratio_r_{1.0f};
     float auto_wb_ratio_b_{1.0f};
