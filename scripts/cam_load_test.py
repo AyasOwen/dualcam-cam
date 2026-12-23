@@ -408,11 +408,12 @@ def _run_video_iq_audit(recorded_clips: list, keyframe_root: str) -> dict:
                 inp, wref = iq_an.resolve_prefix_paths(prefix)
             if label == "S5_ThreeASyncToggle":
                 # S5 deliberately toggles 3A-Sync through ae_only and off (60% of clip with
-                # independent Tele Auto-AWB on a narrower FOV); allow mild cool/warm B/G
-                # divergence while keeping purple_pulse, luma_jump, seam_tearing & real cast strict.
+                # independent Tele Auto-AWB on a narrower FOV); allow symmetric mild R/G & B/G
+                # divergence during standalone Auto-AWB while keeping purple_pulse, luma_jump,
+                # seam_tearing & CIE Lab cast strict.
                 cfg = iq_an.AnalyzerConfig(
                     max_keyframes=3,
-                    cast_rg_thresh=0.12,
+                    cast_rg_thresh=0.14,
                     cast_bg_thresh=0.14,
                     cast_ab_thresh=9.5,
                 )

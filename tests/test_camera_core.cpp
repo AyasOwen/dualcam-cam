@@ -6069,12 +6069,12 @@ int main() {
 
     // 56. Item 10 final hardening:
     //     (a) LibArgusSource AEB bracket exposure/gain allocation (1.5ms VTS safety margin,
-    //         analog-gain-first on +1.5EV preserving 50Hz grid & 60fps period) + preview-tap gate
+    //         analog-gain-first on +1.5EV preserving 50Hz grid & 60fps period)
     //     (b) FrameSyncEngine sliding ~500ms producer FPS estimator
-    //     (c) DualCameraService S4 power-mode serialization (stale SAT async SINGLE_WIDE must
-    //         NEVER overwrite explicit SetSatPowerSave(false) + SetPowerMode(DUAL_SYNC))
+    //     (c) DualCameraService S4 power-mode serialization & AcquireDualLease/TriggerSnapshot
+    //         race protection (queued SAT async SINGLE_WIDE must NEVER preempt DUAL_SYNC or snapshot)
     {
-        // 56a: ComputeAebBracketExposure & ShouldUsePreviewAebTap
+        // 56a: ComputeAebBracketExposure
         {
             using cam::adapters::outbound::LibArgusSource;
             constexpr uint64_t kFrameDur60 = 16666667ULL;
@@ -6123,18 +6123,6 @@ int main() {
             REQUIRE(e_zero == 10000000ULL);
             REQUIRE(std::fabs(g_zero - 2.0f) < 0.01f);
             REQUIRE(std::fabs(isp_zero - 1.0f) < 0.01f);
-
-            // Preview-stream AEB tap eligibility: same-res NV12 + lazy + no eager still stream
-            REQUIRE(LibArgusSource::ShouldUsePreviewAebTap(
-                true, false, 1280U, 720U, 1280, 720, cam::domain::PixelFormat::NV12));
-            REQUIRE(!LibArgusSource::ShouldUsePreviewAebTap(
-                false, false, 1280U, 720U, 1280, 720, cam::domain::PixelFormat::NV12));
-            REQUIRE(!LibArgusSource::ShouldUsePreviewAebTap(
-                true, true, 1280U, 720U, 1280, 720, cam::domain::PixelFormat::NV12));
-            REQUIRE(!LibArgusSource::ShouldUsePreviewAebTap(
-                true, false, 3280U, 2464U, 1280, 720, cam::domain::PixelFormat::NV12));
-            REQUIRE(!LibArgusSource::ShouldUsePreviewAebTap(
-                true, false, 1280U, 720U, 1280, 720, cam::domain::PixelFormat::BGR));
         }
 
         // 56b: FrameSyncEngine sliding ~500ms producer FPS estimator
@@ -6241,6 +6229,15 @@ int main() {
             REQUIRE(st_s4.wide_fps >= 50.0);
             REQUIRE(st_s4.tele_fps >= 50.0);
             REQUIRE(lp_s4.preview_fps >= 50.0);
+
+            // Also verify TriggerSnapshot racing an async SINGLE_WIDE downgrade still captures
+            // a complete W#>0 & T#>0 dual pair instead of aborting with T#0!
+            REQUIRE(CAM_SUCCEEDED(svc_s4.SetSatPowerSave(true)));
+            (void)svc_s4.RequestPowerModeAsync(cam::domain::SensorPowerMode::SINGLE_WIDE);
+            cam::application::SnapshotReport race_rep{};
+            REQUIRE(CAM_SUCCEEDED(svc_s4.TriggerSnapshot(race_rep)));
+            REQUIRE(race_rep.wide_seq > 0ULL);
+            REQUIRE(race_rep.tele_seq > 0ULL);
 
             svc_s4.SetLocalPreviewDemand(false);
             REQUIRE(CAM_SUCCEEDED(svc_s4.Stop()));

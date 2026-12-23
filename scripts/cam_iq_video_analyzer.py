@@ -77,6 +77,12 @@ class AnalyzerConfig:
     luma_scene_change_localized_raw_med_max: float = 10.0
     luma_scene_change_localized_signed_med_max: float = 9.0
     luma_scene_change_tail_signed_med_max: float = 11.0
+    # Pure quantile-tail (p98/p05) edge-highlight zoom shift: when a ~2% bright edge spot enters or
+    # exits the cropped FOV during zoom, mean_y stays rock-steady (|dY|<=3.0) while NCC drops below
+    # 0.985 with moderate geometric MAE (>=3.5) and small |signed_med| (<=5.0).
+    luma_scene_change_edge_tail_dy_max: float = 3.0
+    luma_scene_change_edge_tail_mae_min: float = 3.5
+    luma_scene_change_edge_tail_signed_med_max: float = 5.0
     # 4. Seam / tearing row-wise discontinuity thresholds
     seam_diff_thresh: float = 14.0
     seam_ratio_thresh: float = 3.5
@@ -692,7 +698,15 @@ def analyze_stream(
                     and aligned_p95 >= cfg.luma_scene_change_localized_p95_min
                     and abs(signed_med) <= signed_med_cap
                 )
-                is_scene_fov_change = valid_scene_bounds and (large_fov_cut or localized_zoom_sweep)
+                edge_tail_zoom_shift = (
+                    abs(d_y) <= cfg.luma_scene_change_edge_tail_dy_max
+                    and ncc < cfg.luma_scene_change_localized_ncc_max
+                    and aligned_mae >= cfg.luma_scene_change_edge_tail_mae_min
+                    and abs(signed_med) <= cfg.luma_scene_change_edge_tail_signed_med_max
+                )
+                is_scene_fov_change = valid_scene_bounds and (
+                    large_fov_cut or localized_zoom_sweep or edge_tail_zoom_shift
+                )
             if is_scene_fov_change:
                 luma_scene_change_suppressed += 1
             else:

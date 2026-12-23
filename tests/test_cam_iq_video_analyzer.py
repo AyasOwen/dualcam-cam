@@ -451,6 +451,51 @@ class TestCamIqVideoAnalyzer(unittest.TestCase):
             rep_zae = iq.analyze_stream(p_zae, iq.AnalyzerConfig(width=w, height=h))
             self.assertGreaterEqual(rep_zae["summary"]["counts_by_type"]["luma_jump"], 1, rep_zae)
 
+    def test_edge_highlight_zoom_tail_shift_suppressed_while_static_highlight_flash_caught(self):
+        """A ~2% edge highlight entering/exiting during zoom (|dY|<=3, |dP98|>=18, ncc~0.92,
+        mae~4.5..6.0, |smed|<=3) must not false-fail luma_jump, whereas a static highlight pulse
+        on identical framing (ncc>=0.99, mae<2) must still fail."""
+        w, h = 320, 180
+        yy, xx = np.mgrid[0:h, 0:w]
+        scene_y = 92.0 + 18.0 * np.sin(xx * 0.17) * np.cos(yy * 0.19) + 10.0 * np.sin((xx - yy) * 0.11)
+        # Tiny bright specular highlight (~2.1% area) right at the left edge so slight zoom crops it out
+        edge_hl = (xx < int(w * 0.038)) & (yy >= int(h * 0.20)) & (yy < int(h * 0.76))
+        scene_y[edge_hl] = 185.0
+        base = np.clip(scene_y, 20, 245).astype(np.uint8)
+        uv = np.full((h // 2, w // 2, 2), 128, dtype=np.uint8)
+
+        cw, ch = int(round(w / 1.10)), int(round(h / 1.10))
+        x0, y0 = (w - cw) // 2, (h - ch) // 2
+        zoomed = cv2.resize(base[y0 : y0 + ch, x0 : x0 + cw], (w, h), interpolation=cv2.INTER_LINEAR)
+
+        dy = float(zoomed[::2, ::2].mean() - base[::2, ::2].mean())
+        dp98 = float(np.percentile(zoomed[::2, ::2], 98) - np.percentile(base[::2, ::2], 98))
+        t0, t1 = iq._compute_luma_thumb(base), iq._compute_luma_thumb(zoomed)
+        ncc, mae, _, _, _, smed = iq._compute_scene_change_metrics(t0, t1)
+        self.assertLessEqual(abs(dy), 3.0)
+        self.assertGreaterEqual(abs(dp98), 18.0)
+        self.assertLess(ncc, 0.985)
+        self.assertGreaterEqual(mae, 3.5)
+        self.assertLessEqual(abs(smed), 5.0)
+
+        def to_nv12(ym: np.ndarray) -> bytes:
+            return ym.tobytes() + uv.tobytes()
+
+        with tempfile.TemporaryDirectory() as td:
+            p_edge = os.path.join(td, f"edge_hl_zoom_{w}x{h}_60fps.nv12")
+            write_nv12_stream(p_edge, [to_nv12(base), to_nv12(base), to_nv12(zoomed), to_nv12(base)])
+            rep_edge = iq.analyze_stream(p_edge, iq.AnalyzerConfig(width=w, height=h))
+            self.assertEqual(rep_edge["summary"]["counts_by_type"]["luma_jump"], 0, rep_edge)
+            self.assertGreaterEqual(rep_edge["summary"].get("luma_scene_change_suppressed", 0), 2)
+
+            # Static specular highlight pulse (identical framing, no zoom -> high NCC, low MAE) MUST fail
+            f_static_hl = base.copy()
+            f_static_hl[edge_hl] = 135
+            p_static = os.path.join(td, f"static_hl_{w}x{h}_60fps.nv12")
+            write_nv12_stream(p_static, [to_nv12(base), to_nv12(base), to_nv12(f_static_hl), to_nv12(base)])
+            rep_static = iq.analyze_stream(p_static, iq.AnalyzerConfig(width=w, height=h))
+            self.assertGreaterEqual(rep_static["summary"]["counts_by_type"]["luma_jump"], 1, rep_static)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

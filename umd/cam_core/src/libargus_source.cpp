@@ -12,15 +12,11 @@
 #include <arm_neon.h>
 #endif
 
-#include <atomic>
 #include <chrono>
 #include <cmath>
-#include <condition_variable>
 #include <cstdint>
 #include <cstring>
-#include <deque>
 #include <mutex>
-#include <thread>
 #include <utility>
 #include <vector>
 
@@ -133,106 +129,6 @@ struct LibArgusSource::Impl {
     uint64_t seq{0};
     bool is_open{false};
 
-    // Zero-rebuild preview-stream AEB capture tap (matched via ICaptureMetadata::getCaptureId)
-    std::atomic<bool> aeb_tap_active{false};
-    mutable std::mutex aeb_tap_mtx;
-    std::condition_variable aeb_tap_cv;
-    bool aeb_tap_armed{false};
-    bool aeb_tap_burst_passed{false};
-    uint32_t aeb_tap_start_cap_id{0};
-    uint32_t aeb_tap_expected{0};
-    std::vector<domain::FrameBuffer> aeb_tap_frames;
-    std::vector<bool> aeb_tap_filled;
-    uint32_t aeb_tap_filled_count{0};
-    std::deque<std::pair<uint32_t, domain::FrameBuffer>> aeb_tap_pre_arm;
-
-    // Async idle-reclaim worker for lazy high-res StillStream (eliminates synchronous teardown stall)
-    static constexpr uint64_t kStillIdleReclaimUs = 5000000ULL;
-    std::mutex still_reclaim_mtx;
-    std::condition_variable still_reclaim_cv;
-    bool still_reclaim_stop{false};
-    bool still_reclaim_pending{false};
-    uint64_t still_reclaim_deadline_us{0};
-    std::thread still_reclaim_thread;
-
-    ~Impl() {
-        StopStillReclaimThread();
-    }
-
-    void StopStillReclaimThread() {
-        {
-            std::lock_guard<std::mutex> lk(still_reclaim_mtx);
-            still_reclaim_stop = true;
-            still_reclaim_pending = false;
-        }
-        still_reclaim_cv.notify_all();
-        if (still_reclaim_thread.joinable()) {
-            still_reclaim_thread.join();
-        }
-    }
-
-    void CancelLazyStillReclaim() {
-        std::lock_guard<std::mutex> lk(still_reclaim_mtx);
-        still_reclaim_pending = false;
-        still_reclaim_deadline_us = 0ULL;
-    }
-
-    void ScheduleLazyStillReclaim() {
-        std::lock_guard<std::mutex> lk(still_reclaim_mtx);
-        still_reclaim_stop = false;
-        still_reclaim_pending = true;
-        still_reclaim_deadline_us = SteadyNowUs() + kStillIdleReclaimUs;
-        if (!still_reclaim_thread.joinable()) {
-            still_reclaim_thread = std::thread([this]() {
-                (void)core::PinCurrentThreadToNonSensorCores("CHI_StillRecl");
-                (void)core::DemoteCurrentThreadPriority("CHI_StillRecl", 10, true);
-                while (true) {
-                    {
-                        std::unique_lock<std::mutex> ulock(still_reclaim_mtx);
-                        still_reclaim_cv.wait(ulock, [this]() {
-                            return still_reclaim_stop || still_reclaim_pending;
-                        });
-                        if (still_reclaim_stop) break;
-                        const uint64_t now_us = SteadyNowUs();
-                        if (still_reclaim_deadline_us > now_us) {
-                            const uint64_t wait_us = still_reclaim_deadline_us - now_us;
-                            still_reclaim_cv.wait_for(
-                                ulock, std::chrono::microseconds(wait_us),
-                                [this]() { return still_reclaim_stop || !still_reclaim_pending; });
-                            if (still_reclaim_stop) break;
-                            if (!still_reclaim_pending) continue;
-                            if (SteadyNowUs() < still_reclaim_deadline_us) continue;
-                        }
-                        still_reclaim_pending = false;
-                    }
-                    std::lock_guard<std::mutex> slock(still_mtx);
-                    // Re-check whether a new AEB burst rescheduled/canceled reclaim while we waited
-                    {
-                        std::lock_guard<std::mutex> rlock(still_reclaim_mtx);
-                        if (still_reclaim_stop || still_reclaim_pending) continue;
-                    }
-                    bool lazy_now = true;
-                    int sid = 0;
-                    {
-                        std::lock_guard<std::mutex> clock(ctrl_mtx);
-                        lazy_now = lazy_still_stream;
-                        sid = profile.sensor_id;
-                    }
-                    if (!lazy_now || !still_output_stream) continue;
-                    auto* iStillEgl = Argus::interface_cast<Argus::IEGLOutputStream>(still_output_stream);
-                    if (iStillEgl) iStillEgl->disconnect();
-                    still_frame_consumer.reset();
-                    still_output_stream.reset();
-                    CAM_TRACE_COUNTER(TRACE_MASK_MEM, "StillStream_Active", 0);
-                    UMD_LOG(UMD_LOG_MEM,
-                            "LibArgus sensor-id=%d asynchronously reclaimed idle lazy StillStream",
-                            sid);
-                }
-            });
-        }
-        still_reclaim_cv.notify_one();
-    }
-
     // Per-stage microsecond accumulators for UMD_LOG_PERF breakdown
     uint64_t perf_frames{0};
     uint64_t sum_meta_us{0};
@@ -246,14 +142,6 @@ struct LibArgusSource::Impl {
     }
 
     void CloseAll() {
-        StopStillReclaimThread();
-        {
-            std::lock_guard<std::mutex> tlock(aeb_tap_mtx);
-            aeb_tap_active.store(false, std::memory_order_release);
-            aeb_tap_burst_passed = true;
-            aeb_tap_pre_arm.clear();
-        }
-        aeb_tap_cv.notify_all();
         std::lock_guard<std::mutex> still_lock(still_mtx);
         std::lock_guard<std::mutex> lock(ctrl_mtx);
         is_open = false;
@@ -615,23 +503,6 @@ void LibArgusSource::ComputeAebBracketExposure(uint64_t base_exp_ns,
     out_isp_gain = isp_g;
 }
 
-bool LibArgusSource::ShouldUsePreviewAebTap(bool lazy_still_stream,
-                                            bool has_still_stream,
-                                            uint32_t still_w,
-                                            uint32_t still_h,
-                                            int preview_w,
-                                            int preview_h,
-                                            domain::PixelFormat output_fmt) noexcept {
-    if (!lazy_still_stream || has_still_stream) {
-        return false;
-    }
-    if (output_fmt != domain::PixelFormat::NV12 || preview_w <= 0 || preview_h <= 0) {
-        return false;
-    }
-    return (still_w == static_cast<uint32_t>(preview_w)) &&
-           (still_h == static_cast<uint32_t>(preview_h));
-}
-
 CamResult LibArgusSource::SetOutputFormat(domain::PixelFormat fmt) {
     if (fmt != domain::PixelFormat::NV12 &&
         fmt != domain::PixelFormat::NV21 &&
@@ -857,8 +728,8 @@ CamResult LibArgusSource::Open(const domain::CameraProfile& profile) {
 
     // Qualcomm-style Dual-OutputStream: only pre-create dedicated StillStream when eager mode
     // is explicitly requested. With lazy_still_stream=true (default), StillStream is created
-    // on-demand inside CaptureAebBurst() and destroyed immediately after, saving ~35-55MB RAM
-    // inside nvargus-daemon during steady-state preview/zoom/video!
+    // lazily on the first CaptureAebBurst() and then kept session-persistent (reused across
+    // subsequent bursts until CloseAll()) to avoid per-capture Argus stream teardown stalls!
     const bool eager_still = profile.enable_still_stream && !impl_->lazy_still_stream;
     if (eager_still) {
         iEglSettings->setResolution(Argus::Size2D<uint32_t>(impl_->still_w, impl_->still_h));
@@ -1122,8 +993,6 @@ CamResult LibArgusSource::ReadFrame(domain::FrameBuffer& out_frame) {
     // 1. Extract TRUE hardware MIPI CSI SOF timestamp + 3A/Readout metadata!
     const uint64_t t_meta0 = SteadyNowUs();
     uint64_t hw_sof_us = eof_us;
-    const bool aeb_tap_now = impl_->aeb_tap_active.load(std::memory_order_acquire);
-    uint32_t frame_cap_id = 0U;
     domain::FrameMetadata meta{};
     {
         CAM_TRACE_SCOPE(TRACE_MASK_FRAME_PIPE, "Argus::ReadMetadata");
@@ -1131,9 +1000,6 @@ CamResult LibArgusSource::ReadFrame(domain::FrameBuffer& out_frame) {
         if (iArgusMeta) {
             auto* iMeta = Argus::interface_cast<Argus::ICaptureMetadata>(iArgusMeta->getMetadata());
             if (iMeta) {
-                if (aeb_tap_now) {
-                    frame_cap_id = iMeta->getCaptureId();
-                }
                 const uint64_t sensor_ts_ns = iMeta->getSensorTimestamp();
                 if (sensor_ts_ns > 0) {
                     hw_sof_us = sensor_ts_ns / 1000ULL;
@@ -1283,102 +1149,6 @@ CamResult LibArgusSource::ReadFrame(domain::FrameBuffer& out_frame) {
     }
     const uint64_t t_sync1 = SteadyNowUs();
 
-    // Zero-rebuild preview-stream AEB tap: active ONLY for ~50-85ms during HDR AEB bursts,
-    // copying only the exact captureBurst frames ([start_cap_id..start_cap_id+N-1]) into CPU NV12
-    // so preview ring slots are never pinned and StillStream is never created/destroyed!
-    if (aeb_tap_now && out_fmt == domain::PixelFormat::NV12 &&
-        chosen->y_ptr && chosen->uv_ptr && frame_cap_id > 0U) {
-        bool need_copy = false;
-        bool is_pre_arm = false;
-        size_t target_idx = 0U;
-        bool notify_passed = false;
-        {
-            std::lock_guard<std::mutex> tlock(impl_->aeb_tap_mtx);
-            if (impl_->aeb_tap_active.load(std::memory_order_relaxed)) {
-                if (!impl_->aeb_tap_armed) {
-                    need_copy = true;
-                    is_pre_arm = true;
-                } else if (frame_cap_id >= impl_->aeb_tap_start_cap_id &&
-                           frame_cap_id < impl_->aeb_tap_start_cap_id + impl_->aeb_tap_expected) {
-                    target_idx = static_cast<size_t>(frame_cap_id - impl_->aeb_tap_start_cap_id);
-                    if (target_idx < impl_->aeb_tap_filled.size() && !impl_->aeb_tap_filled[target_idx]) {
-                        need_copy = true;
-                    }
-                } else if (frame_cap_id >= impl_->aeb_tap_start_cap_id + impl_->aeb_tap_expected) {
-                    impl_->aeb_tap_burst_passed = true;
-                    notify_passed = true;
-                }
-            }
-        }
-        if (notify_passed) {
-            impl_->aeb_tap_cv.notify_all();
-        }
-        if (need_copy) {
-            domain::FrameBuffer fb{};
-            fb.camera_id = impl_->profile.id;
-            fb.format = domain::PixelFormat::NV12;
-            fb.width = static_cast<int>(w);
-            fb.height = static_cast<int>(h);
-            fb.stride = static_cast<int>(w);
-            fb.uv_stride = static_cast<int>(w);
-            fb.channels = 1;
-            fb.seq = is_pre_arm ? frame_cap_id : (target_idx + 1U);
-            fb.sof_ts_us = hw_sof_us;
-            fb.eof_ts_us = eof_us;
-            fb.meta = meta;
-            const size_t y_plane_bytes = static_cast<size_t>(w) * static_cast<size_t>(h);
-            const size_t uv_rows = static_cast<size_t>(h) / 2U;
-            fb.data.resize(y_plane_bytes + static_cast<size_t>(w) * uv_rows);
-            uint8_t* y_dst = fb.data.data();
-            if (chosen->y_pitch == w) {
-                std::memcpy(y_dst, chosen->y_ptr, y_plane_bytes);
-            } else {
-                for (uint32_t row = 0; row < h; ++row) {
-                    std::memcpy(y_dst + static_cast<size_t>(row) * w,
-                                chosen->y_ptr + static_cast<size_t>(row) * chosen->y_pitch, w);
-                }
-            }
-            uint8_t* uv_dst = y_dst + y_plane_bytes;
-            if (chosen->uv_pitch == w) {
-                std::memcpy(uv_dst, chosen->uv_ptr, static_cast<size_t>(w) * uv_rows);
-            } else {
-                for (size_t row = 0; row < uv_rows; ++row) {
-                    std::memcpy(uv_dst + row * w,
-                                chosen->uv_ptr + row * chosen->uv_pitch, w);
-                }
-            }
-            fb.valid = true;
-
-            bool notify_done = false;
-            {
-                std::lock_guard<std::mutex> tlock(impl_->aeb_tap_mtx);
-                if (impl_->aeb_tap_active.load(std::memory_order_relaxed)) {
-                    if (!impl_->aeb_tap_armed) {
-                        if (impl_->aeb_tap_pre_arm.size() >= 8U) {
-                            impl_->aeb_tap_pre_arm.pop_front();
-                        }
-                        impl_->aeb_tap_pre_arm.emplace_back(frame_cap_id, std::move(fb));
-                    } else if (frame_cap_id >= impl_->aeb_tap_start_cap_id &&
-                               frame_cap_id < impl_->aeb_tap_start_cap_id + impl_->aeb_tap_expected) {
-                        const size_t idx = static_cast<size_t>(frame_cap_id - impl_->aeb_tap_start_cap_id);
-                        if (idx < impl_->aeb_tap_filled.size() && !impl_->aeb_tap_filled[idx]) {
-                            fb.seq = idx + 1U;
-                            impl_->aeb_tap_frames[idx] = std::move(fb);
-                            impl_->aeb_tap_filled[idx] = true;
-                            ++impl_->aeb_tap_filled_count;
-                            if (impl_->aeb_tap_filled_count >= impl_->aeb_tap_expected) {
-                                notify_done = true;
-                            }
-                        }
-                    }
-                }
-            }
-            if (notify_done) {
-                impl_->aeb_tap_cv.notify_all();
-            }
-        }
-    }
-
     impl_->sum_meta_us += (t_meta1 - t_meta0);
     impl_->sum_copy_nvbuf_us += (t_copy1 - t_meta1);
     impl_->sum_sync_cpu_us += (t_sync1 - t_copy1);
@@ -1475,11 +1245,13 @@ bool LibArgusSource::SupportsStillStream() const {
 }
 
 void LibArgusSource::SetLazyStillStream(bool enable) {
-    impl_->CancelLazyStillReclaim();
     std::lock_guard<std::mutex> still_lock(impl_->still_mtx);
     std::lock_guard<std::mutex> lock(impl_->ctrl_mtx);
+    const bool prev = impl_->lazy_still_stream;
     impl_->lazy_still_stream = enable;
-    if (enable && impl_->still_output_stream) {
+    // Only tear down an eager StillStream when explicitly transitioning eager(false)->lazy(true);
+    // repeated /reload-config calls with lazyStillStream=1 preserve session-persistent reuse!
+    if (!prev && enable && impl_->still_output_stream) {
         auto* iStillEgl = Argus::interface_cast<Argus::IEGLOutputStream>(impl_->still_output_stream);
         if (iStillEgl) iStillEgl->disconnect();
         impl_->still_frame_consumer.reset();
@@ -1944,26 +1716,22 @@ CamResult LibArgusSource::CaptureAebBurst(const std::vector<float>& ev_offsets,
 
     // Hold still_mtx across burst lifecycle so CloseAll() cannot destroy capture_session while
     // still_output_stream / still_frame_consumer are in use, while keeping ctrl_mtx COMPLETELY FREE
-    // during stream setup, frame wait, and idle-reclaim scheduling (zero 3A/EV lock contention!).
-    impl_->CancelLazyStillReclaim();
+    // during one-time StillStream creation and acquireFrame() (zero 3A/EV lock contention!).
+    // StillStream is kept session-persistent once created (released only on CloseAll()) so
+    // nvargus-daemon never stalls preview with repeated stream creation/teardown!
     std::lock_guard<std::mutex> still_lock(impl_->still_mtx);
 
     uint32_t sw = 0, sh = 0;
-    int preview_w = 0, preview_h = 0;
-    domain::PixelFormat out_fmt = domain::PixelFormat::NV12;
-    bool lazy_still = true;
     uint64_t frame_dur = 16666667ULL;
     Argus::Range<uint64_t> exp_rng{};
     Argus::Range<float> gain_rng{};
     Argus::Range<float> isp_rng{};
-    domain::SensorIspTuning active_isp{};
-    bool has_native_ob = false;
-    float native_ob[4]{0.0f, 0.0f, 0.0f, 0.0f};
-    bool supports_defog = false;
     std::vector<Argus::UniqueObj<Argus::Request>> req_objs;
     std::vector<const Argus::Request*> req_ptrs;
 
-    // 1a. Snapshot session, sensor & active ISP parameters under brief ctrl_mtx lock.
+    // 1a. Snapshot session & sensor parameters under brief ctrl_mtx lock; create session-persistent
+    //     StillStream OUTSIDE ctrl_mtx and WITHOUT waitUntilConnected(500ms) (Argus producer
+    //     connects on first captureBurst submission, so pre-wait always burned 500ms!).
     Argus::ICaptureSession* iSession = nullptr;
     Argus::OutputStream* preview_stream_ptr = nullptr;
     Argus::SensorMode* active_mode_ptr = nullptr;
@@ -1980,34 +1748,14 @@ CamResult LibArgusSource::CaptureAebBurst(const std::vector<float>& ev_offsets,
         sensor_id_log = impl_->profile.sensor_id;
         sw = impl_->still_w;
         sh = impl_->still_h;
-        preview_w = impl_->profile.width;
-        preview_h = impl_->profile.height;
-        out_fmt = impl_->output_format;
-        lazy_still = impl_->lazy_still_stream;
         frame_dur = impl_->frame_dur_ns;
         exp_rng = impl_->exp_range;
         gain_rng = impl_->gain_range;
         isp_rng = impl_->isp_gain_range;
-        if (impl_->has_isp_tuning) {
-            active_isp = impl_->isp_tuning;
-        } else {
-            active_isp.denoise_mode = domain::IspDenoiseMode::FAST;
-            active_isp.denoise_strength = impl_->denoise_strength;
-            active_isp.edge_enhance_strength = impl_->edge_enhance_strength;
-        }
-        has_native_ob = impl_->has_native_optical_black;
-        for (int c = 0; c < 4; ++c) native_ob[c] = impl_->native_optical_black[c];
-        supports_defog = impl_->supports_hw_defog;
     }
 
-    const bool use_preview_tap =
-        (preview_stream_ptr != nullptr) &&
-        ShouldUsePreviewAebTap(lazy_still,
-                               static_cast<bool>(impl_->still_output_stream && impl_->still_frame_consumer),
-                               sw, sh, preview_w, preview_h, out_fmt);
-
-    if (!use_preview_tap && (!impl_->still_output_stream || !impl_->still_frame_consumer)) {
-        CAM_TRACE_SCOPE(TRACE_MASK_CAPTURE, "Argus::CreateLazyStillStream");
+    if (!impl_->still_output_stream || !impl_->still_frame_consumer) {
+        CAM_TRACE_SCOPE(TRACE_MASK_CAPTURE, "Argus::CreatePersistentStillStream");
         Argus::UniqueObj<Argus::OutputStreamSettings> ss(
             iSession->createOutputStreamSettings(Argus::STREAM_TYPE_EGL));
         auto* iStillEglSet = Argus::interface_cast<Argus::IEGLOutputStreamSettings>(ss);
@@ -2020,7 +1768,7 @@ CamResult LibArgusSource::CaptureAebBurst(const std::vector<float>& ev_offsets,
         impl_->still_output_stream.reset(iSession->createOutputStream(ss.get()));
         if (!impl_->still_output_stream) {
             UMD_LOG_ERR(UMD_LOG_CAPTURE, CAM_RESULT_E_IO,
-                        "createOutputStream(lazy_still) failed on sensor-id=%d",
+                        "createOutputStream(still) failed on sensor-id=%d",
                         sensor_id_log);
             return CAM_RESULT_E_IO;
         }
@@ -2031,42 +1779,14 @@ CamResult LibArgusSource::CaptureAebBurst(const std::vector<float>& ev_offsets,
             return CAM_RESULT_E_IO;
         }
         CAM_TRACE_COUNTER(TRACE_MASK_MEM, "StillStream_Active", 1);
-        UMD_LOG(UMD_LOG_MEM, "LibArgus sensor-id=%d created reusable lazy StillStream (%ux%u) for AEB burst",
+        UMD_LOG(UMD_LOG_MEM,
+                "LibArgus sensor-id=%d created session-persistent StillStream (%ux%u) for AEB bursts",
                 sensor_id_log, sw, sh);
     }
 
-    // Async idle-reclaim guard for high-res lazy StillStream (never blocks CaptureAebBurst exit!)
-    struct AsyncLazyStillGuard {
-        Impl* impl{nullptr};
-        bool schedule_reclaim{false};
-        ~AsyncLazyStillGuard() {
-            if (impl && schedule_reclaim && impl->still_output_stream) {
-                impl->ScheduleLazyStillReclaim();
-            }
-        }
-    } async_still_guard{impl_.get(), !use_preview_tap && lazy_still};
-
-    // RAII cleanup for preview-stream AEB tap so aeb_tap_active is ALWAYS cleared on every exit path.
-    struct PreviewTapGuard {
-        Impl* impl{nullptr};
-        bool active{false};
-        ~PreviewTapGuard() {
-            if (!impl || !active) return;
-            std::lock_guard<std::mutex> tlock(impl->aeb_tap_mtx);
-            impl->aeb_tap_active.store(false, std::memory_order_release);
-            impl->aeb_tap_armed = false;
-            impl->aeb_tap_burst_passed = false;
-            impl->aeb_tap_expected = 0U;
-            impl->aeb_tap_filled_count = 0U;
-            impl->aeb_tap_frames.clear();
-            impl->aeb_tap_filled.clear();
-            impl->aeb_tap_pre_arm.clear();
-        }
-    } tap_guard{impl_.get(), false};
-
-    // 1b. Construct bracketed manual-exposure requests mirroring the active repeating request's
-    //     stream & ISP graph (zero 3D-TNR rebuild, zero VTS stretch, zero 60fps preview gap!).
-    uint32_t burst_cap_id = 0U;
+    // 1b. Construct bracketed manual-exposure requests targeting BOTH session-persistent
+    //     still_output_stream AND preview output_stream (keeps CAM0_Wide_KMD ticking continuously
+    //     at 60fps while analog-gain-first +1.5EV allocation reserves 1.5ms VTS safety margin!).
     {
         auto clamp_wb = [](float v) { return (v < 0.5f) ? 0.5f : ((v > 8.0f) ? 8.0f : v); };
 
@@ -2088,17 +1808,15 @@ CamResult LibArgusSource::CaptureAebBurst(const std::vector<float>& ev_offsets,
             if (preview_stream_ptr) {
                 (void)iReq->enableOutputStream(preview_stream_ptr);
             }
-            if (!use_preview_tap) {
-                if (iReq->enableOutputStream(impl_->still_output_stream.get()) != Argus::STATUS_OK) {
-                    return CAM_RESULT_E_IO;
-                }
-                // Per NVIDIA multiStream sample: disable post-processing on periodic still stream
-                // so Argus does not rebuild the preview stream's internal post-processing pipeline!
-                auto* iStillSettings = Argus::interface_cast<Argus::IStreamSettings>(
-                    iReq->getStreamSettings(impl_->still_output_stream.get()));
-                if (iStillSettings) {
-                    (void)iStillSettings->setPostProcessingEnable(false);
-                }
+            if (iReq->enableOutputStream(impl_->still_output_stream.get()) != Argus::STATUS_OK) {
+                return CAM_RESULT_E_IO;
+            }
+            // Per NVIDIA multiStream sample: disable post-processing on periodic still stream
+            // so Argus does not rebuild the preview stream's internal post-processing pipeline!
+            auto* iStillSettings = Argus::interface_cast<Argus::IStreamSettings>(
+                iReq->getStreamSettings(impl_->still_output_stream.get()));
+            if (iStillSettings) {
+                (void)iStillSettings->setPostProcessingEnable(false);
             }
 
             auto* iSrc = Argus::interface_cast<Argus::ISourceSettings>(iReq->getSourceSettings());
@@ -2110,15 +1828,6 @@ CamResult LibArgusSource::CaptureAebBurst(const std::vector<float>& ev_offsets,
                 (void)iSrc->setFrameDurationRange(Argus::Range<uint64_t>(frame_dur, frame_dur));
                 (void)iSrc->setExposureTimeRange(Argus::Range<uint64_t>(exp_ns, exp_ns));
                 (void)iSrc->setGainRange(Argus::Range<float>(gain, gain));
-                if (active_isp.optical_black_enable && has_native_ob && active_isp.optical_black_delta > 1e-4f) {
-                    auto clamp_ob = [](float v) { return (v < 0.0f) ? 0.0f : ((v > 0.25f) ? 0.25f : v); };
-                    (void)iSrc->setOpticalBlack(Argus::BayerTuple<float>(
-                        clamp_ob(native_ob[0] + active_isp.optical_black_delta),
-                        clamp_ob(native_ob[1] + active_isp.optical_black_delta),
-                        clamp_ob(native_ob[2] + active_isp.optical_black_delta),
-                        clamp_ob(native_ob[3] + active_isp.optical_black_delta)));
-                    (void)iSrc->setOpticalBlackEnable(true);
-                }
             }
             if (iAuto) {
                 (void)iAuto->setAeAntibandingMode(Argus::AE_ANTIBANDING_MODE_OFF);
@@ -2139,66 +1848,27 @@ CamResult LibArgusSource::CaptureAebBurst(const std::vector<float>& ev_offsets,
                     }
                 }
             }
-            // Mirror active repeating ISP Denoise / EdgeEnhance mode so Orin HW ISP never
-            // flushes or rebuilds its 3D-TNR pipeline across AEB burst entry/exit!
             auto* iDenoise = Argus::interface_cast<Argus::IDenoiseSettings>(req);
             if (iDenoise) {
-                Argus::DenoiseMode dm = Argus::DENOISE_MODE_OFF;
-                if (active_isp.denoise_strength > 0.001f &&
-                    active_isp.denoise_mode != domain::IspDenoiseMode::OFF) {
-                    dm = (active_isp.denoise_mode == domain::IspDenoiseMode::HIGH_QUALITY ||
-                          active_isp.denoise_mode == domain::IspDenoiseMode::AUTO)
-                             ? Argus::DENOISE_MODE_HIGH_QUALITY
-                             : Argus::DENOISE_MODE_FAST;
-                }
-                (void)iDenoise->setDenoiseMode(dm);
-                (void)iDenoise->setDenoiseStrength(active_isp.denoise_strength);
+                (void)iDenoise->setDenoiseMode(Argus::DENOISE_MODE_FAST);
+                (void)iDenoise->setDenoiseStrength(0.25f);
             }
             auto* iEdge = Argus::interface_cast<Argus::IEdgeEnhanceSettings>(req);
             if (iEdge) {
-                (void)iEdge->setEdgeEnhanceMode(
-                    active_isp.edge_enhance_strength > 0.001f ? Argus::EDGE_ENHANCE_MODE_FAST
-                                                              : Argus::EDGE_ENHANCE_MODE_OFF);
-                (void)iEdge->setEdgeEnhanceStrength(active_isp.edge_enhance_strength);
-            }
-            if (supports_defog) {
-                auto* iDefog = Argus::interface_cast<Argus::Ext::IDeFogSettings>(req);
-                if (iDefog) {
-                    if (active_isp.defog_enable && active_isp.defog_amount > 0.005f) {
-                        iDefog->setDeFogEnable(true);
-                        (void)iDefog->setDeFogAmount(active_isp.defog_amount);
-                        (void)iDefog->setDeFogQuality(0.5f);
-                    } else {
-                        iDefog->setDeFogEnable(false);
-                    }
-                }
+                (void)iEdge->setEdgeEnhanceMode(Argus::EDGE_ENHANCE_MODE_FAST);
+                (void)iEdge->setEdgeEnhanceStrength(0.50f);
             }
 
             UMD_LOG_VERBOSE(UMD_LOG_CAPTURE,
-                            "AEB req[%zu] ev=%+.1f -> target exp=%.2fms gain=%.2fx isp=%.2fx (base exp=%.2fms g=%.2fx, path=%s)",
+                            "AEB req[%zu] ev=%+.1f -> target exp=%.2fms gain=%.2fx isp=%.2fx (base exp=%.2fms g=%.2fx)",
                             i, static_cast<double>(ev),
                             static_cast<double>(exp_ns) / 1e6,
                             static_cast<double>(gain), static_cast<double>(isp_g),
                             static_cast<double>(base_meta.exposure_ns) / 1e6,
-                            static_cast<double>(base_meta.analog_gain),
-                            use_preview_tap ? "preview_tap" : "still_stream");
+                            static_cast<double>(base_meta.analog_gain));
 
             req_ptrs.push_back(req.get());
             req_objs.push_back(std::move(req));
-        }
-
-        if (use_preview_tap) {
-            std::lock_guard<std::mutex> tlock(impl_->aeb_tap_mtx);
-            impl_->aeb_tap_armed = false;
-            impl_->aeb_tap_burst_passed = false;
-            impl_->aeb_tap_start_cap_id = 0U;
-            impl_->aeb_tap_expected = static_cast<uint32_t>(ev_offsets.size());
-            impl_->aeb_tap_frames.assign(ev_offsets.size(), domain::FrameBuffer{});
-            impl_->aeb_tap_filled.assign(ev_offsets.size(), false);
-            impl_->aeb_tap_filled_count = 0U;
-            impl_->aeb_tap_pre_arm.clear();
-            impl_->aeb_tap_active.store(true, std::memory_order_release);
-            tap_guard.active = true;
         }
 
         std::lock_guard<std::mutex> lock(impl_->ctrl_mtx);
@@ -2206,8 +1876,8 @@ CamResult LibArgusSource::CaptureAebBurst(const std::vector<float>& ev_offsets,
             return CAM_RESULT_E_NOT_READY;
         }
         Argus::Status st = Argus::STATUS_OK;
-        burst_cap_id = iSession->captureBurst(req_ptrs, 1000000000ULL, &st);
-        if (burst_cap_id == 0U || st != Argus::STATUS_OK) {
+        const uint32_t cap_id = iSession->captureBurst(req_ptrs, 1000000000ULL, &st);
+        if (cap_id == 0U || st != Argus::STATUS_OK) {
             UMD_LOG_ERR(UMD_LOG_CAPTURE, CAM_RESULT_E_IO,
                         "LibArgus captureBurst(%zu frames) failed (status=%d)",
                         req_ptrs.size(), static_cast<int>(st));
@@ -2215,59 +1885,7 @@ CamResult LibArgusSource::CaptureAebBurst(const std::vector<float>& ev_offsets,
         }
     }
 
-    // 2a. Zero-rebuild Preview-Stream AEB Tap path (same-resolution NV12, 0 OutputStream churn!)
-    if (use_preview_tap) {
-        const uint64_t frame_ms = std::max<uint64_t>(16ULL, (frame_dur + 999999ULL) / 1000000ULL);
-        const uint32_t wait_ms = std::min<uint32_t>(
-            timeout_ms,
-            std::max<uint32_t>(600U, static_cast<uint32_t>(frame_ms * ev_offsets.size() * 6ULL)));
-        std::unique_lock<std::mutex> tlock(impl_->aeb_tap_mtx);
-        impl_->aeb_tap_start_cap_id = burst_cap_id;
-        impl_->aeb_tap_armed = true;
-        // Harvest any frames captured by ReadFrame() between captureBurst() submission and arming
-        for (auto& item : impl_->aeb_tap_pre_arm) {
-            const uint32_t cid = item.first;
-            if (cid >= burst_cap_id && cid < burst_cap_id + impl_->aeb_tap_expected) {
-                const size_t idx = static_cast<size_t>(cid - burst_cap_id);
-                if (idx < impl_->aeb_tap_filled.size() && !impl_->aeb_tap_filled[idx]) {
-                    item.second.seq = idx + 1U;
-                    impl_->aeb_tap_frames[idx] = std::move(item.second);
-                    impl_->aeb_tap_filled[idx] = true;
-                    ++impl_->aeb_tap_filled_count;
-                }
-            } else if (cid >= burst_cap_id + impl_->aeb_tap_expected) {
-                impl_->aeb_tap_burst_passed = true;
-            }
-        }
-        impl_->aeb_tap_pre_arm.clear();
-
-        (void)impl_->aeb_tap_cv.wait_for(
-            tlock, std::chrono::milliseconds(wait_ms), [&]() {
-                return impl_->aeb_tap_filled_count >= impl_->aeb_tap_expected ||
-                       impl_->aeb_tap_burst_passed ||
-                       !impl_->aeb_tap_active.load(std::memory_order_relaxed);
-            });
-
-        for (size_t i = 0; i < ev_offsets.size(); ++i) {
-            if (i < impl_->aeb_tap_filled.size() && impl_->aeb_tap_filled[i]) {
-                domain::FrameBuffer fb = std::move(impl_->aeb_tap_frames[i]);
-                UMD_LOG_VERBOSE(UMD_LOG_CAPTURE,
-                                "StillStream AEB got[%zu] %ux%u: actual exp=%.2fms gain=%.2fx isp=%.2fx (target ev=%+.1f)",
-                                i, sw, sh,
-                                static_cast<double>(fb.meta.exposure_ns) / 1e6,
-                                static_cast<double>(fb.meta.analog_gain),
-                                static_cast<double>(fb.meta.isp_digital_gain),
-                                static_cast<double>(ev_offsets[i]));
-                out_frames.push_back(std::move(fb));
-            }
-        }
-        if (out_frames.empty()) {
-            return CAM_RESULT_E_TIMEOUT;
-        }
-        return (out_frames.size() == ev_offsets.size()) ? CAM_RESULT_SUCCESS : CAM_RESULT_E_DEGRADED;
-    }
-
-    // 2b. Dedicated StillStream path (high-res still > preview or eager StillStream)
+    // 2. Acquire all burst frames from session-persistent still_frame_consumer (outside ctrl_mtx!)
     auto* iStillConsumer = Argus::interface_cast<EGLStream::IFrameConsumer>(impl_->still_frame_consumer);
     if (!iStillConsumer) return CAM_RESULT_E_NOT_READY;
 

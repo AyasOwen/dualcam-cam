@@ -862,17 +862,18 @@ CamResult DualCameraService::TriggerSnapshot(SnapshotReport& out_report) {
     auto ready_fence = AcquireDualLease();
     std::shared_ptr<domain::SyncedDualFrame> dual_snap;
     if (ready_fence) {
-        (void)ready_fence->Wait(2200);
+        (void)ready_fence->Wait(3000);
         // Wait for first synced dual frame to arrive in latest_frame_ (absorbs cold TELE
         // warm-up TIMEOUT_CONTINUE where FrameSyncEngine temporarily passes WIDE-only frames
         // until TELE delivers its first post-warmup frame, without stalling single-cam faults).
-        const uint64_t dual_wait_us = woke_for_snap ? 1800000ULL : 500000ULL;
+        const uint64_t dual_wait_us = woke_for_snap ? 2000000ULL : 800000ULL;
         const uint64_t deadline = NowUs() + dual_wait_us;
         while (NowUs() < deadline) {
             {
                 std::lock_guard<std::mutex> lock(frame_mutex_);
                 if (latest_frame_ && latest_frame_->wide.HasValidPixels() &&
-                    latest_frame_->tele.HasValidPixels()) {
+                    latest_frame_->tele.HasValidPixels() &&
+                    latest_frame_->wide.seq > 0ULL && latest_frame_->tele.seq > 0ULL) {
                     dual_snap = latest_frame_;
                     break;
                 }
@@ -931,12 +932,28 @@ CamResult DualCameraService::TriggerSnapshot(SnapshotReport& out_report) {
 
     const bool both_sensors_open =
         (wide_source_ && wide_source_->IsOpen() && tele_source_ && tele_source_->IsOpen());
+    if (both_sensors_open &&
+        (!snap || !snap->wide.HasValidPixels() || !snap->tele.HasValidPixels() ||
+         snap->tele.seq == 0ULL)) {
+        // Final short sync window (up to 300ms) when both sensors are open right at handoff
+        // boundary so a just-opened Tele stream delivering T#>0 is not rejected prematurely.
+        const uint64_t pair_grace_deadline = NowUs() + 300000ULL;
+        while (NowUs() < pair_grace_deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            std::lock_guard<std::mutex> lock(frame_mutex_);
+            if (latest_frame_ && latest_frame_->wide.HasValidPixels() &&
+                latest_frame_->tele.HasValidPixels() && latest_frame_->tele.seq > 0ULL) {
+                snap = latest_frame_;
+                break;
+            }
+        }
+    }
     if (!snap || (!snap->wide.HasValidPixels() && !snap->tele.HasValidPixels())) {
         (void)pipeline_.SetStreamEnabled(domain::StreamType::SNAPSHOT, false);
         return CAM_RESULT_E_NOT_READY;
     }
     if (both_sensors_open &&
-        (!snap->wide.HasValidPixels() || !snap->tele.HasValidPixels())) {
+        (!snap->wide.HasValidPixels() || !snap->tele.HasValidPixels() || snap->tele.seq == 0ULL)) {
         UMD_LOG_WARN(UMD_LOG_PIPELINE,
                      "TriggerSnapshot aborted: dual sensors open but incomplete pair (W#%llu valid=%d, T#%llu valid=%d)",
                      static_cast<unsigned long long>(snap->wide.seq),
@@ -1154,7 +1171,8 @@ std::shared_ptr<core::CamFence> DualCameraService::RequestPowerModeAsyncImpl(
 
     {
         std::lock_guard<std::mutex> lock(power_mtx_);
-        if (GetPowerMode() == mode && !has_pending_power_req_) {
+        const bool transition_active = sync_engine_ && sync_engine_->IsPowerTransitionActive();
+        if (GetPowerMode() == mode && !has_pending_power_req_ && !transition_active) {
             (void)fence->Signal(CAM_RESULT_SUCCESS);
             return fence;
         }
@@ -1188,8 +1206,17 @@ std::shared_ptr<core::CamFence> DualCameraService::RequestPowerModeAsyncImpl(
 }
 
 std::shared_ptr<core::CamFence> DualCameraService::AcquireDualLease() {
-    dual_lease_count_.fetch_add(1, std::memory_order_relaxed);
-    if (GetPowerMode() != domain::SensorPowerMode::DUAL_SYNC) {
+    dual_lease_count_.fetch_add(1, std::memory_order_acq_rel);
+    bool need_sync_req = false;
+    {
+        std::lock_guard<std::mutex> lock(power_mtx_);
+        const bool transition_active = sync_engine_ && sync_engine_->IsPowerTransitionActive();
+        if (GetPowerMode() != domain::SensorPowerMode::DUAL_SYNC ||
+            has_pending_power_req_ || transition_active) {
+            need_sync_req = true;
+        }
+    }
+    if (need_sync_req) {
         return RequestPowerModeAsyncImpl(domain::SensorPowerMode::DUAL_SYNC, false);
     }
     auto fence = std::make_shared<core::CamFence>(
@@ -1240,7 +1267,10 @@ void DualCameraService::PowerTransitionLoop() {
                 std::lock_guard<std::mutex> exec_lock(power_exec_mtx_);
                 const bool superseded =
                     (power_epoch_.load(std::memory_order_acquire) != req_epoch) ||
-                    (req_from_sat && zoom_sat_ && !zoom_sat_->IsPowerSaveEnabled());
+                    (req_from_sat && zoom_sat_ && !zoom_sat_->IsPowerSaveEnabled()) ||
+                    (req_from_sat && target != domain::SensorPowerMode::DUAL_SYNC &&
+                     (dual_lease_count_.load(std::memory_order_acquire) > 0 ||
+                      aeb_active_.load(std::memory_order_relaxed)));
                 if (!superseded) {
                     res = ExecutePowerModeLocked(target);
                 }

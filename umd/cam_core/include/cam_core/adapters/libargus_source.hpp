@@ -94,18 +94,6 @@ public:
                                           float& out_gain,
                                           float& out_isp_gain) noexcept;
 
-    // When lazy StillStream is enabled and still resolution matches the active NV12 preview
-    // stream (e.g. 1280x720@60fps), capture AEB bursts directly on the active preview stream
-    // via ICaptureMetadata::getCaptureId() to eliminate synchronous OutputStream create/destroy
-    // stalls inside nvargus-daemon while saving ~35-55MB RAM.
-    static bool ShouldUsePreviewAebTap(bool lazy_still_stream,
-                                       bool has_still_stream,
-                                       uint32_t still_w,
-                                       uint32_t still_h,
-                                       int preview_w,
-                                       int preview_h,
-                                       domain::PixelFormat output_fmt) noexcept;
-
     LibArgusSource();
     ~LibArgusSource() override;
 
