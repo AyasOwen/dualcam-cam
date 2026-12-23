@@ -73,6 +73,7 @@ FRAME_TRACKS = [
     "CAM1_Tele_Frame",
     "MasterCam_Frame",
     "UMD_FrameOut",
+    "LocalPreview_Frame",
 ]
 
 # Linux task prev_state bitmask decoding
@@ -750,9 +751,16 @@ def analyze_trace(path: str,
                 return True
         return False
 
+    def overlaps_power_transition(t_prev_us: float, t_cur_us: float) -> bool:
+        for s_us, e_us in pwr_intervals:
+            if s_us <= t_cur_us and e_us >= t_prev_us:
+                return True
+        return False
+
     # Analyze frame tracks (needle pulses: val > 0)
     frame_reports = {}
     anomalies = []  # (severity_ms, kind, rel_ts_us, detail, in_pwr)
+    strict_raw_violations = []  # (g_ms, trk, t_prev_us, t_cur_us, seq_prev, seq_cur, in_pwr)
     for trk in FRAME_TRACKS:
         ev = by_counter.get(trk, [])
         # Extract rising edges (val > 0) and needle pulse widths (val>0 -> val==0)
@@ -770,26 +778,44 @@ def analyze_trace(path: str,
         if len(pulses_ts) < 2:
             continue
         gaps_ms = []
+        active_gaps_ms = []
+        inactive_boundaries = 0
         for i in range(1, len(pulses_ts)):
-            g_ms = (pulses_ts[i][0] - pulses_ts[i - 1][0]) / 1000.0
+            t_prev, seq_prev = pulses_ts[i - 1]
+            t_cur, seq_cur = pulses_ts[i]
+            g_ms = (t_cur - t_prev) / 1000.0
             gaps_ms.append(g_ms)
+            # CAM1_Tele_Frame may power down and reopen under satPowerSave; only check active sessions
+            tele_inactive_boundary = (
+                trk == "CAM1_Tele_Frame"
+                and (
+                    seq_cur <= seq_prev
+                    or (g_ms > gap_thresh_ms and overlaps_power_transition(t_prev, t_cur))
+                )
+            )
+            if tele_inactive_boundary:
+                inactive_boundaries += 1
+                continue
+            active_gaps_ms.append(g_ms)
             if g_ms > gap_thresh_ms:
-                ip = in_power_transition(pulses_ts[i][0])
+                ip = in_power_transition(t_cur)
                 anomalies.append((
-                    g_ms, f"FrameGap[{trk}]", pulses_ts[i][0],
-                    f"gap={g_ms:.2f}ms (seq {pulses_ts[i-1][1]}->{pulses_ts[i][1]})", ip
+                    g_ms, f"FrameGap[{trk}]", t_cur,
+                    f"gap={g_ms:.2f}ms (seq {seq_prev}->{seq_cur})", ip
                 ))
+                strict_raw_violations.append((g_ms, trk, t_prev, t_cur, seq_prev, seq_cur, ip))
         span_s = max(0.001, (pulses_ts[-1][0] - pulses_ts[0][0]) / 1e6)
-        steady_gaps = [g for g in gaps_ms if g < 200.0]
+        steady_gaps = [g for g in active_gaps_ms if g < 200.0]
         frame_reports[trk] = {
             "frames": len(pulses_ts),
             "fps": (len(pulses_ts) - 1) / span_s,
             "gap_avg_ms": sum(steady_gaps) / len(steady_gaps) if steady_gaps else 0.0,
             "gap_p95_ms": percentile(steady_gaps, 0.95),
             "gap_p99_ms": percentile(steady_gaps, 0.99),
-            "gap_max_ms": max(gaps_ms) if gaps_ms else 0.0,
+            "gap_max_ms": max(active_gaps_ms) if active_gaps_ms else (max(gaps_ms) if gaps_ms else 0.0),
             "pulse_max_us": max(pulse_widths_us) if pulse_widths_us else 0.0,
-            "gaps_over_thresh": sum(1 for g in gaps_ms if g > gap_thresh_ms),
+            "gaps_over_thresh": sum(1 for g in active_gaps_ms if g > gap_thresh_ms),
+            "inactive_boundaries": inactive_boundaries,
         }
 
     # Explicit UMD_FrameDrop pulses
@@ -920,15 +946,66 @@ def analyze_trace(path: str,
                 seen_ptrs.add(ptr)
                 code_pointers.append((ptr, lg["level"], lg["group"]))
 
+    # Build full zero-tolerance strict violation table with window & preemption attribution
+    strict_raw_violations.sort(key=lambda x: -x[0])
+    strict_violations = []
+    for g_ms, trk, t_prev_us, t_cur_us, seq_prev, seq_cur, ip in strict_raw_violations:
+        w0 = min(t_prev_us, t_cur_us - 50000.0) - 10000.0
+        w1 = t_cur_us + 20000.0
+        v_stalls = []
+        preemptors = []
+        if sched:
+            for st_u, en_u, d_u, pid, comm, st_kind, cpu, waker, prem in sched["notable_stalls"]:
+                if en_u >= w0 and st_u <= w1:
+                    v_stalls.append({
+                        "comm": comm, "pid": pid, "state": st_kind,
+                        "dur_ms": round(d_u / 1000.0, 2), "cpu": cpu,
+                        "waker": waker, "preemptor": prem,
+                        "at_ms": round(st_u / 1000.0, 2),
+                    })
+                    if prem and prem not in preemptors:
+                        preemptors.append(prem)
+            v_stalls.sort(key=lambda x: -x["dur_ms"])
+        v_slices = [
+            {"name": nm, "dur_ms": round(d / 1000.0, 3), "at_ms": round(st / 1000.0, 2)}
+            for st, en, d, _, nm in rel_slices
+            if en >= w0 and st <= w1 and d >= 500.0
+        ]
+        v_slices.sort(key=lambda x: -x["dur_ms"])
+        strict_violations.append({
+            "track": trk,
+            "window_start_ms": round(t_prev_us / 1000.0, 2),
+            "window_end_ms": round(t_cur_us / 1000.0, 2),
+            "gap_ms": round(g_ms, 2),
+            "seq_prev": seq_prev,
+            "seq_cur": seq_cur,
+            "in_power_transition": ip,
+            "preemptors": preemptors[:4],
+            "top_stalls": v_stalls[:4],
+            "top_slices": v_slices[:4],
+        })
+    strict_passed = (len(strict_violations) == 0 and len(umd_drops) == 0)
+    strict_summary = {
+        "passed": strict_passed,
+        "gap_thresh_ms": gap_thresh_ms,
+        "violation_count": len(strict_violations),
+        "umd_frame_drops": len(umd_drops),
+        "max_gap_ms": round(max((v["gap_ms"] for v in strict_violations), default=0.0), 2),
+        "violated_tracks": sorted({v["track"] for v in strict_violations}),
+        "violations": strict_violations,
+    }
+
     return {
         "file": str(path),
         "format": parsed["format"],
         "duration_s": dur_s,
+        "gap_thresh_ms": gap_thresh_ms,
         "counters_count": len(counters),
         "slices_count": len(rel_slices),
         "power_transitions": len(pwr_intervals),
         "umd_frame_drops": len(umd_drops),
         "frames": frame_reports,
+        "strict": strict_summary,
         "top_slices": slice_summary[:15],
         "cam_threads": cam_threads[:20],
         "affinity_violations": sched["affinity_violations"] if sched else [],
@@ -1001,15 +1078,17 @@ def print_report(rep: dict):
               "Run `sudo scripts/setup_perfetto.sh` + `sudo scripts/cam_diag.sh systrace` for .pftrace.")
     print("=" * 94)
 
+    gap_thresh_ms = float(rep.get("gap_thresh_ms", 22.0))
+    thresh_col = f">{gap_thresh_ms:g}ms"
     print("\n1. Frame Cadence & Tail Gap SLA (60fps target = 16.67ms, PulseMax < 500us)")
     print(f"  {'Track':18s} {'Frames':>7s} {'FPS':>6s} {'GapAvg':>8s} {'GapP95':>8s} "
-          f"{'GapP99':>8s} {'GapMax':>9s} {'PulseMax':>9s} {'>22ms':>6s}")
-    print("  " + "-" * 86)
+          f"{'GapP99':>8s} {'GapMax':>9s} {'PulseMax':>9s} {thresh_col:>7s}")
+    print("  " + "-" * 87)
     for trk, fr in rep["frames"].items():
         print(f"  {trk:18s} {fr['frames']:7d} {fr['fps']:6.1f} "
               f"{fr['gap_avg_ms']:7.2f}ms {fr['gap_p95_ms']:7.2f}ms "
               f"{fr['gap_p99_ms']:7.2f}ms {fr['gap_max_ms']:8.2f}ms "
-              f"{fr['pulse_max_us']:7.0f}us {fr['gaps_over_thresh']:6d}")
+              f"{fr['pulse_max_us']:7.0f}us {fr['gaps_over_thresh']:7d}")
 
     print("\n2. Top Camera/CHI Slices (Sorted by Max Tail Latency)")
     print(f"  {'Slice Name':38s} {'Cnt':>6s} {'Avg':>8s} {'P95':>8s} {'Max':>9s} {'Total':>9s}")
@@ -1122,7 +1201,41 @@ def find_latest_trace() -> str:
     return files[0]
 
 
-def main():
+def print_strict_summary(rep: dict):
+    st = rep.get("strict", {})
+    thresh = st.get("gap_thresh_ms", rep.get("gap_thresh_ms", 22.0))
+    if st.get("passed", False):
+        max_seen = max((fr["gap_max_ms"] for fr in rep.get("frames", {}).values()), default=0.0)
+        print(f"\n[STRICT GATE PASS] Zero active frame gaps >{thresh:g}ms and zero UMD_FrameDrops "
+              f"(max_active_gap={max_seen:.2f}ms).")
+        return
+
+    print(f"\n[STRICT GATE FAIL] Violated tracks={st.get('violated_tracks', [])} | "
+          f"violations={st.get('violation_count', 0)} | max_gap={st.get('max_gap_ms', 0.0):.2f}ms "
+          f"(thresh={thresh:g}ms) | UMD_FrameDrops={st.get('umd_frame_drops', 0)}")
+    for idx, v in enumerate(st.get("violations", [])[:15], 1):
+        tag = "POWER_TRANSITION" if v["in_power_transition"] else "STEADY_STATE"
+        print(f"  [{idx}] track={v['track']} | window=[{v['window_start_ms']:.2f}ms .. "
+              f"{v['window_end_ms']:.2f}ms] | gap={v['gap_ms']:.2f}ms "
+              f"(seq {v['seq_prev']}->{v['seq_cur']}) | {tag}")
+        if v.get("preemptors"):
+            print(f"      Preempted By: {', '.join(v['preemptors'])}")
+        if v.get("top_stalls"):
+            st_s = "; ".join(
+                f"{s['comm']}({s['pid']}) {s['state']}={s['dur_ms']:.2f}ms(C{s['cpu']},waker={s['waker']}"
+                + (f",by={s['preemptor']}" if s.get("preemptor") else "")
+                + ")"
+                for s in v["top_stalls"][:3]
+            )
+            print(f"      Kernel Stalls: {st_s}")
+        elif not v.get("preemptors"):
+            print("      Preemption Attribution: none recorded (no kernel sched_switch stall >=2ms in window)")
+        if v.get("top_slices"):
+            sl_s = "; ".join(f"{s['name']}={s['dur_ms']:.2f}ms" for s in v["top_slices"][:3])
+            print(f"      Active Slices: {sl_s}")
+
+
+def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="Deep CamX/CHI Perfetto Trace Analyzer")
     ap.add_argument("--file", default="", help="Path to .pftrace or .json trace")
     ap.add_argument("--latest", action="store_true", help="Analyze latest trace in logs/trace/")
@@ -1135,21 +1248,26 @@ def main():
     ap.add_argument("--kmd", default="", help="Optional KMD dmesg -T log file for kernel correlation")
     ap.add_argument("--compare", default="", help="Optional baseline .pftrace/.json to diff against")
     ap.add_argument("--sql", default="", help="Optional PerfettoSQL query (requires trace_processor_shell)")
+    ap.add_argument("--strict", action="store_true",
+                    help="Zero-tolerance gate: fail non-zero if any active frame track gap > --gap-thresh-ms or UMD_FrameDrop > 0")
     ap.add_argument("--json", action="store_true", help="Output compact JSON summary")
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
 
     trace_path = args.file if args.file else (find_latest_trace() if args.latest else find_latest_trace())
     if args.sql:
-        sys.exit(run_sql_passthrough(trace_path, args.sql))
+        return run_sql_passthrough(trace_path, args.sql)
 
     rep = analyze_trace(trace_path, gap_thresh_ms=args.gap_thresh_ms,
                         max_anomalies=args.anomalies, log_spec=args.log, kmd_path=args.kmd)
+    strict_failed = bool(args.strict and not rep.get("strict", {}).get("passed", False))
     if args.json:
         out = {k: v for k, v in rep.items() if k not in ("rel_slices", "sched", "corr_logs", "tid_names")}
         print(json.dumps(out, indent=2))
-        return
+        return 1 if strict_failed else 0
 
     print_report(rep)
+    if args.strict:
+        print_strict_summary(rep)
     if args.window and ":" in args.window:
         s_str, e_str = args.window.split(":", 1)
         print_window_dump(rep, float(s_str), float(e_str), args.thread)
@@ -1157,7 +1275,8 @@ def main():
         base = analyze_trace(args.compare, gap_thresh_ms=args.gap_thresh_ms,
                              max_anomalies=args.anomalies, log_spec="none")
         print_compare(rep, base)
+    return 1 if strict_failed else 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

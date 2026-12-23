@@ -44,4 +44,8 @@ if(Python3_FOUND)
     NAME test_cam_iq_video_analyzer
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/test_cam_iq_video_analyzer.py
   )
+  add_test(
+    NAME test_cam_trace_analyzer
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/test_cam_trace_analyzer.py
+  )
 endif()

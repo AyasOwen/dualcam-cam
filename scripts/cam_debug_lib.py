@@ -393,6 +393,13 @@ class UmdLogWindow:
     def drops(self) -> list:
         return [ln for ln in self.lines if "frame=-1 [DROP]" in ln]
 
+    def req_id_neg1(self) -> list:
+        pat = re.compile(r"\breq_?id\s*=\s*-1\b", re.IGNORECASE)
+        return [ln for ln in self.lines if pat.search(ln)]
+
+    def libargus_frame_gaps(self) -> list:
+        return [ln for ln in self.lines if "LibArgus frame gap >25ms" in ln]
+
 
 def capture_perfetto_summary(duration_sec: int = 4, trace_mask: str = "0x01D4") -> dict:
     """Run cam_diag.sh systrace and parse FPS & slice stats via test_trace_perf.py."""
@@ -402,6 +409,7 @@ def capture_perfetto_summary(duration_sec: int = 4, trace_mask: str = "0x01D4") 
     if os.geteuid() != 0:
         return {
             "ok": False,
+            "rc": -1,
             "note": "Kernel ftrace .pftrace requires root; run with sudo for full Perfetto capture",
         }
     res = subprocess.run(
@@ -411,17 +419,36 @@ def capture_perfetto_summary(duration_sec: int = 4, trace_mask: str = "0x01D4") 
         timeout=duration_sec + 25,
     )
     trace_file = None
+    trace_pat = re.compile(r"(/\S+/logs/trace/\S+\.(?:pftrace|json))")
     for line in (res.stdout + "\n" + res.stderr).splitlines():
-        m = re.search(r"(/home/aa/Camera/logs/trace/\S+\.(?:pftrace|json))", line)
+        m = trace_pat.search(line)
         if m:
             trace_file = m.group(1)
-    if not trace_file or not os.path.exists(trace_file):
-        return {"ok": False, "error": "trace file not produced", "rc": res.returncode}
+    if res.returncode != 0:
+        return {
+            "ok": False,
+            "rc": res.returncode,
+            "trace_file": trace_file or "",
+            "error": f"cam_diag.sh systrace exited with rc={res.returncode}",
+            "stderr": (res.stderr or "")[-400:],
+        }
+    if not trace_file or not os.path.exists(trace_file) or os.path.getsize(trace_file) == 0:
+        return {
+            "ok": False,
+            "rc": res.returncode,
+            "trace_file": trace_file or "",
+            "error": "trace file not produced or empty",
+        }
+    if not trace_file.endswith(".pftrace"):
+        return {
+            "ok": False,
+            "rc": res.returncode,
+            "trace_file": trace_file,
+            "format": "json",
+            "error": "expected binary .pftrace trace, got non-pftrace fallback",
+        }
 
-    if trace_file.endswith(".pftrace"):
-        raw_counters, raw_slices = ttp.parse_pftrace_atrace(trace_file)
-    else:
-        raw_counters, raw_slices = ttp.parse_json_atrace(trace_file)
+    raw_counters, raw_slices = ttp.parse_pftrace_atrace(trace_file)
 
     counters = {}
     for ts_us, name, val in raw_counters:
@@ -435,7 +462,13 @@ def capture_perfetto_summary(duration_sec: int = 4, trace_mask: str = "0x01D4") 
             sname, t0 = open_s[tid].pop()
             slices.setdefault(sname, []).append(ts_us - t0)
     fps_summary = {}
-    for name in ("CAM0_Wide_Frame", "CAM1_Tele_Frame", "MasterCam_Frame", "UMD_FrameOut"):
+    for name in (
+        "CAM0_Wide_Frame",
+        "CAM1_Tele_Frame",
+        "MasterCam_Frame",
+        "UMD_FrameOut",
+        "LocalPreview_Frame",
+    ):
         pts = counters.get(name, [])
         # Count rising needle pulses (val > 0)
         pulses = [ts for ts, val in pts if val > 0]
@@ -459,8 +492,9 @@ def capture_perfetto_summary(duration_sec: int = 4, trace_mask: str = "0x01D4") 
 
     return {
         "ok": True,
+        "rc": res.returncode,
         "trace_file": trace_file,
-        "format": "pftrace" if trace_file.endswith(".pftrace") else "json",
+        "format": "pftrace",
         "fps": fps_summary,
         "slices": slice_summary,
     }

@@ -5457,6 +5457,186 @@ int main() {
         std::filesystem::remove_all(slot_dir, ec);
     }
 
+    // 50. Moderate tiered RT priority hierarchy, PinCurrentThreadToCores({4,5}) & CHI_PhotoWorker isolation
+    {
+        REQUIRE(cam::core::kMaxModerateRtFifoPrio == 10);
+        REQUIRE(cam::core::ClampModerateRtPriority(0) == 1);
+        REQUIRE(cam::core::ClampModerateRtPriority(4) == 4);
+        REQUIRE(cam::core::ClampModerateRtPriority(20) == 10);
+        REQUIRE(cam::core::ClampModerateRtPriority(99) == 10);
+        REQUIRE(cam::core::kKmdCaptureFifoPrio > cam::core::kResultDispatchFifoPrio);
+        REQUIRE(cam::core::kResultDispatchFifoPrio > cam::core::kReqSubmitFifoPrio);
+        REQUIRE(cam::core::kReqSubmitFifoPrio > cam::core::kDrqWorkerFifoPrio);
+        REQUIRE(cam::core::kDrqWorkerFifoPrio > cam::core::kPreviewRenderFifoPrio);
+        REQUIRE(cam::core::kPreviewRenderFifoPrio > 0);
+        REQUIRE(cam::core::kPhotoWorkerNice == 5);
+
+        std::atomic<bool> worker_ready{false};
+        std::atomic<bool> release_worker{false};
+        bool pin_ok = false;
+        bool demote_ok = false;
+        int obs_policy = -1;
+        int obs_nice = 0;
+        bool affinity_strict_45_before = false;
+        bool affinity_strict_45_after = false;
+        const long ncpu = ::sysconf(_SC_NPROCESSORS_ONLN);
+
+        std::thread photo_thr([&]() {
+            constexpr int kCores[2] = {4, 5};
+            pin_ok = cam::core::PinCurrentThreadToCores(kCores, 2U, "CHI_PhotoWorker");
+            demote_ok = cam::core::DemoteCurrentThreadPriority("CHI_PhotoWorker", cam::core::kPhotoWorkerNice, false);
+            struct sched_param sp{};
+            (void)::pthread_getschedparam(::pthread_self(), &obs_policy, &sp);
+            errno = 0;
+            obs_nice = ::getpriority(PRIO_PROCESS, 0);
+
+            auto check_only_45 = [&]() -> bool {
+                if (ncpu < 6) return true;
+                cpu_set_t set;
+                CPU_ZERO(&set);
+                if (::pthread_getaffinity_np(::pthread_self(), sizeof(set), &set) != 0) return false;
+                return CPU_ISSET(4, &set) && CPU_ISSET(5, &set) &&
+                       !CPU_ISSET(0, &set) && !CPU_ISSET(1, &set) &&
+                       !CPU_ISSET(2, &set) && !CPU_ISSET(3, &set);
+            };
+            affinity_strict_45_before = check_only_45();
+            worker_ready.store(true, std::memory_order_release);
+            while (!release_worker.load(std::memory_order_acquire)) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            affinity_strict_45_after = check_only_45();
+        });
+
+        while (!worker_ready.load(std::memory_order_acquire)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        // Verify process-wide affinity sweep preserves CHI_PhotoWorker isolation on {4,5}
+        (void)cam::core::EnforceProcessNonKmdAffinity();
+        release_worker.store(true, std::memory_order_release);
+        photo_thr.join();
+
+        REQUIRE(pin_ok);
+        REQUIRE(demote_ok);
+        REQUIRE(obs_policy == SCHED_OTHER);
+        REQUIRE(obs_nice >= cam::core::kPhotoWorkerNice);
+        REQUIRE(affinity_strict_45_before);
+        REQUIRE(affinity_strict_45_after);
+    }
+
+    // 51. PreviewFrameHandoffQueue lock-free double-buffer jitter absorption & immediate ref release
+    {
+        cam::application::PreviewFrameHandoffQueue<std::shared_ptr<int>, 2> q;
+        REQUIRE(q.Capacity() == 2U);
+        REQUIRE(!q.HasReady());
+
+        auto f1 = std::make_shared<int>(101);
+        auto f2 = std::make_shared<int>(102);
+        std::weak_ptr<int> w1 = f1;
+        std::weak_ptr<int> w2 = f2;
+
+        // Two back-to-back frames buffered without dropping either (absorbs single-frame render jitter)
+        REQUIRE(!q.PushDropOldest(std::move(f1)));
+        REQUIRE(!q.PushDropOldest(std::move(f2)));
+        REQUIRE(q.HasReady());
+        REQUIRE(q.DroppedCount() == 0U);
+
+        std::shared_ptr<int> out;
+        REQUIRE(q.TryPop(out) && out && *out == 101);
+        out.reset();
+        REQUIRE(w1.expired());  // Slot released shared_ptr immediately on TryPop!
+
+        REQUIRE(q.TryPop(out) && out && *out == 102);
+        out.reset();
+        REQUIRE(w2.expired());
+        REQUIRE(!q.HasReady());
+
+        // Overflow (>2 pending frames) evicts oldest lock-free and preserves newest 2 frames
+        REQUIRE(!q.PushDropOldest(std::make_shared<int>(201)));
+        REQUIRE(!q.PushDropOldest(std::make_shared<int>(202)));
+        REQUIRE(q.PushDropOldest(std::make_shared<int>(203)));
+        REQUIRE(q.DroppedCount() == 1U);
+        REQUIRE(q.TryPop(out) && out && *out == 202);
+        REQUIRE(q.TryPop(out) && out && *out == 203);
+        REQUIRE(!q.TryPop(out));
+
+        // Concurrent producer/consumer handoff stress (no lost monotonicity or deadlock)
+        constexpr int kTotal = 400;
+        std::atomic<int> consumed{0};
+        std::atomic<bool> monotonic_ok{true};
+        std::atomic<bool> prod_done{false};
+        std::thread cons([&]() {
+            int last = 0;
+            while (!prod_done.load(std::memory_order_acquire) || q.HasReady()) {
+                std::shared_ptr<int> item;
+                if (q.TryPop(item) && item) {
+                    if (*item <= last) monotonic_ok.store(false, std::memory_order_relaxed);
+                    last = *item;
+                    consumed.fetch_add(1, std::memory_order_relaxed);
+                } else {
+                    std::this_thread::yield();
+                }
+            }
+        });
+        for (int i = 1; i <= kTotal; ++i) {
+            (void)q.PushDropOldest(std::make_shared<int>(i));
+            if ((i % 16) == 0) std::this_thread::yield();
+        }
+        prod_done.store(true, std::memory_order_release);
+        cons.join();
+        REQUIRE(monotonic_ok.load());
+        REQUIRE(consumed.load() + static_cast<int>(q.DroppedCount()) >= kTotal - 2);
+    }
+
+    // 52. Moderate working-set mlock (with silent MADV_WILLNEED fallback) & ByteBufferPool / PreviewPool pin lifecycle
+    {
+        const size_t baseline_pinned = cam::core::GetPinnedWorkingSetBytes();
+        std::vector<uint8_t> buf(256U * 1024U, 0x5AU);
+        size_t locked_bytes = 0U;
+        const auto pin_res = cam::core::PinWorkingSetPages(buf.data(), buf.capacity(), &locked_bytes);
+        REQUIRE(pin_res == cam::core::MemoryPinResult::kMlockApplied ||
+                pin_res == cam::core::MemoryPinResult::kMadviseWillNeedFallback);
+        if (pin_res == cam::core::MemoryPinResult::kMlockApplied) {
+            REQUIRE(locked_bytes > 0U);
+            REQUIRE(cam::core::GetPinnedWorkingSetBytes() >= baseline_pinned + locked_bytes);
+        } else {
+            REQUIRE(locked_bytes == 0U);
+        }
+        cam::core::UnpinWorkingSetPages(buf.data(), locked_bytes);
+        REQUIRE(cam::core::GetPinnedWorkingSetBytes() == baseline_pinned);
+
+        // ByteBufferPool Prewarm -> Acquire -> Release -> Clear restores pinned byte accounting cleanly
+        {
+            cam::core::ByteBufferPool pool(4U);
+            pool.Prewarm(2U, 128U * 1024U);
+            auto b1 = pool.Acquire(128U * 1024U);
+            REQUIRE(b1.size() == 128U * 1024U);
+            REQUIRE(pool.GetStats().hits == 1U);
+            pool.Release(std::move(b1));
+            pool.Clear();
+        }
+        REQUIRE(cam::core::GetPinnedWorkingSetBytes() == baseline_pinned);
+
+        // PreviewFrameBufferPool recycles buffers with zero churn & cleans up pins on ReleaseIdleBuffers/Shutdown
+        {
+            auto ppool = std::make_shared<cam::application::PreviewFrameBufferPool>(3U);
+            void* first_ptr = nullptr;
+            {
+                auto f1 = ppool->Acquire();
+                ppool->PrepareBuffer(*f1, 128U * 1024U);
+                first_ptr = f1->bgr_data.data();
+            }
+            {
+                auto f2 = ppool->Acquire();
+                ppool->PrepareBuffer(*f2, 128U * 1024U);
+                REQUIRE(f2->bgr_data.data() == first_ptr);  // Recycled with zero reallocation!
+            }
+            REQUIRE(ppool->Hits() == 1U);
+            ppool->ReleaseIdleBuffers();
+            ppool->Shutdown();
+        }
+        REQUIRE(cam::core::GetPinnedWorkingSetBytes() == baseline_pinned);
+    }
+
     std::cout << "[test_camera_core] ALL TESTS PASSED!\n";
     return 0;
 }
