@@ -57,6 +57,12 @@ public:
         zoom_tnr_strength_.store(std::max(0.0f, std::min(0.85f, strength)), std::memory_order_relaxed);
     }
     void SetShadowToeParams(bool enable, float wide_eff_strength, float tele_eff_strength = -1.0f) noexcept;
+    // Analytically solve Wide/Tele Shadow-Toe strengths so Tele's post-LUT p05 aligns to Wide's p05
+    static void ComputeAlignedShadowToeStrengths(float wide_p05,
+                                                 float tele_p05,
+                                                 float max_strength,
+                                                 float& out_wide_eff,
+                                                 float& out_tele_eff) noexcept;
     void SetNoiseStress(float stress) noexcept {
         noise_stress_.store(std::max(0.0f, std::min(1.0f, stress)), std::memory_order_relaxed);
     }

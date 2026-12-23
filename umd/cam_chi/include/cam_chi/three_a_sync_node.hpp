@@ -47,6 +47,7 @@ public:
     CamResult SetMode(domain::ThreeASyncMode mode);
     domain::ThreeASyncMode GetMode() const noexcept;
     void SetMaxSlewEvPerStep(float max_ev);
+    void SetInitialSensRatio(float ratio);
     void SetPreferExposureOverIspGain(bool enable);
     bool IsPreferExposureOverIspGain() const noexcept {
         return prefer_exp_over_isp_gain_.load(std::memory_order_relaxed);
@@ -68,6 +69,14 @@ public:
                                         uint64_t& out_exp_ns,
                                         float& out_gain,
                                         float& out_isp_gain) noexcept;
+
+    // Compute smooth ISP digital gain compensation when Slave hits 60fps exposure/analog-gain
+    // ceiling while still darker than Master (unit-testable).
+    static float ComputeCeilingIspGainComp(float current_isp_gain,
+                                           float wide_mean_y,
+                                           float tele_mean_y,
+                                           const domain::Sensor3ACapability& cap,
+                                           float max_step_ev = 0.25f) noexcept;
 
     // Frame(N-1)->Frame(N) temporal 3A state tracking (skipped automatically on cold-start Frame #0)
     void RecordFrame3A(domain::CameraId cam,
@@ -141,6 +150,7 @@ private:
 
     // Sensor-agnostic closed-loop adaptation factors (handle lens F-stop / IR-cut / sensor swap)
     float sens_ratio_{1.0f};
+    bool sens_ratio_learned_{false};
     float wb_trim_r_{1.0f};
     float wb_trim_b_{1.0f};
     bool wb_trim_learned_{false};

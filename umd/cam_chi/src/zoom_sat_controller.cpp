@@ -850,6 +850,43 @@ void ZoomSatController::SetZoomDenoiseParams(float start_dz, float strength) noe
     zoom_denoise_strength_.store(std::max(0.0f, std::min(1.0f, strength)), std::memory_order_relaxed);
 }
 
+void ZoomSatController::ComputeAlignedShadowToeStrengths(float wide_p05,
+                                                         float tele_p05,
+                                                         float max_strength,
+                                                         float& out_wide_eff,
+                                                         float& out_tele_eff) noexcept {
+    const float toe_max = std::max(0.0f, std::min(1.0f, max_strength));
+    const float wide_haze = (wide_p05 > 1.0f)
+                                ? std::max(0.0f, std::min(1.0f, (wide_p05 - 26.0f) / 30.0f))
+                                : 0.60f;
+    out_wide_eff = toe_max * wide_haze;
+
+    if (wide_p05 <= 1.0f || tele_p05 <= 1.0f) {
+        const float tele_haze = (tele_p05 > 1.0f)
+                                    ? std::max(0.0f, std::min(1.0f, (tele_p05 - 20.0f) / 22.0f))
+                                    : wide_haze;
+        out_tele_eff = std::min(0.95f, toe_max * 1.65f) * tele_haze;
+        return;
+    }
+
+    // Target shadow floor is Wide's post-ShadowToe p05 (matching Wide 1.80x handoff baseline)
+    const float wide_u = std::max(1.0f / 128.0f, std::min(127.0f / 128.0f, wide_p05 / 128.0f));
+    const float target_p05 = (wide_p05 < 128.0f)
+                                 ? (128.0f * std::pow(wide_u, 1.0f + 1.05f * out_wide_eff))
+                                 : wide_p05;
+
+    // Analytically solve tele_eff so BuildShadowToeLut(tele_eff)[tele_p05] == target_p05
+    if (tele_p05 <= target_p05 + 0.5f || tele_p05 >= 126.0f || target_p05 < 4.0f) {
+        out_tele_eff = 0.0f;
+        return;
+    }
+    const float tele_u = std::max(1.0f / 128.0f, std::min(126.0f / 128.0f, tele_p05 / 128.0f));
+    const float tgt_u = std::max(1.0f / 128.0f, std::min(tele_u, target_p05 / 128.0f));
+    const float gamma_needed = std::log(tgt_u) / std::log(tele_u);
+    const float solved_eff = (gamma_needed - 1.0f) / 1.05f;
+    out_tele_eff = std::max(0.0f, std::min(1.0f, solved_eff));
+}
+
 void ZoomSatController::SetShadowToeParams(bool enable, float wide_eff_strength, float tele_eff_strength) noexcept {
     const float w_clamped = std::max(0.0f, std::min(1.0f, wide_eff_strength));
     const float t_clamped = (tele_eff_strength < 0.0f)
@@ -1532,12 +1569,8 @@ CamResult ZoomSatController::RenderZoomJpeg(const domain::SyncedDualFrame& frame
         }
         // Restrained noise-gated sharpening (higher coring=10 prevents amplifying noise blobs at 7.65x!)
         ApplyNoiseGatedSharpen(canvas, tele_z, 1.05f, 0.20f, 10);
-        if (apply_tele_toe) {
-            ColorShadingCorrector::ApplyShadowToeBgr(
-                canvas.data, canvas.cols, canvas.rows, static_cast<int>(canvas.step), tele_toe_lut);
-        }
-        // Exponentially smooth residual Tele->Wide tone bridge after crossing alpha=1.0 (tau=0.6s)
-        // so entering pure Tele at 2.85x NEVER produces an abrupt color pop!
+        // Exponentially smooth residual Tele->Wide tone bridge BEFORE Shadow-Toe LUT so positive
+        // gain (>1.0) aligns midtones without lifting Tele's calibrated p05 dark shadow floor!
         if (color_match_.load(std::memory_order_relaxed) && msrc == domain::MainCameraSource::AUTO_SAT) {
             float g_eff[3] = {1.0f, 1.0f, 1.0f};
             bool apply_bridge = false;
@@ -1572,6 +1605,10 @@ CamResult ZoomSatController::RenderZoomJpeg(const domain::SyncedDualFrame& frame
                     }
                 }
             }
+        }
+        if (apply_tele_toe) {
+            ColorShadingCorrector::ApplyShadowToeBgr(
+                canvas.data, canvas.cols, canvas.rows, static_cast<int>(canvas.step), tele_toe_lut);
         }
     } else {
         // Transition Cross-Fade Zone (z >= 1.02*s): Wide & Tele are already centered on Tele's

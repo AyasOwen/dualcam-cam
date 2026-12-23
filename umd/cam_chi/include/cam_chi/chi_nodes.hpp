@@ -92,11 +92,13 @@ class Slave3AIpcNode final : public core::ICamNode {
 public:
     using MasterEvFn = std::function<CamResult(float)>;
     using PostIpcFn = std::function<void()>;
+    using SceneActionFn = std::function<void(const SceneEvalAction&)>;
     Slave3AIpcNode(ThreeASyncController* ctrl,
                    MasterEvFn master_ev_fn,
                    bool dual_active,
                    CamResult sync_status,
-                   PostIpcFn post_ipc_fn = nullptr);
+                   PostIpcFn post_ipc_fn = nullptr,
+                   SceneActionFn scene_action_fn = nullptr);
     const char* Name() const noexcept override { return "Slave3AIpc"; }
     core::NodePriority Priority() const noexcept override { return core::NodePriority::NORMAL; }
     CamResult Execute(core::NodeExecContext& ctx) override;
@@ -107,6 +109,7 @@ private:
     bool dual_active_;
     CamResult sync_status_;
     PostIpcFn post_ipc_fn_;
+    SceneActionFn scene_action_fn_;
 };
 
 /**

@@ -107,20 +107,28 @@ Slave3AIpcNode::Slave3AIpcNode(ThreeASyncController* ctrl,
                                MasterEvFn master_ev_fn,
                                bool dual_active,
                                CamResult sync_status,
-                               PostIpcFn post_ipc_fn)
+                               PostIpcFn post_ipc_fn,
+                               SceneActionFn scene_action_fn)
     : ctrl_(ctrl),
       master_ev_fn_(std::move(master_ev_fn)),
       dual_active_(dual_active),
       sync_status_(sync_status),
-      post_ipc_fn_(std::move(post_ipc_fn)) {}
+      post_ipc_fn_(std::move(post_ipc_fn)),
+      scene_action_fn_(std::move(scene_action_fn)) {}
 
 CamResult Slave3AIpcNode::Execute(core::NodeExecContext& ctx) {
     if (CAM_FAILED(sync_status_)) return sync_status_;
 
     SceneEvalAction ev_action{};
-    if (ctx.req_props && ctx.req_props->Get(core::PropertyId::kPropSceneEvAction, ev_action) &&
-        ev_action.should_apply_ev && master_ev_fn_) {
-        (void)master_ev_fn_(ev_action.target_ev);
+    if (ctx.req_props && ctx.req_props->Get(core::PropertyId::kPropSceneEvAction, ev_action)) {
+        if (ev_action.should_apply_ev && master_ev_fn_) {
+            (void)master_ev_fn_(ev_action.target_ev);
+        }
+        if (scene_action_fn_ &&
+            (ev_action.decision == domain::SceneDecision::BACKLIGHT ||
+             ev_action.decision == domain::SceneDecision::NIGHT)) {
+            scene_action_fn_(ev_action);
+        }
     }
 
     if (post_ipc_fn_) {

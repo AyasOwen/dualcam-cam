@@ -214,7 +214,7 @@ CamResult TxtConfigProvider::ParseContent(const std::string& content,
                        key == "zoomdenoisestart" || key == "zoomdenoisestrength" ||
                        key == "isprawobmaxdelta" || key == "ispdefogamount" ||
                        key == "zoomtnrstrength" || key == "shadowtoestrength" ||
-                       key == "telehwccmsatgain") {
+                       key == "telehwccmsatgain" || key == "threeainitialsensratio") {
                 float f = 0.0f;
                 if (!ParseFloat(val_str, f)) {
                     return CAM_RESULT_E_INVALID_PARAM;
@@ -249,6 +249,8 @@ CamResult TxtConfigProvider::ParseContent(const std::string& content,
                     out_settings.shadow_toe_strength = std::max(0.0f, std::min(1.0f, f));
                 } else if (key == "telehwccmsatgain") {
                     out_settings.tele_hw_ccm_sat_gain = std::max(0.70f, std::min(1.50f, f));
+                } else if (key == "threeainitialsensratio") {
+                    out_settings.three_a_initial_sens_ratio = std::max(0.25f, std::min(4.0f, f));
                 }
             } else if (key == "ispdenoisemode") {
                 if (val_low == "off") {

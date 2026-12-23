@@ -1,4 +1,5 @@
 #include "cam_core/adapters/libargus_source.hpp"
+#include "cam_core/thread_affinity.hpp"
 
 #include <Argus/Argus.h>
 #include <Argus/Ext/DeFog.h>
@@ -78,6 +79,7 @@ struct LibArgusSource::Impl {
     int effective_fps{0};
     size_t active_ring_capacity{kNvBufRingSize};
     std::vector<domain::SensorModeInfo> supported_modes;
+    mutable std::mutex still_mtx;  // Guards still_output_stream / still_frame_consumer lifecycle (always ordered BEFORE ctrl_mtx)
     mutable std::mutex ctrl_mtx;
     mutable std::mutex meta_mtx;
     Argus::UniqueObj<Argus::CaptureSession> capture_session;
@@ -139,6 +141,7 @@ struct LibArgusSource::Impl {
     }
 
     void CloseAll() {
+        std::lock_guard<std::mutex> still_lock(still_mtx);
         std::lock_guard<std::mutex> lock(ctrl_mtx);
         is_open = false;
         if (capture_session) {
@@ -755,6 +758,7 @@ CamResult LibArgusSource::Open(const domain::CameraProfile& profile) {
     }
 
     impl_->is_open = true;
+    (void)core::EnforceProcessNonKmdAffinity();
     return CAM_RESULT_SUCCESS;
 }
 
@@ -1041,6 +1045,7 @@ bool LibArgusSource::SupportsStillStream() const {
 }
 
 void LibArgusSource::SetLazyStillStream(bool enable) {
+    std::lock_guard<std::mutex> still_lock(impl_->still_mtx);
     std::lock_guard<std::mutex> lock(impl_->ctrl_mtx);
     impl_->lazy_still_stream = enable;
     if (enable && impl_->still_output_stream) {
@@ -1475,6 +1480,11 @@ CamResult LibArgusSource::CaptureAebBurst(const std::vector<float>& ev_offsets,
         return CAM_RESULT_E_NOT_READY;
     }
 
+    // Hold still_mtx across burst lifecycle so CloseAll() cannot destroy capture_session while
+    // still_output_stream / still_frame_consumer are in use, while keeping ctrl_mtx COMPLETELY FREE
+    // during lazy stream creation, acquireFrame(), and RAII teardown (zero 3A/EV lock contention!).
+    std::lock_guard<std::mutex> still_lock(impl_->still_mtx);
+
     uint32_t sw = 0, sh = 0;
     uint64_t frame_dur = 16666667ULL;
     Argus::Range<uint64_t> exp_rng{};
@@ -1484,79 +1494,84 @@ CamResult LibArgusSource::CaptureAebBurst(const std::vector<float>& ev_offsets,
     std::vector<const Argus::Request*> req_ptrs;
     bool created_lazy_still = false;
 
-    // RAII teardown for lazy StillStream so nvargus-daemon frees its ~35-55MB EGL/ISP pool
-    // immediately after the 3-frame AEB burst finishes (even on timeout or error!).
+    // RAII teardown for lazy StillStream (runs under still_lock, OUTSIDE ctrl_mtx) so
+    // nvargus-daemon frees its ~35-55MB EGL/ISP pool right after AEB without blocking 3A IPC!
     struct LazyStillTeardown {
         Impl* impl{nullptr};
         bool* active{nullptr};
         ~LazyStillTeardown() {
             if (!impl || !active || !(*active)) return;
-            {
-                std::lock_guard<std::mutex> lock(impl->ctrl_mtx);
-                if (impl->still_output_stream) {
-                    auto* iStillEgl = Argus::interface_cast<Argus::IEGLOutputStream>(impl->still_output_stream);
-                    if (iStillEgl) iStillEgl->disconnect();
-                }
-                impl->still_frame_consumer.reset();
-                impl->still_output_stream.reset();
+            if (impl->still_output_stream) {
+                auto* iStillEgl = Argus::interface_cast<Argus::IEGLOutputStream>(impl->still_output_stream);
+                if (iStillEgl) iStillEgl->disconnect();
             }
+            impl->still_frame_consumer.reset();
+            impl->still_output_stream.reset();
             CAM_TRACE_COUNTER(TRACE_MASK_MEM, "StillStream_Active", 0);
             UMD_LOG(UMD_LOG_MEM, "LibArgus sensor-id=%d destroyed lazy StillStream after AEB burst",
                     impl->profile.sensor_id);
         }
     } lazy_guard{impl_.get(), &created_lazy_still};
 
-    // 1. Construct bracketed manual-exposure requests targeting ONLY still_output_stream
-    //    (preview output_stream is NOT attached -> zero dark/bright flash in preview!)
+    // 1a. Snapshot session & sensor parameters under brief ctrl_mtx lock; create lazy StillStream
+    //     OUTSIDE ctrl_mtx and WITHOUT waitUntilConnected(500ms) (Argus producer connects on
+    //     first captureBurst submission, so pre-wait always burned 500ms!).
+    Argus::ICaptureSession* iSession = nullptr;
+    Argus::OutputStream* preview_stream_ptr = nullptr;
+    Argus::SensorMode* active_mode_ptr = nullptr;
+    int sensor_id_log = 0;
     {
         std::lock_guard<std::mutex> lock(impl_->ctrl_mtx);
         if (!impl_->is_open || !impl_->capture_session || !impl_->profile.enable_still_stream) {
             return CAM_RESULT_E_NOT_READY;
         }
-        auto* iSession = Argus::interface_cast<Argus::ICaptureSession>(impl_->capture_session);
+        iSession = Argus::interface_cast<Argus::ICaptureSession>(impl_->capture_session);
         if (!iSession) return CAM_RESULT_E_FAILED;
-
-        if (!impl_->still_output_stream || !impl_->still_frame_consumer) {
-            CAM_TRACE_SCOPE(TRACE_MASK_CAPTURE, "Argus::CreateLazyStillStream");
-            Argus::UniqueObj<Argus::OutputStreamSettings> ss(
-                iSession->createOutputStreamSettings(Argus::STREAM_TYPE_EGL));
-            auto* iStillEglSet = Argus::interface_cast<Argus::IEGLOutputStreamSettings>(ss);
-            if (!iStillEglSet) return CAM_RESULT_E_FAILED;
-            iStillEglSet->setPixelFormat(Argus::PIXEL_FMT_YCbCr_420_888);
-            iStillEglSet->setEGLDisplay(EGL_NO_DISPLAY);
-            iStillEglSet->setMode(Argus::EGL_STREAM_MODE_MAILBOX);
-            iStillEglSet->setResolution(Argus::Size2D<uint32_t>(impl_->still_w, impl_->still_h));
-            iStillEglSet->setMetadataEnable(true);
-            impl_->still_output_stream.reset(iSession->createOutputStream(ss.get()));
-            if (!impl_->still_output_stream) {
-                UMD_LOG_ERR(UMD_LOG_CAPTURE, CAM_RESULT_E_IO,
-                            "createOutputStream(lazy_still) failed on sensor-id=%d",
-                            impl_->profile.sensor_id);
-                return CAM_RESULT_E_IO;
-            }
-            impl_->still_frame_consumer.reset(
-                EGLStream::FrameConsumer::create(impl_->still_output_stream.get()));
-            if (!impl_->still_frame_consumer) {
-                impl_->still_output_stream.reset();
-                return CAM_RESULT_E_IO;
-            }
-            created_lazy_still = true;
-            auto* iStillEgl = Argus::interface_cast<Argus::IEGLOutputStream>(impl_->still_output_stream);
-            if (iStillEgl) {
-                (void)iStillEgl->waitUntilConnected(500000000ULL);
-            }
-            CAM_TRACE_COUNTER(TRACE_MASK_MEM, "StillStream_Active", 1);
-            UMD_LOG(UMD_LOG_MEM, "LibArgus sensor-id=%d created lazy StillStream (%ux%u) for AEB burst",
-                    impl_->profile.sensor_id, impl_->still_w, impl_->still_h);
-        }
-
+        preview_stream_ptr = impl_->output_stream.get();
+        active_mode_ptr = impl_->active_sensor_mode;
+        sensor_id_log = impl_->profile.sensor_id;
         sw = impl_->still_w;
         sh = impl_->still_h;
         frame_dur = impl_->frame_dur_ns;
         exp_rng = impl_->exp_range;
         gain_rng = impl_->gain_range;
         isp_rng = impl_->isp_gain_range;
+    }
 
+    if (!impl_->still_output_stream || !impl_->still_frame_consumer) {
+        CAM_TRACE_SCOPE(TRACE_MASK_CAPTURE, "Argus::CreateLazyStillStream");
+        Argus::UniqueObj<Argus::OutputStreamSettings> ss(
+            iSession->createOutputStreamSettings(Argus::STREAM_TYPE_EGL));
+        auto* iStillEglSet = Argus::interface_cast<Argus::IEGLOutputStreamSettings>(ss);
+        if (!iStillEglSet) return CAM_RESULT_E_FAILED;
+        iStillEglSet->setPixelFormat(Argus::PIXEL_FMT_YCbCr_420_888);
+        iStillEglSet->setEGLDisplay(EGL_NO_DISPLAY);
+        iStillEglSet->setMode(Argus::EGL_STREAM_MODE_MAILBOX);
+        iStillEglSet->setResolution(Argus::Size2D<uint32_t>(sw, sh));
+        iStillEglSet->setMetadataEnable(true);
+        impl_->still_output_stream.reset(iSession->createOutputStream(ss.get()));
+        if (!impl_->still_output_stream) {
+            UMD_LOG_ERR(UMD_LOG_CAPTURE, CAM_RESULT_E_IO,
+                        "createOutputStream(lazy_still) failed on sensor-id=%d",
+                        sensor_id_log);
+            return CAM_RESULT_E_IO;
+        }
+        impl_->still_frame_consumer.reset(
+            EGLStream::FrameConsumer::create(impl_->still_output_stream.get()));
+        if (!impl_->still_frame_consumer) {
+            impl_->still_output_stream.reset();
+            return CAM_RESULT_E_IO;
+        }
+        created_lazy_still = true;
+        CAM_TRACE_COUNTER(TRACE_MASK_MEM, "StillStream_Active", 1);
+        UMD_LOG(UMD_LOG_MEM, "LibArgus sensor-id=%d created lazy StillStream (%ux%u) for AEB burst",
+                sensor_id_log, sw, sh);
+    }
+
+    // 1b. Construct bracketed manual-exposure requests targeting BOTH still_output_stream AND
+    //     preview output_stream (keeps CAM0_Wide_KMD ticking continuously at 60fps with ZERO 66ms
+    //     preview gap while DualCameraService holds pre-burst latest_frame_ for zero visual flash!)
+    {
         uint64_t max_exp = exp_rng.max();
         if (frame_dur > 500000ULL && max_exp > frame_dur - 500000ULL) {
             max_exp = frame_dur - 500000ULL;
@@ -1620,6 +1635,9 @@ CamResult LibArgusSource::CaptureAebBurst(const std::vector<float>& ev_offsets,
             auto* iReq = Argus::interface_cast<Argus::IRequest>(req);
             if (!iReq) return CAM_RESULT_E_FAILED;
 
+            if (preview_stream_ptr) {
+                (void)iReq->enableOutputStream(preview_stream_ptr);
+            }
             if (iReq->enableOutputStream(impl_->still_output_stream.get()) != Argus::STATUS_OK) {
                 return CAM_RESULT_E_IO;
             }
@@ -1634,14 +1652,15 @@ CamResult LibArgusSource::CaptureAebBurst(const std::vector<float>& ev_offsets,
             auto* iSrc = Argus::interface_cast<Argus::ISourceSettings>(iReq->getSourceSettings());
             auto* iAuto = Argus::interface_cast<Argus::IAutoControlSettings>(iReq->getAutoControlSettings());
             if (iSrc) {
-                if (impl_->active_sensor_mode) {
-                    (void)iSrc->setSensorMode(impl_->active_sensor_mode);
+                if (active_mode_ptr) {
+                    (void)iSrc->setSensorMode(active_mode_ptr);
                 }
                 (void)iSrc->setFrameDurationRange(Argus::Range<uint64_t>(frame_dur, frame_dur));
                 (void)iSrc->setExposureTimeRange(Argus::Range<uint64_t>(exp_ns, exp_ns));
                 (void)iSrc->setGainRange(Argus::Range<float>(gain, gain));
             }
             if (iAuto) {
+                (void)iAuto->setAeAntibandingMode(Argus::AE_ANTIBANDING_MODE_OFF);
                 (void)iAuto->setIspDigitalGainRange(Argus::Range<float>(isp_g, isp_g));
                 // Lock AE during AEB bracket requests so Argus AE integrator does NOT absorb
                 // -1.5EV/+1.5EV frames and cause a post-burst preview brightness spike!
@@ -1682,6 +1701,10 @@ CamResult LibArgusSource::CaptureAebBurst(const std::vector<float>& ev_offsets,
             req_objs.push_back(std::move(req));
         }
 
+        std::lock_guard<std::mutex> lock(impl_->ctrl_mtx);
+        if (!impl_->is_open || !impl_->capture_session) {
+            return CAM_RESULT_E_NOT_READY;
+        }
         Argus::Status st = Argus::STATUS_OK;
         const uint32_t cap_id = iSession->captureBurst(req_ptrs, 1000000000ULL, &st);
         if (cap_id == 0U || st != Argus::STATUS_OK) {

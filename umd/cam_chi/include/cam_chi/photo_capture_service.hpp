@@ -11,6 +11,8 @@
 #include <thread>
 #include <vector>
 
+#include <opencv2/core.hpp>
+
 #include "cam_chi/color_shading_corrector.hpp"
 #include "cam_core/domain/camera_types.hpp"
 #include "cam_core/ports/camera_ports.hpp"
@@ -53,6 +55,9 @@ public:
 
     // Compute fast center-ROI Laplacian variance directly on zero-copy NV12 YPlane
     static double ComputeCenterLaplacianVariance(const domain::FrameBuffer& fb);
+
+    // Fast half-res weight-map + full-res detail-preserving Mertens exposure fusion (unit-testable)
+    static CamResult FuseMertensFast(const std::vector<cv::Mat>& bgr_list, cv::Mat& out_bgr);
 
     CamResult TriggerCapture(domain::PhotoMode requested_mode,
                              bool save_nv12,

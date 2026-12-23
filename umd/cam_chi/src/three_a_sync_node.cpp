@@ -13,7 +13,7 @@ namespace cam::application {
 namespace {
 
 constexpr uint64_t kMinApplyIntervalUs = 50000ULL;      // Max 20 Hz Argus repeat() rate
-constexpr uint64_t kFeedbackSettleUs = 120000ULL;       // Wait >=120ms (~7 frames) for sensor I2C settle before adapting trim
+constexpr uint64_t kFeedbackSettleUs = 75000ULL;        // Wait >=75ms (~4.5 frames @ 60fps) for sensor I2C settle (fast 2.5s convergence)
 constexpr uint64_t kExpDeadbandNs = 150000ULL;          // 0.15 ms exposure deadband
 constexpr double kExpDeadbandRel = 0.025;               // 2.5% relative exposure deadband
 constexpr float kGainDeadband = 0.12f;                  // Analog gain deadband
@@ -536,6 +536,17 @@ void ThreeASyncController::SetMaxSlewEvPerStep(float max_ev) {
             static_cast<double>(max_slew_ev_per_step_));
 }
 
+void ThreeASyncController::SetInitialSensRatio(float ratio) {
+    if (ratio < 0.25f || ratio > 4.0f) return;
+    std::lock_guard<std::mutex> lock(mtx_);
+    if (!sens_ratio_learned_) {
+        sens_ratio_ = ClampVal(ratio, 0.25f, 4.0f);
+        stats_.sens_ratio = sens_ratio_;
+        UMD_LOG(UMD_LOG_3A_SYNC, "3A Sync pre-seeded initial sens_ratio=%.2f",
+                static_cast<double>(sens_ratio_));
+    }
+}
+
 void ThreeASyncController::SetPreferExposureOverIspGain(bool enable) {
     const bool prev = prefer_exp_over_isp_gain_.exchange(enable, std::memory_order_relaxed);
     if (prev != enable) {
@@ -620,6 +631,26 @@ void ThreeASyncController::AllocateExposureAndGain(double target_et,
     out_gain = ClampVal(static_cast<float>(rem_gain), safe_min_g, safe_max_g);
     out_isp_gain = ClampVal(static_cast<float>(rem_gain / static_cast<double>(std::max(0.01f, out_gain))),
                             safe_min_isp, safe_max_isp);
+}
+
+float ThreeASyncController::ComputeCeilingIspGainComp(float current_isp_gain,
+                                                      float wide_mean_y,
+                                                      float tele_mean_y,
+                                                      const domain::Sensor3ACapability& cap,
+                                                      float max_step_ev) noexcept {
+    const float safe_min_isp = std::max(1.0f, cap.min_isp_gain);
+    const float safe_max_isp = std::max(safe_min_isp, cap.max_isp_gain);
+    const float base_isp = ClampVal(current_isp_gain, safe_min_isp, safe_max_isp);
+    if (wide_mean_y <= 15.0f || tele_mean_y <= 15.0f || (wide_mean_y - tele_mean_y) <= 2.0f) {
+        return base_isp;
+    }
+    const float y_ratio = ClampVal(wide_mean_y / tele_mean_y, 1.0f, 1.80f);
+    // Gamma-aware linear exposure ratio (effective ISP tone curve gamma ~1.6)
+    const float linear_boost = std::pow(y_ratio, 1.6f);
+    const float max_step = static_cast<float>(
+        std::exp2(static_cast<double>(ClampVal(max_step_ev, 0.05f, 1.0f))));
+    const float damped_boost = ClampVal(1.0f + 0.65f * (linear_boost - 1.0f), 1.0f, max_step);
+    return ClampVal(base_isp * damped_boost, safe_min_isp, safe_max_isp);
 }
 
 void ThreeASyncController::SetAebSuspended(bool suspended) {
@@ -875,8 +906,8 @@ CamResult ThreeASyncController::ComputeMasterDecision(const domain::SyncedDualFr
         return CAM_RESULT_SUCCESS;
     }
 
-    // 2. Smooth Master 3A & CCM with damped EMA (alpha = 0.30) to suppress abrupt flicker
-    constexpr double kEmaAlpha = 0.30;
+    // 2. Smooth Master 3A & CCM with damped EMA (alpha = 0.40) for crisp 2.5s Tap-to-AE convergence
+    constexpr double kEmaAlpha = 0.40;
     if (!ema_initialized_) {
         ema_exp_ns_ = wm.exposure_ns;
         ema_gain_ = wm.analog_gain;
@@ -920,10 +951,13 @@ CamResult ThreeASyncController::ComputeMasterDecision(const domain::SyncedDualFr
         (last_feedback_ts_us_ == 0 || (now_us - last_feedback_ts_us_) >= kFeedbackSettleUs)) {
         // 3a. Luma ratio feedback -> adapts sensitivity ratio between Master & Slave
         if (!freeze_sens && wy.mean_y > 15.0f && ty.mean_y > 15.0f && std::fabs(y_delta) > luma_deadband) {
-            const float ratio_meas = ClampVal(wy.mean_y / ty.mean_y, 0.88f, 1.12f);
-            const float next_sens = ClampVal(sens_ratio_ * (1.0f + 0.30f * (ratio_meas - 1.0f)), 0.25f, 4.0f);
-            if (std::fabs(next_sens - sens_ratio_) > 0.005f) {
+            const float ratio_meas = ClampVal(wy.mean_y / ty.mean_y, 0.78f, 1.28f);
+            const float gamma_ratio = ClampVal(std::pow(ratio_meas, 1.6f), 0.72f, 1.42f);
+            const float gain_k = (std::fabs(y_delta) > 6.0f) ? 0.50f : 0.35f;
+            const float next_sens = ClampVal(sens_ratio_ * (1.0f + gain_k * (gamma_ratio - 1.0f)), 0.25f, 4.0f);
+            if (std::fabs(next_sens - sens_ratio_) > 0.004f) {
                 sens_ratio_ = next_sens;
+                sens_ratio_learned_ = true;
                 trim_adjusted = true;
             }
         }
@@ -1028,6 +1062,32 @@ CamResult ThreeASyncController::ComputeMasterDecision(const domain::SyncedDualFr
                             prefer_exp_over_isp_gain_.load(std::memory_order_relaxed),
                             tgt_exp, tgt_gain, tgt_isp);
 
+    // 4b. Ceiling ISP digital gain compensation: when optically darker Tele hits 60fps
+    //     exposure/analog-gain ceiling (16.17ms / 10.625x) while still darker than Wide
+    //     (e.g. -9.30Y), engage/boost isp_digital_gain proportional to target luma deficit
+    //     and back-project sens_ratio_ coherently so subsequent frames hold the gain.
+    const bool at_analog_ceiling =
+        (tgt_exp >= (cap.max_exp_ns * 98ULL) / 100ULL) &&
+        (tgt_gain >= cap.max_gain * 0.98f);
+    if (at_analog_ceiling && yuv_valid && wy.mean_y > 15.0f && ty.mean_y > 15.0f &&
+        y_delta < -luma_deadband && cap.max_isp_gain > cap.min_isp_gain + 0.01f) {
+        const float cur_isp = std::max(tm.isp_digital_gain,
+                                       hw_locked_ ? last_applied_.isp_digital_gain : 1.0f);
+        const float comp_isp = ComputeCeilingIspGainComp(
+            cur_isp, wy.mean_y, ty.mean_y, cap, max_slew_ev_per_step_);
+        if (comp_isp > tgt_isp + 0.015f) {
+            tgt_isp = comp_isp;
+            if (master_et > 1.0) {
+                const double ceiling_et =
+                    static_cast<double>(tgt_exp) * static_cast<double>(tgt_gain) *
+                    static_cast<double>(tgt_isp);
+                sens_ratio_ = ClampVal(static_cast<float>(ceiling_et / master_et), 0.25f, 4.0f);
+                sens_ratio_learned_ = true;
+            }
+            trim_adjusted = true;
+        }
+    }
+
     UMD_LOG_VERBOSE(UMD_LOG_3A_SYNC,
                     "masterEt=%.0f rawTgtEt=%.0f dampedEt=%.0f slewClamped=%d sensFrozen=%d tgt=(exp=%.2fms g=%.2fx isp=%.2fx) yDt=%.1f cbDt=%.1f crDt=%.1f",
                     master_et, raw_target_et, target_et,
@@ -1066,7 +1126,7 @@ CamResult ThreeASyncController::ComputeMasterDecision(const domain::SyncedDualFr
             need_update = true;
         }
         if (std::fabs(tgt_gain - last_applied_.analog_gain) > kGainDeadband ||
-            std::fabs(tgt_isp - last_applied_.isp_digital_gain) > 0.08f) {
+            std::fabs(tgt_isp - last_applied_.isp_digital_gain) > 0.025f) {
             need_update = true;
         }
         if (want_awb) {

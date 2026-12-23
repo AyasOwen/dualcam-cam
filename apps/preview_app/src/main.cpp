@@ -20,6 +20,7 @@
 #include "cam_core/adapters/libargus_source.hpp"
 #include "cam_core/adapters/opencv_frame_composer.hpp"
 #include "cam_core/adapters/txt_config_provider.hpp"
+#include "cam_core/thread_affinity.hpp"
 #include "cam_chi/dual_camera_service.hpp"
 #include "cam_logger.hpp"
 
@@ -61,18 +62,10 @@ int main(int argc, char** argv) {
     // EGLStream::FrameConsumer::create() with BadParameter!
     (void)::unsetenv("DISPLAY");
 
-    // Pin main thread away from dedicated 60fps sensor cores (Core 2=CAM0, Core 3=CAM1) BEFORE
-    // creating LibArgusSource / DualCameraService so main thread and implicitly spawned Argus
-    // client helper threads inherit {0, 1, 4, 5} affinity naturally.
-    {
-        cpu_set_t cpuset;
-        CPU_ZERO(&cpuset);
-        CPU_SET(0, &cpuset);
-        CPU_SET(1, &cpuset);
-        CPU_SET(4, &cpuset);
-        CPU_SET(5, &cpuset);
-        (void)::pthread_setaffinity_np(::pthread_self(), sizeof(cpuset), &cpuset);
-    }
+    // Pin main thread & any early library helper threads away from dedicated 60fps sensor cores
+    // (Core 2=CAM0, Core 3=CAM1) BEFORE creating LibArgusSource / DualCameraService.
+    (void)cam::core::PinCurrentThreadToNonSensorCores();
+    (void)cam::core::EnforceProcessNonKmdAffinity();
 
     (void)cam::LogManager::Instance().InitFileLogging(opts.log_dir, opts.console_log);
 
@@ -145,6 +138,7 @@ int main(int argc, char** argv) {
         (void)service->Stop();
         return 1;
     }
+    (void)cam::core::EnforceProcessNonKmdAffinity();
 
     std::cout << "Dual IMX219 preview running on port " << opts.port
               << " (" << opts.width << "x" << opts.height << "@" << opts.fps << "fps "

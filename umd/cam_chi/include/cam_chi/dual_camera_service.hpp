@@ -198,6 +198,9 @@ private:
                        std::shared_ptr<domain::SyncedDualFrame> frame_ptr);
     void VideoWriterLoop();
     CamResult ApplyMasterExposureComp(float ev);
+    void HandleSceneActionHooks(const SceneEvalAction& action);
+    void OnBacklightSceneHook(const SceneEvalAction& action);
+    void OnNightSceneHook(const SceneEvalAction& action);
     static uint64_t NowUs();
     static std::string NowTimestamp();
 
