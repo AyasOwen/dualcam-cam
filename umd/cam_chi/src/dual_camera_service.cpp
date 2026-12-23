@@ -1,4 +1,5 @@
 #include "cam_chi/dual_camera_service.hpp"
+#include "cam_core/thread_affinity.hpp"
 
 #include <malloc.h>
 #include <pthread.h>
@@ -98,6 +99,9 @@ CamResult DualCameraService::ReloadConfig(domain::OverrideSettings* out_applied)
         three_a_sync_->SetMaxSlewEvPerStep(loaded.three_a_slew_ev_per_step);
         three_a_sync_->SetPreferExposureOverIspGain(loaded.three_a_prefer_exp_over_isp_gain);
         three_a_sync_->SetSlaveSaturationGain(loaded.tele_hw_ccm_sat_gain);
+        if (loaded.three_a_initial_sens_ratio >= 0.25f) {
+            three_a_sync_->SetInitialSensRatio(loaded.three_a_initial_sens_ratio);
+        }
     }
     if (photo_capture_) {
         photo_capture_->SetDefaultMode(loaded.photo_mode);
@@ -354,6 +358,7 @@ CamResult DualCameraService::Start() {
     result_thread_ = std::thread(&DualCameraService::ResultDispatchLoop, this);
     submit_thread_ = std::thread(&DualCameraService::SubmitFeederLoop, this);
     power_thread_ = std::thread(&DualCameraService::PowerTransitionLoop, this);
+    (void)core::EnforceProcessNonKmdAffinity();
     UMD_LOG(UMD_LOG_STATUS,
             "DualCameraService started (CamX async pipeline depth=%zu, DRQ 6-node DAG, pure NV12, mode=%s)",
             pipeline_depth_, domain::SensorPowerModeToStr(GetPowerMode()));
@@ -409,17 +414,8 @@ CamResult DualCameraService::Stop() {
 }
 
 void DualCameraService::SubmitFeederLoop() {
-    (void)::pthread_setname_np(::pthread_self(), "CHI_ReqSubmit");
     // Pin off dedicated 60fps sensor cores (Core 2=CAM0, Core 3=CAM1)
-    {
-        cpu_set_t cpuset;
-        CPU_ZERO(&cpuset);
-        CPU_SET(0, &cpuset);
-        CPU_SET(1, &cpuset);
-        CPU_SET(4, &cpuset);
-        CPU_SET(5, &cpuset);
-        (void)::pthread_setaffinity_np(::pthread_self(), sizeof(cpuset), &cpuset);
-    }
+    (void)core::PinCurrentThreadToNonSensorCores("CHI_ReqSubmit");
 
     while (running_.load(std::memory_order_relaxed)) {
         {
@@ -448,17 +444,9 @@ void DualCameraService::SubmitFeederLoop() {
             sync_engine_
                 ? std::max<uint64_t>(8333ULL, sync_engine_->GetEffectivePeriodUs())
                 : ((wide_profile_.fps > 0) ? (1000000ULL / static_cast<uint64_t>(wide_profile_.fps)) : 16667ULL);
-        // 3.3x effective frame period (exact 55ms @ 60fps, ~110ms @ 30fps, ~158ms @ 21fps)
-        const uint32_t steady_deadline = std::max<uint32_t>(
-            55U, static_cast<uint32_t>((33ULL * eff_period_us + 9999ULL) / 10000ULL));
-        if (!first_frame_seen_.load(std::memory_order_relaxed) && in_transition) {
-            // Allow cold hardware sensor startup (~200-350ms on Argus; scaled cleanly for <=21fps)
-            req.timeout_ms = std::max<uint32_t>(450U, steady_deadline * 4U);
-        } else if (in_transition) {
-            req.timeout_ms = std::max<uint32_t>(120U, steady_deadline);
-        } else {
-            req.timeout_ms = steady_deadline;
-        }
+        req.timeout_ms = ComputeEffectiveDeadlineMs(
+            eff_period_us, first_frame_seen_.load(std::memory_order_relaxed),
+            in_transition, false);
 
         (void)ProcessRequest(req);
     }
@@ -604,6 +592,9 @@ void DualCameraService::ProcessResult(const InFlightRequest& inflight,
             }
         };
     }
+    auto scene_action_cb = [this](const SceneEvalAction& action) {
+        HandleSceneActionHooks(action);
+    };
     if (dual_topology) {
         auto f_ae = std::make_shared<core::CamFence>(req_id, "AeSync_Fence");
         auto f_awb = std::make_shared<core::CamFence>(req_id, "AwbSync_Fence");
@@ -611,7 +602,7 @@ void DualCameraService::ProcessResult(const InFlightRequest& inflight,
         auto ae_node = std::make_shared<AeSyncNode>(three_a_sync_.get(), tele_lsc_.get(), ctx->frame);
         auto awb_node = std::make_shared<AwbSyncNode>(three_a_sync_.get());
         auto ipc_node = std::make_shared<Slave3AIpcNode>(
-            three_a_sync_.get(), master_ev_cb, true, sync_status, post_ipc_cb);
+            three_a_sync_.get(), master_ev_cb, true, sync_status, post_ipc_cb, scene_action_cb);
 
         (void)drq_.Submit(make_node_item(ae_node, {f_sync_frame}, {}, nullptr, f_ae, false));
         (void)drq_.Submit(make_node_item(
@@ -619,8 +610,10 @@ void DualCameraService::ProcessResult(const InFlightRequest& inflight,
         (void)drq_.Submit(make_node_item(
             ipc_node, {f_awb, f_scene_done}, {}, nullptr, f_ipc_done, true));
 
-        // Detached BACKGROUND Side-Branch: never blocks Hal3ResultJoin (eliminates 20ms HAL3 stalls!)
+        // Detached BACKGROUND Side-Branch: never blocks Hal3ResultJoin and skips DRQ submission
+        // + DMA-BUF pinning on the 58-59 frames/sec where OnlineSpatialAligner is rate-throttled!
         if (zoom_sat_ && drq_.ActiveBackgroundCount() == 0 &&
+            zoom_sat_->NeedsSpatialAlignNow() &&
             !(InFlightCount() >= pipeline_depth_ && zoom_sat_->GetTargetZoomRatio() <= 1.05f)) {
             auto align_node = std::make_shared<ZoomSatAlignNode>(zoom_sat_.get(), ctx->frame);
             (void)drq_.Submit(make_node_item(
@@ -628,7 +621,7 @@ void DualCameraService::ProcessResult(const InFlightRequest& inflight,
         }
     } else {
         auto ev_node = std::make_shared<Slave3AIpcNode>(
-            nullptr, master_ev_cb, false, sync_status, post_ipc_cb);
+            nullptr, master_ev_cb, false, sync_status, post_ipc_cb, scene_action_cb);
         (void)drq_.Submit(make_node_item(
             ev_node, {f_scene_done}, {}, nullptr, f_ipc_done, true));
     }
@@ -706,17 +699,9 @@ void DualCameraService::ProcessResult(const InFlightRequest& inflight,
 }
 
 void DualCameraService::ResultDispatchLoop() {
-    (void)::pthread_setname_np(::pthread_self(), "CHI_ResultPipe");
-    // Pin off dedicated 60fps sensor cores (Core 2=CAM0, Core 3=CAM1)
-    {
-        cpu_set_t cpuset;
-        CPU_ZERO(&cpuset);
-        CPU_SET(0, &cpuset);
-        CPU_SET(1, &cpuset);
-        CPU_SET(4, &cpuset);
-        CPU_SET(5, &cpuset);
-        (void)::pthread_setaffinity_np(::pthread_self(), sizeof(cpuset), &cpuset);
-    }
+    // Pin off dedicated 60fps sensor cores (Core 2=CAM0, Core 3=CAM1) and elevate above SCHED_OTHER stress
+    (void)core::PinCurrentThreadToNonSensorCores("CHI_ResultPipe");
+    (void)core::ElevateCurrentThreadPriority("CHI_ResultPipe", 15, -20);
     uint64_t loop_cnt = 0;
     uint64_t last_valid_frame_us = NowUs();
 
@@ -829,6 +814,8 @@ CamResult DualCameraService::TriggerSnapshot(SnapshotReport& out_report) {
     out_report = SnapshotReport{};
 
     // Auto-wake both sensors temporarily for native dual NV12 + dual.jpg capture if in single-cam mode
+    const bool woke_for_snap = (GetPowerMode() != domain::SensorPowerMode::DUAL_SYNC);
+    const uint64_t prev_3a_updates = three_a_sync_ ? three_a_sync_->GetStats().sync_updates : 0ULL;
     struct ScopedDualLease {
         DualCameraService* svc{nullptr};
         ~ScopedDualLease() { if (svc) svc->ReleaseDualLease(); }
@@ -846,6 +833,23 @@ CamResult DualCameraService::TriggerSnapshot(SnapshotReport& out_report) {
                 }
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        }
+        // When waking Tele from single-cam cold start with HW 3A Sync active, allow closed-loop
+        // 3A-Sync to lock & converge (typically 150-350ms, bounded at 800ms) before snapping!
+        if (woke_for_snap && three_a_sync_ &&
+            three_a_sync_->GetMode() != domain::ThreeASyncMode::OFF) {
+            const auto st0 = three_a_sync_->GetStats();
+            if (st0.hw_control_supported && !st0.converged) {
+                const uint64_t settle_min = NowUs() + 120000ULL;
+                const uint64_t conv_deadline = NowUs() + 800000ULL;
+                while (NowUs() < conv_deadline) {
+                    const auto st = three_a_sync_->GetStats();
+                    if (NowUs() >= settle_min && st.sync_updates > prev_3a_updates && st.converged) {
+                        break;
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                }
+            }
         }
     }
 
@@ -955,16 +959,9 @@ CamResult DualCameraService::SetVideoStreamEnabled(bool enable, std::string* out
 }
 
 void DualCameraService::VideoWriterLoop() {
-    (void)::pthread_setname_np(::pthread_self(), "CHI_VideoRec");
     // Isolate disk I/O writer off sensor cores (Core 2=CAM0, Core 3=CAM1) and mark SCHED_BATCH
     // (no root required) so 165MB/s NV12 disk writes NEVER preempt CHI_ResultPipe under 5-core load!
-    cpu_set_t cpuset;
-    CPU_ZERO(&cpuset);
-    CPU_SET(0, &cpuset);
-    CPU_SET(1, &cpuset);
-    CPU_SET(4, &cpuset);
-    CPU_SET(5, &cpuset);
-    (void)::pthread_setaffinity_np(::pthread_self(), sizeof(cpuset), &cpuset);
+    (void)core::PinCurrentThreadToNonSensorCores("CHI_VideoRec");
     struct sched_param sp{};
     sp.sched_priority = 0;
     (void)::pthread_setschedparam(::pthread_self(), SCHED_BATCH, &sp);
@@ -994,6 +991,10 @@ CamResult DualCameraService::SetPowerMode(domain::SensorPowerMode mode) {
     }
     if (scene_analyzer_ && prev_mode != mode) {
         scene_analyzer_->ResetGlareTracks();
+    }
+    if (mode == domain::SensorPowerMode::DUAL_SYNC && prev_mode != mode) {
+        // Trigger immediate Wide/Tele Shadow-Toe p05 alignment on DUAL_SYNC entry (no 1.5s wait!)
+        last_isp_adapt_us_.store(0ULL, std::memory_order_relaxed);
     }
     if (prev_mode == domain::SensorPowerMode::DUAL_SYNC &&
         (mode == domain::SensorPowerMode::SINGLE_WIDE ||
@@ -1070,15 +1071,8 @@ void DualCameraService::ReleaseDualLease() {
 }
 
 void DualCameraService::PowerTransitionLoop() {
-    (void)::pthread_setname_np(::pthread_self(), "CHI_PowerCtrl");
     // Pin off sensor cores (Core 2=CAM0, Core 3=CAM1)
-    cpu_set_t cpuset;
-    CPU_ZERO(&cpuset);
-    CPU_SET(0, &cpuset);
-    CPU_SET(1, &cpuset);
-    CPU_SET(4, &cpuset);
-    CPU_SET(5, &cpuset);
-    (void)::pthread_setaffinity_np(::pthread_self(), sizeof(cpuset), &cpuset);
+    (void)core::PinCurrentThreadToNonSensorCores("CHI_PowerCtrl");
 
     while (running_.load(std::memory_order_relaxed)) {
         bool has_req = false;
@@ -1181,6 +1175,25 @@ CamResult DualCameraService::SetZoomColorMatch(bool enable) {
 CamResult DualCameraService::SetZoomDenoise(bool enable) {
     if (!zoom_sat_) return CAM_RESULT_E_NOT_READY;
     return zoom_sat_->SetZoomDenoiseEnabled(enable);
+}
+
+uint32_t DualCameraService::ComputeEffectiveDeadlineMs(uint64_t eff_period_us,
+                                                       bool first_frame_seen,
+                                                       bool in_transition,
+                                                       bool zoom_changing) noexcept {
+    // Strict guardrail: NEVER relax steady-state 55ms deadline during zoom/CPU load.
+    // Load tests must expose real drops so scheduler & hot-path fixes are genuinely verified.
+    (void)zoom_changing;
+    const uint64_t safe_p = std::max<uint64_t>(8333ULL, eff_period_us);
+    const uint32_t steady = std::max<uint32_t>(
+        55U, static_cast<uint32_t>((33ULL * safe_p + 5000ULL) / 10000ULL));
+    if (!first_frame_seen && in_transition) {
+        return std::max<uint32_t>(450U, steady * 4U);
+    }
+    if (in_transition) {
+        return std::max<uint32_t>(120U, steady);
+    }
+    return steady;
 }
 
 float DualCameraService::ComputeNormalizedNoiseStress(
@@ -1376,48 +1389,112 @@ void DualCameraService::MaybeAdaptIspDenoise(const domain::SyncedDualFrame& fram
             active_stress = wide_stress;
         }
         zoom_sat_->SetNoiseStress(active_stress);
-        // Closed-loop midtone-preserving shadow-toe LUT gated INDEPENDENTLY by Wide & Tele p05_y:
-        // Tele runs at higher isp_digital_gain (~2x), lifting its shadow pedestal ~+20 above Wide;
-        // measuring Tele's own sparse p05 (<5us) aligns both cameras' black floors without washing out!
-        const bool toe_en = shadow_toe_enable_.load(std::memory_order_relaxed);
-        const float toe_max = shadow_toe_strength_.load(std::memory_order_relaxed);
-        const float wide_p05_haze = (scene_p05_y > 1.0f)
-                                        ? std::max(0.0f, std::min(1.0f, (scene_p05_y - 26.0f) / 30.0f))
-                                        : 0.60f;
-        float tele_p05_y = scene_p05_y;
-        if (frame.tele.HasValidPixels() && detail::IsSupportedColorFormat(frame.tele.format) &&
-            frame.tele.YPlane() != nullptr && frame.tele.width >= 32 && frame.tele.height >= 32) {
-            const int tw = frame.tele.width;
-            const int th = frame.tele.height;
+        // Closed-loop midtone-preserving shadow-toe LUT calibrated between Wide (1.80x center ROI)
+        // and Tele (2.85x center ROI) so Tele's post-LUT p05 matches Wide's p05 across handoff!
+        auto sample_roi_p05 = [](const domain::FrameBuffer& fb, int pct_lo, int pct_hi,
+                                 float fallback) -> float {
+            if (!fb.HasValidPixels() || !detail::IsSupportedColorFormat(fb.format) ||
+                fb.YPlane() == nullptr || fb.width < 32 || fb.height < 32) {
+                return fallback;
+            }
+            const int w = fb.width;
+            const int h = fb.height;
+            const int x0 = (w * pct_lo) / 100;
+            const int x1 = (w * pct_hi) / 100;
+            const int y0 = (h * pct_lo) / 100;
+            const int y1 = (h * pct_hi) / 100;
+            const int sx = std::max(2, (x1 - x0) / 24);
+            const int sy = std::max(2, (y1 - y0) / 14);
             uint32_t hist[256] = {0};
             uint32_t cnt = 0;
-            const int sx = std::max(2, (tw * 70 / 100) / 24);
-            const int sy = std::max(2, (th * 70 / 100) / 14);
-            for (int y = th * 15 / 100; y < th * 85 / 100; y += sy) {
-                for (int x = tw * 15 / 100; x < tw * 85 / 100; x += sx) {
-                    ++hist[detail::SamplePixelLuma(frame.tele, x, y)];
+            for (int y = y0; y < y1; y += sy) {
+                for (int x = x0; x < x1; x += sx) {
+                    ++hist[detail::SamplePixelLuma(fb, x, y)];
                     ++cnt;
                 }
             }
-            if (cnt > 0) {
-                const uint32_t target = std::max<uint32_t>(1U, (cnt * 5U) / 100U);
-                uint32_t acc = 0;
-                for (int v = 0; v < 256; ++v) {
-                    acc += hist[v];
-                    if (acc >= target) {
-                        tele_p05_y = static_cast<float>(v);
-                        break;
-                    }
-                }
+            if (cnt == 0U) return fallback;
+            const uint32_t target = std::max<uint32_t>(1U, (cnt * 5U) / 100U);
+            uint32_t acc = 0;
+            for (int v = 0; v < 256; ++v) {
+                acc += hist[v];
+                if (acc >= target) return static_cast<float>(v);
             }
+            return fallback;
+        };
+        const bool toe_en = shadow_toe_enable_.load(std::memory_order_relaxed);
+        const float toe_max = shadow_toe_strength_.load(std::memory_order_relaxed);
+        // Convert studio-range NV12 Y [16..235] to full-range BGR luma [0..255] so Shadow-Toe
+        // analytical gamma matches the exact BGR domain where ApplyShadowToeBgr operates!
+        auto to_bgr_luma = [](const domain::FrameBuffer& fb, float y_val) -> float {
+            if (fb.format == domain::PixelFormat::NV12 ||
+                fb.format == domain::PixelFormat::NV21 ||
+                fb.format == domain::PixelFormat::I420) {
+                return std::max(0.0f, std::min(255.0f, (y_val - 16.0f) * 1.16438356f));
+            }
+            return y_val;
+        };
+        const float wide_p05_raw = sample_roi_p05(frame.wide, 22, 78, scene_p05_y);
+        const float tele_p05_raw = sample_roi_p05(frame.tele, 15, 85, wide_p05_raw);
+        const float wide_p05_bgr = to_bgr_luma(frame.wide, wide_p05_raw);
+        const float tele_p05_bgr = to_bgr_luma(frame.tele, tele_p05_raw);
+        float wide_eff = 0.0f;
+        float tele_eff = 0.0f;
+        ZoomSatController::ComputeAlignedShadowToeStrengths(
+            wide_p05_bgr, tele_p05_bgr, toe_max, wide_eff, tele_eff);
+        // Only update Tele's differential shadow-toe strength when BOTH cameras are live;
+        // in SINGLE_TELE/SINGLE_WIDE preserve previously calibrated Tele strength!
+        if (frame.wide.HasValidPixels() && frame.tele.HasValidPixels()) {
+            zoom_sat_->SetShadowToeParams(toe_en, wide_eff, tele_eff);
+        } else if (frame.wide.HasValidPixels()) {
+            zoom_sat_->SetShadowToeParams(toe_en, wide_eff, -1.0f);
         }
-        const float tele_p05_haze = (tele_p05_y > 1.0f)
-                                        ? std::max(0.0f, std::min(1.0f, (tele_p05_y - 20.0f) / 22.0f))
-                                        : wide_p05_haze;
-        const float wide_eff = toe_max * wide_p05_haze;
-        const float tele_eff = std::min(0.95f, toe_max * 1.65f) * tele_p05_haze;
-        zoom_sat_->SetShadowToeParams(toe_en, wide_eff, tele_eff);
     }
+}
+
+void DualCameraService::HandleSceneActionHooks(const SceneEvalAction& action) {
+    if (action.decision == domain::SceneDecision::BACKLIGHT) {
+        OnBacklightSceneHook(action);
+    } else if (action.decision == domain::SceneDecision::NIGHT) {
+        OnNightSceneHook(action);
+    }
+}
+
+void DualCameraService::OnBacklightSceneHook(const SceneEvalAction& action) {
+    // Reserved BACKLIGHT hook (off preview critical path): strictly yields to user Tap-to-AE
+    // and preserves manual mode behavior by default while exposing trace/log observability.
+    const auto sc = GetSceneState();
+    if (!sc.enabled || sc.ae_region.active) {
+        return;
+    }
+    CAM_TRACE_COUNTER(TRACE_MASK_SCENE, "Scene_BacklightEvHint_x100",
+                      static_cast<int64_t>(action.ev_compensation * 100.0f));
+    UMD_LOG_VERBOSE(UMD_LOG_SCENE,
+                    "BACKLIGHT hook ready: evComp=%+.2f roiHint=%d(%.2f,%.2f sz=%.2f) hdrHint=%d contrast=%.1f",
+                    static_cast<double>(action.ev_compensation),
+                    action.ae_region_hint.active ? 1 : 0,
+                    static_cast<double>(action.ae_region_hint.norm_x),
+                    static_cast<double>(action.ae_region_hint.norm_y),
+                    static_cast<double>(action.ae_region_hint.box_size),
+                    action.hdr_trigger_hint ? 1 : 0,
+                    static_cast<double>(sc.metrics.backlight_contrast));
+}
+
+void DualCameraService::OnNightSceneHook(const SceneEvalAction& action) {
+    // Reserved NIGHT hook (off preview critical path): preserves manual ISP/AE settings by default
+    // and signals night denoise readiness for future multi-frame / strong ISP denoise policies.
+    const auto sc = GetSceneState();
+    if (!sc.enabled) {
+        return;
+    }
+    CAM_TRACE_COUNTER(TRACE_MASK_SCENE, "Scene_NightDenoiseHint", action.night_denoise_hint ? 1 : 0);
+    UMD_LOG_VERBOSE(UMD_LOG_SCENE,
+                    "NIGHT hook ready: denoiseHint=%d ev100=%.1f meanY=%.1f p05=%.1f sh=%.1f%%",
+                    action.night_denoise_hint ? 1 : 0,
+                    static_cast<double>(sc.metrics.ev100),
+                    static_cast<double>(sc.metrics.mean_y),
+                    static_cast<double>(sc.metrics.p05_y),
+                    static_cast<double>(sc.metrics.shadow_underexp_ratio * 100.0f));
 }
 
 CamResult DualCameraService::SetSatPowerSave(bool enable) {

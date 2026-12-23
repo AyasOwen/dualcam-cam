@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <vector>
@@ -57,6 +58,17 @@ public:
         zoom_tnr_strength_.store(std::max(0.0f, std::min(0.85f, strength)), std::memory_order_relaxed);
     }
     void SetShadowToeParams(bool enable, float wide_eff_strength, float tele_eff_strength = -1.0f) noexcept;
+    // Analytically solve Wide/Tele Shadow-Toe strengths so Tele's post-LUT p05 aligns to Wide's p05
+    static void ComputeAlignedShadowToeStrengths(float wide_p05,
+                                                 float tele_p05,
+                                                 float max_strength,
+                                                 float& out_wide_eff,
+                                                 float& out_tele_eff) noexcept;
+    // Solve additional midtone-preserving shadow gamma (>=1.0, anchored at v=128) aligning
+    // post-LSC/post-base-toe Tele BGR p05 onto aligned Wide BGR p05 (unit-testable).
+    static float SolveShadowToeGamma(float wide_p05_bgr,
+                                     float tele_p05_bgr,
+                                     float max_gamma = 2.60f) noexcept;
     void SetNoiseStress(float stress) noexcept {
         noise_stress_.store(std::max(0.0f, std::min(1.0f, stress)), std::memory_order_relaxed);
     }
@@ -133,8 +145,13 @@ public:
     // Compute desired SensorPowerMode given current zoom_ratio + hysteresis (when power_save=true)
     domain::SensorPowerMode ComputeDesiredPowerMode(domain::SensorPowerMode current_mode) const;
 
+    // Fast lock-free check before submitting DRQ ZoomSatAlignNode (avoids 60Hz churn & DMA-BUF pinning)
+    bool NeedsSpatialAlignNow() const noexcept;
+
     // Called inside DRQ Node: ZoomSatAlign (runs async ORB+RANSAC when both sensors active)
-    CamResult OnSyncedFrame(const domain::SyncedDualFrame& frame, bool force_align = false);
+    CamResult OnSyncedFrame(const domain::SyncedDualFrame& frame,
+                            bool force_align = false,
+                            const std::function<void()>& on_frames_consumed = nullptr);
 
     // Render continuous aligned Zoom frame (Wide -> aligned cross-fade -> Tele) as JPEG
     CamResult RenderZoomJpeg(const domain::SyncedDualFrame& frame,
@@ -183,7 +200,10 @@ private:
     bool shadow_toe_lut_ready_{false};
     mutable std::mutex tone_mtx_;
     mutable float tele_tone_gain_[3]{1.0f, 1.0f, 1.0f};
+    mutable float tele_p05_gamma_{1.0f};
     mutable uint64_t tele_tone_ts_us_{0};
+    mutable float wide_ref_p05_{-1.0f};
+    mutable uint64_t wide_ref_p05_ts_us_{0};
     std::atomic<bool> power_save_{true};
     std::atomic<uint32_t> cooldown_ms_{2500};
     std::atomic<uint64_t> last_zoom_change_us_{0};

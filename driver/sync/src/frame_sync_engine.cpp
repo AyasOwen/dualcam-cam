@@ -1,8 +1,8 @@
 #include "cam_kmd_sync/frame_sync_engine.hpp"
+#include "cam_core/thread_affinity.hpp"
 
 #include <pthread.h>
 #include <sched.h>
-#include <sys/resource.h>
 #include <unistd.h>
 
 #include <chrono>
@@ -186,6 +186,7 @@ core::ByteBufferPool::Stats FrameSyncEngine::GetBufferPoolStats() const {
 void FrameSyncEngine::StartSensorThread(bool is_wide, bool wait_warmup) {
     auto& running = is_wide ? wide_running_ : tele_running_;
     auto& warmed = is_wide ? wide_warmed_ : tele_warmed_;
+    auto& warmup_timed_out = is_wide ? wide_warmup_timed_out_ : tele_warmup_timed_out_;
     auto& th = is_wide ? wide_thread_ : tele_thread_;
     auto& src = is_wide ? wide_source_ : tele_source_;
     auto& prof = is_wide ? wide_profile_ : tele_profile_;
@@ -194,10 +195,17 @@ void FrameSyncEngine::StartSensorThread(bool is_wide, bool wait_warmup) {
 
     {
         std::lock_guard<std::mutex> lock(sync_mtx_);
-        if (is_wide) wide_q_.clear();
-        else tele_q_.clear();
+        if (is_wide) {
+            wide_q_.clear();
+            last_wide_eof_us_ = 0ULL;
+        } else {
+            tele_q_.clear();
+            last_tele_eof_us_ = 0ULL;
+        }
+        transient_jitter_streak_ = 0U;
     }
 
+    warmup_timed_out.store(false, std::memory_order_relaxed);
     CamResult open_res = src->Open(prof);
     if (CAM_FAILED(open_res)) {
         UMD_LOG_ERR(UMD_LOG_POWER, open_res, "failed to power on %s (sensor-id=%d)",
@@ -224,8 +232,11 @@ void FrameSyncEngine::StartSensorThread(bool is_wide, bool wait_warmup) {
         // BEFORE exposing it to DUAL_SYNC preview (eliminates single->dual flicker!)
         std::unique_lock<std::mutex> wl(warmup_mtx_);
         const uint64_t period_us = effective_period_us_.load(std::memory_order_relaxed);
+        const uint32_t override_ms = warmup_timeout_override_ms_.load(std::memory_order_relaxed);
         const uint32_t warmup_timeout_ms =
-            std::max<uint32_t>(1300U, static_cast<uint32_t>((period_us * 60ULL) / 1000ULL));
+            (override_ms > 0U)
+                ? override_ms
+                : std::max<uint32_t>(1300U, static_cast<uint32_t>((period_us * 60ULL) / 1000ULL));
         const bool ok = warmup_cv_.wait_for(
             wl, std::chrono::milliseconds(warmup_timeout_ms),
             [&]() {
@@ -233,9 +244,15 @@ void FrameSyncEngine::StartSensorThread(bool is_wide, bool wait_warmup) {
                        cancel_warmup_.load(std::memory_order_relaxed) ||
                        !running.load();
             });
+        const bool canceled = cancel_warmup_.load(std::memory_order_relaxed);
+        if (!ok && !canceled && running.load()) {
+            // Arm single-cam passthrough fallback so active primary (e.g. WIDE) keeps 60fps
+            // flowing with ZERO DEADLINE_EXCEEDED drops until this sensor's first frame arrives!
+            warmup_timed_out.store(true, std::memory_order_relaxed);
+        }
         UMD_LOG(UMD_LOG_POWER, "sensor %s warm-up %s",
                 is_wide ? "WIDE" : "TELE",
-                cancel_warmup_.load(std::memory_order_relaxed)
+                canceled
                     ? "CANCELED"
                     : (ok ? "CONVERGED" : "TIMEOUT_CONTINUE"));
     }
@@ -244,6 +261,7 @@ void FrameSyncEngine::StartSensorThread(bool is_wide, bool wait_warmup) {
 void FrameSyncEngine::StopSensorThread(bool is_wide) {
     auto& running = is_wide ? wide_running_ : tele_running_;
     auto& warmed = is_wide ? wide_warmed_ : tele_warmed_;
+    auto& warmup_timed_out = is_wide ? wide_warmup_timed_out_ : tele_warmup_timed_out_;
     auto& th = is_wide ? wide_thread_ : tele_thread_;
     auto& src = is_wide ? wide_source_ : tele_source_;
 
@@ -255,18 +273,25 @@ void FrameSyncEngine::StopSensorThread(bool is_wide) {
         th.join();
     }
     warmed.store(false, std::memory_order_relaxed);
+    warmup_timed_out.store(false, std::memory_order_relaxed);
     (void)src->Close();
     {
         std::lock_guard<std::mutex> lock(sync_mtx_);
         if (is_wide) {
             wide_q_.clear();
+            last_wide_eof_us_ = 0ULL;
             stats_.wide_fps = 0.0;
         } else {
             tele_q_.clear();
+            last_tele_eof_us_ = 0ULL;
             stats_.tele_fps = 0.0;
         }
     }
     UMD_LOG(UMD_LOG_POWER, "sensor %s POWER OFF (standby)", is_wide ? "WIDE" : "TELE");
+}
+
+void FrameSyncEngine::SetWarmupTimeoutMs(uint32_t timeout_ms) noexcept {
+    warmup_timeout_override_ms_.store(timeout_ms, std::memory_order_relaxed);
 }
 
 void FrameSyncEngine::CancelWarmup() noexcept {
@@ -278,8 +303,13 @@ bool FrameSyncEngine::IsPowerTransitionActive() const noexcept {
     if (power_transition_active_.load(std::memory_order_relaxed)) {
         return true;
     }
+    const uint64_t now_us = SteadyNowUs();
     const uint64_t until = power_transition_until_us_.load(std::memory_order_relaxed);
-    return (until > 0ULL) && (SteadyNowUs() < until);
+    if (until > 0ULL && now_us < until) {
+        return true;
+    }
+    const uint64_t grace_until = dual_grace_until_us_.load(std::memory_order_relaxed);
+    return (grace_until > 0ULL) && (now_us < grace_until);
 }
 
 CamResult FrameSyncEngine::SetPowerMode(domain::SensorPowerMode mode) {
@@ -307,7 +337,9 @@ CamResult FrameSyncEngine::SetPowerMode(domain::SensorPowerMode mode) {
             CAM_TRACE_COUNTER(TRACE_MASK_SYNC, "PowerTransition_Active", 1);
         }
         ~PowerTransitionGuard() {
-            until_us.store(SteadyNowUs() + 100000ULL, std::memory_order_relaxed);
+            // Keep 300ms post-switch settle guard (>150ms dual_grace_until_us_) so VI/Argus
+            // phase alignment during rapid SAT zoom switches never hits a 55ms false drop!
+            until_us.store(SteadyNowUs() + 300000ULL, std::memory_order_relaxed);
             active.store(false, std::memory_order_relaxed);
             CAM_TRACE_COUNTER(TRACE_MASK_SYNC, "PowerTransition_Active", 0);
         }
@@ -482,8 +514,8 @@ void FrameSyncEngine::ProducerLoop(bool is_wide) {
         CPU_SET(is_wide ? 2 : 3, &cpuset);
         (void)::pthread_setaffinity_np(::pthread_self(), sizeof(cpu_set_t), &cpuset);
     }
-    // Opportunistic nice -5 boost for 60fps KMD sensor capture threads (succeeds if CAP_SYS_NICE/root)
-    (void)::setpriority(PRIO_PROCESS, 0, -5);
+    // Elevate 60fps KMD sensor capture threads above SCHED_OTHER CPU stress (graceful nice fallback)
+    (void)core::ElevateCurrentThreadPriority(is_wide ? "CAM0_Wide_KMD" : "CAM1_Tele_KMD", 20, -20);
 
     auto& running = is_wide ? wide_running_ : tele_running_;
     auto& warmed = is_wide ? wide_warmed_ : tele_warmed_;
@@ -570,9 +602,21 @@ void FrameSyncEngine::OnSensorFrame(bool is_wide, std::shared_ptr<domain::FrameB
         effective_period_us_.store(frame->meta.frame_duration_ns / 1000ULL,
                                    std::memory_order_relaxed);
     }
+    auto& warmup_timed_out = is_wide ? wide_warmup_timed_out_ : tele_warmup_timed_out_;
+    if (warmup_timed_out.exchange(false, std::memory_order_relaxed)) {
+        const uint64_t grace_us = std::max<uint64_t>(
+            150000ULL, effective_period_us_.load(std::memory_order_relaxed) * 9ULL);
+        dual_grace_until_us_.store(SteadyNowUs() + grace_us, std::memory_order_relaxed);
+        UMD_LOG(UMD_LOG_POWER,
+                "sensor %s first post-warmup frame arrived after timeout -> entering paired DUAL_SYNC",
+                is_wide ? "WIDE" : "TELE");
+    }
     size_t q_depth = 0;
+    const uint64_t frame_eof_us = (frame->eof_ts_us > 0ULL) ? frame->eof_ts_us : SteadyNowUs();
     {
         std::lock_guard<std::mutex> lock(sync_mtx_);
+        if (is_wide) last_wide_eof_us_ = frame_eof_us;
+        else last_tele_eof_us_ = frame_eof_us;
         auto& q = is_wide ? wide_q_ : tele_q_;
         if (q.size() >= cfg_.queue_depth) {
             q.pop_front();
@@ -652,6 +696,35 @@ void FrameSyncEngine::EvaluateSyncInstant() {
             }
         } else {
             // 2. Dual-sensor instant SOF/EOF evaluation (ZERO blocking!)
+            // 2a. If counterpart hit warm-up TIMEOUT_CONTINUE and has not delivered its first
+            //     post-warmup frame yet, emit the active primary immediately as single-cam
+            //     degraded fallback so WIDE NEVER stalls for 1.2s of DEADLINE_EXCEEDED drops!
+            const bool tele_waiting_first = tele_warmup_timed_out_.load(std::memory_order_relaxed);
+            const bool wide_waiting_first = wide_warmup_timed_out_.load(std::memory_order_relaxed);
+            if (tele_waiting_first && tele_q_.empty() && !wide_q_.empty()) {
+                while (!wide_q_.empty()) {
+                    auto out = AllocatePooledSyncedFrame();
+                    out->power_mode = mode;
+                    out->degraded = true;
+                    out->wide = std::move(*wide_q_.front());
+                    wide_q_.pop_front();
+                    stats_.wide_meta = out->wide.meta;
+                    out->stats = stats_;
+                    emitted.emplace_back(CAM_RESULT_E_DEGRADED, std::move(out));
+                }
+            } else if (wide_waiting_first && wide_q_.empty() && !tele_q_.empty()) {
+                while (!tele_q_.empty()) {
+                    auto out = AllocatePooledSyncedFrame();
+                    out->power_mode = mode;
+                    out->degraded = true;
+                    out->tele = std::move(*tele_q_.front());
+                    tele_q_.pop_front();
+                    stats_.tele_meta = out->tele.meta;
+                    out->stats = stats_;
+                    emitted.emplace_back(CAM_RESULT_E_DEGRADED, std::move(out));
+                }
+            }
+
             // During the brief 150ms post-warmup grace window, if the newly woken sensor has not
             // pushed a matching frame yet, pass through the active frame promptly as soon as its
             // age exceeds half_period+2ms (~10ms) OR queue reaches 2 (never wait 33ms & blow CRM!).
@@ -690,24 +763,51 @@ void FrameSyncEngine::EvaluateSyncInstant() {
             //  - During initial post-warmup acquisition (in_grace), lock tightly within
             //    half_period+0.5ms (8.83ms @ 60fps) so we ALWAYS latch onto the true nearest
             //    neighbor (|dt|<=half_period) instead of an unstable far neighbor.
-            //  - Once locked (!in_grace && sync_locked), track within eff_window_us (12ms @ 60fps) OR
-            //    absorb single-frame sub-period VI/Argus timestamp jitter when |delta - last_dt|
-            //    <= half_period_us AND |delta| < period_us - 1.5ms (strictly <1 full frame; true
-            //    1-frame slips always have |delta - last_dt| ~ period_us > half_period_us!).
+            //  - Once locked (!in_grace && sync_locked), distinguish:
+            //      1) Clean steady match: |delta| <= eff_window_us (12.0ms @ 60fps) -> anchor PLL.
+            //      2) Sub-period jitter (12..15.67ms @ 60fps, <1 frame period, q==1 on older side,
+            //         no better queued candidate): absorb up to 2 consecutive frames (covers S5 3A
+            //         exposure-step SOF shifts like +12.56ms / -13.90ms with ZERO drops!).
+            //      3) Single-shot mild arrival/SOF jitter (15.67..22.17ms @ 60fps, <=1.35*period,
+            //         q==1/1, streak==0): absorb at most 1 transient frame without shifting PLL
+            //         anchor; if a 2nd consecutive frame slips or a newer candidate exists or
+            //         |delta| > 22.17ms (true cross-frame >23-25ms), evict stale immediately!
             const int64_t eff_window_us =
                 in_grace ? std::min<int64_t>(window_us, half_period_us + 500LL)
                          : std::min<int64_t>(eff_cap_us, half_period_us + 4500LL);
+            const int64_t sub_period_cap_us = std::max<int64_t>(eff_window_us, period_us - 1000LL);
+            const int64_t mild_jitter_cap_us = std::max<int64_t>(
+                sub_period_cap_us,
+                std::min<int64_t>((period_us * 135LL) / 100LL, period_us + 5500LL));
             while (!wide_q_.empty() && !tele_q_.empty()) {
                 const int64_t w_sof = static_cast<int64_t>(wide_q_.front()->sof_ts_us);
                 const int64_t t_sof = static_cast<int64_t>(tele_q_.front()->sof_ts_us);
                 const int64_t delta_us = t_sof - w_sof;
-                const bool within_abs = (std::llabs(delta_us) <= eff_window_us);
-                const bool pll_same_pair =
-                    !in_grace && stats_.sync_locked &&
-                    (std::llabs(delta_us - stats_.last_phase_delta_us) <= half_period_us) &&
-                    (std::llabs(delta_us) < (period_us - 1500LL));
+                const int64_t abs_delta_us = std::llabs(delta_us);
+                const bool wide_is_older = (w_sof < t_sof);
+                const auto& older_q = wide_is_older ? wide_q_ : tele_q_;
+                const auto& newer_q = wide_is_older ? tele_q_ : wide_q_;
 
-                if (within_abs || pll_same_pair) {
+                bool has_better_candidate = false;
+                if (older_q.size() >= 2U) {
+                    const int64_t next_older_sof = static_cast<int64_t>(older_q[1]->sof_ts_us);
+                    const int64_t newer_sof = static_cast<int64_t>(newer_q.front()->sof_ts_us);
+                    has_better_candidate = (std::llabs(newer_sof - next_older_sof) < abs_delta_us);
+                }
+
+                const bool within_abs = (abs_delta_us <= eff_window_us);
+                const bool sub_period_jitter =
+                    !in_grace && stats_.sync_locked && !has_better_candidate &&
+                    (older_q.size() == 1U) && (abs_delta_us <= sub_period_cap_us) &&
+                    (transient_jitter_streak_ < 2U);
+                const bool mild_single_shot_jitter =
+                    !in_grace && stats_.sync_locked && !has_better_candidate &&
+                    (older_q.size() == 1U) && (newer_q.size() == 1U) &&
+                    (abs_delta_us <= mild_jitter_cap_us) &&
+                    (transient_jitter_streak_ == 0U) &&
+                    (std::llabs(stats_.last_phase_delta_us) <= eff_window_us);
+
+                if (within_abs || sub_period_jitter || mild_single_shot_jitter) {
                     auto out = AllocatePooledSyncedFrame();
                     out->power_mode = mode;
                     out->wide = std::move(*wide_q_.front());
@@ -716,9 +816,18 @@ void FrameSyncEngine::EvaluateSyncInstant() {
                     tele_q_.pop_front();
                     out->phase_delta_us = delta_us;
                     out->degraded = false;
-                    // Keep PLL anchor pinned to clean steady-state phase during 1-frame jitter spikes
+                    // Keep PLL anchor pinned to clean steady-state phase during transient jitter spikes
                     if (within_abs) {
                         stats_.last_phase_delta_us = delta_us;
+                        transient_jitter_streak_ = 0U;
+                    } else {
+                        ++transient_jitter_streak_;
+                        UMD_LOG(UMD_LOG_SYNC,
+                                "transient jitter absorb (sof_delta=%+.2fms, prev_dt=%+.2fms, streak=%u, cap=%.2fms)",
+                                static_cast<double>(delta_us) / 1000.0,
+                                static_cast<double>(stats_.last_phase_delta_us) / 1000.0,
+                                transient_jitter_streak_,
+                                static_cast<double>(mild_jitter_cap_us) / 1000.0);
                     }
                     stats_.sync_locked = true;
                     stats_.wide_meta = out->wide.meta;
@@ -726,11 +835,12 @@ void FrameSyncEngine::EvaluateSyncInstant() {
                     ++stats_.matched_pairs;
                     out->stats = stats_;
                     emitted.emplace_back(CAM_RESULT_SUCCESS, std::move(out));
-                } else if (w_sof < t_sof) {
+                } else if (wide_is_older) {
                     // Stale WIDE frame -> discard & realign on next; during initial 150ms post-warmup
                     // phase-lock window this is expected 1-frame phase alignment, not a consumer drop!
                     const uint64_t seq = wide_q_.front()->seq;
                     wide_q_.pop_front();
+                    transient_jitter_streak_ = 0U;
                     if (!in_grace) ++stats_.wide_queue_drops;
                     UMD_LOG(UMD_LOG_SYNC,
                             "%s WIDE #%llu (sof_delta=+%.2fms > %.2fms, prev_dt=%+.2fms, q=%zu/%zu)",
@@ -744,6 +854,7 @@ void FrameSyncEngine::EvaluateSyncInstant() {
                     // Stale TELE frame -> discard & realign on next
                     const uint64_t seq = tele_q_.front()->seq;
                     tele_q_.pop_front();
+                    transient_jitter_streak_ = 0U;
                     if (!in_grace) ++stats_.tele_queue_drops;
                     UMD_LOG(UMD_LOG_SYNC,
                             "%s TELE #%llu (sof_delta=%.2fms < -%.2fms, prev_dt=%+.2fms, q=%zu/%zu)",
@@ -823,8 +934,28 @@ uint64_t FrameSyncEngine::NotifyUmdFrameDrop(uint64_t req_id, const char* reason
     };
 
     uint64_t flushed = 0;
+    FrameDropDiag diag{};
     {
         std::lock_guard<std::mutex> sl(sync_mtx_);
+        diag.wide_q_size = wide_q_.size();
+        diag.tele_q_size = tele_q_.size();
+        diag.last_wide_age_ms =
+            (last_wide_eof_us_ > 0ULL && now_us >= last_wide_eof_us_)
+                ? (static_cast<double>(now_us - last_wide_eof_us_) / 1000.0)
+                : -1.0;
+        diag.last_tele_age_ms =
+            (last_tele_eof_us_ > 0ULL && now_us >= last_tele_eof_us_)
+                ? (static_cast<double>(now_us - last_tele_eof_us_) / 1000.0)
+                : -1.0;
+        if (!wide_q_.empty() && !tele_q_.empty() && wide_q_.front() && tele_q_.front()) {
+            const uint64_t w_ts =
+                (wide_q_.front()->sof_ts_us > 0ULL) ? wide_q_.front()->sof_ts_us : wide_q_.front()->eof_ts_us;
+            const uint64_t t_ts =
+                (tele_q_.front()->sof_ts_us > 0ULL) ? tele_q_.front()->sof_ts_us : tele_q_.front()->eof_ts_us;
+            diag.skew_ms = static_cast<double>(static_cast<int64_t>(t_ts) - static_cast<int64_t>(w_ts)) / 1000.0;
+        } else {
+            diag.skew_ms = static_cast<double>(stats_.last_phase_delta_us) / 1000.0;
+        }
         while (!wide_q_.empty() && is_stale_fb(wide_q_.front())) {
             wide_q_.pop_front();
             ++flushed;
@@ -835,6 +966,8 @@ uint64_t FrameSyncEngine::NotifyUmdFrameDrop(uint64_t req_id, const char* reason
         }
         ++stats_.umd_frame_drops;
         stats_.burst_flushed_frames += flushed;
+        diag.flushed_stale = flushed;
+        last_drop_diag_ = diag;
     }
     {
         std::lock_guard<std::mutex> rl(ready_mtx_);
@@ -852,16 +985,23 @@ uint64_t FrameSyncEngine::NotifyUmdFrameDrop(uint64_t req_id, const char* reason
             flushed += r_flushed;
             std::lock_guard<std::mutex> sl(sync_mtx_);
             stats_.burst_flushed_frames += r_flushed;
+            last_drop_diag_.flushed_stale = flushed;
         }
     }
     if (flushed > 0) {
         CAM_TRACE_COUNTER(TRACE_MASK_SYNC, "Burst_Flushed", flushed);
     }
     UMD_LOG_WARN(UMD_LOG_SYNC,
-                 "KMD-Sync drop_ack req=#%llu frame=-1 reason=%s flushed_stale=%llu",
-            static_cast<unsigned long long>(req_id),
-            reason ? reason : "UNKNOWN",
-            static_cast<unsigned long long>(flushed));
+                 "KMD-Sync drop_ack req=#%llu frame=-1 reason=%s flushed_stale=%llu "
+                 "wide_q=%zu tele_q=%zu last_wide_age_ms=%.1f last_tele_age_ms=%.1f skew_ms=%+.2f",
+                 static_cast<unsigned long long>(req_id),
+                 reason ? reason : "UNKNOWN",
+                 static_cast<unsigned long long>(flushed),
+                 diag.wide_q_size,
+                 diag.tele_q_size,
+                 diag.last_wide_age_ms,
+                 diag.last_tele_age_ms,
+                 diag.skew_ms);
     return flushed;
 }
 
@@ -876,6 +1016,11 @@ CamResult FrameSyncEngine::AcquireSyncedFrame(uint32_t timeout_ms,
 domain::SyncStats FrameSyncEngine::GetStats() const {
     std::lock_guard<std::mutex> lock(sync_mtx_);
     return stats_;
+}
+
+FrameDropDiag FrameSyncEngine::GetLastDropDiag() const {
+    std::lock_guard<std::mutex> lock(sync_mtx_);
+    return last_drop_diag_;
 }
 
 }  // namespace cam::kmd_sync

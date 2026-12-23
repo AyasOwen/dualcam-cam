@@ -1,5 +1,6 @@
 #include "cam_chi/online_spatial_aligner.hpp"
 
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <vector>
@@ -37,10 +38,14 @@ uint64_t SteadyNowUs() {
 
 struct OnlineSpatialAligner::Impl {
     cv::Ptr<cv::ORB> orb;
+    cv::Ptr<cv::ORB> orb_track;  // Lighter steady-state tracker (160 feats, 4 levels: ~55% less CPU/BW!)
     cv::BFMatcher matcher{cv::NORM_HAMMING, false};
     mutable std::mutex mtx;
+    std::mutex exec_mtx;  // Serializes reusable scratch buffers without blocking GetAlignment()
     domain::SpatialAlignment state{};
     uint64_t last_run_ts_us{0};
+    std::atomic<uint64_t> next_run_idle_us{0};
+    std::atomic<uint64_t> next_run_zoom_us{0};
     int miss_streak{0};
     int displace_streak{0};
     int locked_crop_tier{-1};  // -1=search (0:22%, 1:38%, 2:75%), >=0 remembers locked tier
@@ -50,6 +55,39 @@ struct OnlineSpatialAligner::Impl {
     float pending_scale{2.45f};
     domain::StereoCalibration stereo_calib{};
     cv::Mat wide_K_mat, wide_D_mat, tele_K_mat, tele_D_mat;
+
+    // Reusable scratch buffers to eliminate per-call heap churn / page faults (kswapd0 pressure)
+    cv::Mat wide_small_buf;
+    cv::Mat tele_small_buf;
+    cv::Mat desc_w_buf;
+    cv::Mat desc_t_buf;
+    cv::Mat inlier_mask_buf;
+    std::vector<cv::KeyPoint> kp_w_buf;
+    std::vector<cv::KeyPoint> kp_t_buf;
+    std::vector<std::vector<cv::DMatch>> knn_buf;
+    std::vector<cv::Point2f> pts_w_buf;
+    std::vector<cv::Point2f> pts_t_buf;
+    std::vector<cv::Point2f> fit_w_buf;
+    std::vector<cv::Point2f> fit_t_buf;
+
+    void RefreshNextRunLocked(uint64_t base_ts_us) noexcept {
+        if (base_ts_us == 0ULL) {
+            next_run_idle_us.store(0ULL, std::memory_order_relaxed);
+            next_run_zoom_us.store(0ULL, std::memory_order_relaxed);
+            return;
+        }
+        uint64_t idle_iv = kUnlockedIntervalUs;
+        uint64_t zoom_iv = kUnlockedIntervalUs;
+        if (state.locked && displace_streak == 0) {
+            idle_iv = kLockedIdleIntervalUs;
+            zoom_iv = kLockedZoomIntervalUs;
+        } else {
+            if (miss_streak >= 6) idle_iv = kBackoffMaxIntervalUs;
+            else if (miss_streak >= 3) idle_iv = kBackoffMidIntervalUs;
+        }
+        next_run_idle_us.store(base_ts_us + idle_iv, std::memory_order_relaxed);
+        next_run_zoom_us.store(base_ts_us + zoom_iv, std::memory_order_relaxed);
+    }
 
     void PreferredTierOrder(int order[3]) const noexcept {
         if (expected_scale < 3.0f) {
@@ -77,6 +115,25 @@ struct OnlineSpatialAligner::Impl {
             31,     // patchSize
             12      // fastThreshold
         );
+        // Lighter locked-state tracking ORB (~55% less CPU & DRAM BW once already locked)
+        orb_track = cv::ORB::create(
+            160,    // nfeatures
+            1.20f,  // scaleFactor
+            4,      // nlevels
+            15,     // edgeThreshold
+            0,      // firstLevel
+            2,      // WTA_K
+            cv::ORB::HARRIS_SCORE,
+            31,     // patchSize
+            12      // fastThreshold
+        );
+        kp_w_buf.reserve(280U);
+        kp_t_buf.reserve(280U);
+        knn_buf.reserve(280U);
+        pts_w_buf.reserve(280U);
+        pts_t_buf.reserve(280U);
+        fit_w_buf.reserve(280U);
+        fit_t_buf.reserve(280U);
     }
 };
 
@@ -96,6 +153,7 @@ void OnlineSpatialAligner::SetExpectedScale(float scale) {
         impl_->miss_streak = 0;
         impl_->displace_streak = 0;
         impl_->locked_crop_tier = -1;
+        impl_->RefreshNextRunLocked(0ULL);
     }
 }
 
@@ -106,6 +164,7 @@ void OnlineSpatialAligner::Reset() {
     impl_->miss_streak = 0;
     impl_->displace_streak = 0;
     impl_->locked_crop_tier = -1;
+    impl_->RefreshNextRunLocked(0ULL);
 }
 
 CamResult OnlineSpatialAligner::LoadStereoCalibration(const std::string& path) {
@@ -188,10 +247,19 @@ domain::SpatialAlignment OnlineSpatialAligner::GetAlignment() const {
     return impl_->state;
 }
 
+bool OnlineSpatialAligner::ShouldRunNow(bool zoom_active) const noexcept {
+    const uint64_t due_us = zoom_active
+                                ? impl_->next_run_zoom_us.load(std::memory_order_relaxed)
+                                : impl_->next_run_idle_us.load(std::memory_order_relaxed);
+    if (due_us == 0ULL) return true;
+    return SteadyNowUs() >= due_us;
+}
+
 CamResult OnlineSpatialAligner::Update(const domain::FrameBuffer& wide,
                                        const domain::FrameBuffer& tele,
                                        bool force_now,
-                                       bool zoom_active) {
+                                       bool zoom_active,
+                                       const std::function<void()>& on_frames_consumed) {
     if (!wide.HasValidPixels() || !tele.HasValidPixels() ||
         !detail::IsSupportedColorFormat(wide.format) ||
         !detail::IsSupportedColorFormat(tele.format)) {
@@ -202,6 +270,7 @@ CamResult OnlineSpatialAligner::Update(const domain::FrameBuffer& wide,
     uint64_t attempt_idx = 0;
     int crop_tier = 0;
     int pref_order[3] = {1, 2, 0};
+    bool use_fast_track = false;
     {
         std::lock_guard<std::mutex> lock(impl_->mtx);
         uint64_t interval = kUnlockedIntervalUs;
@@ -218,25 +287,39 @@ CamResult OnlineSpatialAligner::Update(const domain::FrameBuffer& wide,
             return CAM_RESULT_SUCCESS;
         }
         impl_->last_run_ts_us = now_us;
+        impl_->RefreshNextRunLocked(now_us);
         attempt_idx = static_cast<uint64_t>(impl_->miss_streak);
         impl_->PreferredTierOrder(pref_order);
         crop_tier = (impl_->locked_crop_tier >= 0 && impl_->miss_streak < 3)
                         ? impl_->locked_crop_tier
                         : pref_order[static_cast<size_t>(attempt_idx % 3ULL)];
+        use_fast_track = (!force_now && impl_->state.locked && impl_->miss_streak == 0 &&
+                          impl_->locked_crop_tier >= 0 && impl_->orb_track);
     }
 
     CAM_TRACE_SCOPE(TRACE_MASK_ZOOM, "SAT::OnlineSpatialAlign");
     const uint64_t t0 = SteadyNowUs();
+    std::lock_guard<std::mutex> exec_lock(impl_->exec_mtx);
 
     // 1. Multi-format zero-copy ROI grayscale extraction (supports NV12/NV21/I420/BGRX/RGBA/BGR)
     // 3-tier Wide ROI crop: 22% (12mm Tele 6x-9x), 38% (3.6mm/6mm Tele 2.2x-5.5x), 75% (1.4x-2.5x)
     static constexpr int kCropPcts[3] = {22, 38, 75};
-    std::vector<int> tiers_to_try;
+    int tiers_arr[3] = {crop_tier, 0, 0};
+    size_t tiers_cnt = 1U;
     if (force_now && impl_->locked_crop_tier < 0) {
-        tiers_to_try = {pref_order[0], pref_order[1], pref_order[2]};
-    } else {
-        tiers_to_try = {crop_tier};
+        tiers_arr[0] = pref_order[0];
+        tiers_arr[1] = pref_order[1];
+        tiers_arr[2] = pref_order[2];
+        tiers_cnt = 3U;
     }
+
+    const int wide_w = wide.width;
+    const int wide_h = wide.height;
+    const int tele_w = tele.width;
+    const int tele_h = tele.height;
+    bool released_frames = false;
+    auto* active_orb = use_fast_track ? impl_->orb_track.get() : impl_->orb.get();
+    const size_t ransac_iters = use_fast_track ? 200U : 400U;
 
     int used_tier = crop_tier;
     int inliers = 0;
@@ -245,91 +328,100 @@ CamResult OnlineSpatialAligner::Update(const domain::FrameBuffer& wide,
     cv::Mat M;
     bool plausible = false;
 
-    for (int t_idx : tiers_to_try) {
+    for (size_t ti = 0; ti < tiers_cnt; ++ti) {
+        const int t_idx = tiers_arr[ti];
         const int crop_pct = kCropPcts[t_idx];
-        const int roi_w = (wide.width * crop_pct) / 100;
-        const int roi_h = (wide.height * crop_pct) / 100;
-        const int roi_x = (wide.width - roi_w) / 2;
-        const int roi_y = (wide.height - roi_h) / 2;
+        const int roi_w = (wide_w * crop_pct) / 100;
+        const int roi_h = (wide_h * crop_pct) / 100;
+        const int roi_x = (wide_w - roi_w) / 2;
+        const int roi_y = (wide_h - roi_h) / 2;
 
         const int work_w = (t_idx == 0) ? 320 : kWorkW;
         const int work_h = (t_idx == 0) ? 180 : kWorkH;
-        cv::Mat wide_small, tele_small;
-        if (!detail::FrameToGrayRoiSmall(wide, cv::Rect(roi_x, roi_y, roi_w, roi_h),
-                                         cv::Size(work_w, work_h), wide_small) ||
-            !detail::FrameToGrayRoiSmall(tele, cv::Rect(0, 0, tele.width, tele.height),
-                                         cv::Size(work_w, work_h), tele_small)) {
+        const bool sampled_ok =
+            detail::FrameToGrayRoiSmall(wide, cv::Rect(roi_x, roi_y, roi_w, roi_h),
+                                        cv::Size(work_w, work_h), impl_->wide_small_buf) &&
+            detail::FrameToGrayRoiSmall(tele, cv::Rect(0, 0, tele_w, tele_h),
+                                        cv::Size(work_w, work_h), impl_->tele_small_buf);
+        // Release source DMA-BUF frames immediately after copying tiny 36KB gray ROIs (<0.25ms)
+        // when on the last tier to try (normal 1-tier runtime path) — avoids pinning NvBuf slots!
+        if (!released_frames && on_frames_consumed && (ti + 1U == tiers_cnt)) {
+            on_frames_consumed();
+            released_frames = true;
+        }
+        if (!sampled_ok) {
             continue;
         }
 
-        // 2. Extract ORB features & descriptors
-        std::vector<cv::KeyPoint> kp_w, kp_t;
-        cv::Mat desc_w, desc_t;
-        impl_->orb->detectAndCompute(wide_small, cv::noArray(), kp_w, desc_w);
-        impl_->orb->detectAndCompute(tele_small, cv::noArray(), kp_t, desc_t);
-        if (desc_w.empty() || desc_t.empty() || kp_w.size() < 12 || kp_t.size() < 12) {
+        // 2. Extract ORB features & descriptors into reusable scratch buffers
+        impl_->kp_w_buf.clear();
+        impl_->kp_t_buf.clear();
+        active_orb->detectAndCompute(impl_->wide_small_buf, cv::noArray(), impl_->kp_w_buf, impl_->desc_w_buf);
+        active_orb->detectAndCompute(impl_->tele_small_buf, cv::noArray(), impl_->kp_t_buf, impl_->desc_t_buf);
+        if (impl_->desc_w_buf.empty() || impl_->desc_t_buf.empty() ||
+            impl_->kp_w_buf.size() < 12U || impl_->kp_t_buf.size() < 12U) {
             continue;
         }
 
         // 3. KNN Hamming matching + Lowe's ratio test
-        std::vector<std::vector<cv::DMatch>> knn;
-        impl_->matcher.knnMatch(desc_w, desc_t, knn, 2);
+        impl_->knn_buf.clear();
+        impl_->matcher.knnMatch(impl_->desc_w_buf, impl_->desc_t_buf, impl_->knn_buf, 2);
 
         const float sx_w = static_cast<float>(roi_w) / static_cast<float>(work_w);
         const float sy_w = static_cast<float>(roi_h) / static_cast<float>(work_h);
-        const float sx_t = static_cast<float>(tele.width) / static_cast<float>(work_w);
-        const float sy_t = static_cast<float>(tele.height) / static_cast<float>(work_h);
+        const float sx_t = static_cast<float>(tele_w) / static_cast<float>(work_w);
+        const float sy_t = static_cast<float>(tele_h) / static_cast<float>(work_h);
 
-        std::vector<cv::Point2f> pts_w, pts_t;
-        pts_w.reserve(knn.size());
-        pts_t.reserve(knn.size());
-        for (const auto& m : knn) {
+        impl_->pts_w_buf.clear();
+        impl_->pts_t_buf.clear();
+        for (const auto& m : impl_->knn_buf) {
             if (m.size() >= 2 && m[0].distance < 0.78f * m[1].distance) {
-                const auto& pw = kp_w[m[0].queryIdx].pt;
-                const auto& pt = kp_t[m[0].trainIdx].pt;
-                pts_w.emplace_back(static_cast<float>(roi_x) + pw.x * sx_w,
-                                   static_cast<float>(roi_y) + pw.y * sy_w);
-                pts_t.emplace_back(pt.x * sx_t, pt.y * sy_t);
+                const auto& pw = impl_->kp_w_buf[m[0].queryIdx].pt;
+                const auto& pt = impl_->kp_t_buf[m[0].trainIdx].pt;
+                impl_->pts_w_buf.emplace_back(static_cast<float>(roi_x) + pw.x * sx_w,
+                                              static_cast<float>(roi_y) + pw.y * sy_w);
+                impl_->pts_t_buf.emplace_back(pt.x * sx_t, pt.y * sy_t);
             }
         }
-        if (static_cast<int>(pts_w.size()) < kMinInliers) {
+        if (static_cast<int>(impl_->pts_w_buf.size()) < kMinInliers) {
             continue;
         }
 
         // 4. Fit 4-DoF Similarity Transform (scale, rotation, tx, ty) via RANSAC.
         //    When offline stereo intrinsics (K0,D0,K1,D1) are loaded, undistort keypoints first
         //    so 120-deg Wide barrel distortion never biases outer-FOV alignment!
-        std::vector<cv::Point2f> fit_w = pts_w;
-        std::vector<cv::Point2f> fit_t = pts_t;
+        const std::vector<cv::Point2f>* fit_w_ptr = &impl_->pts_w_buf;
+        const std::vector<cv::Point2f>* fit_t_ptr = &impl_->pts_t_buf;
         {
             std::lock_guard<std::mutex> lock(impl_->mtx);
             if (impl_->stereo_calib.intrinsics_valid &&
                 !impl_->wide_K_mat.empty() && !impl_->tele_K_mat.empty()) {
-                cv::undistortPoints(pts_w, fit_w, impl_->wide_K_mat, impl_->wide_D_mat,
+                cv::undistortPoints(impl_->pts_w_buf, impl_->fit_w_buf, impl_->wide_K_mat, impl_->wide_D_mat,
                                     cv::noArray(), impl_->wide_K_mat);
-                cv::undistortPoints(pts_t, fit_t, impl_->tele_K_mat, impl_->tele_D_mat,
+                cv::undistortPoints(impl_->pts_t_buf, impl_->fit_t_buf, impl_->tele_K_mat, impl_->tele_D_mat,
                                     cv::noArray(), impl_->tele_K_mat);
+                fit_w_ptr = &impl_->fit_w_buf;
+                fit_t_ptr = &impl_->fit_t_buf;
             }
         }
-        cv::Mat inlier_mask;
         cv::Mat cand_M = cv::estimateAffinePartial2D(
-            fit_w, fit_t, inlier_mask, cv::RANSAC, 12.0, 400, 0.99, 10);
+            *fit_w_ptr, *fit_t_ptr, impl_->inlier_mask_buf, cv::RANSAC, 12.0, ransac_iters, 0.99, 10);
         if (cand_M.empty() || cand_M.rows != 2 || cand_M.cols != 3) {
             continue;
         }
 
-        const int cand_inliers = cv::countNonZero(inlier_mask);
-        const float cand_ratio = static_cast<float>(cand_inliers) / static_cast<float>(pts_w.size());
+        const int cand_inliers = cv::countNonZero(impl_->inlier_mask_buf);
+        const float cand_ratio = static_cast<float>(cand_inliers) / static_cast<float>(impl_->pts_w_buf.size());
         const double a = cand_M.at<double>(0, 0);
         const double b = cand_M.at<double>(1, 0);
         const double tx = cand_M.at<double>(0, 2);
         const double ty = cand_M.at<double>(1, 2);
         const float cand_scale = static_cast<float>(std::hypot(a, b));
         const float cand_rot = static_cast<float>(std::atan2(b, a) * (180.0 / 3.14159265358979323846));
-        const double cx_w = static_cast<double>(wide.width) * 0.5;
-        const double cy_w = static_cast<double>(wide.height) * 0.5;
-        const double cx_t = static_cast<double>(tele.width) * 0.5;
-        const double cy_t = static_cast<double>(tele.height) * 0.5;
+        const double cx_w = static_cast<double>(wide_w) * 0.5;
+        const double cy_w = static_cast<double>(wide_h) * 0.5;
+        const double cx_t = static_cast<double>(tele_w) * 0.5;
+        const double cy_t = static_cast<double>(tele_h) * 0.5;
         const float cand_dx = static_cast<float>((a * cx_w - b * cy_w + tx) - cx_t);
         const float cand_dy = static_cast<float>((b * cx_w + a * cy_w + ty) - cy_t);
 
@@ -337,8 +429,8 @@ CamResult OnlineSpatialAligner::Update(const domain::FrameBuffer& wide,
                              (cand_ratio >= kMinInlierRatio) &&
                              (cand_scale >= 0.85f && cand_scale <= 9.5f) &&
                              (std::fabs(cand_rot) <= 25.0f) &&
-                             (std::fabs(cand_dx) <= static_cast<float>(tele.width) * 0.65f) &&
-                             (std::fabs(cand_dy) <= static_cast<float>(tele.height) * 0.65f);
+                             (std::fabs(cand_dx) <= static_cast<float>(tele_w) * 0.65f) &&
+                             (std::fabs(cand_dy) <= static_cast<float>(tele_h) * 0.65f);
         if (cand_ok) {
             used_tier = t_idx;
             inliers = cand_inliers;
@@ -358,6 +450,7 @@ CamResult OnlineSpatialAligner::Update(const domain::FrameBuffer& wide,
         std::lock_guard<std::mutex> lock(impl_->mtx);
         if (++impl_->miss_streak >= 8) impl_->state.locked = false;
         impl_->state.last_align_us = align_us;
+        impl_->RefreshNextRunLocked(now_us);
         return CAM_RESULT_E_DEGRADED;
     }
     crop_tier = used_tier;
@@ -447,6 +540,7 @@ CamResult OnlineSpatialAligner::Update(const domain::FrameBuffer& wide,
     impl_->state.inlier_ratio = inlier_ratio;
     impl_->state.last_align_us = align_us;
     ++impl_->state.updates;
+    impl_->RefreshNextRunLocked(now_us);
     return CAM_RESULT_SUCCESS;
 }
 

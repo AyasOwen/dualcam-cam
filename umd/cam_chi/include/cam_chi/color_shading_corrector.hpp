@@ -138,7 +138,7 @@ private:
     mutable std::atomic<uint64_t> gain_cache_misses_{0};
 
     mutable std::mutex gain_cache_mtx_;
-    mutable std::shared_ptr<const ExpandedGainMap> expanded_gain_cache_;
+    mutable std::shared_ptr<ExpandedGainMap> expanded_gain_cache_;
 
     mutable std::mutex mtx_;
     std::shared_ptr<const LutData> active_lut_;

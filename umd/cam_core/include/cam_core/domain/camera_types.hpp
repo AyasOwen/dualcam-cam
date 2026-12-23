@@ -113,6 +113,8 @@ enum class SceneDecision : int {
     HIGHLIGHT_HDR  = 1,
     SPECULAR_GLARE = 2,
     LOW_LIGHT      = 3,
+    BACKLIGHT      = 4,
+    NIGHT          = 5,
 };
 
 static inline const char* SceneDecisionToStr(SceneDecision d) {
@@ -121,6 +123,8 @@ static inline const char* SceneDecisionToStr(SceneDecision d) {
     case SceneDecision::HIGHLIGHT_HDR:  return "HIGHLIGHT_HDR";
     case SceneDecision::SPECULAR_GLARE: return "SPECULAR_GLARE";
     case SceneDecision::LOW_LIGHT:      return "LOW_LIGHT";
+    case SceneDecision::BACKLIGHT:      return "BACKLIGHT";
+    case SceneDecision::NIGHT:          return "NIGHT";
     default:                            return "UNKNOWN";
     }
 }
@@ -215,6 +219,11 @@ struct SceneMetrics {
     float ev100{0.0f};                     // Hardware-estimated scene EV100 (indoor ~4-8, outdoor >= 10.5)
     EnvironmentType environment{EnvironmentType::UNKNOWN};
     uint32_t rejected_light_sources{0};    // Direct light sources (ceiling/desk lamps, sun) excluded
+    float fg_mean_y{0.0f};                 // Center foreground ROI mean Y (zero-copy 160x90 L1 grid)
+    float bg_mean_y{0.0f};                 // Surround / upper background region mean Y
+    float backlight_contrast{0.0f};        // bg_mean_y - fg_mean_y (positive when subject is backlit)
+    float fg_shadow_ratio{0.0f};           // Fraction of center foreground cells with Y < 55
+    float bg_highlight_ratio{0.0f};        // Fraction of background region cells with Y > 215
     uint64_t eval_us{0};
 };
 
@@ -295,6 +304,7 @@ struct OverrideSettings {
     float isp_denoise_strength{0.65f};
     float isp_edge_enhance_strength{0.20f};
     bool three_a_prefer_exp_over_isp_gain{true};
+    float three_a_initial_sens_ratio{0.0f};  // Optional optical sensitivity prior (>0 seeds sens_ratio_)
     bool isp_raw_ob_auto{true};
     float isp_raw_ob_max_delta{0.015f};
     float isp_defog_amount{0.0f};

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -23,12 +24,18 @@ public:
     OnlineSpatialAligner();
     ~OnlineSpatialAligner();
 
+    // Lock-free fast check: true only when rate-limit interval has elapsed (avoids 60Hz DRQ churn)
+    bool ShouldRunNow(bool zoom_active) const noexcept;
+
     // Run one alignment step on a synced Wide+Tele NV12 pair (adaptive rate-limit:
-    // 0.5Hz when locked & zoom=1.0x, 2Hz when locked & zooming, ~8Hz when searching)
+    // 0.5Hz when locked & zoom=1.0x, 2Hz when locked & zooming, ~6.7Hz when searching).
+    // Optional on_frames_consumed fires right after tiny 256x144 ROI gray copy (<0.25ms) so
+    // callers can drop shared_ptr<SyncedDualFrame> and release DMA-BUF ring slots before ORB runs.
     CamResult Update(const domain::FrameBuffer& wide,
                      const domain::FrameBuffer& tele,
                      bool force_now = false,
-                     bool zoom_active = false);
+                     bool zoom_active = false,
+                     const std::function<void()>& on_frames_consumed = nullptr);
 
     void SetExpectedScale(float scale);
     void Reset();

@@ -14,6 +14,7 @@ set(CAM_CORE_SOURCES
     src/opencv_frame_composer.cpp
     src/yuv_file_storage.cpp
     src/drq.cpp
+    src/thread_affinity.cpp
 )
 if(CAM_ENABLE_GST_BACKEND)
     list(APPEND CAM_CORE_SOURCES src/gst_appsink_source.cpp)

@@ -576,18 +576,37 @@ void SceneAnalyzer::SetAebSuspended(bool suspended) {
 }
 
 domain::SceneDecision SceneAnalyzer::ClassifyWithHysteresis(const domain::SceneMetrics& m,
+                                                            const domain::FrameMetadata& meta,
                                                             domain::SceneDecision current) const {
     const bool is_hdr = (current == domain::SceneDecision::HIGHLIGHT_HDR);
     const bool is_glare = (current == domain::SceneDecision::SPECULAR_GLARE);
     const bool is_low = (current == domain::SceneDecision::LOW_LIGHT);
+    const bool is_backlight = (current == domain::SceneDecision::BACKLIGHT);
+    const bool is_night = (current == domain::SceneDecision::NIGHT);
 
-    // 1. Severe global highlight blowout -> HIGHLIGHT_HDR takes priority
+    // 1. Backlight scene (dark center foreground subject against bright surround/top background,
+    //    wide dynamic range, and non-night EV100 when hardware metadata is available)
+    const bool ev_ok_for_backlight =
+        (meta.exposure_ns == 0ULL) || (m.ev100 >= (is_backlight ? 2.5f : 3.5f));
+    const bool backlight_match =
+        ev_ok_for_backlight &&
+        (m.backlight_contrast >= (is_backlight ? 52.0f : 65.0f)) &&
+        (m.fg_mean_y <= (is_backlight ? 90.0f : 78.0f)) &&
+        (m.fg_shadow_ratio >= (is_backlight ? 0.30f : 0.42f)) &&
+        (m.bg_highlight_ratio >= (is_backlight ? 0.14f : 0.22f)) &&
+        (m.bg_mean_y >= (is_backlight ? 145.0f : 160.0f)) &&
+        (m.dynamic_range_span >= (is_backlight ? 145.0f : 165.0f));
+    if (backlight_match) {
+        return domain::SceneDecision::BACKLIGHT;
+    }
+
+    // 2. Severe global highlight blowout -> HIGHLIGHT_HDR
     const bool severe_hdr = m.highlight_overflow_ratio >= (is_hdr ? 0.055f : 0.080f);
     if (severe_hdr) {
         return domain::SceneDecision::HIGHLIGHT_HDR;
     }
 
-    // 2. Localized sparse specular glare (bright + low chroma + high local contrast)
+    // 3. Localized sparse specular glare (bright + low chroma + high local contrast)
     const bool glare_match =
         m.specular_candidate_ratio >= (is_glare ? 0.0008f : 0.0015f) &&
         m.specular_candidate_ratio <= (is_glare ? 0.22f : 0.18f) &&
@@ -596,7 +615,7 @@ domain::SceneDecision SceneAnalyzer::ClassifyWithHysteresis(const domain::SceneM
         return domain::SceneDecision::SPECULAR_GLARE;
     }
 
-    // 3. Moderate-to-high dynamic range highlight overflow -> HIGHLIGHT_HDR
+    // 4. Moderate-to-high dynamic range highlight overflow -> HIGHLIGHT_HDR
     const bool hdr_match =
         (m.highlight_overflow_ratio >= (is_hdr ? 0.022f : 0.045f)) ||
         (m.highlight_overflow_ratio >= (is_hdr ? 0.012f : 0.020f) &&
@@ -605,7 +624,26 @@ domain::SceneDecision SceneAnalyzer::ClassifyWithHysteresis(const domain::SceneM
         return domain::SceneDecision::HIGHLIGHT_HDR;
     }
 
-    // 4. Low light scene
+    // 5. Extreme dark NIGHT vs moderate LOW_LIGHT (combines hardware exposure/gain/EV100 with Y stats)
+    const float total_gain = std::max(1.0f, meta.analog_gain) * std::max(1.0f, meta.isp_digital_gain);
+    const bool hw_night_pushed =
+        (meta.exposure_ns >= (is_night ? 12000000ULL : 14000000ULL)) &&
+        (total_gain >= (is_night ? 6.5f : 8.0f));
+    const bool hw_ev_night = (meta.exposure_ns > 0ULL) && (m.ev100 <= (is_night ? 2.8f : 2.0f));
+    const bool img_very_dark =
+        (m.mean_y <= (is_night ? 28.0f : 22.0f)) &&
+        (m.p05_y <= (is_night ? 24.0f : 20.0f)) &&
+        (m.shadow_underexp_ratio >= (is_night ? 0.68f : 0.78f));
+    const bool img_night_with_hw =
+        (m.mean_y <= (is_night ? 40.0f : 34.0f)) &&
+        (m.p05_y <= (is_night ? 28.0f : 24.0f)) &&
+        (m.shadow_underexp_ratio >= (is_night ? 0.58f : 0.68f)) &&
+        (hw_night_pushed || hw_ev_night);
+    if (img_very_dark || img_night_with_hw) {
+        return domain::SceneDecision::NIGHT;
+    }
+
+    // 6. Moderate low light scene
     const bool low_match =
         (m.mean_y <= (is_low ? 52.0f : 42.0f)) &&
         (m.shadow_underexp_ratio >= (is_low ? 0.42f : 0.55f));
@@ -664,6 +702,17 @@ CamResult SceneAnalyzer::Evaluate(const domain::FrameBuffer& frame,
     uint64_t sum_y = 0;
     uint32_t hi_cnt = 0;
     uint32_t lo_cnt = 0;
+    // Zero-copy backlight foreground ROI (center 40% x [30%..75%] height) vs surround/top background
+    constexpr int kFgX0 = (kGridW * 30) / 100;
+    constexpr int kFgX1 = (kGridW * 70) / 100;
+    constexpr int kFgY0 = (kGridH * 30) / 100;
+    constexpr int kFgY1 = (kGridH * 75) / 100;
+    uint64_t fg_sum_y = 0;
+    uint32_t fg_cnt = 0;
+    uint32_t fg_shadow_cnt = 0;
+    uint64_t bg_sum_y = 0;
+    uint32_t bg_cnt = 0;
+    uint32_t bg_hi_cnt = 0;
     constexpr uint32_t kTotalSamples = static_cast<uint32_t>(kGridW * kGridH);
     int sx_lut[kGridW];
     int uvx_lut[kGridW];
@@ -681,6 +730,7 @@ CamResult SceneAnalyzer::Evaluate(const domain::FrameBuffer& frame,
             const uint8_t* y_row = y_plane + static_cast<size_t>(sy) * static_cast<size_t>(ys);
             const uint8_t* uv_row = uv_plane + static_cast<size_t>(sy / 2) * static_cast<size_t>(uvs);
             const int row_off = gy * kGridW;
+            const bool in_fg_y = (gy >= kFgY0 && gy < kFgY1);
 
             for (int gx = 0; gx < kGridW; ++gx) {
                 const uint8_t yv = y_row[sx_lut[gx]];
@@ -697,12 +747,22 @@ CamResult SceneAnalyzer::Evaluate(const domain::FrameBuffer& frame,
                 sum_y += yv;
                 if (yv > 240U) ++hi_cnt;
                 if (yv < 35U) ++lo_cnt;
+                if (in_fg_y && gx >= kFgX0 && gx < kFgX1) {
+                    fg_sum_y += yv;
+                    ++fg_cnt;
+                    if (yv < 55U) ++fg_shadow_cnt;
+                } else {
+                    bg_sum_y += yv;
+                    ++bg_cnt;
+                    if (yv > 215U) ++bg_hi_cnt;
+                }
             }
         }
     } else {
         for (int gy = 0; gy < kGridH; ++gy) {
             const int sy = (gy * H) / kGridH;
             const int row_off = gy * kGridW;
+            const bool in_fg_y = (gy >= kFgY0 && gy < kFgY1);
             for (int gx = 0; gx < kGridW; ++gx) {
                 int yv_i = 0, cbv = 128, crv = 128;
                 (void)detail::SamplePixelYuv(frame, sx_lut[gx], sy, yv_i, cbv, crv);
@@ -717,6 +777,15 @@ CamResult SceneAnalyzer::Evaluate(const domain::FrameBuffer& frame,
                 sum_y += yv;
                 if (yv > 240U) ++hi_cnt;
                 if (yv < 35U) ++lo_cnt;
+                if (in_fg_y && gx >= kFgX0 && gx < kFgX1) {
+                    fg_sum_y += yv;
+                    ++fg_cnt;
+                    if (yv < 55U) ++fg_shadow_cnt;
+                } else {
+                    bg_sum_y += yv;
+                    ++bg_cnt;
+                    if (yv > 215U) ++bg_hi_cnt;
+                }
             }
         }
     }
@@ -844,9 +913,14 @@ CamResult SceneAnalyzer::Evaluate(const domain::FrameBuffer& frame,
     m.ev100 = ev100;
     m.environment = env;
     m.rejected_light_sources = rejected_lights;
+    m.fg_mean_y = (fg_cnt > 0U) ? (static_cast<float>(fg_sum_y) / static_cast<float>(fg_cnt)) : frame_mean_y;
+    m.bg_mean_y = (bg_cnt > 0U) ? (static_cast<float>(bg_sum_y) / static_cast<float>(bg_cnt)) : frame_mean_y;
+    m.backlight_contrast = m.bg_mean_y - m.fg_mean_y;
+    m.fg_shadow_ratio = (fg_cnt > 0U) ? (static_cast<float>(fg_shadow_cnt) / static_cast<float>(fg_cnt)) : 0.0f;
+    m.bg_highlight_ratio = (bg_cnt > 0U) ? (static_cast<float>(bg_hi_cnt) / static_cast<float>(bg_cnt)) : 0.0f;
 
     // 4. Hysteresis + N-frame consecutive confirmation + Cooldown state machine
-    const domain::SceneDecision raw_cand = ClassifyWithHysteresis(m, state_.decision);
+    const domain::SceneDecision raw_cand = ClassifyWithHysteresis(m, frame.meta, state_.decision);
     if (raw_cand == state_.decision) {
         state_.candidate = raw_cand;
         state_.candidate_streak = 0;
@@ -880,9 +954,10 @@ CamResult SceneAnalyzer::Evaluate(const domain::FrameBuffer& frame,
     }
 
     // 5. Highlight-Weighted AE smooth EV offset controller
-    //    Priority: AEB burst (P1) > User Tap-to-AE ROI (P2) > Highlight-Weighted AE (P3)
+    //    Priority: AEB burst (P1) > User Tap-to-AE ROI (P2) > Backlight yield > Highlight-Weighted AE (P3)
     float target_ev = state_.target_ev_offset;
-    if (!state_.highlight_ae_enabled || state_.ae_region.active) {
+    if (!state_.highlight_ae_enabled || state_.ae_region.active ||
+        state_.decision == domain::SceneDecision::BACKLIGHT) {
         target_ev = 0.0f;
     } else if (!aeb_suspended_) {
         if (m.highlight_overflow_ratio > 0.025f ||
@@ -933,6 +1008,8 @@ CamResult SceneAnalyzer::Evaluate(const domain::FrameBuffer& frame,
                       static_cast<int64_t>(m.dynamic_range_span));
     CAM_TRACE_COUNTER(TRACE_MASK_SCENE, "Scene_EvOffset_x100",
                       static_cast<int64_t>(state_.active_ev_offset * 100.0f));
+    CAM_TRACE_COUNTER(TRACE_MASK_SCENE, "Scene_BacklightContrast",
+                      static_cast<int64_t>(m.backlight_contrast));
 
     UMD_LOG_VERBOSE(UMD_LOG_SCENE,
                     "eval#%llu env=%s(EV=%.1f) dec=%s(cand=%s x%u) hl=%.2f%% sh=%.2f%% dr=%.0f(%.0f..%.0f) meanY=%.1f spec=%.2f%% rejLight=%u ev=%.2f->%.2f apply=%d us=%llu",
@@ -958,6 +1035,31 @@ CamResult SceneAnalyzer::Evaluate(const domain::FrameBuffer& frame,
         out_action->should_apply_ev = should_apply_ev;
         out_action->target_ev = state_.active_ev_offset;
         out_action->decision = state_.decision;
+        out_action->ev_compensation = state_.active_ev_offset;
+        out_action->ae_region_hint = AeRegionHint{};
+        out_action->night_denoise_hint = false;
+        out_action->hdr_trigger_hint = false;
+
+        if (state_.decision == domain::SceneDecision::BACKLIGHT) {
+            out_action->hdr_trigger_hint = true;
+            // Mutually exclusive with user Tap-to-AE ROI
+            if (!state_.ae_region.active) {
+                out_action->ev_compensation =
+                    ClampVal(0.35f + (m.backlight_contrast - 65.0f) * 0.008f, 0.35f, 1.00f);
+                out_action->ae_region_hint.active = true;
+                out_action->ae_region_hint.norm_x = 0.50f;
+                out_action->ae_region_hint.norm_y = 0.525f;
+                out_action->ae_region_hint.box_size = 0.40f;
+                out_action->ae_region_hint.weight = 1.8f;
+            } else {
+                out_action->ev_compensation = 0.0f;
+            }
+        } else if (state_.decision == domain::SceneDecision::HIGHLIGHT_HDR) {
+            out_action->hdr_trigger_hint = true;
+        } else if (state_.decision == domain::SceneDecision::NIGHT) {
+            out_action->night_denoise_hint = true;
+            out_action->ev_compensation = 0.0f;
+        }
     }
     return CAM_RESULT_SUCCESS;
 }

@@ -1,4 +1,5 @@
 #include "http_mjpeg_server.hpp"
+#include "cam_core/thread_affinity.hpp"
 #include "app_config_cli.hpp"
 
 #include <arpa/inet.h>
@@ -131,18 +132,8 @@ bool HttpMjpegServer::SendAll(int fd, const void* data, size_t len) {
 }
 
 void HttpMjpegServer::AcceptLoop() {
-    (void)::pthread_setname_np(::pthread_self(), "HTTP_MjpegSrv");
     // Isolate HTTP server & all spawned MJPEG worker threads off sensor cores (Core 2 & Core 3)
-    const long ncpu = ::sysconf(_SC_NPROCESSORS_ONLN);
-    if (ncpu >= 6) {
-        cpu_set_t cpuset;
-        CPU_ZERO(&cpuset);
-        CPU_SET(0, &cpuset);
-        CPU_SET(1, &cpuset);
-        CPU_SET(4, &cpuset);
-        CPU_SET(5, &cpuset);
-        (void)::pthread_setaffinity_np(::pthread_self(), sizeof(cpuset), &cpuset);
-    }
+    (void)core::PinCurrentThreadToNonSensorCores("HTTP_MjpegSrv");
     while (running_.load(std::memory_order_relaxed)) {
         sockaddr_in client_addr{};
         socklen_t client_len = sizeof(client_addr);
@@ -157,6 +148,8 @@ void HttpMjpegServer::AcceptLoop() {
 }
 
 void HttpMjpegServer::HandleClient(int client_fd) {
+    // Explicitly pin every dynamically created HTTP worker off sensor cores (Core 2/3)
+    (void)core::PinCurrentThreadToNonSensorCores("HTTP_Client");
     // Bound socket I/O so stalled clients never leak threads under load
     timeval tv{};
     tv.tv_sec = 3;
@@ -892,13 +885,15 @@ void HttpMjpegServer::ServeScene(int client_fd, const std::string& path) {
 
     const auto s = service_->GetSceneState();
     std::ostringstream oss;
-    char head[896];
+    char head[1280];
     std::snprintf(
         head, sizeof(head),
         "{\"enabled\":%s,\"highlightAeEnabled\":%s,\"decision\":\"%s\",\"candidate\":\"%s\","
         "\"environment\":\"%s\",\"ev100\":%.1f,\"rejectedLights\":%u,"
         "\"streak\":%u,\"highlightOverflowPct\":%.2f,\"shadowUnderexpPct\":%.2f,"
         "\"p05\":%.1f,\"p98\":%.1f,\"drSpan\":%.1f,\"meanY\":%.1f,"
+        "\"fgMeanY\":%.1f,\"bgMeanY\":%.1f,\"backlightContrast\":%.1f,"
+        "\"fgShadowPct\":%.2f,\"bgHighlightPct\":%.2f,\"isBacklight\":%s,\"isNight\":%s,"
         "\"specularPct\":%.2f,\"targetEvOffset\":%.2f,\"activeEvOffset\":%.2f,"
         "\"aeRoiActive\":%s,\"aeRoiX\":%.3f,\"aeRoiY\":%.3f,\"aeRoiSize\":%.2f,"
         "\"glareMode\":\"%s\",\"glareOverlay\":%s,\"glareRoiCount\":%zu,\"glareAreaPct\":%.2f,"
@@ -917,6 +912,13 @@ void HttpMjpegServer::ServeScene(int client_fd, const std::string& path) {
         static_cast<double>(s.metrics.p98_y),
         static_cast<double>(s.metrics.dynamic_range_span),
         static_cast<double>(s.metrics.mean_y),
+        static_cast<double>(s.metrics.fg_mean_y),
+        static_cast<double>(s.metrics.bg_mean_y),
+        static_cast<double>(s.metrics.backlight_contrast),
+        static_cast<double>(s.metrics.fg_shadow_ratio * 100.0f),
+        static_cast<double>(s.metrics.bg_highlight_ratio * 100.0f),
+        (s.decision == domain::SceneDecision::BACKLIGHT) ? "true" : "false",
+        (s.decision == domain::SceneDecision::NIGHT) ? "true" : "false",
         static_cast<double>(s.metrics.specular_candidate_ratio * 100.0f),
         static_cast<double>(s.target_ev_offset),
         static_cast<double>(s.active_ev_offset),

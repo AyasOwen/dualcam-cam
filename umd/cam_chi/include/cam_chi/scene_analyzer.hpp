@@ -9,9 +9,21 @@
 
 namespace cam::application {
 
+struct AeRegionHint {
+    bool active{false};
+    float norm_x{0.50f};
+    float norm_y{0.52f};
+    float box_size{0.40f};
+    float weight{1.5f};
+};
+
 struct SceneEvalAction {
     bool should_apply_ev{false};
     float target_ev{0.0f};
+    float ev_compensation{0.0f};      // Signed EV hint (negative for highlight, positive reserved for BACKLIGHT)
+    AeRegionHint ae_region_hint{};    // Foreground metering hint for BACKLIGHT (mutually exclusive with Tap-to-AE)
+    bool night_denoise_hint{false};   // Reserved strong denoise hint for NIGHT
+    bool hdr_trigger_hint{false};     // Reserved AEB HDR hint for HIGHLIGHT_HDR / BACKLIGHT
     domain::SceneDecision decision{domain::SceneDecision::NORMAL};
 };
 
@@ -77,6 +89,7 @@ private:
 
     static uint64_t SteadyNowUs();
     domain::SceneDecision ClassifyWithHysteresis(const domain::SceneMetrics& m,
+                                                 const domain::FrameMetadata& meta,
                                                  domain::SceneDecision current) const;
     CamResult ExtractGlareRoisLocked(domain::EnvironmentType env,
                                      float frame_mean_y,

@@ -189,6 +189,13 @@ public:
     static float ComputeNormalizedNoiseStress(const domain::FrameMetadata& meta,
                                               const domain::Sensor3ACapability& cap) noexcept;
 
+    // Adaptive CRM frame-drop deadline (steady-state strictly 55ms @ 60fps even during active zoom;
+    // relaxed only during genuine sensor power-mode / AEB transitions)
+    static uint32_t ComputeEffectiveDeadlineMs(uint64_t eff_period_us,
+                                               bool first_frame_seen,
+                                               bool in_transition,
+                                               bool zoom_changing = false) noexcept;
+
 private:
     void SubmitFeederLoop();
     void ResultDispatchLoop();
@@ -198,6 +205,9 @@ private:
                        std::shared_ptr<domain::SyncedDualFrame> frame_ptr);
     void VideoWriterLoop();
     CamResult ApplyMasterExposureComp(float ev);
+    void HandleSceneActionHooks(const SceneEvalAction& action);
+    void OnBacklightSceneHook(const SceneEvalAction& action);
+    void OnNightSceneHook(const SceneEvalAction& action);
     static uint64_t NowUs();
     static std::string NowTimestamp();
 

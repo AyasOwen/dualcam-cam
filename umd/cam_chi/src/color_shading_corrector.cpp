@@ -832,6 +832,7 @@ CamResult ColorShadingCorrector::ApplyBgr(uint8_t* bgr, int width, int height, i
         (static_cast<int64_t>(width) * static_cast<int64_t>(height)) <= kMaxCachedGainPixels;
     std::shared_ptr<const ExpandedGainMap> gain_map;
     if (use_2d_cache) {
+        std::shared_ptr<ExpandedGainMap> recycled;
         {
             std::lock_guard<std::mutex> glock(gain_cache_mtx_);
             const auto& cur = expanded_gain_cache_;
@@ -840,13 +841,17 @@ CamResult ColorShadingCorrector::ApplyBgr(uint8_t* bgr, int width, int height, i
                 std::fabs(cur->u0 - u0) <= 1e-5f && std::fabs(cur->v0 - v0) <= 1e-5f &&
                 std::fabs(cur->uw - uw) <= 1e-5f && std::fabs(cur->vh - vh) <= 1e-5f) {
                 gain_map = cur;
+            } else if (cur && cur.use_count() == 1) {
+                // Recycle already-faulted 2D gain buffers in-place on smooth-zoom ROI miss
+                // -> ZERO mmap/munmap page faults & ZERO kswapd0 churn with 0 extra RSS!
+                recycled = std::move(expanded_gain_cache_);
             }
         }
         if (gain_map) {
             gain_cache_hits_.fetch_add(1, std::memory_order_relaxed);
         } else {
             gain_cache_misses_.fetch_add(1, std::memory_order_relaxed);
-            auto built = std::make_shared<ExpandedGainMap>();
+            auto built = recycled ? std::move(recycled) : std::make_shared<ExpandedGainMap>();
             built->width = width;
             built->height = height;
             built->u0 = u0;
@@ -858,22 +863,33 @@ CamResult ColorShadingCorrector::ApplyBgr(uint8_t* bgr, int width, int height, i
             built->gr_q8.resize(total_px);
             built->gb_q8.resize(total_px);
 
-            std::vector<uint8_t> x0_arr(static_cast<size_t>(width));
-            std::vector<uint8_t> x1_arr(static_cast<size_t>(width));
-            std::vector<uint16_t> tx_q8_arr(static_cast<size_t>(width));
+            uint8_t x0_stack[2048];
+            uint8_t x1_stack[2048];
+            uint16_t tx_stack[2048];
+            std::vector<uint8_t> x0_heap;
+            std::vector<uint8_t> x1_heap;
+            std::vector<uint16_t> tx_heap;
+            uint8_t* x0_p = x0_stack;
+            uint8_t* x1_p = x1_stack;
+            uint16_t* tx_p = tx_stack;
+            if (width > 2048) {
+                x0_heap.resize(static_cast<size_t>(width));
+                x1_heap.resize(static_cast<size_t>(width));
+                tx_heap.resize(static_cast<size_t>(width));
+                x0_p = x0_heap.data();
+                x1_p = x1_heap.data();
+                tx_p = tx_heap.data();
+            }
             const float inv_w = (width > 1) ? (uw / static_cast<float>(width - 1)) : 0.0f;
             for (int x = 0; x < width; ++x) {
                 const float nx = ClampF(u0 + static_cast<float>(x) * inv_w, 0.0f, 1.0f);
                 const float fx = ClampF(nx * static_cast<float>(kGridW) - 0.5f, 0.0f,
                                         static_cast<float>(kGridW - 1));
                 const int x0 = static_cast<int>(fx);
-                x0_arr[x] = static_cast<uint8_t>(x0);
-                x1_arr[x] = static_cast<uint8_t>(std::min(kGridW - 1, x0 + 1));
-                tx_q8_arr[x] = static_cast<uint16_t>(std::lround((fx - static_cast<float>(x0)) * 256.0f));
+                x0_p[x] = static_cast<uint8_t>(x0);
+                x1_p[x] = static_cast<uint8_t>(std::min(kGridW - 1, x0 + 1));
+                tx_p[x] = static_cast<uint16_t>(std::lround((fx - static_cast<float>(x0)) * 256.0f));
             }
-            const uint8_t* __restrict__ x0_p = x0_arr.data();
-            const uint8_t* __restrict__ x1_p = x1_arr.data();
-            const uint16_t* __restrict__ tx_p = tx_q8_arr.data();
             int row_gr[kGridW];
             int row_gb[kGridW];
             const float inv_h = (height > 1) ? (vh / static_cast<float>(height - 1)) : 0.0f;
@@ -1196,9 +1212,23 @@ CamResult ColorShadingCorrector::ApplyNv12ToCopy(const domain::FrameBuffer& src,
 
     const int hw = w / 2;
     const int hh = h / 2;
-    std::vector<uint8_t> x0_arr(static_cast<size_t>(hw));
-    std::vector<uint8_t> x1_arr(static_cast<size_t>(hw));
-    std::vector<uint16_t> tx_q8_arr(static_cast<size_t>(hw));
+    uint8_t x0_stack[2048];
+    uint8_t x1_stack[2048];
+    uint16_t tx_stack[2048];
+    std::vector<uint8_t> x0_heap;
+    std::vector<uint8_t> x1_heap;
+    std::vector<uint16_t> tx_heap;
+    uint8_t* x0_arr = x0_stack;
+    uint8_t* x1_arr = x1_stack;
+    uint16_t* tx_q8_arr = tx_stack;
+    if (hw > 2048) {
+        x0_heap.resize(static_cast<size_t>(hw));
+        x1_heap.resize(static_cast<size_t>(hw));
+        tx_heap.resize(static_cast<size_t>(hw));
+        x0_arr = x0_heap.data();
+        x1_arr = x1_heap.data();
+        tx_q8_arr = tx_heap.data();
+    }
     const float inv_hw = (hw > 1) ? (1.0f / static_cast<float>(hw - 1)) : 0.0f;
     for (int hx = 0; hx < hw; ++hx) {
         const float nx = static_cast<float>(hx) * inv_hw;
