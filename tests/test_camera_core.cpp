@@ -4435,6 +4435,115 @@ int main() {
             // 43c. BoostProcessNiceByName handles nonexistent process gracefully (0 boosted, no error)
             REQUIRE(cam::core::BoostProcessNiceByName("__nonexistent_cam_daemon_xyz__", -10) == 0U);
         }
+
+        // 44. Single-frame verify_zoom_continuity.py sweep (1.0x->4.0x, 1 frame/step, NO warmup loop!):
+        //     Wide(1.80x) p05 ~31 + Tele washed-out shadows + FOV center brightness gradient ->
+        //     Tele(2.85x)-Wide(1.80x) p05 MUST stay within [-6, +6], Handoff Max Step <= 6, Cr/Cb <= 3.5!
+        {
+            const int W = 1280, H = 720;
+            cv::Mat wy(H, W, CV_8UC1, cv::Scalar(120));
+            // Outer dark shadows visible at 1.80x (studio Y=42 -> ~30 BGR)
+            cv::rectangle(wy, cv::Rect(220, 130, 170, 460), cv::Scalar(42), cv::FILLED);
+            cv::rectangle(wy, cv::Rect(890, 130, 170, 460), cv::Scalar(44), cv::FILLED);
+            // Rich unique ORB texture in central region (darks at studio Y=52 -> ~42 BGR)
+            uint32_t rng = 9876543U;
+            auto nxt = [&]() -> uint32_t { rng = rng * 1664525U + 1013904223U; return rng; };
+            for (int i = 0; i < 110; ++i) {
+                const int x = 350 + static_cast<int>(nxt() % 560);
+                const int y = 180 + static_cast<int>(nxt() % 340);
+                const int rw = 24 + static_cast<int>(nxt() % 46);
+                const int rh = 20 + static_cast<int>(nxt() % 38);
+                const bool is_dark = (i % 4 == 0);
+                cv::rectangle(wy, cv::Rect(x, y, rw, rh), cv::Scalar(is_dark ? 52 : (138 + (i % 65))), -1);
+                cv::line(wy, cv::Point(x, y), cv::Point(x + rw, y + rh), cv::Scalar(222), 2);
+            }
+            cv::Mat ty;
+            cv::Mat M_245 = cv::getRotationMatrix2D(cv::Point2f(W * 0.5f, H * 0.5f), 0.0, 2.45);
+            cv::warpAffine(wy, ty, M_245, cv::Size(W, H), cv::INTER_LINEAR);
+            // Inject optical veiling glare (+22 studio lift in dark shadows on Tele -> p05 ~65 raw!)
+            for (int r = 0; r < H; ++r) {
+                uint8_t* p = ty.ptr<uint8_t>(r);
+                for (int c = 0; c < W; ++c) {
+                    if (p[c] < 105) {
+                        const float f = static_cast<float>(105 - p[c]) / 105.0f;
+                        p[c] = static_cast<uint8_t>(std::min(235, static_cast<int>(p[c] + 28.0f * f)));
+                    }
+                }
+            }
+
+            auto mk_nv12 = [&](cam::domain::CameraId cid, const cv::Mat& ym, uint64_t seq) {
+                cam::domain::FrameBuffer fb{};
+                fb.valid = true;
+                fb.camera_id = cid;
+                fb.format = cam::domain::PixelFormat::NV12;
+                fb.width = W; fb.height = H; fb.stride = W; fb.uv_stride = W;
+                fb.seq = seq;
+                fb.data.resize(static_cast<size_t>(W) * H * 3U / 2U, 128U);
+                std::memcpy(fb.data.data(), ym.data, static_cast<size_t>(W) * H);
+                return fb;
+            };
+            cam::domain::SyncedDualFrame df{};
+            df.wide = mk_nv12(cam::domain::CameraId::WIDE, wy, 1);
+            df.tele = mk_nv12(cam::domain::CameraId::TELE, ty, 1);
+
+            cam::application::ZoomSatController sat_cont;
+            sat_cont.SetSmoothDurationMs(0U);
+            sat_cont.SetDefaultOpticalScale(2.45f);
+            sat_cont.SetShadowToeParams(true, 0.15f, 0.20f);
+            REQUIRE(CAM_SUCCEEDED(sat_cont.OnSyncedFrame(df, true)));
+
+            struct SweepMetric { double p05; double cr; double cb; };
+            auto sample_m = [](const std::vector<uint8_t>& jpg) -> SweepMetric {
+                cv::Mat im = cv::imdecode(jpg, cv::IMREAD_COLOR);
+                cv::Mat roi = im(cv::Rect(im.cols * 20 / 100, im.rows * 18 / 100,
+                                          im.cols * 60 / 100, im.rows * 64 / 100));
+                cv::Mat ycrcb;
+                cv::cvtColor(roi, ycrcb, cv::COLOR_BGR2YCrCb);
+                std::vector<uint8_t> ys;
+                ys.reserve(static_cast<size_t>(roi.rows) * static_cast<size_t>(roi.cols));
+                double sum_cr = 0.0, sum_cb = 0.0;
+                for (int r = 0; r < ycrcb.rows; ++r) {
+                    const cv::Vec3b* p = ycrcb.ptr<cv::Vec3b>(r);
+                    for (int c = 0; c < ycrcb.cols; ++c) {
+                        ys.push_back(p[c][0]);
+                        sum_cr += p[c][1];
+                        sum_cb += p[c][2];
+                    }
+                }
+                std::sort(ys.begin(), ys.end());
+                const double n = static_cast<double>(ys.size());
+                return {static_cast<double>(ys[(ys.size() * 5U) / 100U]), sum_cr / n, sum_cb / n};
+            };
+
+            const float ratios[] = {1.00f, 1.80f, 2.15f, 2.30f, 2.45f, 2.55f, 2.70f, 2.85f, 3.20f, 4.00f};
+            std::vector<SweepMetric> ms;
+            for (size_t i = 0; i < sizeof(ratios) / sizeof(ratios[0]); ++i) {
+                REQUIRE(CAM_SUCCEEDED(sat_cont.SetZoomRatio(ratios[i])));
+                df.wide.seq = df.tele.seq = static_cast<uint64_t>(2 + i);
+                cam::domain::SyncedDualFrame step_df = df;
+                if (i == 9U) {
+                    // Simulate SINGLE_TELE cooldown at 4.00x (Wide powered off!)
+                    step_df.wide = cam::domain::FrameBuffer{};
+                }
+                std::vector<uint8_t> jpg;
+                REQUIRE(CAM_SUCCEEDED(sat_cont.RenderZoomJpeg(step_df, 960, 540, 80, jpg)));
+                ms.push_back(sample_m(jpg));
+            }
+            // Indices 1..8 = 1.80x..3.20x (exact verify_zoom_continuity.py handoff segment)
+            double max_p05_step = 0.0, max_cr_step = 0.0, max_cb_step = 0.0;
+            for (size_t i = 1; i < 8; ++i) {
+                max_p05_step = std::max(max_p05_step, std::fabs(ms[i + 1].p05 - ms[i].p05));
+                max_cr_step = std::max(max_cr_step, std::fabs(ms[i + 1].cr - ms[i].cr));
+                max_cb_step = std::max(max_cb_step, std::fabs(ms[i + 1].cb - ms[i].cb));
+            }
+            const double tele_vs_wide_p05 = ms[7].p05 - ms[1].p05;  // 2.85x vs 1.80x
+            const double single_tele_vs_wide_p05 = ms[9].p05 - ms[1].p05;  // 4.00x SINGLE_TELE vs 1.80x
+            REQUIRE(max_p05_step <= 6.0);
+            REQUIRE(max_cr_step <= 3.5);
+            REQUIRE(max_cb_step <= 3.5);
+            REQUIRE(std::fabs(tele_vs_wide_p05) <= 6.0);
+            REQUIRE(std::fabs(single_tele_vs_wide_p05) <= 6.0);
+        }
     }
 
     std::cout << "[test_camera_core] ALL TESTS PASSED!\n";

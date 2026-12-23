@@ -202,6 +202,8 @@ private:
     mutable float tele_tone_gain_[3]{1.0f, 1.0f, 1.0f};
     mutable float tele_p05_gamma_{1.0f};
     mutable uint64_t tele_tone_ts_us_{0};
+    mutable float wide_ref_p05_{-1.0f};
+    mutable uint64_t wide_ref_p05_ts_us_{0};
     std::atomic<bool> power_save_{true};
     std::atomic<uint32_t> cooldown_ms_{2500};
     std::atomic<uint64_t> last_zoom_change_us_{0};

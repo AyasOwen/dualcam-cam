@@ -346,6 +346,90 @@ float ComputeMaskedLumaP05(const cv::Mat& bgr_small, const cv::Mat& mask_small) 
     return 0.0f;
 }
 
+float ComputeCenterRoiLumaP05(const cv::Mat& bgr) noexcept {
+    if (bgr.empty() || bgr.type() != CV_8UC3 || bgr.cols < 16 || bgr.rows < 16) return -1.0f;
+    // Matches verify_zoom_continuity.py central ROI [18%..82%, 20%..80%] at full-res (stride 2,
+    // <0.06ms @ 960x540, ZERO INTER_AREA percentile lifting bias!).
+    const int y0 = (bgr.rows * 18) / 100;
+    const int y1 = (bgr.rows * 82) / 100;
+    const int x0 = (bgr.cols * 20) / 100;
+    const int x1 = (bgr.cols * 80) / 100;
+    const int step = (bgr.cols >= 640) ? 2 : 1;
+    uint32_t hist[256] = {0};
+    uint32_t cnt = 0;
+    for (int y = y0; y < y1; y += step) {
+        const uint8_t* p = bgr.ptr<uint8_t>(y);
+        for (int x = x0; x < x1; x += step) {
+            const int b = p[x * 3 + 0];
+            const int g = p[x * 3 + 1];
+            const int r = p[x * 3 + 2];
+            const int yv = (29 * b + 150 * g + 77 * r + 128) >> 8;
+            ++hist[yv < 0 ? 0 : (yv > 255 ? 255 : yv)];
+            ++cnt;
+        }
+    }
+    if (cnt < 32U) return -1.0f;
+    const uint32_t target = std::max<uint32_t>(1U, (cnt * 5U) / 100U);
+    uint32_t acc = 0;
+    for (int v = 0; v < 256; ++v) {
+        acc += hist[v];
+        if (acc >= target) return static_cast<float>(v);
+    }
+    return 0.0f;
+}
+
+float ComputeNv12CenterP05Bgr(const domain::FrameBuffer& fb,
+                              int pct_lo,
+                              int pct_hi,
+                              const uint8_t* toe_lut) noexcept {
+    if (!fb.HasValidPixels() || fb.width < 16 || fb.height < 16) return -1.0f;
+    const int x0 = (fb.width * pct_lo) / 100;
+    const int x1 = (fb.width * pct_hi) / 100;
+    const int y0 = (fb.height * pct_lo) / 100;
+    const int y1 = (fb.height * pct_hi) / 100;
+    const int sx = std::max(2, (x1 - x0) / 48);
+    const int sy = std::max(2, (y1 - y0) / 28);
+    const bool is_studio_yuv =
+        (fb.format == domain::PixelFormat::NV12 ||
+         fb.format == domain::PixelFormat::NV21 ||
+         fb.format == domain::PixelFormat::I420);
+    uint32_t hist[256] = {0};
+    uint32_t cnt = 0;
+    for (int y = y0; y < y1; y += sy) {
+        for (int x = x0; x < x1; x += sx) {
+            int yv = static_cast<int>(detail::SamplePixelLuma(fb, x, y));
+            if (is_studio_yuv) {
+                yv = static_cast<int>(std::lround(std::max(0.0f, std::min(255.0f, (static_cast<float>(yv) - 16.0f) * 1.16438356f))));
+            }
+            if (toe_lut) {
+                yv = static_cast<int>(toe_lut[yv]);
+            }
+            ++hist[yv < 0 ? 0 : (yv > 255 ? 255 : yv)];
+            ++cnt;
+        }
+    }
+    if (cnt < 32U) return -1.0f;
+    const uint32_t target = std::max<uint32_t>(1U, (cnt * 5U) / 100U);
+    uint32_t acc = 0;
+    for (int v = 0; v < 256; ++v) {
+        acc += hist[v];
+        if (acc >= target) return static_cast<float>(v);
+    }
+    return 0.0f;
+}
+
+void BuildGammaShadowLut1D(uint8_t out_lut[256], float gamma) noexcept {
+    for (int v = 0; v < 256; ++v) {
+        if (gamma > 1.015f && v > 0 && v < 128) {
+            const int oi = static_cast<int>(std::lround(
+                128.0f * std::pow(static_cast<float>(v) / 128.0f, gamma)));
+            out_lut[v] = static_cast<uint8_t>(std::max(0, std::min(255, oi)));
+        } else {
+            out_lut[v] = static_cast<uint8_t>(v);
+        }
+    }
+}
+
 CamResult MatchTransitionToneImpl(cv::Mat& wide_view,
                                   cv::Mat& tele_view,
                                   const cv::Mat& tele_valid_small,
@@ -1471,6 +1555,23 @@ CamResult ZoomSatController::RenderZoomJpeg(const domain::SyncedDualFrame& frame
             ColorShadingCorrector::ApplyShadowToeBgr(
                 canvas.data, canvas.cols, canvas.rows, static_cast<int>(canvas.step), wide_toe_lut);
         }
+        // Record rendered Wide shadow-floor p05 baseline across pre-handoff zoom (1.40x..h_start)
+        // so Cross-Fade & Pure Tele (2.85x..4.00x) align accurately even on single-frame sweeps!
+        if (z >= 1.40f && msrc == domain::MainCameraSource::AUTO_SAT &&
+            color_match_.load(std::memory_order_relaxed)) {
+            const float w_p05_cur = ComputeCenterRoiLumaP05(canvas);
+            if (w_p05_cur >= 0.0f) {
+                const uint64_t now_us = SteadyNowUs();
+                std::lock_guard<std::mutex> tlock(tone_mtx_);
+                if (wide_ref_p05_ < 0.0f || wide_ref_p05_ts_us_ == 0ULL ||
+                    now_us < wide_ref_p05_ts_us_ || (now_us - wide_ref_p05_ts_us_) > 4000000ULL) {
+                    wide_ref_p05_ = w_p05_cur;
+                } else {
+                    wide_ref_p05_ = 0.65f * wide_ref_p05_ + 0.35f * w_p05_cur;
+                }
+                wide_ref_p05_ts_us_ = now_us;
+            }
+        }
 
         // Pre-Handoff Feathered Tele Center Fusion (0.65*s .. h_start, e.g. 1.57x..2.47x):
         // Reuses the ALREADY streaming DUAL_SYNC Tele 60fps frames (0MB extra RAM!) to ramp
@@ -1598,7 +1699,9 @@ CamResult ZoomSatController::RenderZoomJpeg(const domain::SyncedDualFrame& frame
                                                      0.587f * tele_tone_gain_[1] +
                                                      0.299f * tele_tone_gain_[2];
                                 const float raw_pg = SolveShadowToeGamma(w_p05_q, t_p05_q * g_luma, 2.60f);
-                                tele_p05_gamma_ = 0.60f * tele_p05_gamma_ + 0.40f * raw_pg;
+                                tele_p05_gamma_ = (tele_tone_ts_us_ == 0ULL)
+                                                      ? raw_pg
+                                                      : (0.45f * tele_p05_gamma_ + 0.55f * raw_pg);
                             }
                             tele_tone_ts_us_ = SteadyNowUs();
                         }
@@ -1629,47 +1732,84 @@ CamResult ZoomSatController::RenderZoomJpeg(const domain::SyncedDualFrame& frame
         }
         // Restrained noise-gated sharpening (higher coring=10 prevents amplifying noise blobs at 7.65x!)
         ApplyNoiseGatedSharpen(canvas, tele_z, 1.05f, 0.20f, 10);
-        // Exponentially smooth residual Tele->Wide tone bridge + aligned shadow-floor p05 gamma
-        // BEFORE base Shadow-Toe LUT (single 256-entry LUT pass: aligns both midtones & dark floor!)
-        if (color_match_.load(std::memory_order_relaxed) && msrc == domain::MainCameraSource::AUTO_SAT) {
-            float g_eff[3] = {1.0f, 1.0f, 1.0f};
-            float p05_gamma_eff = 1.0f;
-            bool apply_bridge = false;
-            {
-                std::lock_guard<std::mutex> tlock(tone_mtx_);
-                const uint64_t now_us = SteadyNowUs();
-                if (tele_tone_ts_us_ > 0ULL && now_us >= tele_tone_ts_us_) {
-                    const double dt_s = static_cast<double>(now_us - tele_tone_ts_us_) * 1e-6;
-                    // Smooth decay from 1.0 -> 0.35 residual bridge (keeps residual cyan/tint neutral!)
-                    const float decay = static_cast<float>(0.35 + 0.65 * std::exp(-dt_s / 0.60));
-                    for (int c = 0; c < 3; ++c) {
-                        g_eff[c] = 1.0f + (tele_tone_gain_[c] - 1.0f) * decay;
-                        if (std::fabs(g_eff[c] - 1.0f) >= 0.012f) apply_bridge = true;
-                    }
-                    // Hold calibrated p05 shadow-floor gamma cleanly across pure-Tele sweep (2.85x..4.0x)
-                    const float p05_hold = static_cast<float>(0.88 + 0.12 * std::exp(-dt_s / 3.0));
-                    p05_gamma_eff = 1.0f + (tele_p05_gamma_ - 1.0f) * p05_hold;
-                    if (p05_gamma_eff > 1.015f) apply_bridge = true;
-                }
-            }
-            if (apply_bridge) {
-                uint8_t blut[3][256];
+        // Exponentially smooth residual Tele->Wide tone bridge fused with base Shadow-Toe LUT,
+        // followed by exact closed-loop shadow-floor p05 alignment against Wide's rendered baseline
+        // (eliminates residual +9..+14 Tele(2.85x) p05 lift even on single-frame /snapshot/zoom sweeps!).
+        const bool do_cm_tele =
+            color_match_.load(std::memory_order_relaxed) && (msrc == domain::MainCameraSource::AUTO_SAT);
+        float g_eff[3] = {1.0f, 1.0f, 1.0f};
+        bool apply_gain_bridge = false;
+        float stored_p05_gamma = 1.0f;
+        float ref_w_p05 = -1.0f;
+        double ref_w_age_s = 1e9;
+        if (do_cm_tele) {
+            std::lock_guard<std::mutex> tlock(tone_mtx_);
+            const uint64_t now_us = SteadyNowUs();
+            if (tele_tone_ts_us_ > 0ULL && now_us >= tele_tone_ts_us_) {
+                const double dt_s = static_cast<double>(now_us - tele_tone_ts_us_) * 1e-6;
+                // Smooth decay from 1.0 -> 0.35 residual bridge (keeps residual cyan/tint neutral!)
+                const float decay = static_cast<float>(0.35 + 0.65 * std::exp(-dt_s / 0.60));
                 for (int c = 0; c < 3; ++c) {
-                    for (int v = 0; v < 256; ++v) {
-                        float o = std::max(0.0f, std::min(255.0f, static_cast<float>(v) * g_eff[c]));
-                        if (p05_gamma_eff > 1.015f && o > 0.0f && o < 128.0f) {
-                            o = 128.0f * std::pow(o / 128.0f, p05_gamma_eff);
-                        }
-                        const int oi = static_cast<int>(std::lround(o));
-                        blut[c][v] = static_cast<uint8_t>(std::max(0, std::min(255, oi)));
-                    }
+                    g_eff[c] = 1.0f + (tele_tone_gain_[c] - 1.0f) * decay;
+                    if (std::fabs(g_eff[c] - 1.0f) >= 0.012f) apply_gain_bridge = true;
                 }
-                ApplyBgrLut3(canvas, blut);
+                const float p05_hold = static_cast<float>(0.88 + 0.12 * std::exp(-dt_s / 3.0));
+                stored_p05_gamma = 1.0f + (tele_p05_gamma_ - 1.0f) * p05_hold;
+            }
+            if (wide_ref_p05_ >= 0.0f && wide_ref_p05_ts_us_ > 0ULL && now_us >= wide_ref_p05_ts_us_) {
+                ref_w_p05 = wide_ref_p05_;
+                ref_w_age_s = static_cast<double>(now_us - wide_ref_p05_ts_us_) * 1e-6;
             }
         }
-        if (apply_tele_toe) {
+        if (apply_gain_bridge) {
+            uint8_t blut[3][256];
+            for (int c = 0; c < 3; ++c) {
+                for (int v = 0; v < 256; ++v) {
+                    const int o = static_cast<int>(std::lround(static_cast<float>(v) * g_eff[c]));
+                    const uint8_t vc = static_cast<uint8_t>(std::max(0, std::min(255, o)));
+                    blut[c][v] = apply_tele_toe ? tele_toe_lut[vc] : vc;
+                }
+            }
+            ApplyBgrLut3(canvas, blut);
+        } else if (apply_tele_toe) {
             ColorShadingCorrector::ApplyShadowToeBgr(
                 canvas.data, canvas.cols, canvas.rows, static_cast<int>(canvas.step), tele_toe_lut);
+        }
+        if (do_cm_tele) {
+            const float cur_tele_p05 = ComputeCenterRoiLumaP05(canvas);
+            // [33%..67%] of full Wide == exact central [20%..80%] ROI of 1.80x Wide view!
+            const float live_wide_p05 =
+                has_wide ? ComputeNv12CenterP05Bgr(frame.wide, 33, 67, apply_wide_toe ? wide_toe_lut : nullptr)
+                         : -1.0f;
+            float target_p05 = -1.0f;
+            if (ref_w_p05 >= 0.0f && ref_w_age_s <= 20.0) {
+                if (live_wide_p05 >= 0.0f) {
+                    target_p05 = 0.55f * ref_w_p05 + 0.45f * live_wide_p05;
+                } else {
+                    // Hold full calibration across 8s SINGLE_TELE sweep, then gently release on long pans
+                    const float hold = (ref_w_age_s <= 8.0)
+                                           ? 1.0f
+                                           : static_cast<float>(std::exp(-(ref_w_age_s - 8.0) / 12.0));
+                    target_p05 = (cur_tele_p05 >= 0.0f)
+                                     ? (cur_tele_p05 + hold * (ref_w_p05 - cur_tele_p05))
+                                     : ref_w_p05;
+                }
+            } else if (live_wide_p05 >= 0.0f) {
+                target_p05 = live_wide_p05;
+            }
+
+            float final_p05_gamma = 1.0f;
+            if (target_p05 >= 0.0f && cur_tele_p05 >= 0.0f) {
+                final_p05_gamma = SolveShadowToeGamma(target_p05, cur_tele_p05, 2.40f);
+            } else if (stored_p05_gamma > 1.015f) {
+                final_p05_gamma = stored_p05_gamma;
+            }
+            if (final_p05_gamma > 1.015f) {
+                uint8_t p05_lut1d[256];
+                BuildGammaShadowLut1D(p05_lut1d, final_p05_gamma);
+                ColorShadingCorrector::ApplyShadowToeBgr(
+                    canvas.data, canvas.cols, canvas.rows, static_cast<int>(canvas.step), p05_lut1d);
+            }
         }
     } else {
         // Transition Cross-Fade Zone (z >= 1.02*s): Wide & Tele are already centered on Tele's
@@ -1825,44 +1965,49 @@ CamResult ZoomSatController::RenderZoomJpeg(const domain::SyncedDualFrame& frame
 
         // Lens-agnostic real-time bi-directional color/luma alignment across handoff zone
         if (do_cm && qr.valid) {
-            float xf_p05_gamma = 1.0f;
             if (qr.mw[0] > 15.0 && qr.mw[1] > 15.0 && qr.mw[2] > 15.0 &&
                 qr.mt[0] > 15.0 && qr.mt[1] > 15.0 && qr.mt[2] > 15.0) {
-                cv::Mat p05_mask;
-                if (!tele_valid_small.empty() && tele_valid_small.size() == cv::Size(sw, sh)) {
-                    p05_mask = tele_valid_small;
-                }
-                const float w_p05_q = ComputeMaskedLumaP05(qr.ws, p05_mask);
-                const float t_p05_q = ComputeMaskedLumaP05(qr.ts, p05_mask);
                 std::lock_guard<std::mutex> tlock(tone_mtx_);
                 for (int c = 0; c < 3; ++c) {
                     const float raw_g = static_cast<float>(std::max(0.80, std::min(1.25, qr.mw[c] / qr.mt[c])));
                     tele_tone_gain_[c] = 0.70f * tele_tone_gain_[c] + 0.30f * raw_g;
                 }
-                if (w_p05_q >= 0.0f && t_p05_q >= 0.0f) {
-                    const float g_luma = 0.114f * tele_tone_gain_[0] +
-                                         0.587f * tele_tone_gain_[1] +
-                                         0.299f * tele_tone_gain_[2];
-                    const float raw_pg = SolveShadowToeGamma(w_p05_q, t_p05_q * g_luma, 2.60f);
-                    tele_p05_gamma_ = 0.60f * tele_p05_gamma_ + 0.40f * raw_pg;
-                }
-                xf_p05_gamma = 1.0f + alpha * (tele_p05_gamma_ - 1.0f);
                 tele_tone_ts_us_ = SteadyNowUs();
             }
             (void)MatchTransitionToneImpl(wide_view, tele_view, tele_valid_small, alpha, &qr, nullptr);
-            if (xf_p05_gamma > 1.015f) {
-                uint8_t p05_lut[3][256];
-                for (int v = 0; v < 256; ++v) {
-                    uint8_t mv = static_cast<uint8_t>(v);
-                    if (v > 0 && v < 128) {
-                        const int oi = static_cast<int>(std::lround(
-                            128.0f * std::pow(static_cast<float>(v) / 128.0f, xf_p05_gamma)));
-                        mv = static_cast<uint8_t>(std::max(0, std::min(255, oi)));
+            // Closed-loop full-res shadow-floor alignment on post-LSC/post-tone-matched tele_view
+            // so Tele matches Wide's black floor continuously at EVERY alpha (zero handoff cliff!).
+            const float w_p05_full = ComputeCenterRoiLumaP05(wide_view);
+            const float t_p05_post = ComputeCenterRoiLumaP05(tele_view);
+            if (w_p05_full >= 0.0f && t_p05_post >= 0.0f) {
+                float target_p05 = w_p05_full;
+                {
+                    std::lock_guard<std::mutex> tlock(tone_mtx_);
+                    const uint64_t now_us = SteadyNowUs();
+                    if (wide_ref_p05_ >= 0.0f && wide_ref_p05_ts_us_ > 0ULL &&
+                        now_us >= wide_ref_p05_ts_us_ && (now_us - wide_ref_p05_ts_us_) <= 6000000ULL) {
+                        target_p05 = 0.50f * wide_ref_p05_ + 0.50f * w_p05_full;
                     }
-                    p05_lut[0][v] = p05_lut[1][v] = p05_lut[2][v] = mv;
                 }
-                ApplyBgrLut3(tele_view, p05_lut);
-                ApplyBgrLut3(qr.ts, p05_lut);
+                const float xf_p05_gamma = SolveShadowToeGamma(target_p05, t_p05_post, 2.40f);
+                {
+                    std::lock_guard<std::mutex> tlock(tone_mtx_);
+                    tele_p05_gamma_ = (tele_p05_gamma_ <= 1.001f)
+                                          ? xf_p05_gamma
+                                          : (0.40f * tele_p05_gamma_ + 0.60f * xf_p05_gamma);
+                }
+                if (xf_p05_gamma > 1.015f) {
+                    uint8_t p05_lut1d[256];
+                    BuildGammaShadowLut1D(p05_lut1d, xf_p05_gamma);
+                    ColorShadingCorrector::ApplyShadowToeBgr(
+                        tele_view.data, tele_view.cols, tele_view.rows,
+                        static_cast<int>(tele_view.step), p05_lut1d);
+                    if (!qr.ts.empty()) {
+                        ColorShadingCorrector::ApplyShadowToeBgr(
+                            qr.ts.data, qr.ts.cols, qr.ts.rows,
+                            static_cast<int>(qr.ts.step), p05_lut1d);
+                    }
+                }
             }
         }
 

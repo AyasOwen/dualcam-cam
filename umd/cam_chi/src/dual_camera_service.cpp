@@ -1442,7 +1442,13 @@ void DualCameraService::MaybeAdaptIspDenoise(const domain::SyncedDualFrame& fram
         float tele_eff = 0.0f;
         ZoomSatController::ComputeAlignedShadowToeStrengths(
             wide_p05_bgr, tele_p05_bgr, toe_max, wide_eff, tele_eff);
-        zoom_sat_->SetShadowToeParams(toe_en, wide_eff, tele_eff);
+        // Only update Tele's differential shadow-toe strength when BOTH cameras are live;
+        // in SINGLE_TELE/SINGLE_WIDE preserve previously calibrated Tele strength!
+        if (frame.wide.HasValidPixels() && frame.tele.HasValidPixels()) {
+            zoom_sat_->SetShadowToeParams(toe_en, wide_eff, tele_eff);
+        } else if (frame.wide.HasValidPixels()) {
+            zoom_sat_->SetShadowToeParams(toe_en, wide_eff, -1.0f);
+        }
     }
 }
 
