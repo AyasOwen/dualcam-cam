@@ -8,6 +8,11 @@
 #include <cmath>
 #include <cstdio>
 #include <ctime>
+#include <filesystem>
+#include <fstream>
+
+#include <opencv2/imgcodecs.hpp>
+#include <opencv2/imgproc.hpp>
 
 #include "chi_pixel_utils.hpp"
 #include "cam_logger.hpp"
@@ -247,6 +252,10 @@ CamResult DualCameraService::Initialize(const domain::CameraProfile& wide_profil
                 std::lock_guard<std::mutex> lock(frame_mutex_);
                 latest_frame_ = f;
             }
+            latest_frame_gen_.fetch_add(1, std::memory_order_release);
+            if (HasPreviewDemand()) {
+                preview_render_cv_.notify_one();
+            }
             if (photo_capture_) {
                 photo_capture_->PushZslFrame(f);
             }
@@ -362,6 +371,7 @@ CamResult DualCameraService::Start() {
     result_thread_ = std::thread(&DualCameraService::ResultDispatchLoop, this);
     submit_thread_ = std::thread(&DualCameraService::SubmitFeederLoop, this);
     power_thread_ = std::thread(&DualCameraService::PowerTransitionLoop, this);
+    preview_render_thread_ = std::thread(&DualCameraService::PreviewRenderLoop, this);
     (void)core::EnforceProcessNonKmdAffinity();
     UMD_LOG(UMD_LOG_STATUS,
             "DualCameraService started (CamX async pipeline depth=%zu, DRQ 6-node DAG, pure NV12, mode=%s)",
@@ -371,6 +381,7 @@ CamResult DualCameraService::Start() {
 
 CamResult DualCameraService::Stop() {
     (void)SetVideoStreamEnabled(false);
+    (void)SetLocalPreviewRecording(false);
     if (!running_.exchange(false)) {
         (void)drq_.Stop();
         if (sync_engine_) (void)sync_engine_->Stop();
@@ -380,8 +391,12 @@ CamResult DualCameraService::Stop() {
         sync_engine_->CancelWarmup();
     }
     power_cv_.notify_all();
+    preview_render_cv_.notify_all();
     inflight_has_req_cv_.notify_all();
     inflight_has_slot_cv_.notify_all();
+    if (preview_render_thread_.joinable()) {
+        preview_render_thread_.join();
+    }
     if (power_thread_.joinable()) {
         power_thread_.join();
     }
@@ -418,8 +433,9 @@ CamResult DualCameraService::Stop() {
 }
 
 void DualCameraService::SubmitFeederLoop() {
-    // Pin off dedicated 60fps sensor cores (Core 2=CAM0, Core 3=CAM1)
+    // Pin off dedicated 60fps sensor cores (Core 2=CAM0, Core 3=CAM1) and outrank preview/stress
     (void)core::PinCurrentThreadToNonSensorCores("CHI_ReqSubmit");
+    (void)core::ElevateCurrentThreadPriority("CHI_ReqSubmit", 12, -15);
 
     while (running_.load(std::memory_order_relaxed)) {
         {
@@ -1163,6 +1179,10 @@ core::ByteBufferPool::Stats DualCameraService::GetBufferPoolStats() const {
 CamResult DualCameraService::SetZoomRatio(float ratio) {
     if (!zoom_sat_) return CAM_RESULT_E_NOT_READY;
     CamResult r = zoom_sat_->SetZoomRatio(ratio);
+    preview_wake_gen_.fetch_add(1, std::memory_order_release);
+    if (HasPreviewDemand()) {
+        preview_render_cv_.notify_one();
+    }
     if (zoom_sat_->IsPowerSaveEnabled() &&
         dual_lease_count_.load(std::memory_order_relaxed) <= 0) {
         const auto cur = GetPowerMode();
@@ -2120,6 +2140,8 @@ bool DualCameraService::IsOnDemandPreviewEnabled() const noexcept {
 
 void DualCameraService::RegisterPreviewSubscriber() noexcept {
     preview_subscribers_.fetch_add(1, std::memory_order_acq_rel);
+    preview_wake_gen_.fetch_add(1, std::memory_order_release);
+    preview_render_cv_.notify_one();
 }
 
 void DualCameraService::UnregisterPreviewSubscriber() noexcept {
@@ -2127,11 +2149,19 @@ void DualCameraService::UnregisterPreviewSubscriber() noexcept {
     while (cur > 0 && !preview_subscribers_.compare_exchange_weak(
                           cur, cur - 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
     }
-    if (cur <= 1 && pending_preview_snapshots_.load(std::memory_order_acquire) == 0U) {
-        std::lock_guard<std::mutex> lock(jpeg_cache_mtx_);
-        cached_wide_seq_ = 0;
-        cached_tele_seq_ = 0;
-        std::vector<uint8_t>().swap(cached_jpeg_);
+    if (cur <= 1 && !HasPreviewDemand()) {
+        {
+            std::lock_guard<std::mutex> lock(jpeg_cache_mtx_);
+            cached_wide_seq_ = 0;
+            cached_tele_seq_ = 0;
+            std::vector<uint8_t>().swap(cached_jpeg_);
+        }
+        {
+            std::lock_guard<std::mutex> plock(preview_frame_mtx_);
+            latest_preview_frame_.reset();
+            std::vector<std::shared_ptr<LocalPreviewFrame>>().swap(preview_frame_pool_);
+        }
+        preview_render_cv_.notify_one();
     }
 }
 
@@ -2144,11 +2174,504 @@ bool DualCameraService::HasPreviewDemand() const noexcept {
         return true;
     }
     return preview_subscribers_.load(std::memory_order_acquire) > 0 ||
-           pending_preview_snapshots_.load(std::memory_order_acquire) > 0U;
+           pending_preview_snapshots_.load(std::memory_order_acquire) > 0U ||
+           local_preview_demand_.load(std::memory_order_acquire) ||
+           local_preview_rec_active_.load(std::memory_order_acquire);
 }
 
 uint64_t DualCameraService::GetPreviewSkippedCount() const noexcept {
     return preview_skipped_count_.load(std::memory_order_relaxed);
+}
+
+void DualCameraService::SetLocalPreviewDemand(bool enable) noexcept {
+    local_preview_demand_.store(enable, std::memory_order_release);
+    if (enable) {
+        preview_wake_gen_.fetch_add(1, std::memory_order_release);
+        preview_render_cv_.notify_one();
+    } else if (!HasPreviewDemand()) {
+        {
+            std::lock_guard<std::mutex> lock(jpeg_cache_mtx_);
+            cached_wide_seq_ = 0;
+            cached_tele_seq_ = 0;
+            std::vector<uint8_t>().swap(cached_jpeg_);
+        }
+        {
+            std::lock_guard<std::mutex> plock(preview_frame_mtx_);
+            latest_preview_frame_.reset();
+            std::vector<std::shared_ptr<LocalPreviewFrame>>().swap(preview_frame_pool_);
+        }
+        preview_render_cv_.notify_one();
+    }
+}
+
+bool DualCameraService::IsLocalPreviewDemand() const noexcept {
+    return local_preview_demand_.load(std::memory_order_acquire);
+}
+
+uint64_t DualCameraService::ComputeGlareSignature(const domain::SyncedDualFrame& frame,
+                                                  bool streaming) const noexcept {
+    const auto sc_state = scene_analyzer_ ? scene_analyzer_->GetState() : domain::SceneState{};
+    const bool glare_enabled = (sc_state.glare_mode != domain::GlareMode::OFF);
+    const bool glare_overlay = sc_state.glare_overlay;
+    const std::vector<domain::GlareRoi>& glare_rois = frame.glare_rois;
+    const std::vector<domain::GlareRoi>& light_rois = frame.light_rois;
+    const bool glare_active =
+        glare_enabled && (!glare_rois.empty() || (glare_overlay && !light_rois.empty()));
+
+    uint64_t roi_hash = 0ULL;
+    for (const auto& r : glare_rois) {
+        roi_hash = (roi_hash * 131ULL) ^
+                   (static_cast<uint64_t>(r.norm_x * 200.0f) << 16) ^
+                   (static_cast<uint64_t>(r.norm_y * 200.0f) << 8) ^
+                   static_cast<uint64_t>(r.norm_w * 200.0f);
+    }
+    if (glare_overlay) {
+        for (const auto& lr : light_rois) {
+            roi_hash = (roi_hash * 137ULL) ^
+                       (static_cast<uint64_t>(lr.norm_x * 200.0f) << 16) ^
+                       (static_cast<uint64_t>(lr.norm_y * 200.0f) << 8) ^ 0x5AU;
+        }
+    }
+    const bool tele_lsc_active = (tele_lsc_ && tele_lsc_->IsActive());
+    const uint64_t main_src_bits =
+        zoom_sat_ ? static_cast<uint64_t>(zoom_sat_->GetMainCameraSource()) : 0ULL;
+    return (roi_hash << 7) |
+           ((main_src_bits & 3ULL) << 5) |
+           (tele_lsc_active ? 16ULL : 0ULL) |
+           (streaming ? 8ULL : 0ULL) |
+           ((zoom_sat_ && zoom_sat_->IsAntiGhostEnabled()) ? 4ULL : 0ULL) |
+           (glare_overlay ? 2ULL : 0ULL) |
+           (glare_active ? 1ULL : 0ULL);
+}
+
+CamResult DualCameraService::RenderFullResPreviewForFrame(
+    std::shared_ptr<domain::SyncedDualFrame> frame,
+    float cur_zoom,
+    uint64_t glare_sig,
+    std::shared_ptr<const LocalPreviewFrame>* out_frame) const {
+    if (!frame || !zoom_sat_) {
+        return CAM_RESULT_E_NOT_READY;
+    }
+
+    const uint64_t base_sig = glare_sig & ~8ULL;
+    const uint64_t w_seq = frame->wide.seq;
+    const uint64_t t_seq = frame->tele.seq;
+    const bool has_wide = frame->wide.HasValidPixels();
+    const bool has_tele = frame->tele.HasValidPixels();
+
+    std::lock_guard<std::mutex> exec_lock(preview_render_exec_mtx_);
+    {
+        std::lock_guard<std::mutex> plock(preview_frame_mtx_);
+        if (latest_preview_frame_ &&
+            latest_preview_frame_->wide_seq == w_seq &&
+            latest_preview_frame_->tele_seq == t_seq &&
+            preview_glare_sig_ == base_sig &&
+            std::fabs(latest_preview_frame_->zoom_ratio - cur_zoom) < 0.005f) {
+            if (out_frame) *out_frame = latest_preview_frame_;
+            return CAM_RESULT_SUCCESS;
+        }
+    }
+
+    CAM_TRACE_SCOPE(TRACE_MASK_ZOOM, "Preview::Render1280x720");
+    const int src_w = has_wide
+                          ? frame->wide.width
+                          : (has_tele ? frame->tele.width : wide_profile_.width);
+    const int src_h = has_wide
+                          ? frame->wide.height
+                          : (has_tele ? frame->tele.height : wide_profile_.height);
+    int out_w = 1280;
+    int out_h = 720;
+    ComputePreviewTileSize(src_w, src_h, 1280, 720, out_w, out_h);
+
+    const auto sc_state = scene_analyzer_ ? scene_analyzer_->GetState() : domain::SceneState{};
+    const bool glare_enabled = (sc_state.glare_mode != domain::GlareMode::OFF);
+    const bool glare_overlay = sc_state.glare_overlay;
+    const std::vector<domain::GlareRoi>& glare_rois = frame->glare_rois;
+    const std::vector<domain::GlareRoi>& light_rois = frame->light_rois;
+    const bool glare_active =
+        glare_enabled && (!glare_rois.empty() || (glare_overlay && !light_rois.empty()));
+
+    ports::IFrameComposer::BgrTileHook glare_hook = nullptr;
+    if (glare_active) {
+        auto map_zoom_rois = [cur_zoom](const std::vector<domain::GlareRoi>& src) {
+            const float crop_min = 0.5f - 0.5f / cur_zoom;
+            std::vector<domain::GlareRoi> dst;
+            dst.reserve(src.size());
+            for (const auto& r : src) {
+                const float x0 = std::max(0.0f, std::min(1.0f, (r.norm_x - crop_min) * cur_zoom));
+                const float y0 = std::max(0.0f, std::min(1.0f, (r.norm_y - crop_min) * cur_zoom));
+                const float x1 = std::max(0.0f, std::min(1.0f, (r.norm_x + r.norm_w - crop_min) * cur_zoom));
+                const float y1 = std::max(0.0f, std::min(1.0f, (r.norm_y + r.norm_h - crop_min) * cur_zoom));
+                if ((x1 - x0) > 0.01f && (y1 - y0) > 0.01f) {
+                    domain::GlareRoi zr = r;
+                    zr.norm_x = x0;
+                    zr.norm_y = y0;
+                    zr.norm_w = x1 - x0;
+                    zr.norm_h = y1 - y0;
+                    zr.area_ratio = zr.norm_w * zr.norm_h;
+                    dst.push_back(zr);
+                }
+            }
+            return dst;
+        };
+
+        if (cur_zoom > 1.01f) {
+            auto z_rois = map_zoom_rois(glare_rois);
+            auto z_lights = glare_overlay ? map_zoom_rois(light_rois) : std::vector<domain::GlareRoi>{};
+            if (!z_rois.empty() || !z_lights.empty()) {
+                glare_hook = [z_rois = std::move(z_rois), z_lights = std::move(z_lights), glare_overlay](
+                                 uint8_t* bgr, int w, int h, int stride) {
+                    (void)SpecularGlareRemover::ProcessPreviewBgr(
+                        bgr, w, h, stride, z_rois, glare_overlay,
+                        z_lights.empty() ? nullptr : &z_lights);
+                };
+            }
+        } else {
+            glare_hook = [glare_rois, light_rois, glare_overlay](uint8_t* bgr, int w, int h, int stride) {
+                (void)SpecularGlareRemover::ProcessPreviewBgr(
+                    bgr, w, h, stride, glare_rois, glare_overlay,
+                    (glare_overlay && !light_rois.empty()) ? &light_rois : nullptr);
+            };
+        }
+    }
+
+    const uint64_t t0_us = NowUs();
+    CamResult r = zoom_sat_->RenderZoomFrame(
+        *frame, out_w, out_h, preview_render_canvas_, glare_hook, tele_lsc_.get(), false);
+    // Release input SyncedDualFrame (and its zero-copy NvBufSurface DMA-BUF ring slots) IMMEDIATELY
+    // before buffer copy, stats, and recording queue push so KMD capture ring NEVER overflows!
+    frame.reset();
+    const uint64_t t1_us = NowUs();
+    if (CAM_FAILED(r) || preview_render_canvas_.empty()) {
+        return CAM_FAILED(r) ? r : CAM_RESULT_E_FAILED;
+    }
+
+    const uint64_t render_us = (t1_us >= t0_us) ? (t1_us - t0_us) : 0ULL;
+    const auto zstats = zoom_sat_->GetStats(GetPowerMode());
+
+    // Recycle a pre-faulted 2.76MB LocalPreviewFrame buffer (zero per-frame mmap/munmap TLB shootdowns!)
+    std::shared_ptr<LocalPreviewFrame> pf;
+    {
+        std::lock_guard<std::mutex> plock(preview_frame_mtx_);
+        for (size_t i = 0; i < preview_frame_pool_.size(); ++i) {
+            if (preview_frame_pool_[i] && preview_frame_pool_[i].use_count() == 1) {
+                pf = std::move(preview_frame_pool_[i]);
+                preview_frame_pool_.erase(preview_frame_pool_.begin() + static_cast<ptrdiff_t>(i));
+                break;
+            }
+        }
+    }
+    if (!pf) {
+        pf = std::make_shared<LocalPreviewFrame>();
+    }
+    pf->width = preview_render_canvas_.cols;
+    pf->height = preview_render_canvas_.rows;
+    pf->wide_seq = w_seq;
+    pf->tele_seq = t_seq;
+    pf->render_ts_us = t1_us;
+    pf->render_duration_us = render_us;
+    pf->zoom_ratio = cur_zoom;
+    pf->blend_alpha = zstats.blend_alpha;
+    pf->has_wide = has_wide;
+    pf->has_tele = has_tele;
+    pf->center_fusion = zoom_sat_->IsCenterFusionEnabled();
+    const size_t row_bytes = static_cast<size_t>(preview_render_canvas_.cols) * 3U;
+    pf->bgr_data.resize(row_bytes * static_cast<size_t>(preview_render_canvas_.rows));
+    if (preview_render_canvas_.isContinuous()) {
+        std::memcpy(pf->bgr_data.data(), preview_render_canvas_.data, pf->bgr_data.size());
+    } else {
+        for (int y = 0; y < preview_render_canvas_.rows; ++y) {
+            std::memcpy(pf->bgr_data.data() + static_cast<size_t>(y) * row_bytes,
+                        preview_render_canvas_.ptr<uint8_t>(y), row_bytes);
+        }
+    }
+
+    {
+        std::lock_guard<std::mutex> plock(preview_frame_mtx_);
+        auto prev_pf = std::move(latest_preview_frame_);
+        latest_preview_frame_ = pf;
+        if (prev_pf && prev_pf.use_count() == 1 && preview_frame_pool_.size() < 3U) {
+            preview_frame_pool_.push_back(std::const_pointer_cast<LocalPreviewFrame>(std::move(prev_pf)));
+        }
+        preview_glare_sig_ = base_sig;
+        local_preview_rendered_frames_.fetch_add(1, std::memory_order_relaxed);
+        local_preview_last_render_us_.store(render_us, std::memory_order_relaxed);
+        local_preview_total_render_us_.fetch_add(render_us, std::memory_order_relaxed);
+        uint64_t cur_max = local_preview_max_render_us_.load(std::memory_order_relaxed);
+        while (render_us > cur_max &&
+               !local_preview_max_render_us_.compare_exchange_weak(
+                   cur_max, render_us, std::memory_order_relaxed)) {
+        }
+        if (local_preview_fps_win_start_us_ == 0ULL) {
+            local_preview_fps_win_start_us_ = t1_us;
+            local_preview_fps_win_frames_ = 1ULL;
+        } else {
+            ++local_preview_fps_win_frames_;
+            const uint64_t dt_us = (t1_us >= local_preview_fps_win_start_us_)
+                                       ? (t1_us - local_preview_fps_win_start_us_)
+                                       : 0ULL;
+            if (dt_us >= 500000ULL) {
+                local_preview_fps_ =
+                    static_cast<double>(local_preview_fps_win_frames_) * 1e6 / static_cast<double>(dt_us);
+                local_preview_fps_win_start_us_ = t1_us;
+                local_preview_fps_win_frames_ = 0ULL;
+            }
+        }
+    }
+
+    if (out_frame) *out_frame = pf;
+    return CAM_RESULT_SUCCESS;
+}
+
+void DualCameraService::PreviewRenderLoop() {
+    // Isolate off sensor cores (Core 2/3) and strictly demote below ResultDispatchLoop / DRQ / KMD / nvargus
+    (void)core::PinCurrentThreadToNonSensorCores("CHI_PrevRender");
+    (void)core::DemoteCurrentThreadPriority("CHI_PrevRender", 10, true);
+    uint64_t last_frame_gen = 0;
+    uint64_t last_wake_gen = 0;
+    uint64_t last_w_seq = 0;
+    uint64_t last_t_seq = 0;
+    float last_zoom = -1.0f;
+    uint64_t last_sig = 0;
+
+    while (running_.load(std::memory_order_relaxed)) {
+        if (!HasPreviewDemand()) {
+            // Reclaim scratch canvas when idle so RSS drops cleanly
+            std::lock_guard<std::mutex> exec_lock(preview_render_exec_mtx_);
+            if (!HasPreviewDemand() && !preview_render_canvas_.empty()) {
+                preview_render_canvas_.release();
+            }
+        }
+        {
+            std::unique_lock<std::mutex> lk(preview_render_cv_mtx_);
+            preview_render_cv_.wait_for(lk, std::chrono::milliseconds(50),
+                [this, last_frame_gen, last_wake_gen]() {
+                    if (!running_.load(std::memory_order_relaxed)) return true;
+                    if (!HasPreviewDemand()) return false;
+                    return latest_frame_gen_.load(std::memory_order_acquire) != last_frame_gen ||
+                           preview_wake_gen_.load(std::memory_order_acquire) != last_wake_gen;
+                });
+            if (!running_.load(std::memory_order_relaxed)) break;
+        }
+
+        last_frame_gen = latest_frame_gen_.load(std::memory_order_acquire);
+        last_wake_gen = preview_wake_gen_.load(std::memory_order_acquire);
+        if (!HasPreviewDemand()) continue;
+
+        std::shared_ptr<domain::SyncedDualFrame> frame;
+        {
+            std::lock_guard<std::mutex> flock(frame_mutex_);
+            frame = latest_frame_;
+        }
+        if (!frame) continue;
+
+        const float cur_zoom = zoom_sat_ ? zoom_sat_->GetZoomRatio() : 1.0f;
+        const uint64_t glare_sig = ComputeGlareSignature(*frame, false);
+        if (frame->wide.seq == last_w_seq &&
+            frame->tele.seq == last_t_seq &&
+            std::fabs(cur_zoom - last_zoom) < 0.005f &&
+            glare_sig == last_sig) {
+            frame.reset();
+            continue;
+        }
+
+        std::shared_ptr<const LocalPreviewFrame> pf;
+        // Move frame in so RenderFullResPreviewForFrame releases the DMA-BUF slot right after render!
+        if (CAM_SUCCEEDED(RenderFullResPreviewForFrame(std::move(frame), cur_zoom, glare_sig, &pf)) && pf) {
+            last_w_seq = pf->wide_seq;
+            last_t_seq = pf->tele_seq;
+            last_zoom = pf->zoom_ratio;
+            last_sig = glare_sig;
+            if (local_preview_rec_active_.load(std::memory_order_acquire)) {
+                (void)preview_rec_queue_.PushDropOldest(std::move(pf));
+            }
+        }
+    }
+}
+
+void DualCameraService::PreviewRecWriterLoop() {
+    (void)core::PinCurrentThreadToNonSensorCores("CHI_PrevRec");
+    (void)core::DemoteCurrentThreadPriority("CHI_PrevRec", 12, true);
+
+    cv::Mat i420;
+    std::vector<uint8_t> uv_buf;
+    while (local_preview_rec_active_.load(std::memory_order_relaxed)) {
+        std::shared_ptr<const LocalPreviewFrame> pf;
+        CamResult r = preview_rec_queue_.PopWait(pf, 50);
+        if (!CAM_SUCCEEDED(r) || !pf || pf->bgr_data.empty() || pf->width <= 0 || pf->height <= 0) {
+            continue;
+        }
+        const int w = (pf->width + 1) & ~1;
+        const int h = (pf->height + 1) & ~1;
+        cv::Mat bgr(pf->height, pf->width, CV_8UC3, const_cast<uint8_t*>(pf->bgr_data.data()));
+        cv::Mat bgr_even = (w == pf->width && h == pf->height)
+                               ? bgr
+                               : bgr(cv::Rect(0, 0, pf->width & ~1, pf->height & ~1));
+        const int ew = bgr_even.cols;
+        const int eh = bgr_even.rows;
+        cv::cvtColor(bgr_even, i420, cv::COLOR_BGR2YUV_I420);
+
+        const size_t y_bytes = static_cast<size_t>(ew) * static_cast<size_t>(eh);
+        const size_t uv_plane_bytes = y_bytes / 4U;
+        uv_buf.resize(uv_plane_bytes * 2U);
+        const uint8_t* u_ptr = i420.data + y_bytes;
+        const uint8_t* v_ptr = u_ptr + uv_plane_bytes;
+        for (size_t i = 0; i < uv_plane_bytes; ++i) {
+            uv_buf[i * 2U + 0U] = u_ptr[i];
+            uv_buf[i * 2U + 1U] = v_ptr[i];
+        }
+
+        std::lock_guard<std::mutex> lk(preview_rec_mtx_);
+        if (preview_rec_fp_) {
+            (void)std::fwrite(i420.data, 1, y_bytes, preview_rec_fp_);
+            (void)std::fwrite(uv_buf.data(), 1, uv_buf.size(), preview_rec_fp_);
+            ++preview_rec_frames_;
+            preview_rec_w_ = ew;
+            preview_rec_h_ = eh;
+        }
+    }
+}
+
+CamResult DualCameraService::GetLatestPreviewFrame(LocalPreviewFrame& out_frame) const {
+    if (!HasPreviewDemand()) {
+        // Still allow explicit one-shot local readout if frames are available
+    }
+    std::shared_ptr<domain::SyncedDualFrame> frame;
+    {
+        std::lock_guard<std::mutex> flock(frame_mutex_);
+        frame = latest_frame_;
+    }
+    if (!frame) {
+        return CAM_RESULT_E_NOT_READY;
+    }
+
+    const float cur_zoom = zoom_sat_ ? zoom_sat_->GetZoomRatio() : 1.0f;
+    const uint64_t glare_sig = ComputeGlareSignature(*frame, false);
+
+    std::shared_ptr<const LocalPreviewFrame> pf;
+    {
+        std::lock_guard<std::mutex> plock(preview_frame_mtx_);
+        pf = latest_preview_frame_;
+    }
+    if (!pf || pf->wide_seq != frame->wide.seq || pf->tele_seq != frame->tele.seq ||
+        std::fabs(pf->zoom_ratio - cur_zoom) >= 0.005f) {
+        CamResult r = RenderFullResPreviewForFrame(std::move(frame), cur_zoom, glare_sig, &pf);
+        if (CAM_FAILED(r) || !pf) {
+            return CAM_FAILED(r) ? r : CAM_RESULT_E_NOT_READY;
+        }
+    } else {
+        frame.reset();
+    }
+    out_frame = *pf;
+    return CAM_RESULT_SUCCESS;
+}
+
+CamResult DualCameraService::SetLocalPreviewRecording(bool enable, std::string* out_path) {
+    if (enable) {
+        if (local_preview_rec_active_.load(std::memory_order_acquire)) {
+            std::lock_guard<std::mutex> lk(preview_rec_mtx_);
+            if (out_path) *out_path = preview_rec_path_;
+            return CAM_RESULT_SUCCESS;
+        }
+        const std::string dir = capture_root_dir_ + "/video";
+        std::error_code ec;
+        std::filesystem::create_directories(dir, ec);
+        if (ec) return CAM_RESULT_E_IO;
+
+        const std::string path =
+            dir + "/preview_" + NowTimestamp() + "_1280x720_" +
+            std::to_string(std::max(1, wide_profile_.fps)) + "fps.nv12";
+        std::FILE* fp = std::fopen(path.c_str(), "wb");
+        if (!fp) return CAM_RESULT_E_IO;
+        (void)std::setvbuf(fp, nullptr, _IOFBF, 512U * 1024U);
+
+        {
+            std::lock_guard<std::mutex> lk(preview_rec_mtx_);
+            preview_rec_fp_ = fp;
+            preview_rec_path_ = path;
+            preview_rec_frames_ = 0;
+            preview_rec_w_ = 1280;
+            preview_rec_h_ = 720;
+        }
+        preview_rec_queue_.Reset();
+        local_preview_rec_active_.store(true, std::memory_order_release);
+        preview_rec_thread_ = std::thread(&DualCameraService::PreviewRecWriterLoop, this);
+        preview_wake_gen_.fetch_add(1, std::memory_order_release);
+        preview_render_cv_.notify_one();
+        if (out_path) *out_path = path;
+        UMD_LOG(UMD_LOG_PIPELINE, "Local 1280x720 preview NV12 recording STARTED: %s", path.c_str());
+        return CAM_RESULT_SUCCESS;
+    }
+
+    if (local_preview_rec_active_.exchange(false, std::memory_order_acq_rel)) {
+        preview_rec_queue_.Close();
+        if (preview_rec_thread_.joinable()) {
+            preview_rec_thread_.join();
+        }
+    }
+
+    std::string closed_path;
+    uint64_t rec_frames = 0;
+    int rec_w = 1280;
+    int rec_h = 720;
+    {
+        std::lock_guard<std::mutex> lk(preview_rec_mtx_);
+        if (preview_rec_fp_) {
+            std::fclose(preview_rec_fp_);
+            preview_rec_fp_ = nullptr;
+        }
+        closed_path = preview_rec_path_;
+        rec_frames = preview_rec_frames_;
+        rec_w = preview_rec_w_;
+        rec_h = preview_rec_h_;
+    }
+    if (!closed_path.empty() && rec_frames > 0) {
+        std::ofstream meta(closed_path + ".meta.txt");
+        if (meta.is_open()) {
+            meta << "format=NV12\n"
+                 << "width=" << rec_w << "\n"
+                 << "height=" << rec_h << "\n"
+                 << "frames=" << rec_frames << "\n"
+                 << "source=SAT_LOCAL_PREVIEW\n";
+        }
+    }
+    if (out_path) *out_path = closed_path;
+    if (!closed_path.empty()) {
+        UMD_LOG(UMD_LOG_PIPELINE, "Local 1280x720 preview NV12 recording STOPPED: %s (frames=%llu)",
+                closed_path.c_str(), static_cast<unsigned long long>(rec_frames));
+    }
+    return CAM_RESULT_SUCCESS;
+}
+
+LocalPreviewStats DualCameraService::GetLocalPreviewStats() const {
+    LocalPreviewStats st{};
+    st.demand_active = HasPreviewDemand();
+    st.local_demand_enabled = local_preview_demand_.load(std::memory_order_acquire);
+    st.recording_active = local_preview_rec_active_.load(std::memory_order_acquire);
+    st.http_subscribers = preview_subscribers_.load(std::memory_order_acquire);
+    st.rendered_frames = local_preview_rendered_frames_.load(std::memory_order_relaxed);
+    st.skipped_frames = preview_skipped_count_.load(std::memory_order_relaxed);
+    const uint64_t last_us = local_preview_last_render_us_.load(std::memory_order_relaxed);
+    const uint64_t total_us = local_preview_total_render_us_.load(std::memory_order_relaxed);
+    const uint64_t max_us = local_preview_max_render_us_.load(std::memory_order_relaxed);
+    st.last_render_ms = static_cast<double>(last_us) / 1000.0;
+    st.avg_render_ms = (st.rendered_frames > 0)
+                           ? (static_cast<double>(total_us) / static_cast<double>(st.rendered_frames) / 1000.0)
+                           : 0.0;
+    st.max_render_ms = static_cast<double>(max_us) / 1000.0;
+    {
+        std::lock_guard<std::mutex> plock(preview_frame_mtx_);
+        st.preview_fps = local_preview_fps_;
+        if (latest_preview_frame_) {
+            st.width = latest_preview_frame_->width;
+            st.height = latest_preview_frame_->height;
+        }
+    }
+    {
+        std::lock_guard<std::mutex> rlock(preview_rec_mtx_);
+        st.recording_path = preview_rec_path_;
+    }
+    return st;
 }
 
 CamResult DualCameraService::GetLatestJpeg(domain::PreviewMode mode,
@@ -2182,39 +2705,7 @@ CamResult DualCameraService::GetLatestJpeg(domain::PreviewMode mode,
     const uint64_t w_seq = frame->wide.seq;
     const uint64_t t_seq = frame->tele.seq;
     const float cur_zoom = zoom_sat_ ? zoom_sat_->GetZoomRatio() : 1.0f;
-
-    // Consume the frame-matched, fence-synchronized glare ROIs attached before SceneAnalysis_Fence signaled!
-    // Also honor live glare OFF/overlay toggles immediately so UI switches feel instant.
-    const auto sc_state = scene_analyzer_ ? scene_analyzer_->GetState() : domain::SceneState{};
-    const bool glare_enabled = (sc_state.glare_mode != domain::GlareMode::OFF);
-    const bool glare_overlay = sc_state.glare_overlay;
-    const std::vector<domain::GlareRoi>& glare_rois = frame->glare_rois;
-    const std::vector<domain::GlareRoi>& light_rois = frame->light_rois;
-    const bool glare_active = glare_enabled && (!glare_rois.empty() || (glare_overlay && !light_rois.empty()));
-
-    uint64_t roi_hash = 0ULL;
-    for (const auto& r : glare_rois) {
-        roi_hash = (roi_hash * 131ULL) ^
-                   (static_cast<uint64_t>(r.norm_x * 200.0f) << 16) ^
-                   (static_cast<uint64_t>(r.norm_y * 200.0f) << 8) ^
-                   static_cast<uint64_t>(r.norm_w * 200.0f);
-    }
-    if (glare_overlay) {
-        for (const auto& lr : light_rois) {
-            roi_hash = (roi_hash * 137ULL) ^
-                       (static_cast<uint64_t>(lr.norm_x * 200.0f) << 16) ^
-                       (static_cast<uint64_t>(lr.norm_y * 200.0f) << 8) ^ 0x5AU;
-        }
-    }
-    const bool tele_lsc_active = (tele_lsc_ && tele_lsc_->IsActive());
-    const uint64_t main_src_bits = zoom_sat_ ? static_cast<uint64_t>(zoom_sat_->GetMainCameraSource()) : 0ULL;
-    const uint64_t glare_sig = (roi_hash << 7) |
-                               ((main_src_bits & 3ULL) << 5) |
-                               (tele_lsc_active ? 16ULL : 0ULL) |
-                               (streaming ? 8ULL : 0ULL) |
-                               ((zoom_sat_ && zoom_sat_->IsAntiGhostEnabled()) ? 4ULL : 0ULL) |
-                               (glare_overlay ? 2ULL : 0ULL) |
-                               (glare_active ? 1ULL : 0ULL);
+    const uint64_t glare_sig = ComputeGlareSignature(*frame, streaming);
 
     {
         std::lock_guard<std::mutex> lock(jpeg_cache_mtx_);
@@ -2229,6 +2720,73 @@ CamResult DualCameraService::GetLatestJpeg(domain::PreviewMode mode,
     }
 
     CAM_TRACE_SCOPE(TRACE_MASK_HTTP_IO, "Preview::EncodeJpegOnDemand");
+    if (mode == domain::PreviewMode::ZOOM_SAT && zoom_sat_) {
+        // Decoupled HTTP egress: read cached 1280x720 full-res preview frame (or render on-demand
+        // if stale/empty), release input SyncedDualFrame immediately, then downscale + encode JPEG.
+        std::shared_ptr<const LocalPreviewFrame> pf;
+        uint64_t pf_sig = 0;
+        {
+            std::lock_guard<std::mutex> plock(preview_frame_mtx_);
+            pf = latest_preview_frame_;
+            pf_sig = preview_glare_sig_;
+        }
+        const uint64_t base_sig = glare_sig & ~8ULL;
+        const uint64_t now_us = NowUs();
+        const bool pf_usable_stream =
+            streaming && running_.load(std::memory_order_relaxed) &&
+            pf && !pf->bgr_data.empty() && pf->width > 0 && pf->height > 0 &&
+            pf_sig == base_sig &&
+            std::fabs(pf->zoom_ratio - cur_zoom) < 0.02f &&
+            (now_us >= pf->render_ts_us && (now_us - pf->render_ts_us) <= 150000ULL);
+        const bool need_render =
+            !pf_usable_stream &&
+            (!pf || pf->bgr_data.empty() || pf->width <= 0 || pf->height <= 0 ||
+             pf->wide_seq != w_seq || pf->tele_seq != t_seq ||
+             pf_sig != base_sig ||
+             std::fabs(pf->zoom_ratio - cur_zoom) >= 0.005f);
+        if (need_render) {
+            CamResult rr = RenderFullResPreviewForFrame(std::move(frame), cur_zoom, glare_sig, &pf);
+            if (CAM_FAILED(rr) || !pf || pf->bgr_data.empty()) {
+                return CAM_FAILED(rr) ? rr : CAM_RESULT_E_FAILED;
+            }
+        } else {
+            frame.reset();
+        }
+
+        cv::Mat src_bgr(pf->height, pf->width, CV_8UC3,
+                        const_cast<uint8_t*>(pf->bgr_data.data()));
+        int zw = streaming ? 640 : 960;
+        int zh = streaming ? 360 : 540;
+        ComputePreviewTileSize(pf->width, pf->height, zw, zh, zw, zh);
+        cv::Mat http_bgr;
+        if (zw == pf->width && zh == pf->height) {
+            src_bgr.copyTo(http_bgr);
+        } else {
+            cv::resize(src_bgr, http_bgr, cv::Size(zw, zh), 0, 0, cv::INTER_AREA);
+        }
+        zoom_sat_->DrawZoomHud(http_bgr, pf->has_wide, pf->has_tele,
+                               pf->blend_alpha, pf->center_fusion);
+        const int zq = streaming ? 72 : 80;
+        const std::vector<int> params = {cv::IMWRITE_JPEG_QUALITY, zq};
+        if (!cv::imencode(".jpg", http_bgr, out_jpeg, params)) {
+            return CAM_RESULT_E_FAILED;
+        }
+        if (!out_jpeg.empty() &&
+            (preview_subscribers_.load(std::memory_order_relaxed) > 0 ||
+             local_preview_demand_.load(std::memory_order_relaxed) ||
+             local_preview_rec_active_.load(std::memory_order_relaxed) ||
+             !on_demand_preview_enabled_.load(std::memory_order_relaxed))) {
+            std::lock_guard<std::mutex> lock(jpeg_cache_mtx_);
+            cached_mode_ = mode;
+            cached_wide_seq_ = w_seq;
+            cached_tele_seq_ = t_seq;
+            cached_zoom_ = cur_zoom;
+            cached_glare_sig_ = glare_sig;
+            cached_jpeg_ = out_jpeg;
+        }
+        return CAM_RESULT_SUCCESS;
+    }
+
     const int src_w = frame->wide.HasValidPixels()
                           ? frame->wide.width
                           : (frame->tele.HasValidPixels() ? frame->tele.width : wide_profile_.width);
@@ -2240,48 +2798,22 @@ CamResult DualCameraService::GetLatestJpeg(domain::PreviewMode mode,
     ComputePreviewTileSize(src_w, src_h, 640, 360, tile_w, tile_h);
     const auto& st = frame->stats;
 
+    const auto sc_state = scene_analyzer_ ? scene_analyzer_->GetState() : domain::SceneState{};
+    const bool glare_enabled = (sc_state.glare_mode != domain::GlareMode::OFF);
+    const bool glare_overlay = sc_state.glare_overlay;
+    const std::vector<domain::GlareRoi>& glare_rois = frame->glare_rois;
+    const std::vector<domain::GlareRoi>& light_rois = frame->light_rois;
+    const bool glare_active =
+        glare_enabled && (!glare_rois.empty() || (glare_overlay && !light_rois.empty()));
+    const bool tele_lsc_active = (tele_lsc_ && tele_lsc_->IsActive());
+
     ports::IFrameComposer::BgrTileHook glare_hook = nullptr;
     if (glare_active) {
-        auto map_zoom_rois = [cur_zoom](const std::vector<domain::GlareRoi>& src) {
-            const float crop_min = 0.5f - 0.5f / cur_zoom;
-            std::vector<domain::GlareRoi> dst;
-            dst.reserve(src.size());
-            for (const auto& r : src) {
-                const float x0 = std::max(0.0f, std::min(1.0f, (r.norm_x - crop_min) * cur_zoom));
-                const float y0 = std::max(0.0f, std::min(1.0f, (r.norm_y - crop_min) * cur_zoom));
-                const float x1 = std::max(0.0f, std::min(1.0f, (r.norm_x + r.norm_w - crop_min) * cur_zoom));
-                const float y1 = std::max(0.0f, std::min(1.0f, (r.norm_y + r.norm_h - crop_min) * cur_zoom));
-                if ((x1 - x0) > 0.01f && (y1 - y0) > 0.01f) {
-                    domain::GlareRoi zr = r;
-                    zr.norm_x = x0;
-                    zr.norm_y = y0;
-                    zr.norm_w = x1 - x0;
-                    zr.norm_h = y1 - y0;
-                    zr.area_ratio = zr.norm_w * zr.norm_h;
-                    dst.push_back(zr);
-                }
-            }
-            return dst;
+        glare_hook = [glare_rois, light_rois, glare_overlay](uint8_t* bgr, int w, int h, int stride) {
+            (void)SpecularGlareRemover::ProcessPreviewBgr(
+                bgr, w, h, stride, glare_rois, glare_overlay,
+                (glare_overlay && !light_rois.empty()) ? &light_rois : nullptr);
         };
-
-        if (mode == domain::PreviewMode::ZOOM_SAT && cur_zoom > 1.01f) {
-            auto z_rois = map_zoom_rois(glare_rois);
-            auto z_lights = glare_overlay ? map_zoom_rois(light_rois) : std::vector<domain::GlareRoi>{};
-            if (!z_rois.empty() || !z_lights.empty()) {
-                glare_hook = [z_rois = std::move(z_rois), z_lights = std::move(z_lights), glare_overlay](
-                                 uint8_t* bgr, int w, int h, int stride) {
-                    (void)SpecularGlareRemover::ProcessPreviewBgr(
-                        bgr, w, h, stride, z_rois, glare_overlay,
-                        z_lights.empty() ? nullptr : &z_lights);
-                };
-            }
-        } else {
-            glare_hook = [glare_rois, light_rois, glare_overlay](uint8_t* bgr, int w, int h, int stride) {
-                (void)SpecularGlareRemover::ProcessPreviewBgr(
-                    bgr, w, h, stride, glare_rois, glare_overlay,
-                    (glare_overlay && !light_rois.empty()) ? &light_rois : nullptr);
-            };
-        }
     }
 
     ports::IFrameComposer::BgrTileHook tele_lsc_hook = nullptr;
@@ -2292,15 +2824,7 @@ CamResult DualCameraService::GetLatestJpeg(domain::PreviewMode mode,
     }
 
     CamResult enc_res = CAM_RESULT_SUCCESS;
-    if (mode == domain::PreviewMode::ZOOM_SAT && zoom_sat_) {
-        // Lightweight <=640x360 Q72 for live MJPEG debug stream; <=960x540 Q80 for /snapshot/zoom
-        // Preserves source aspect ratio (16:9 -> 640x360, 4:3 -> 480x360) without inflating bitrate!
-        int zw = streaming ? 640 : 960;
-        int zh = streaming ? 360 : 540;
-        ComputePreviewTileSize(src_w, src_h, zw, zh, zw, zh);
-        const int zq = streaming ? 72 : 80;
-        enc_res = zoom_sat_->RenderZoomJpeg(*frame, zw, zh, zq, out_jpeg, glare_hook, tele_lsc_.get());
-    } else if (mode == domain::PreviewMode::WIDE_ONLY) {
+    if (mode == domain::PreviewMode::WIDE_ONLY) {
         enc_res = frame_composer_->EncodeSingleJpegWithHook(
             frame->wide, wide_profile_.label, st.wide_fps, tile_w, tile_h, glare_hook, out_jpeg);
     } else if (mode == domain::PreviewMode::TELE_ONLY) {

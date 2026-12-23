@@ -200,6 +200,59 @@ class TestCamIqVideoAnalyzer(unittest.TestCase):
             )
             self.assertIn("--check-video-iq", help_res.stdout)
 
+    def test_zoom_sweep_into_dark_foreground_not_flagged_as_luma_jump(self):
+        """Rapid SAT zoom cropping bright textured room into dark textured foreground must not false-fail luma_jump."""
+        w, h = 320, 180
+        # High-contrast textured scene: bright patterned walls (~175) with dark textured center foreground (~42)
+        yy, xx = np.mgrid[0:h, 0:w]
+        bg_y = np.clip(165 + 25 * np.sin(xx * 0.14) + 20 * np.cos(yy * 0.16), 30, 235)
+        scene_y = bg_y.copy()
+        # Dark textured foreground object occupying central ~30% width x 40% height
+        fg_mask = (np.abs(xx - w * 0.5) < w * 0.15) & (np.abs(yy - h * 0.5) < h * 0.22)
+        fg_tex = 42 + 16 * np.sin(xx * 0.35 + yy * 0.22)
+        scene_y[fg_mask] = fg_tex[fg_mask]
+        scene_y_u8 = scene_y.astype(np.uint8)
+
+        def zoom_nv12(z: float) -> bytes:
+            cw = max(16, int(round(w / z)))
+            ch = max(16, int(round(h / z)))
+            x0 = (w - cw) // 2
+            y0 = (h - ch) // 2
+            crop = cv2.resize(scene_y_u8[y0 : y0 + ch, x0 : x0 + cw], (w, h), interpolation=cv2.INTER_LINEAR)
+            uv = np.full((h // 2, w // 2, 2), 128, dtype=np.uint8)
+            return crop.tobytes() + uv.tobytes()
+
+        # Rapid zoom sweep: 1.0x -> 2.8x -> 5.5x -> 1.0x (causes |dY| > 40 across zoom jumps)
+        frames = [zoom_nv12(1.0), zoom_nv12(1.0), zoom_nv12(2.8), zoom_nv12(5.5), zoom_nv12(5.5), zoom_nv12(1.0)]
+        with tempfile.TemporaryDirectory() as td:
+            nv12_path = os.path.join(td, f"sat_zoom_{w}x{h}_60fps.nv12")
+            write_nv12_stream(nv12_path, frames)
+            rep = iq.analyze_stream(nv12_path, iq.AnalyzerConfig(width=w, height=h))
+            self.assertEqual(rep["summary"]["counts_by_type"]["luma_jump"], 0)
+            self.assertEqual(rep["status"], "PASS")
+            self.assertGreaterEqual(rep["summary"].get("luma_scene_change_suppressed", 0), 2)
+
+    def test_detects_real_exposure_jump_on_textured_scene_and_black_dropout(self):
+        """Genuine exposure flash on same textured framing and black dropout frames must still fail luma_jump."""
+        w, h = 320, 180
+        yy, xx = np.mgrid[0:h, 0:w]
+        base_y = np.clip(95 + 32 * np.sin(xx * 0.12) * np.cos(yy * 0.15) + 18 * ((xx // 20 + yy // 20) % 2), 25, 160)
+        uv = np.full((h // 2, w // 2, 2), 128, dtype=np.uint8)
+        f_normal = base_y.astype(np.uint8).tobytes() + uv.tobytes()
+        # Real global exposure jump (+55% multiplicative) on identical framing
+        f_overexp = np.clip(base_y * 1.55, 0, 255).astype(np.uint8).tobytes() + uv.tobytes()
+        # Corrupted near-black dropout frame
+        f_black = make_nv12_frame(w, h, 4, 128, 128)
+
+        with tempfile.TemporaryDirectory() as td:
+            nv12_path = os.path.join(td, f"exp_flash_{w}x{h}_60fps.nv12")
+            write_nv12_stream(nv12_path, [f_normal, f_normal, f_overexp, f_normal, f_black, f_normal])
+            rep = iq.analyze_stream(nv12_path, iq.AnalyzerConfig(width=w, height=h))
+            self.assertEqual(rep["status"], "FAIL")
+            jump_frames = [a["frame_index"] for a in rep["anomalies"] if "luma_jump" in a["types"]]
+            self.assertIn(2, jump_frames)
+            self.assertIn(4, jump_frames)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

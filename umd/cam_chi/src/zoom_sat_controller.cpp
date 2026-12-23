@@ -27,22 +27,30 @@ void Nv12ToBgrZeroCopy(const domain::FrameBuffer& fb, cv::Mat& out_bgr) {
     (void)detail::FrameToBgrZeroCopy(fb, out_bgr);
 }
 
-void CropZoomBgr(const cv::Mat& src, float zoom, int out_w, int out_h, cv::Mat& dst) {
-    const float z = std::max(1.0f, zoom);
-    const int cw = std::max(16, static_cast<int>(std::round(static_cast<float>(src.cols) / z)));
-    const int ch = std::max(16, static_cast<int>(std::round(static_cast<float>(src.rows) / z)));
-    const int x0 = std::max(0, (src.cols - cw) / 2);
-    const int y0 = std::max(0, (src.rows - ch) / 2);
-    cv::Mat roi = src(cv::Rect(x0, y0, std::min(cw, src.cols - x0), std::min(ch, src.rows - y0)));
-    cv::resize(roi, dst, cv::Size(out_w, out_h), 0, 0,
-               (roi.cols > out_w) ? cv::INTER_AREA : cv::INTER_LINEAR);
-}
+void ApplyNoiseGatedSharpen(cv::Mat& img, float digital_zoom, float min_start_zoom,
+                            float max_amount, int coring_thresh,
+                            cv::Mat* scratch_blur);
 
-// Zero-copy NV12 ROI crop BEFORE YUV->BGR conversion (optional center offset + pre-upscale zoom refine)
-void CropZoomNv12ToBgr(const domain::FrameBuffer& fb, float zoom, int out_w, int out_h, cv::Mat& dst,
+struct YuvZoomPostOp {
+    bool sharpen{false};
+    float sharpen_min_zoom{1.50f};
+    float sharpen_max_amt{0.20f};
+    int sharpen_coring{9};
+    double blur_sigma{0.0};
+    bool prefer_linear{false};
+    cv::Mat* scratch_y{nullptr};
+    cv::Mat* scratch_uv{nullptr};
+    cv::Mat* scratch_blur{nullptr};
+};
+
+// Zero-copy NV12 ROI crop BEFORE YUV->BGR conversion (optional center offset, pre-upscale zoom refine,
+// and fused 1-channel Y-plane upscale/sharpen/blur that is ~3x faster than 3-channel BGR!)
+// Returns true if the requested post-op (sharpen/blur) was already fused on the Y-plane.
+bool CropZoomNv12ToBgr(const domain::FrameBuffer& fb, float zoom, int out_w, int out_h, cv::Mat& dst,
                        float center_offset_x = 0.0f, float center_offset_y = 0.0f,
                        bool enable_denoise = false, float denoise_start = 1.40f,
-                       float denoise_strength = 0.45f, float noise_stress = 0.50f) {
+                       float denoise_strength = 0.45f, float noise_stress = 0.50f,
+                       const YuvZoomPostOp* post_op = nullptr) {
     const float z = std::max(1.0f, zoom);
     int cw = std::max(16, static_cast<int>(std::round(static_cast<float>(fb.width) / z)));
     int ch = std::max(16, static_cast<int>(std::round(static_cast<float>(fb.height) / z)));
@@ -64,15 +72,44 @@ void CropZoomNv12ToBgr(const domain::FrameBuffer& fb, float zoom, int out_w, int
         const int cvt_code = (fb.format == domain::PixelFormat::NV21)
                                  ? cv::COLOR_YUV2BGR_NV21
                                  : cv::COLOR_YUV2BGR_NV12;
-        // Fast YUV420-first downscale BEFORE cvtColor when shrinking to preview size (4x fewer pixels!)
+        const bool want_y_post =
+            post_op && ((post_op->sharpen && z >= post_op->sharpen_min_zoom) || post_op->blur_sigma >= 0.20);
+        // Fast 1:1 NV12->BGR direct into dst when no denoise, resize, or Y post-op is needed
+        if (!(enable_denoise && z >= denoise_start) && !want_y_post && cw == out_w && ch == out_h) {
+            cv::cvtColorTwoPlane(y_roi, uv_roi, dst, cvt_code);
+            return true;
+        }
+        // Fast YUV420-first resize (both downscale & upscale) + fused 1-ch Y sharpen/blur BEFORE cvtColor
         if (!(enable_denoise && z >= denoise_start) &&
-            out_w >= 2 && out_h >= 2 && (out_w % 2 == 0) && (out_h % 2 == 0) &&
-            cw > out_w && ch > out_h) {
-            cv::Mat y_small, uv_small;
-            cv::resize(y_roi, y_small, cv::Size(out_w, out_h), 0, 0, cv::INTER_AREA);
-            cv::resize(uv_roi, uv_small, cv::Size(out_w / 2, out_h / 2), 0, 0, cv::INTER_NEAREST);
-            cv::cvtColorTwoPlane(y_small, uv_small, dst, cvt_code);
-            return;
+            out_w >= 2 && out_h >= 2 && (out_w % 2 == 0) && (out_h % 2 == 0)) {
+            cv::Mat local_y, local_uv;
+            cv::Mat& y_out = (post_op && post_op->scratch_y) ? *post_op->scratch_y : local_y;
+            cv::Mat& uv_out = (post_op && post_op->scratch_uv) ? *post_op->scratch_uv : local_uv;
+            if (cw == out_w && ch == out_h) {
+                y_roi.copyTo(y_out);
+                uv_out = uv_roi;
+            } else if (cw > out_w && ch > out_h) {
+                cv::resize(y_roi, y_out, cv::Size(out_w, out_h), 0, 0, cv::INTER_AREA);
+                cv::resize(uv_roi, uv_out, cv::Size(out_w / 2, out_h / 2), 0, 0, cv::INTER_NEAREST);
+            } else {
+                const bool use_cubic =
+                    (!post_op || !post_op->prefer_linear) && (z >= 1.75f && cw <= 720);
+                cv::resize(y_roi, y_out, cv::Size(out_w, out_h), 0, 0,
+                           use_cubic ? cv::INTER_CUBIC : cv::INTER_LINEAR);
+                cv::resize(uv_roi, uv_out, cv::Size(out_w / 2, out_h / 2), 0, 0, cv::INTER_LINEAR);
+            }
+            if (post_op) {
+                if (post_op->blur_sigma >= 0.20) {
+                    cv::GaussianBlur(y_out, y_out, cv::Size(3, 3), post_op->blur_sigma);
+                }
+                if (post_op->sharpen && z >= post_op->sharpen_min_zoom) {
+                    ApplyNoiseGatedSharpen(y_out, z, post_op->sharpen_min_zoom,
+                                           post_op->sharpen_max_amt, post_op->sharpen_coring,
+                                           post_op->scratch_blur);
+                }
+            }
+            cv::cvtColorTwoPlane(y_out, uv_out, dst, cvt_code);
+            return true;
         }
         cv::cvtColorTwoPlane(y_roi, uv_roi, roi_bgr, cvt_code);
     } else if (fb.format == domain::PixelFormat::I420) {
@@ -106,39 +143,73 @@ void CropZoomNv12ToBgr(const domain::FrameBuffer& fb, float zoom, int out_w, int
             roi_bgr, z, denoise_start, denoise_strength, noise_stress);
     }
     if (roi_bgr.cols == out_w && roi_bgr.rows == out_h) {
-        roi_bgr.copyTo(dst);
+        dst = std::move(roi_bgr);
     } else {
-        // Use INTER_LANCZOS4 on high-res digital-zoom upscales (>640px wide) for crisp edges,
-        // and INTER_CUBIC on <=640px debug MJPEG previews to cut CPU cost cleanly.
+        // Use INTER_CUBIC on digital-zoom upscales (crisp edges at ~3x lower CPU cost than
+        // 64-tap INTER_LANCZOS4 on 1280x720 live preview!).
         int interp = cv::INTER_LINEAR;
         if (roi_bgr.cols > out_w) {
             interp = cv::INTER_AREA;
         } else if (z >= 1.75f && roi_bgr.cols <= 720) {
-            interp = (out_w <= 640) ? cv::INTER_CUBIC : cv::INTER_LANCZOS4;
+            interp = cv::INTER_CUBIC;
         } else if (enable_denoise && z >= denoise_start) {
             interp = cv::INTER_CUBIC;
         }
         cv::resize(roi_bgr, dst, cv::Size(out_w, out_h), 0, 0, interp);
     }
+    return false;
 }
 
-// Noise-gated coring unsharp mask: sharpens ONLY true edges above noise floor (|orig-blur| > coring),
-// preventing amplification of flat-patch high-ISO sensor grain!
+// Noise-gated coring unsharp mask (supports both 1-ch Y luma and 3-ch BGR):
+// sharpens ONLY true edges above noise floor (|orig-blur| > coring), preventing grain amplification!
 void ApplyNoiseGatedSharpen(cv::Mat& img, float digital_zoom, float min_start_zoom = 1.50f,
-                            float max_amount = 0.22f, int coring_thresh = 7) {
-    if (digital_zoom < min_start_zoom || img.empty() || img.type() != CV_8UC3) return;
+                            float max_amount = 0.22f, int coring_thresh = 7,
+                            cv::Mat* scratch_blur = nullptr) {
+    if (digital_zoom < min_start_zoom || img.empty() ||
+        (img.type() != CV_8UC3 && img.type() != CV_8UC1)) return;
     const float amt = max_amount * std::min(1.0f, (digital_zoom - min_start_zoom + 0.35f) / 1.8f);
     if (amt < 0.03f) return;
     const int amt_q8 = static_cast<int>(std::lround(amt * 256.0f));
 
-    cv::Mat blur_im;
+    cv::Mat local_blur;
+    cv::Mat& blur_im = scratch_blur ? *scratch_blur : local_blur;
     cv::GaussianBlur(img, blur_im, cv::Size(3, 3), 0.85);
     const int rows = img.rows;
-    const int n = img.cols * 3;
+    const int n = img.cols * img.channels();
+#if defined(__aarch64__)
+    const int16x8_t v_thresh = vdupq_n_s16(static_cast<int16_t>(coring_thresh));
+    const int16x8_t v_neg_thresh = vdupq_n_s16(static_cast<int16_t>(-coring_thresh));
+    const int16x8_t v_amt = vdupq_n_s16(static_cast<int16_t>(amt_q8));
+#endif
     for (int y = 0; y < rows; ++y) {
-        uint8_t* p = img.ptr<uint8_t>(y);
-        const uint8_t* b = blur_im.ptr<uint8_t>(y);
-        for (int i = 0; i < n; ++i) {
+        uint8_t* __restrict__ p = img.ptr<uint8_t>(y);
+        const uint8_t* __restrict__ b = blur_im.ptr<uint8_t>(y);
+        int i = 0;
+#if defined(__aarch64__)
+        for (; i + 16 <= n; i += 16) {
+            const uint8x16_t vp = vld1q_u8(p + i);
+            const uint8x16_t vb = vld1q_u8(b + i);
+
+            auto proc_half = [&](uint8x8_t hp, uint8x8_t hb) -> uint8x8_t {
+                const int16x8_t sp = vreinterpretq_s16_u16(vmovl_u8(hp));
+                const int16x8_t sb = vreinterpretq_s16_u16(vmovl_u8(hb));
+                const int16x8_t d = vsubq_s16(sp, sb);
+                const uint16x8_t pos_m = vcgtq_s16(d, v_thresh);
+                const uint16x8_t neg_m = vcltq_s16(d, v_neg_thresh);
+                const int16x8_t pos_delta = vshrq_n_s16(vmulq_s16(vsubq_s16(d, v_thresh), v_amt), 8);
+                const int16x8_t neg_delta = vshrq_n_s16(vmulq_s16(vaddq_s16(d, v_thresh), v_amt), 8);
+                const int16x8_t delta = vorrq_s16(
+                    vandq_s16(pos_delta, vreinterpretq_s16_u16(pos_m)),
+                    vandq_s16(neg_delta, vreinterpretq_s16_u16(neg_m)));
+                return vqmovun_s16(vaddq_s16(sp, delta));
+            };
+
+            const uint8x8_t out_lo = proc_half(vget_low_u8(vp), vget_low_u8(vb));
+            const uint8x8_t out_hi = proc_half(vget_high_u8(vp), vget_high_u8(vb));
+            vst1q_u8(p + i, vcombine_u8(out_lo, out_hi));
+        }
+#endif
+        for (; i < n; ++i) {
             const int d = static_cast<int>(p[i]) - static_cast<int>(b[i]);
             if (d > coring_thresh) {
                 const int v = static_cast<int>(p[i]) + (((d - coring_thresh) * amt_q8) >> 8);
@@ -162,13 +233,143 @@ struct QuarterResPair {
 void ApplyBgrLut3(cv::Mat& img, const uint8_t lut[3][256]) {
     const int rows = img.rows;
     const int cols = img.cols;
+#if defined(__aarch64__)
+    const uint8x16x4_t b0 = vld1q_u8_x4(lut[0] + 0);
+    const uint8x16x4_t b1 = vld1q_u8_x4(lut[0] + 64);
+    const uint8x16x4_t b2 = vld1q_u8_x4(lut[0] + 128);
+    const uint8x16x4_t b3 = vld1q_u8_x4(lut[0] + 192);
+    const uint8x16x4_t g0 = vld1q_u8_x4(lut[1] + 0);
+    const uint8x16x4_t g1 = vld1q_u8_x4(lut[1] + 64);
+    const uint8x16x4_t g2 = vld1q_u8_x4(lut[1] + 128);
+    const uint8x16x4_t g3 = vld1q_u8_x4(lut[1] + 192);
+    const uint8x16x4_t r0 = vld1q_u8_x4(lut[2] + 0);
+    const uint8x16x4_t r1 = vld1q_u8_x4(lut[2] + 64);
+    const uint8x16x4_t r2 = vld1q_u8_x4(lut[2] + 128);
+    const uint8x16x4_t r3 = vld1q_u8_x4(lut[2] + 192);
+    const uint8x16_t v64 = vdupq_n_u8(64);
+    auto lut16 = [&](uint8x16_t idx, const uint8x16x4_t& t0, const uint8x16x4_t& t1,
+                     const uint8x16x4_t& t2, const uint8x16x4_t& t3) -> uint8x16_t {
+        uint8x16_t res = vqtbl4q_u8(t0, idx);
+        idx = vsubq_u8(idx, v64);
+        res = vqtbx4q_u8(res, t1, idx);
+        idx = vsubq_u8(idx, v64);
+        res = vqtbx4q_u8(res, t2, idx);
+        idx = vsubq_u8(idx, v64);
+        res = vqtbx4q_u8(res, t3, idx);
+        return res;
+    };
+#endif
     for (int y = 0; y < rows; ++y) {
-        uint8_t* p = img.ptr<uint8_t>(y);
-        for (int x = 0; x < cols; ++x) {
+        uint8_t* __restrict__ p = img.ptr<uint8_t>(y);
+        int x = 0;
+#if defined(__aarch64__)
+        for (; x + 16 <= cols; x += 16) {
+            uint8x16x3_t px = vld3q_u8(p);
+            px.val[0] = lut16(px.val[0], b0, b1, b2, b3);
+            px.val[1] = lut16(px.val[1], g0, g1, g2, g3);
+            px.val[2] = lut16(px.val[2], r0, r1, r2, r3);
+            vst3q_u8(p, px);
+            p += 48;
+        }
+#endif
+        for (; x < cols; ++x) {
             p[0] = lut[0][p[0]];
             p[1] = lut[1][p[1]];
             p[2] = lut[2][p[2]];
             p += 3;
+        }
+    }
+}
+
+// Fast Q16 fixed-point inverse affine bilinear warp with BORDER_REPLICATE (~5-7x faster than
+// single-threaded cv::warpAffine on 1280x720 ARM64, zero temporary remap buffers).
+void FastWarpAffineBgr(const cv::Mat& src, cv::Mat& dst, const cv::Mat& M, cv::Size dst_size) {
+    if (src.empty() || src.type() != CV_8UC3 || dst_size.width <= 0 || dst_size.height <= 0) {
+        return;
+    }
+    const int sw = src.cols;
+    const int sh = src.rows;
+    const int dw = dst_size.width;
+    const int dh = dst_size.height;
+    dst.create(dh, dw, CV_8UC3);
+
+    const double m00 = M.at<double>(0, 0);
+    const double m01 = M.at<double>(0, 1);
+    const double m02 = M.at<double>(0, 2);
+    const double m10 = M.at<double>(1, 0);
+    const double m11 = M.at<double>(1, 1);
+    const double m12 = M.at<double>(1, 2);
+
+    const int64_t step_x = static_cast<int64_t>(std::llround(m00 * 65536.0));
+    const int64_t step_y = static_cast<int64_t>(std::llround(m10 * 65536.0));
+    const int max_x = sw - 1;
+    const int max_y = sh - 1;
+    const int64_t max_xq = static_cast<int64_t>(max_x) << 16;
+    const int64_t max_yq = static_cast<int64_t>(max_y) << 16;
+    const size_t sstep = src.step;
+    const uint8_t* sdata = src.data;
+
+    for (int v = 0; v < dh; ++v) {
+        int64_t xq = static_cast<int64_t>(std::llround((m01 * static_cast<double>(v) + m02) * 65536.0));
+        int64_t yq = static_cast<int64_t>(std::llround((m11 * static_cast<double>(v) + m12) * 65536.0));
+        uint8_t* __restrict__ out = dst.ptr<uint8_t>(v);
+
+        const int64_t xq_end = xq + step_x * static_cast<int64_t>(dw - 1);
+        const int64_t yq_end = yq + step_y * static_cast<int64_t>(dw - 1);
+        const bool row_inside =
+            (xq >= 0 && xq < max_xq && xq_end >= 0 && xq_end < max_xq &&
+             yq >= 0 && yq < max_yq && yq_end >= 0 && yq_end < max_yq);
+
+        if (row_inside) {
+            for (int u = 0; u < dw; ++u) {
+                const int ix = static_cast<int>(xq >> 16);
+                const int iy = static_cast<int>(yq >> 16);
+                const uint32_t fx = static_cast<uint32_t>((xq >> 8) & 0xFF);
+                const uint32_t fy = static_cast<uint32_t>((yq >> 8) & 0xFF);
+                const uint32_t ifx = 256U - fx;
+                const uint32_t ify = 256U - fy;
+                const uint32_t w00 = ifx * ify;
+                const uint32_t w10 = fx * ify;
+                const uint32_t w01 = ifx * fy;
+                const uint32_t w11 = fx * fy;
+                const uint8_t* p0 = sdata + static_cast<size_t>(iy) * sstep + static_cast<size_t>(ix) * 3U;
+                const uint8_t* p1 = p0 + sstep;
+                out[0] = static_cast<uint8_t>((p0[0] * w00 + p0[3] * w10 + p1[0] * w01 + p1[3] * w11 + 32768U) >> 16);
+                out[1] = static_cast<uint8_t>((p0[1] * w00 + p0[4] * w10 + p1[1] * w01 + p1[4] * w11 + 32768U) >> 16);
+                out[2] = static_cast<uint8_t>((p0[2] * w00 + p0[5] * w10 + p1[2] * w01 + p1[5] * w11 + 32768U) >> 16);
+                out += 3;
+                xq += step_x;
+                yq += step_y;
+            }
+        } else {
+            for (int u = 0; u < dw; ++u) {
+                const int64_t cx = (xq < 0) ? 0 : ((xq > max_xq) ? max_xq : xq);
+                const int64_t cy = (yq < 0) ? 0 : ((yq > max_yq) ? max_yq : yq);
+                const int ix0 = static_cast<int>(cx >> 16);
+                const int iy0 = static_cast<int>(cy >> 16);
+                const int ix1 = (ix0 < max_x) ? (ix0 + 1) : max_x;
+                const int iy1 = (iy0 < max_y) ? (iy0 + 1) : max_y;
+                const uint32_t fx = static_cast<uint32_t>((cx >> 8) & 0xFF);
+                const uint32_t fy = static_cast<uint32_t>((cy >> 8) & 0xFF);
+                const uint32_t ifx = 256U - fx;
+                const uint32_t ify = 256U - fy;
+                const uint32_t w00 = ifx * ify;
+                const uint32_t w10 = fx * ify;
+                const uint32_t w01 = ifx * fy;
+                const uint32_t w11 = fx * fy;
+                const uint8_t* r0 = sdata + static_cast<size_t>(iy0) * sstep;
+                const uint8_t* r1 = sdata + static_cast<size_t>(iy1) * sstep;
+                const uint8_t* p00 = r0 + static_cast<size_t>(ix0) * 3U;
+                const uint8_t* p10 = r0 + static_cast<size_t>(ix1) * 3U;
+                const uint8_t* p01 = r1 + static_cast<size_t>(ix0) * 3U;
+                const uint8_t* p11 = r1 + static_cast<size_t>(ix1) * 3U;
+                out[0] = static_cast<uint8_t>((p00[0] * w00 + p10[0] * w10 + p01[0] * w01 + p11[0] * w11 + 32768U) >> 16);
+                out[1] = static_cast<uint8_t>((p00[1] * w00 + p10[1] * w10 + p01[1] * w01 + p11[1] * w11 + 32768U) >> 16);
+                out[2] = static_cast<uint8_t>((p00[2] * w00 + p10[2] * w10 + p01[2] * w01 + p11[2] * w11 + 32768U) >> 16);
+                out += 3;
+                xq += step_x;
+                yq += step_y;
+            }
         }
     }
 }
@@ -690,12 +891,47 @@ CamResult BlendCenterFeatheredFusionImpl(const cv::Mat& wide_view,
     const int rw = roi.width;
     const int rh = roi.height;
     for (int y = 0; y < rh; ++y) {
-        const uint8_t* w_row = wide_view.ptr<uint8_t>(roi.y + y) + roi.x * 3;
-        const uint8_t* t_row = tele_roi.ptr<uint8_t>(y);
-        const uint8_t* lp_row = tele_lp.ptr<uint8_t>(y);
-        const uint8_t* m_row = mask_roi.ptr<uint8_t>(y);
-        uint8_t* o_row = out_canvas.ptr<uint8_t>(roi.y + y) + roi.x * 3;
-        for (int x = 0; x < rw; ++x) {
+        const uint8_t* __restrict__ w_row = wide_view.ptr<uint8_t>(roi.y + y) + roi.x * 3;
+        const uint8_t* __restrict__ t_row = tele_roi.ptr<uint8_t>(y);
+        const uint8_t* __restrict__ lp_row = tele_lp.ptr<uint8_t>(y);
+        const uint8_t* __restrict__ m_row = mask_roi.ptr<uint8_t>(y);
+        uint8_t* __restrict__ o_row = out_canvas.ptr<uint8_t>(roi.y + y) + roi.x * 3;
+        int x = 0;
+#if defined(__aarch64__)
+        for (; x + 16 <= rw; x += 16) {
+            const uint8x16_t au = vld1q_u8(m_row + x);
+            const uint8x16_t au7 = vshrq_n_u8(au, 7);
+            const uint16x8_t a_lo = vaddq_u16(vmovl_u8(vget_low_u8(au)), vmovl_u8(vget_low_u8(au7)));
+            const uint16x8_t a_hi = vaddq_u16(vmovl_u8(vget_high_u8(au)), vmovl_u8(vget_high_u8(au7)));
+            const int16x8_t sa_lo = vreinterpretq_s16_u16(a_lo);
+            const int16x8_t sa_hi = vreinterpretq_s16_u16(a_hi);
+
+            const uint8x16x3_t wp = vld3q_u8(w_row + x * 3);
+            const uint8x16x3_t tp = vld3q_u8(t_row + x * 3);
+            const uint8x16x3_t lp = vld3q_u8(lp_row + x * 3);
+
+            auto blend_hp = [&](uint8x16_t w16, uint8x16_t t16, uint8x16_t l16) -> uint8x16_t {
+                auto half = [](uint8x8_t w8, uint8x8_t t8, uint8x8_t l8, int16x8_t a8) -> uint8x8_t {
+                    const int16x8_t d = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(t8)),
+                                                  vreinterpretq_s16_u16(vmovl_u8(l8)));
+                    const int32x4_t p0 = vshrq_n_s32(vmull_s16(vget_low_s16(d), vget_low_s16(a8)), 8);
+                    const int32x4_t p1 = vshrq_n_s32(vmull_s16(vget_high_s16(d), vget_high_s16(a8)), 8);
+                    const int16x8_t delta = vcombine_s16(vmovn_s32(p0), vmovn_s32(p1));
+                    const int16x8_t w_s = vreinterpretq_s16_u16(vmovl_u8(w8));
+                    return vqmovun_s16(vaddq_s16(w_s, delta));
+                };
+                return vcombine_u8(half(vget_low_u8(w16), vget_low_u8(t16), vget_low_u8(l16), sa_lo),
+                                   half(vget_high_u8(w16), vget_high_u8(t16), vget_high_u8(l16), sa_hi));
+            };
+
+            uint8x16x3_t out;
+            out.val[0] = blend_hp(wp.val[0], tp.val[0], lp.val[0]);
+            out.val[1] = blend_hp(wp.val[1], tp.val[1], lp.val[1]);
+            out.val[2] = blend_hp(wp.val[2], tp.val[2], lp.val[2]);
+            vst3q_u8(o_row + x * 3, out);
+        }
+#endif
+        for (; x < rw; ++x) {
             const int au = static_cast<int>(m_row[x]);
             const int c = x * 3;
             if (au == 0) {
@@ -736,8 +972,9 @@ CamResult BlendTransitionAntiGhostImpl(const cv::Mat& wide_view,
     CAM_TRACE_SCOPE(TRACE_MASK_ZOOM, "SAT::AntiGhostBlend");
     const int W = wide_view.cols;
     const int H = wide_view.rows;
-    const int sw = std::max(32, W / 4);
-    const int sh = std::max(18, H / 4);
+    const bool has_valid_mask = (!tele_valid_small.empty() && tele_valid_small.type() == CV_8UC1);
+    const int sw = has_valid_mask ? tele_valid_small.cols : std::min(160, std::max(32, W / 4));
+    const int sh = has_valid_mask ? tele_valid_small.rows : std::min(90, std::max(18, H / 4));
 
     // 1. Quarter-res color + Sobel structure discrepancy map (reuse shared quarter-res pair if given)
     cv::Mat w_small, t_small, w_gray, t_gray;
@@ -785,8 +1022,7 @@ CamResult BlendTransitionAntiGhostImpl(const cv::Mat& wide_view,
     cv::GaussianBlur(disc, disc, cv::Size(5, 5), 1.2);
 
     cv::Mat eroded_valid, valid_f;
-    const bool has_valid_mask = (!tele_valid_small.empty() && tele_valid_small.size() == cv::Size(sw, sh));
-    if (has_valid_mask) {
+    if (has_valid_mask && tele_valid_small.size() == cv::Size(sw, sh)) {
         static const cv::Mat k5 = cv::getStructuringElement(cv::MORPH_RECT, cv::Size(5, 5));
         cv::erode(tele_valid_small, eroded_valid, k5);
         eroded_valid.convertTo(valid_f, CV_32F, 1.0 / 255.0);
@@ -841,12 +1077,43 @@ CamResult BlendTransitionAntiGhostImpl(const cv::Mat& wide_view,
     cv::resize(alpha_small_u8, alpha_full_u8, cv::Size(W, H), 0, 0, cv::INTER_LINEAR);
 
     out_canvas.create(H, W, CV_8UC3);
+#if defined(__aarch64__)
+    const uint16x8_t v_256_ag = vdupq_n_u16(256);
+#endif
     for (int y = 0; y < H; ++y) {
-        const uint8_t* w_row = wide_view.ptr<uint8_t>(y);
-        const uint8_t* t_row = tele_view.ptr<uint8_t>(y);
-        const uint8_t* a_row = alpha_full_u8.ptr<uint8_t>(y);
-        uint8_t* o_row = out_canvas.ptr<uint8_t>(y);
-        for (int x = 0; x < W; ++x) {
+        const uint8_t* __restrict__ w_row = wide_view.ptr<uint8_t>(y);
+        const uint8_t* __restrict__ t_row = tele_view.ptr<uint8_t>(y);
+        const uint8_t* __restrict__ a_row = alpha_full_u8.ptr<uint8_t>(y);
+        uint8_t* __restrict__ o_row = out_canvas.ptr<uint8_t>(y);
+        int x = 0;
+#if defined(__aarch64__)
+        for (; x + 16 <= W; x += 16) {
+            const uint8x16_t au = vld1q_u8(a_row + x);
+            const uint8x16_t au7 = vshrq_n_u8(au, 7);
+            const uint16x8_t a_lo = vaddq_u16(vmovl_u8(vget_low_u8(au)), vmovl_u8(vget_low_u8(au7)));
+            const uint16x8_t a_hi = vaddq_u16(vmovl_u8(vget_high_u8(au)), vmovl_u8(vget_high_u8(au7)));
+            const uint16x8_t ia_lo = vsubq_u16(v_256_ag, a_lo);
+            const uint16x8_t ia_hi = vsubq_u16(v_256_ag, a_hi);
+
+            const uint8x16x3_t wp = vld3q_u8(w_row + x * 3);
+            const uint8x16x3_t tp = vld3q_u8(t_row + x * 3);
+
+            auto blend_ch = [&](uint8x16_t w16, uint8x16_t t16) -> uint8x16_t {
+                const uint16x8_t lo = vmlaq_u16(vmulq_u16(vmovl_u8(vget_low_u8(w16)), ia_lo),
+                                                vmovl_u8(vget_low_u8(t16)), a_lo);
+                const uint16x8_t hi = vmlaq_u16(vmulq_u16(vmovl_u8(vget_high_u8(w16)), ia_hi),
+                                                vmovl_u8(vget_high_u8(t16)), a_hi);
+                return vcombine_u8(vrshrn_n_u16(lo, 8), vrshrn_n_u16(hi, 8));
+            };
+
+            uint8x16x3_t out;
+            out.val[0] = blend_ch(wp.val[0], tp.val[0]);
+            out.val[1] = blend_ch(wp.val[1], tp.val[1]);
+            out.val[2] = blend_ch(wp.val[2], tp.val[2]);
+            vst3q_u8(o_row + x * 3, out);
+        }
+#endif
+        for (; x < W; ++x) {
             const uint32_t au = a_row[x];
             const uint32_t a = au + (au >> 7);  // exact 0->0, 255->256 fixed-point scale
             const uint32_t ia = 256U - a;
@@ -1466,14 +1733,14 @@ CamResult ZoomSatController::BlendTransitionAntiGhost(const cv::Mat& wide_view,
         wide_view, tele_view, tele_valid_small, global_alpha, nullptr, out_canvas, out_ghost_ratio);
 }
 
-CamResult ZoomSatController::RenderZoomJpeg(const domain::SyncedDualFrame& frame,
-                                            int out_width,
-                                            int out_height,
-                                            int jpeg_quality,
-                                            std::vector<uint8_t>& out_jpeg,
-                                            const ports::IFrameComposer::BgrTileHook& post_hook,
-                                            const ColorShadingCorrector* tele_lsc) const {
-    CAM_TRACE_SCOPE(TRACE_MASK_ZOOM, "SAT::RenderZoomJpeg");
+CamResult ZoomSatController::RenderZoomFrame(const domain::SyncedDualFrame& frame,
+                                             int out_width,
+                                             int out_height,
+                                             cv::Mat& out_bgr,
+                                             const ports::IFrameComposer::BgrTileHook& post_hook,
+                                             const ColorShadingCorrector* tele_lsc,
+                                             bool draw_hud) const {
+    CAM_TRACE_SCOPE(TRACE_MASK_ZOOM, "SAT::RenderZoomFrame");
 
     const float z = GetZoomRatio();
     const auto al = aligner_.GetAlignment();
@@ -1505,7 +1772,8 @@ CamResult ZoomSatController::RenderZoomJpeg(const domain::SyncedDualFrame& frame
         alpha = lin_a * lin_a * (3.0f - 2.0f * lin_a);  // Smoothstep S-curve transition
     }
 
-    cv::Mat canvas(out_height, out_width, CV_8UC3);
+    out_bgr.create(out_height, out_width, CV_8UC3);
+    cv::Mat& canvas = out_bgr;
     float ghost_ratio = 0.0f;
     const bool do_zdn = zoom_denoise_.load(std::memory_order_relaxed);
     const float zdn_start = zoom_denoise_start_.load(std::memory_order_relaxed);
@@ -1575,12 +1843,33 @@ CamResult ZoomSatController::RenderZoomJpeg(const domain::SyncedDualFrame& frame
         }
     }
 
+    std::unique_lock<std::mutex> scratch_lock(tnr_mtx_, std::defer_lock);
+    if (out_width >= 960) {
+        scratch_lock.lock();
+    }
+    cv::Mat* p_blur = scratch_lock.owns_lock() ? &scratch_blur_ : nullptr;
+
     if (alpha <= 0.001f) {
-        // Pure Wide digital zoom with smooth pre-pan + LANCZOS4 + noise-gated sharpen
-        CropZoomNv12ToBgr(frame.wide, z, out_width, out_height, canvas,
-                          static_cast<float>(pan_wx), static_cast<float>(pan_wy),
-                          run_cpu_spatial_dn, zdn_start, zdn_str, cur_stress);
-        ApplyNoiseGatedSharpen(canvas, z, 1.50f, 0.20f, 9);
+        // Reclaim cross-fade scratch buffers when outside transition zone (0MB idle overhead!)
+        if (scratch_lock.owns_lock()) {
+            if (!scratch_wide_view_.empty()) scratch_wide_view_.release();
+            if (!scratch_tele_bgr_.empty()) scratch_tele_bgr_.release();
+            if (!scratch_tele_view_.empty()) scratch_tele_view_.release();
+        }
+        // Pure Wide digital zoom with smooth pre-pan + fused 1-ch Y upscale/sharpen
+        YuvZoomPostOp w_post{};
+        w_post.sharpen = true;
+        w_post.sharpen_min_zoom = 1.50f;
+        w_post.sharpen_max_amt = 0.20f;
+        w_post.sharpen_coring = 9;
+        w_post.scratch_y = scratch_lock.owns_lock() ? &scratch_y_up_ : nullptr;
+        w_post.scratch_uv = scratch_lock.owns_lock() ? &scratch_uv_up_ : nullptr;
+        w_post.scratch_blur = p_blur;
+        if (!CropZoomNv12ToBgr(frame.wide, z, out_width, out_height, canvas,
+                               static_cast<float>(pan_wx), static_cast<float>(pan_wy),
+                               run_cpu_spatial_dn, zdn_start, zdn_str, cur_stress, &w_post)) {
+            ApplyNoiseGatedSharpen(canvas, z, 1.50f, 0.20f, 9, p_blur);
+        }
         if (apply_wide_toe) {
             ColorShadingCorrector::ApplyShadowToeBgr(
                 canvas.data, canvas.cols, canvas.rows, static_cast<int>(canvas.step), wide_toe_lut);
@@ -1681,8 +1970,7 @@ CamResult ZoomSatController::RenderZoomJpeg(const domain::SyncedDualFrame& frame
                         M.at<double>(1, 1) * static_cast<double>(cf_roi.y);
 
                     cv::Mat tele_roi;
-                    cv::warpAffine(tele_bgr, tele_roi, M_roi, cf_roi.size(),
-                                   cv::INTER_LINEAR | cv::WARP_INVERSE_MAP, cv::BORDER_REPLICATE);
+                    FastWarpAffineBgr(tele_bgr, tele_roi, M_roi, cf_roi.size());
 
                     if (apply_tele_toe && !tele_roi.empty()) {
                         ColorShadingCorrector::ApplyShadowToeBgr(
@@ -1748,20 +2036,36 @@ CamResult ZoomSatController::RenderZoomJpeg(const domain::SyncedDualFrame& frame
             }
         }
     } else if (alpha >= 0.999f) {
+        if (scratch_lock.owns_lock()) {
+            if (!scratch_wide_view_.empty()) scratch_wide_view_.release();
+            if (!scratch_tele_bgr_.empty()) scratch_tele_bgr_.release();
+            if (!scratch_tele_view_.empty()) scratch_tele_view_.release();
+        }
         // Pure Tele digital zoom: in FORCE_TELE mode z is direct Tele zoom; in AUTO_SAT aligned to z/s
         const float tele_z = (msrc == domain::MainCameraSource::FORCE_TELE)
                                  ? std::max(1.0f, z)
                                  : std::max(1.0f, z / s);
-        CropZoomNv12ToBgr(frame.tele, tele_z, out_width, out_height, canvas,
-                          0.0f, 0.0f, run_cpu_spatial_dn, zdn_start, zdn_str, cur_stress);
+        YuvZoomPostOp t_post{};
+        t_post.sharpen = true;
+        t_post.sharpen_min_zoom = 1.05f;
+        t_post.sharpen_max_amt = 0.20f;
+        t_post.sharpen_coring = 10;
+        t_post.scratch_y = scratch_lock.owns_lock() ? &scratch_y_up_ : nullptr;
+        t_post.scratch_uv = scratch_lock.owns_lock() ? &scratch_uv_up_ : nullptr;
+        t_post.scratch_blur = p_blur;
+        const bool t_sharpened_on_y = CropZoomNv12ToBgr(
+            frame.tele, tele_z, out_width, out_height, canvas,
+            0.0f, 0.0f, run_cpu_spatial_dn, zdn_start, zdn_str, cur_stress, &t_post);
         if (tele_lsc && tele_lsc->IsActive()) {
             const float inv_z = 1.0f / tele_z;
             const float u0 = 0.5f - 0.5f * inv_z;
             (void)tele_lsc->ApplyBgr(canvas.data, canvas.cols, canvas.rows,
                                      static_cast<int>(canvas.step), u0, u0, inv_z, inv_z);
         }
-        // Restrained noise-gated sharpening (higher coring=10 prevents amplifying noise blobs at 7.65x!)
-        ApplyNoiseGatedSharpen(canvas, tele_z, 1.05f, 0.20f, 10);
+        // Restrained noise-gated sharpening fallback for non-NV12 formats (already fused on Y for NV12!)
+        if (!t_sharpened_on_y) {
+            ApplyNoiseGatedSharpen(canvas, tele_z, 1.05f, 0.20f, 10, p_blur);
+        }
         // Exponentially smooth residual Tele->Wide tone bridge fused with base Shadow-Toe LUT,
         // followed by exact closed-loop shadow-floor p05 alignment against Wide's rendered baseline
         // (eliminates residual +9..+14 Tele(2.85x) p05 lift even on single-frame /snapshot/zoom sweeps!).
@@ -1844,49 +2148,63 @@ CamResult ZoomSatController::RenderZoomJpeg(const domain::SyncedDualFrame& frame
     } else {
         // Transition Cross-Fade Zone (z >= 1.02*s): Wide & Tele are already centered on Tele's
         // optical center and overlap 100% full-frame (zero missing-border blurry seam!).
-        cv::Mat wide_view;
-        CropZoomNv12ToBgr(frame.wide, z, out_width, out_height, wide_view,
-                          static_cast<float>(pan_wx), static_cast<float>(pan_wy),
-                          run_cpu_spatial_dn, zdn_start, zdn_str, cur_stress);
-        ApplyNoiseGatedSharpen(wide_view, z, 1.50f, 0.20f, 9);
+        cv::Mat local_wide_view, local_tele_bgr, local_tele_view;
+        cv::Mat& wide_view = scratch_lock.owns_lock() ? scratch_wide_view_ : local_wide_view;
+        cv::Mat& tele_bgr = scratch_lock.owns_lock() ? scratch_tele_bgr_ : local_tele_bgr;
+        cv::Mat& tele_view = scratch_lock.owns_lock() ? scratch_tele_view_ : local_tele_view;
+
+        YuvZoomPostOp xf_w_post{};
+        xf_w_post.sharpen = (alpha < 0.55f);
+        xf_w_post.sharpen_min_zoom = 1.50f;
+        xf_w_post.sharpen_max_amt = 0.20f;
+        xf_w_post.sharpen_coring = 9;
+        xf_w_post.prefer_linear = true;
+        xf_w_post.scratch_y = scratch_lock.owns_lock() ? &scratch_y_up_ : nullptr;
+        xf_w_post.scratch_uv = scratch_lock.owns_lock() ? &scratch_uv_up_ : nullptr;
+        xf_w_post.scratch_blur = p_blur;
+        if (!CropZoomNv12ToBgr(frame.wide, z, out_width, out_height, wide_view,
+                               static_cast<float>(pan_wx), static_cast<float>(pan_wy),
+                               run_cpu_spatial_dn, zdn_start, zdn_str, cur_stress, &xf_w_post) &&
+            alpha < 0.55f) {
+            ApplyNoiseGatedSharpen(wide_view, z, 1.50f, 0.20f, 9, p_blur);
+        }
         if (apply_wide_toe) {
             ColorShadingCorrector::ApplyShadowToeBgr(
                 wide_view.data, wide_view.cols, wide_view.rows, static_cast<int>(wide_view.step), wide_toe_lut);
         }
 
-        // Fast 2x YUV420 downscale BEFORE cvtColor for <=960w canvases (4x fewer Tele pixels -> ~3x faster!)
-        cv::Mat tele_bgr;
-        double tele_scale_inv = 1.0;
-        if (out_width <= 960 && frame.tele.width >= 1280 && frame.tele.height >= 720 &&
-            (frame.tele.format == domain::PixelFormat::NV12 ||
-             frame.tele.format == domain::PixelFormat::NV21)) {
-            const int tw = frame.tele.width / 2;
-            const int th = frame.tele.height / 2;
-            cv::Mat ty_src(frame.tele.height, frame.tele.width, CV_8UC1,
-                           const_cast<uint8_t*>(frame.tele.YPlane()),
-                           static_cast<size_t>(frame.tele.YStride()));
-            cv::Mat tuv_src(frame.tele.height / 2, frame.tele.width / 2, CV_8UC2,
-                            const_cast<uint8_t*>(frame.tele.UvPlane()),
-                            static_cast<size_t>(frame.tele.UvStride()));
-            cv::Mat ty_s, tuv_s;
-            cv::resize(ty_src, ty_s, cv::Size(tw, th), 0, 0, cv::INTER_AREA);
-            cv::resize(tuv_src, tuv_s, cv::Size(tw / 2, th / 2), 0, 0, cv::INTER_NEAREST);
-            cv::cvtColorTwoPlane(ty_s, tuv_s, tele_bgr,
-                                 (frame.tele.format == domain::PixelFormat::NV21)
-                                     ? cv::COLOR_YUV2BGR_NV21
-                                     : cv::COLOR_YUV2BGR_NV12);
-            tele_scale_inv = 0.5;
-        } else {
-            Nv12ToBgrZeroCopy(frame.tele, tele_bgr);
-        }
-
-        cv::Mat tele_view;
         cv::Mat tele_valid_small;
-        const int sw = std::max(32, out_width / 4);
-        const int sh = std::max(18, out_height / 4);
+        // Cap discrepancy/anti-ghost grid to <=160x90 (4x faster Sobel/float on 1280x720 with identical smooth mask)
+        const int sw = std::min(160, std::max(32, out_width / 4));
+        const int sh = std::min(90, std::max(18, out_height / 4));
 
+        bool tele_clarity_blurred = false;
         if (al.valid) {
-            // Apply inverse LSC on 640x360 downscaled tele_bgr BEFORE warp so edge gains match sensor coords
+            // Fast 2x YUV420 downscale BEFORE cvtColor for <=960w canvases (4x fewer Tele pixels -> ~3x faster!)
+            double tele_scale_inv = 1.0;
+            if (out_width <= 960 && frame.tele.width >= 1280 && frame.tele.height >= 720 &&
+                (frame.tele.format == domain::PixelFormat::NV12 ||
+                 frame.tele.format == domain::PixelFormat::NV21)) {
+                const int tw = frame.tele.width / 2;
+                const int th = frame.tele.height / 2;
+                cv::Mat ty_src(frame.tele.height, frame.tele.width, CV_8UC1,
+                               const_cast<uint8_t*>(frame.tele.YPlane()),
+                               static_cast<size_t>(frame.tele.YStride()));
+                cv::Mat tuv_src(frame.tele.height / 2, frame.tele.width / 2, CV_8UC2,
+                                const_cast<uint8_t*>(frame.tele.UvPlane()),
+                                static_cast<size_t>(frame.tele.UvStride()));
+                cv::Mat ty_s, tuv_s;
+                cv::resize(ty_src, ty_s, cv::Size(tw, th), 0, 0, cv::INTER_AREA);
+                cv::resize(tuv_src, tuv_s, cv::Size(tw / 2, th / 2), 0, 0, cv::INTER_NEAREST);
+                cv::cvtColorTwoPlane(ty_s, tuv_s, tele_bgr,
+                                     (frame.tele.format == domain::PixelFormat::NV21)
+                                         ? cv::COLOR_YUV2BGR_NV21
+                                         : cv::COLOR_YUV2BGR_NV12);
+                tele_scale_inv = 0.5;
+            } else {
+                Nv12ToBgrZeroCopy(frame.tele, tele_bgr);
+            }
+            // Apply inverse LSC on tele_bgr BEFORE warp so edge gains match sensor coords
             if (tele_lsc && tele_lsc->IsActive() && !tele_bgr.empty()) {
                 (void)tele_lsc->ApplyBgr(tele_bgr.data, tele_bgr.cols, tele_bgr.rows,
                                          static_cast<int>(tele_bgr.step));
@@ -1930,8 +2248,7 @@ CamResult ZoomSatController::RenderZoomJpeg(const domain::SyncedDualFrame& frame
             const double w_pure = static_cast<double>(alpha) * static_cast<double>(alpha);
             cv::Mat M = M_align * (1.0 - w_pure) + M_pure * w_pure;
 
-            cv::warpAffine(tele_bgr, tele_view, M, cv::Size(out_width, out_height),
-                           cv::INTER_LINEAR | cv::WARP_INVERSE_MAP, cv::BORDER_REPLICATE);
+            FastWarpAffineBgr(tele_bgr, tele_view, M, cv::Size(out_width, out_height));
 
             // Fast corner coverage check: when all 4 output corners map strictly inside tele_bgr
             // (always true for z >= 1.02*s!), skip ones_mask allocation & second warpAffine copy!
@@ -1953,7 +2270,17 @@ CamResult ZoomSatController::RenderZoomJpeg(const domain::SyncedDualFrame& frame
             }
         } else {
             const float tele_z = std::max(1.0f, z / s);
-            CropZoomBgr(tele_bgr, tele_z, out_width, out_height, tele_view);
+            YuvZoomPostOp xf_t_post{};
+            xf_t_post.prefer_linear = true;
+            if (alpha < 0.85f) {
+                const double sig = 1.1 * static_cast<double>(1.0f - alpha);
+                if (sig >= 0.20) xf_t_post.blur_sigma = sig;
+            }
+            xf_t_post.scratch_y = scratch_lock.owns_lock() ? &scratch_y_up_ : nullptr;
+            xf_t_post.scratch_uv = scratch_lock.owns_lock() ? &scratch_uv_up_ : nullptr;
+            tele_clarity_blurred = CropZoomNv12ToBgr(
+                frame.tele, tele_z, out_width, out_height, tele_view,
+                0.0f, 0.0f, false, 1.40f, 0.45f, 0.50f, &xf_t_post);
             if (tele_lsc && tele_lsc->IsActive() && !tele_view.empty()) {
                 const float inv_z = 1.0f / tele_z;
                 const float u0 = 0.5f - 0.5f * inv_z;
@@ -1962,12 +2289,11 @@ CamResult ZoomSatController::RenderZoomJpeg(const domain::SyncedDualFrame& frame
             }
         }
 
-        // Progressive clarity ramp: softly match Wide's resolution at low alpha (sigma: 1.1 -> 0.0)
-        // so clarity increases smoothly across handoff instead of popping abruptly!
-        if (alpha < 0.90f && !tele_view.empty()) {
+        // Progressive clarity ramp fallback when not already fused on Tele Y-plane
+        if (!tele_clarity_blurred && alpha < 0.85f && !tele_view.empty()) {
             const double sig = 1.1 * static_cast<double>(1.0f - alpha);
             if (sig >= 0.20) {
-                cv::GaussianBlur(tele_view, tele_view, cv::Size(5, 5), sig);
+                cv::GaussianBlur(tele_view, tele_view, cv::Size(3, 3), sig);
             }
         }
 
@@ -1982,8 +2308,8 @@ CamResult ZoomSatController::RenderZoomJpeg(const domain::SyncedDualFrame& frame
         const bool do_ag = anti_ghost_.load(std::memory_order_relaxed);
         QuarterResPair qr{};
         if ((do_cm || do_ag) && !wide_view.empty() && !tele_view.empty()) {
-            cv::resize(wide_view, qr.ws, cv::Size(sw, sh), 0, 0, cv::INTER_AREA);
-            cv::resize(tele_view, qr.ts, cv::Size(sw, sh), 0, 0, cv::INTER_AREA);
+            cv::resize(wide_view, qr.ws, cv::Size(sw, sh), 0, 0, cv::INTER_LINEAR);
+            cv::resize(tele_view, qr.ts, cv::Size(sw, sh), 0, 0, cv::INTER_LINEAR);
             cv::Mat mask;
             if (!tele_valid_small.empty() && tele_valid_small.size() == cv::Size(sw, sh)) {
                 mask = tele_valid_small;
@@ -2066,9 +2392,11 @@ CamResult ZoomSatController::RenderZoomJpeg(const domain::SyncedDualFrame& frame
     // Kills static pixel shimmer/dancing while snapping moving/panning/zooming pixels to 100% cur.
     const int active_cam_id = (alpha <= 0.001f) ? 0 : ((alpha >= 0.999f) ? 1 : 2);
     const uint64_t active_seq = (active_cam_id == 1) ? frame.tele.seq : frame.wide.seq;
-    if (tnr_active && z >= 1.35f) {
+    if (!scratch_lock.owns_lock()) {
+        scratch_lock.lock();
+    }
+    if (tnr_active && z >= 1.35f && active_cam_id != 2) {
         const float tnr_str = zoom_tnr_strength_.load(std::memory_order_relaxed);
-        std::lock_guard<std::mutex> lock(tnr_mtx_);
         const bool need_reset = (std::fabs(z - tnr_prev_z_) > 0.015f) ||
                                 (active_cam_id != tnr_prev_cam_) ||
                                 (active_seq == tnr_prev_seq_);
@@ -2080,17 +2408,62 @@ CamResult ZoomSatController::RenderZoomJpeg(const domain::SyncedDualFrame& frame
         tnr_prev_z_ = z;
         tnr_prev_cam_ = active_cam_id;
         tnr_prev_seq_ = active_seq;
+    } else if (active_cam_id == 2) {
+        // Cross-fade transition is transient (~180ms): invalidate TNR history cleanly without 2.76MB copy
+        tnr_prev_cam_ = 2;
+        tnr_prev_z_ = z;
+        tnr_prev_seq_ = active_seq;
     } else {
-        std::lock_guard<std::mutex> lock(tnr_mtx_);
         if (!tnr_prev_bgr_.empty()) {
-            tnr_prev_bgr_.release();  // Reclaim ~0.69MB immediately when back at 1.0x!
+            tnr_prev_bgr_.release();  // Reclaim memory immediately when back at 1.0x!
+        }
+        if (!scratch_blur_.empty()) {
+            scratch_blur_.release();
+        }
+        if (!scratch_y_up_.empty()) {
+            scratch_y_up_.release();
+        }
+        if (!scratch_uv_up_.empty()) {
+            scratch_uv_up_.release();
+        }
+    }
+    scratch_lock.unlock();
+
+    if (draw_hud) {
+        DrawZoomHud(canvas, has_wide, has_tele, alpha, cf_weight_applied > 0.02f);
+    }
+
+    return CAM_RESULT_SUCCESS;
+}
+
+void ZoomSatController::DrawZoomHud(cv::Mat& canvas,
+                                    bool has_wide,
+                                    bool has_tele,
+                                    float blend_alpha,
+                                    bool center_fusion_active) const {
+    if (canvas.empty() || canvas.cols < 64 || canvas.rows < 40) return;
+    const float z = GetZoomRatio();
+    const auto al = aligner_.GetAlignment();
+    float h_start = 1.55f, h_end = 1.85f, s = kDefaultOpticalScale;
+    ComputeHandoffParams(al, h_start, h_end, s);
+    const auto msrc = main_source_.load(std::memory_order_relaxed);
+    float alpha = blend_alpha;
+    if (alpha < 0.0f) {
+        if (!has_wide) alpha = 1.0f;
+        else if (!has_tele) alpha = 0.0f;
+        else if (msrc == domain::MainCameraSource::FORCE_WIDE) alpha = 0.0f;
+        else if (msrc == domain::MainCameraSource::FORCE_TELE) alpha = 1.0f;
+        else if (z <= h_start) alpha = 0.0f;
+        else if (z >= h_end) alpha = 1.0f;
+        else {
+            const float lin_a = (z - h_start) / std::max(0.01f, h_end - h_start);
+            alpha = lin_a * lin_a * (3.0f - 2.0f * lin_a);
         }
     }
 
-    // Compact SAT Zoom HUD bar
-    cv::rectangle(canvas, cv::Point(0, 0), cv::Point(out_width, 32),
+    cv::rectangle(canvas, cv::Point(0, 0), cv::Point(canvas.cols, 32),
                   cv::Scalar(16, 18, 22), cv::FILLED);
-    const char* active_str = (alpha <= 0.001f) ? (cf_weight_applied > 0.02f ? "WIDE+CF" : "WIDE")
+    const char* active_str = (alpha <= 0.001f) ? (center_fusion_active ? "WIDE+CF" : "WIDE")
                                                : ((alpha >= 0.999f) ? "TELE" : "FUSION");
     if (!has_wide && has_tele && z < h_start && msrc == domain::MainCameraSource::AUTO_SAT) {
         active_str = "WARMUP_WIDE";
@@ -2109,7 +2482,21 @@ CamResult ZoomSatController::RenderZoomJpeg(const domain::SyncedDualFrame& frame
                 cv::FONT_HERSHEY_SIMPLEX, 0.52,
                 al.locked ? cv::Scalar(80, 240, 140) : cv::Scalar(80, 200, 255),
                 1, cv::LINE_AA);
+}
 
+CamResult ZoomSatController::RenderZoomJpeg(const domain::SyncedDualFrame& frame,
+                                            int out_width,
+                                            int out_height,
+                                            int jpeg_quality,
+                                            std::vector<uint8_t>& out_jpeg,
+                                            const ports::IFrameComposer::BgrTileHook& post_hook,
+                                            const ColorShadingCorrector* tele_lsc) const {
+    CAM_TRACE_SCOPE(TRACE_MASK_ZOOM, "SAT::RenderZoomJpeg");
+    cv::Mat canvas;
+    CamResult r = RenderZoomFrame(frame, out_width, out_height, canvas, post_hook, tele_lsc, true);
+    if (CAM_FAILED(r)) {
+        return r;
+    }
     const std::vector<int> params = {cv::IMWRITE_JPEG_QUALITY, jpeg_quality};
     if (!cv::imencode(".jpg", canvas, out_jpeg, params)) {
         return CAM_RESULT_E_FAILED;

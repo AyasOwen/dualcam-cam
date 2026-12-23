@@ -215,6 +215,8 @@ void HttpMjpegServer::HandleClient(int client_fd) {
         ServeLsc(client_fd, path);
     } else if (path == "/format" || path.rfind("/format?", 0) == 0) {
         ServeFormat(client_fd, path);
+    } else if (path == "/local-preview" || path.rfind("/local-preview?", 0) == 0) {
+        ServeLocalPreview(client_fd, path);
     } else {
         const char* resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\n\r\nNot Found";
         (void)SendAll(client_fd, resp, std::strlen(resp));
@@ -511,7 +513,8 @@ void HttpMjpegServer::ServeStats(int client_fd) {
         CAM_TRACE_COUNTER(TRACE_MASK_MEM, "App_RSS_KB", static_cast<int64_t>(rss_mb * 1024.0));
         CAM_TRACE_COUNTER(TRACE_MASK_MEM, "App_PSS_KB", static_cast<int64_t>(pss_mb * 1024.0));
     }
-    char body[1280];
+    const auto lp = service_->GetLocalPreviewStats();
+    char body[1536];
     const int blen = std::snprintf(
         body, sizeof(body),
         "{\"mode\":\"%s\",\"wideFps\":%.1f,\"teleFps\":%.1f,\"deltaMs\":%.3f,"
@@ -523,7 +526,9 @@ void HttpMjpegServer::ServeStats(int client_fd) {
         "\"threeASync\":\"%s\",\"threeAConverged\":%s,\"threeAUpdates\":%llu,"
         "\"expDeltaUs\":%lld,\"gainDelta\":%.2f,\"cctDelta\":%d,"
         "\"yDelta\":%.1f,\"cbDelta\":%.1f,\"crDelta\":%.1f,"
-        "\"previewClients\":%d,\"previewOnDemand\":%s,\"previewSkipped\":%llu}\n",
+        "\"previewClients\":%d,\"previewOnDemand\":%s,\"previewSkipped\":%llu,"
+        "\"localPreviewDemand\":%s,\"localPreviewFps\":%.1f,\"localPreviewRenderMs\":%.2f,"
+        "\"localPreviewFrames\":%llu}\n",
         domain::SensorPowerModeToStr(mode), st.wide_fps, st.tele_fps,
         static_cast<double>(st.last_phase_delta_us) / 1000.0,
         st.sync_locked ? "true" : "false",
@@ -552,7 +557,11 @@ void HttpMjpegServer::ServeStats(int client_fd) {
         static_cast<double>(a3.cr_delta),
         active_mjpeg_clients_.load(std::memory_order_relaxed),
         service_->IsOnDemandPreviewEnabled() ? "true" : "false",
-        static_cast<unsigned long long>(service_->GetPreviewSkippedCount()));
+        static_cast<unsigned long long>(service_->GetPreviewSkippedCount()),
+        lp.local_demand_enabled ? "true" : "false",
+        lp.preview_fps,
+        lp.last_render_ms,
+        static_cast<unsigned long long>(lp.rendered_frames));
 
     char hdr[160];
     const int hlen = std::snprintf(
@@ -618,6 +627,51 @@ void HttpMjpegServer::ServeVideoStream(int client_fd, const std::string& path) {
         body, sizeof(body),
         "{\"result\":\"%s\",\"videoStream\":\"%s\",\"outputPrefix\":\"%s\"}\n",
         CamResultToStr(res), enable ? "STARTED" : "STOPPED", prefix.c_str());
+
+    char hdr[160];
+    const int hlen = std::snprintf(
+        hdr, sizeof(hdr),
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n",
+        blen);
+    (void)SendAll(client_fd, hdr, static_cast<size_t>(hlen));
+    (void)SendAll(client_fd, body, static_cast<size_t>(blen));
+}
+
+void HttpMjpegServer::ServeLocalPreview(int client_fd, const std::string& path) {
+    CamResult res = CAM_RESULT_SUCCESS;
+    if (path.find("demand=1") != std::string::npos || path.find("demand=true") != std::string::npos) {
+        service_->SetLocalPreviewDemand(true);
+    } else if (path.find("demand=0") != std::string::npos || path.find("demand=false") != std::string::npos) {
+        service_->SetLocalPreviewDemand(false);
+    }
+    std::string rec_path;
+    if (path.find("record=start") != std::string::npos) {
+        res = service_->SetLocalPreviewRecording(true, &rec_path);
+    } else if (path.find("record=stop") != std::string::npos) {
+        res = service_->SetLocalPreviewRecording(false, &rec_path);
+    }
+    const auto st = service_->GetLocalPreviewStats();
+    const std::string& rpath = rec_path.empty() ? st.recording_path : rec_path;
+    char body[768];
+    const int blen = std::snprintf(
+        body, sizeof(body),
+        "{\"result\":\"%s\",\"demandActive\":%s,\"localDemand\":%s,\"recording\":%s,"
+        "\"httpSubscribers\":%d,\"renderedFrames\":%llu,\"previewFps\":%.2f,"
+        "\"lastRenderMs\":%.2f,\"avgRenderMs\":%.2f,\"maxRenderMs\":%.2f,"
+        "\"width\":%d,\"height\":%d,\"recordingPath\":\"%s\"}\n",
+        CamResultToStr(res),
+        st.demand_active ? "true" : "false",
+        st.local_demand_enabled ? "true" : "false",
+        st.recording_active ? "true" : "false",
+        st.http_subscribers,
+        static_cast<unsigned long long>(st.rendered_frames),
+        st.preview_fps,
+        st.last_render_ms,
+        st.avg_render_ms,
+        st.max_render_ms,
+        st.width,
+        st.height,
+        rpath.c_str());
 
     char hdr[160];
     const int hlen = std::snprintf(

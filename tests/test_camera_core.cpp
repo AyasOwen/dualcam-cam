@@ -1,5 +1,6 @@
 #include <pthread.h>
 #include <sched.h>
+#include <sys/resource.h>
 #include <unistd.h>
 
 #include <chrono>
@@ -5060,6 +5061,400 @@ int main() {
             REQUIRE(CAM_SUCCEEDED(ev_svc.SetThreeASyncMode(cam::domain::ThreeASyncMode::MASTER_SLAVE_ALL)));
             REQUIRE(std::fabs(ev_tele->last_ev) < 0.01f);
         }
+    }
+
+    // 46. Item 9: Local 1280x720 Full-Res Preview Decoupling, Lossless NV12 Recording & HTTP Downscale Egress
+    {
+        const std::string lp_dir = "/tmp/cam_test_local_preview_item9";
+        std::error_code ec;
+        std::filesystem::remove_all(lp_dir, ec);
+
+        struct Nv12PreviewMockSource final : public cam::ports::ICameraSource {
+            cam::domain::CameraProfile prof_{};
+            bool open_{false};
+            uint64_t seq_{0};
+            CamResult Open(const cam::domain::CameraProfile& p) override {
+                prof_ = p;
+                open_ = true;
+                return CAM_RESULT_SUCCESS;
+            }
+            CamResult ReadFrame(cam::domain::FrameBuffer& out) override {
+                if (!open_) return CAM_RESULT_E_NOT_READY;
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                out.camera_id = prof_.id;
+                out.format = cam::domain::PixelFormat::NV12;
+                out.width = prof_.width;
+                out.height = prof_.height;
+                out.stride = prof_.width;
+                out.uv_stride = prof_.width;
+                out.channels = 1;
+                const size_t y_bytes = static_cast<size_t>(prof_.width) * static_cast<size_t>(prof_.height);
+                out.data.assign(y_bytes + y_bytes / 2U, 128U);
+                for (int y = 0; y < prof_.height; ++y) {
+                    std::memset(out.data.data() + static_cast<size_t>(y) * static_cast<size_t>(prof_.width),
+                                static_cast<int>((40 + (y & 0x7F)) & 0xFF),
+                                static_cast<size_t>(prof_.width));
+                }
+                out.seq = ++seq_;
+                out.sof_ts_us = 2000000ULL + seq_ * 16667ULL;
+                out.eof_ts_us = out.sof_ts_us + 500ULL;
+                out.valid = true;
+                return CAM_RESULT_SUCCESS;
+            }
+            CamResult Close() override { open_ = false; return CAM_RESULT_SUCCESS; }
+            bool IsOpen() const override { return open_; }
+        };
+
+        auto w_lp = std::make_shared<Nv12PreviewMockSource>();
+        auto t_lp = std::make_shared<Nv12PreviewMockSource>();
+        auto cfg_lp = std::make_shared<cam::adapters::outbound::TxtConfigProvider>(
+            std::filesystem::exists("config/cam_override_settings.txt")
+                ? "config/cam_override_settings.txt"
+                : "../config/cam_override_settings.txt");
+        auto comp_lp = std::make_shared<MockComposer>();
+        cam::application::DualCameraService svc_lp(
+            w_lp, t_lp, cfg_lp, std::make_shared<MockKmdControl>(), comp_lp, lp_dir, 4);
+        cam::domain::CameraProfile wp_lp{cam::domain::CameraId::WIDE, 0, 1280, 720, 60, "WIDE"};
+        cam::domain::CameraProfile tp_lp{cam::domain::CameraId::TELE, 1, 1280, 720, 60, "TELE"};
+        REQUIRE(CAM_SUCCEEDED(svc_lp.Initialize(wp_lp, tp_lp)));
+        REQUIRE(CAM_SUCCEEDED(svc_lp.Start()));
+
+        // Wait for first frame
+        cam::application::LocalPreviewFrame pf{};
+        bool got_frame = false;
+        for (int i = 0; i < 40; ++i) {
+            if (CAM_SUCCEEDED(svc_lp.GetLatestPreviewFrame(pf)) && pf.width == 1280 && pf.height == 720) {
+                got_frame = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        REQUIRE(got_frame);
+        REQUIRE(pf.bgr_data.size() == 1280U * 720U * 3U);
+
+        // 46a. LocalPreviewDemand & HTTP subscriber compose HasPreviewDemand()
+        REQUIRE(!svc_lp.IsLocalPreviewDemand());
+        REQUIRE(!svc_lp.HasPreviewDemand());
+        svc_lp.SetLocalPreviewDemand(true);
+        REQUIRE(svc_lp.IsLocalPreviewDemand());
+        REQUIRE(svc_lp.HasPreviewDemand());
+
+        // Let background PreviewRenderLoop render several 1280x720 frames
+        std::this_thread::sleep_for(std::chrono::milliseconds(120));
+        const auto lp_st = svc_lp.GetLocalPreviewStats();
+        REQUIRE(lp_st.demand_active);
+        REQUIRE(lp_st.local_demand_enabled);
+        REQUIRE(lp_st.rendered_frames >= 2U);
+        REQUIRE(lp_st.width == 1280);
+        REQUIRE(lp_st.height == 720);
+
+        // 46b. HTTP GetLatestJpeg(ZOOM_SAT) reads 1280x720 cache & downscales only at HTTP egress
+        std::vector<uint8_t> jpg_stream, jpg_snap;
+        REQUIRE(CAM_SUCCEEDED(svc_lp.GetLatestJpeg(cam::domain::PreviewMode::ZOOM_SAT, jpg_stream, true)));
+        cv::Mat dec_stream = cv::imdecode(jpg_stream, cv::IMREAD_COLOR);
+        REQUIRE(!dec_stream.empty() && dec_stream.cols == 640 && dec_stream.rows == 360);
+
+        REQUIRE(CAM_SUCCEEDED(svc_lp.GetLatestJpeg(cam::domain::PreviewMode::ZOOM_SAT, jpg_snap, false)));
+        cv::Mat dec_snap = cv::imdecode(jpg_snap, cv::IMREAD_COLOR);
+        REQUIRE(!dec_snap.empty() && dec_snap.cols == 960 && dec_snap.rows == 540);
+
+        // 46c. Lossless 1280x720 NV12 recording produces valid 1280x720 NV12 frames + .meta.txt
+        std::string rec_path;
+        REQUIRE(CAM_SUCCEEDED(svc_lp.SetLocalPreviewRecording(true, &rec_path)));
+        REQUIRE(svc_lp.GetLocalPreviewStats().recording_active);
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        REQUIRE(CAM_SUCCEEDED(svc_lp.SetLocalPreviewRecording(false, &rec_path)));
+        REQUIRE(!svc_lp.GetLocalPreviewStats().recording_active);
+        REQUIRE(!rec_path.empty());
+        REQUIRE(std::filesystem::exists(rec_path));
+        const size_t nv12_frame_bytes = 1280U * 720U * 3U / 2U;
+        const size_t rec_bytes = std::filesystem::file_size(rec_path);
+        REQUIRE(rec_bytes >= nv12_frame_bytes);
+        REQUIRE((rec_bytes % nv12_frame_bytes) == 0U);
+        REQUIRE(std::filesystem::exists(rec_path + ".meta.txt"));
+
+        // 46d. Turning off LocalPreviewDemand with 0 HTTP subscribers clears HasPreviewDemand()
+        svc_lp.SetLocalPreviewDemand(false);
+        REQUIRE(!svc_lp.IsLocalPreviewDemand());
+        REQUIRE(!svc_lp.HasPreviewDemand());
+
+        REQUIRE(CAM_SUCCEEDED(svc_lp.Stop()));
+        std::filesystem::remove_all(lp_dir, ec);
+    }
+
+    // 47. ThreeASyncController UNLOCK_AUTO preserves converged AWB gains (no 0.3s (1,1,1,1) magenta flash)
+    {
+        struct MockUnlock3ASource final : public cam::ports::ICameraSource {
+            bool Supports3AControl() const noexcept override { return true; }
+            cam::domain::Sensor3ACapability Get3ACapability() const noexcept override {
+                cam::domain::Sensor3ACapability cap{};
+                cap.supports_hw_ae = true;
+                cap.supports_hw_awb = true;
+                cap.supports_hw_ccm = true;
+                cap.min_exp_ns = 100000ULL;
+                cap.max_exp_ns = 16166667ULL;
+                cap.min_gain = 1.0f;
+                cap.max_gain = 10.625f;
+                cap.min_isp_gain = 1.0f;
+                cap.max_isp_gain = 8.0f;
+                return cap;
+            }
+            CamResult Apply3AControl(const cam::domain::Sensor3AControl& ctrl) override {
+                history.push_back(ctrl);
+                last_ctrl = ctrl;
+                return CAM_RESULT_SUCCESS;
+            }
+            CamResult Open(const cam::domain::CameraProfile&) override { return CAM_RESULT_SUCCESS; }
+            CamResult ReadFrame(cam::domain::FrameBuffer&) override { return CAM_RESULT_E_NOT_READY; }
+            CamResult Close() override { return CAM_RESULT_SUCCESS; }
+            bool IsOpen() const override { return true; }
+
+            cam::domain::Sensor3AControl last_ctrl{};
+            std::vector<cam::domain::Sensor3AControl> history;
+        };
+
+        auto make_pair_with_awb = [](float wr, float wb, float tr, float tb) {
+            cam::domain::SyncedDualFrame p{};
+            auto init_fb = [](cam::domain::FrameBuffer& fb, cam::domain::CameraId id) {
+                fb.valid = true;
+                fb.camera_id = id;
+                fb.format = cam::domain::PixelFormat::NV12;
+                fb.width = 64;
+                fb.height = 36;
+                fb.stride = 64;
+                fb.uv_stride = 64;
+                fb.data.assign(64U * 36U * 3U / 2U, 128U);
+                fb.meta.exposure_ns = 12000000ULL;
+                fb.meta.frame_duration_ns = 16666667ULL;
+                fb.meta.analog_gain = 4.0f;
+                fb.meta.isp_digital_gain = 1.25f;
+                fb.meta.awb_valid = true;
+                fb.meta.ccm_valid = true;
+                const float ccm[9] = {1.50f, -0.35f, -0.15f, -0.10f, 1.25f, -0.15f, -0.05f, -0.30f, 1.35f};
+                for (int i = 0; i < 9; ++i) fb.meta.ccm[i] = ccm[i];
+            };
+            init_fb(p.wide, cam::domain::CameraId::WIDE);
+            init_fb(p.tele, cam::domain::CameraId::TELE);
+            p.wide.meta.awb_gains[0] = wr;
+            p.wide.meta.awb_gains[1] = 1.0f;
+            p.wide.meta.awb_gains[2] = 1.0f;
+            p.wide.meta.awb_gains[3] = wb;
+            p.tele.meta.awb_gains[0] = tr;
+            p.tele.meta.awb_gains[1] = 1.0f;
+            p.tele.meta.awb_gains[2] = 1.0f;
+            p.tele.meta.awb_gains[3] = tb;
+            return p;
+        };
+
+        // 47a. Direct MASTER_SLAVE_ALL -> OFF UNLOCK_AUTO preserves converged AWB gains & AE/CCM
+        {
+            auto slave = std::make_shared<MockUnlock3ASource>();
+            cam::application::ThreeASyncController ctrl(slave, cam::domain::ThreeASyncMode::MASTER_SLAVE_ALL);
+            auto pair = make_pair_with_awb(1.58f, 1.50f, 1.55f, 1.48f);
+
+            cam::application::ThreeASyncDecision d_lock{};
+            REQUIRE(CAM_SUCCEEDED(ctrl.ComputeMasterDecision(pair, d_lock)));
+            REQUIRE(d_lock.should_apply_hw);
+            REQUIRE(d_lock.target_ctrl.manual_ae && d_lock.target_ctrl.manual_awb);
+            REQUIRE(CAM_SUCCEEDED(ctrl.ApplySlaveControl(d_lock)));
+            const float locked_r = slave->last_ctrl.awb_gains[0];
+            const float locked_b = slave->last_ctrl.awb_gains[3];
+            REQUIRE(locked_r > 1.30f && locked_b > 1.30f);
+
+            REQUIRE(CAM_SUCCEEDED(ctrl.SetMode(cam::domain::ThreeASyncMode::OFF)));
+            cam::application::ThreeASyncDecision d_unlock{};
+            REQUIRE(CAM_SUCCEEDED(ctrl.ComputeMasterDecision(pair, d_unlock)));
+            REQUIRE(d_unlock.should_apply_hw);
+            REQUIRE(!d_unlock.target_ctrl.manual_ae);
+            REQUIRE(!d_unlock.target_ctrl.manual_awb);
+            REQUIRE(!d_unlock.target_ctrl.apply_ccm);
+            // MUST NOT reset AWB gains to (1.00, 1.00, 1.00, 1.00) on UNLOCK_AUTO!
+            REQUIRE(std::fabs(d_unlock.target_ctrl.awb_gains[0] - locked_r) < 0.02f);
+            REQUIRE(std::fabs(d_unlock.target_ctrl.awb_gains[3] - locked_b) < 0.02f);
+            REQUIRE(CAM_SUCCEEDED(ctrl.ApplySlaveControl(d_unlock)));
+            REQUIRE(std::fabs(slave->last_ctrl.awb_gains[0] - locked_r) < 0.02f);
+            REQUIRE(std::fabs(slave->last_ctrl.awb_gains[3] - locked_b) < 0.02f);
+        }
+
+        // 47b. S5 sequence: MASTER_SLAVE_ALL -> MASTER_SLAVE_AE -> OFF still preserves non-unity AWB gains
+        {
+            auto slave = std::make_shared<MockUnlock3ASource>();
+            cam::application::ThreeASyncController ctrl(slave, cam::domain::ThreeASyncMode::MASTER_SLAVE_ALL);
+            auto pair = make_pair_with_awb(1.58f, 1.50f, 1.55f, 1.48f);
+
+            cam::application::ThreeASyncDecision d1{};
+            REQUIRE(CAM_SUCCEEDED(ctrl.ComputeMasterDecision(pair, d1)));
+            REQUIRE(CAM_SUCCEEDED(ctrl.ApplySlaveControl(d1)));
+
+            REQUIRE(CAM_SUCCEEDED(ctrl.SetMode(cam::domain::ThreeASyncMode::MASTER_SLAVE_AE)));
+            cam::application::ThreeASyncDecision d2{};
+            REQUIRE(CAM_SUCCEEDED(ctrl.ComputeMasterDecision(pair, d2)));
+            REQUIRE(d2.should_apply_hw);
+            REQUIRE(d2.target_ctrl.manual_ae && !d2.target_ctrl.manual_awb);
+            REQUIRE(CAM_SUCCEEDED(ctrl.ApplySlaveControl(d2)));
+
+            REQUIRE(CAM_SUCCEEDED(ctrl.SetMode(cam::domain::ThreeASyncMode::OFF)));
+            cam::application::ThreeASyncDecision d3{};
+            REQUIRE(CAM_SUCCEEDED(ctrl.ComputeMasterDecision(pair, d3)));
+            REQUIRE(d3.should_apply_hw);
+            REQUIRE(!d3.target_ctrl.manual_ae && !d3.target_ctrl.manual_awb);
+            REQUIRE(d3.target_ctrl.awb_gains[0] > 1.30f);
+            REQUIRE(d3.target_ctrl.awb_gains[3] > 1.30f);
+            REQUIRE(CAM_SUCCEEDED(ctrl.ApplySlaveControl(d3)));
+        }
+    }
+
+    // 48. 1280x720 ZoomSatController fast render latency budget (Pure Wide / Cross-Fade / Pure Tele)
+    {
+        cam::domain::SyncedDualFrame f{};
+        auto fill_nv12_1280x720 = [](cam::domain::FrameBuffer& fb, cam::domain::CameraId id, uint8_t base_y) {
+            fb.valid = true;
+            fb.camera_id = id;
+            fb.format = cam::domain::PixelFormat::NV12;
+            fb.width = 1280;
+            fb.height = 720;
+            fb.stride = 1280;
+            fb.uv_stride = 1280;
+            fb.seq = 10;
+            const size_t y_bytes = 1280U * 720U;
+            fb.data.assign(y_bytes + y_bytes / 2U, 128U);
+            for (int y = 0; y < 720; ++y) {
+                uint8_t* row = fb.data.data() + static_cast<size_t>(y) * 1280U;
+                for (int x = 0; x < 1280; ++x) {
+                    row[x] = static_cast<uint8_t>((base_y + ((x >> 3) ^ (y >> 3))) & 0xFF);
+                }
+            }
+        };
+        fill_nv12_1280x720(f.wide, cam::domain::CameraId::WIDE, 90);
+        fill_nv12_1280x720(f.tele, cam::domain::CameraId::TELE, 95);
+
+        cam::application::ZoomSatController sat;
+        sat.SetSmoothDurationMs(0);
+        sat.SetDefaultOpticalScale(2.45f);
+        sat.SetShadowToeParams(true, 0.55f, 0.55f);
+
+        // Warm up & measure 1.0x Pure Wide, 2.60x Cross-Fade, 4.0x Pure Tele at 1280x720
+        cv::Mat out;
+        auto bench_zoom = [&](float z, int iters) -> double {
+            REQUIRE(CAM_SUCCEEDED(sat.SetZoomRatio(z)));
+            REQUIRE(CAM_SUCCEEDED(sat.RenderZoomFrame(f, 1280, 720, out)));
+            REQUIRE(out.cols == 1280 && out.rows == 720);
+            const auto t0 = std::chrono::steady_clock::now();
+            for (int i = 0; i < iters; ++i) {
+                ++f.wide.seq;
+                ++f.tele.seq;
+                REQUIRE(CAM_SUCCEEDED(sat.RenderZoomFrame(f, 1280, 720, out)));
+            }
+            const auto t1 = std::chrono::steady_clock::now();
+            return std::chrono::duration<double, std::milli>(t1 - t0).count() / static_cast<double>(iters);
+        };
+
+        const double ms_wide = bench_zoom(1.0f, 8);
+        const double ms_xfade = bench_zoom(2.60f, 6);
+        const double ms_tele = bench_zoom(4.0f, 8);
+        std::cout << "[test_camera_core] 1280x720 SAT render avg: 1.0x=" << ms_wide
+                  << "ms 2.60x=" << ms_xfade << "ms 4.0x=" << ms_tele << "ms\n";
+        REQUIRE(ms_wide < 15.0);
+        REQUIRE(ms_xfade < 25.0);
+        REQUIRE(ms_tele < 15.0);
+    }
+
+    // 49. DemoteCurrentThreadPriority (SCHED_BATCH + nice >= 10) & early DMA-BUF slot release in PreviewRenderLoop
+    {
+        bool demote_ok = false;
+        int observed_nice = 0;
+        int observed_policy = SCHED_OTHER;
+        std::thread bg_thr([&]() {
+            demote_ok = cam::core::DemoteCurrentThreadPriority("TestPrevRender", 10, true);
+            errno = 0;
+            observed_nice = ::getpriority(PRIO_PROCESS, 0);
+            struct sched_param sp{};
+            (void)::pthread_getschedparam(::pthread_self(), &observed_policy, &sp);
+        });
+        bg_thr.join();
+        REQUIRE(demote_ok);
+        REQUIRE(observed_nice >= 10);
+        REQUIRE(observed_policy == SCHED_BATCH);
+
+        // Verify LocalPreviewFrame & GetLatestJpeg(ZOOM_SAT) do NOT pin old native_owner DMA-BUF handles
+        const std::string slot_dir = "/tmp/cam_test_preview_slot_release";
+        std::error_code ec;
+        std::filesystem::remove_all(slot_dir, ec);
+
+        struct OwnerTrackingSource final : public cam::ports::ICameraSource {
+            cam::domain::CameraProfile prof_{};
+            bool open_{false};
+            uint64_t seq_{0};
+            std::mutex mtx;
+            std::vector<std::weak_ptr<int>> issued_owners;
+
+            CamResult Open(const cam::domain::CameraProfile& p) override {
+                prof_ = p;
+                open_ = true;
+                return CAM_RESULT_SUCCESS;
+            }
+            CamResult ReadFrame(cam::domain::FrameBuffer& out) override {
+                if (!open_) return CAM_RESULT_E_NOT_READY;
+                std::this_thread::sleep_for(std::chrono::milliseconds(8));
+                out.camera_id = prof_.id;
+                out.format = cam::domain::PixelFormat::NV12;
+                out.width = prof_.width;
+                out.height = prof_.height;
+                out.stride = prof_.width;
+                out.uv_stride = prof_.width;
+                out.channels = 1;
+                const size_t y_bytes = static_cast<size_t>(prof_.width) * static_cast<size_t>(prof_.height);
+                out.data.assign(y_bytes + y_bytes / 2U, 128U);
+                auto owner = std::make_shared<int>(static_cast<int>(seq_ + 1));
+                out.native_owner = owner;
+                {
+                    std::lock_guard<std::mutex> lk(mtx);
+                    issued_owners.push_back(owner);
+                }
+                out.seq = ++seq_;
+                out.sof_ts_us = 3000000ULL + seq_ * 16667ULL;
+                out.eof_ts_us = out.sof_ts_us + 500ULL;
+                out.valid = true;
+                return CAM_RESULT_SUCCESS;
+            }
+            CamResult Close() override { open_ = false; return CAM_RESULT_SUCCESS; }
+            bool IsOpen() const override { return open_; }
+            size_t LiveOwnerCount() {
+                std::lock_guard<std::mutex> lk(mtx);
+                size_t live = 0;
+                for (const auto& wp : issued_owners) {
+                    if (!wp.expired()) ++live;
+                }
+                return live;
+            }
+        };
+
+        auto w_tr = std::make_shared<OwnerTrackingSource>();
+        auto t_tr = std::make_shared<OwnerTrackingSource>();
+        auto cfg_tr = std::make_shared<cam::adapters::outbound::TxtConfigProvider>(
+            std::filesystem::exists("config/cam_override_settings.txt")
+                ? "config/cam_override_settings.txt"
+                : "../config/cam_override_settings.txt");
+        cam::application::DualCameraService svc_tr(
+            w_tr, t_tr, cfg_tr, std::make_shared<MockKmdControl>(),
+            std::make_shared<MockComposer>(), slot_dir, 4);
+        cam::domain::CameraProfile wp_tr{cam::domain::CameraId::WIDE, 0, 1280, 720, 60, "WIDE"};
+        cam::domain::CameraProfile tp_tr{cam::domain::CameraId::TELE, 1, 1280, 720, 60, "TELE"};
+        REQUIRE(CAM_SUCCEEDED(svc_tr.Initialize(wp_tr, tp_tr)));
+        REQUIRE(CAM_SUCCEEDED(svc_tr.Start()));
+        svc_tr.SetLocalPreviewDemand(true);
+
+        std::this_thread::sleep_for(std::chrono::milliseconds(160));
+        std::vector<uint8_t> jpg;
+        REQUIRE(CAM_SUCCEEDED(svc_tr.GetLatestJpeg(cam::domain::PreviewMode::ZOOM_SAT, jpg, true)));
+        REQUIRE(!jpg.empty());
+
+        // Live DMA-BUF owners must stay strictly bounded (<=6 ring capacity: ZSL + latest_frame + in-flight)
+        REQUIRE(w_tr->LiveOwnerCount() <= 6U);
+
+        svc_tr.SetLocalPreviewDemand(false);
+        REQUIRE(CAM_SUCCEEDED(svc_tr.Stop()));
+        std::filesystem::remove_all(slot_dir, ec);
     }
 
     std::cout << "[test_camera_core] ALL TESTS PASSED!\n";

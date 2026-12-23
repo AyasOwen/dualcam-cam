@@ -21,6 +21,13 @@ ThreadSchedResult ElevateCurrentThreadPriority(const char* thread_name,
                                                int fifo_priority,
                                                int fallback_nice = -20) noexcept;
 
+// Demote best-effort background/preview threads (e.g. CHI_PrevRender, CHI_PrevRec) to
+// SCHED_BATCH + positive nice [1..19] so they NEVER preempt ResultDispatchLoop, DRQ_Worker,
+// KMD capture threads, or nvargus-daemon even under 5-core CPU stress or unprivileged execution.
+bool DemoteCurrentThreadPriority(const char* thread_name,
+                                 int nice_val = 10,
+                                 bool use_batch_policy = true) noexcept;
+
 // Sweep /proc/self/task and pin every non-KMD thread (skipping CAM0_Wide_KMD and CAM1_Tele_KMD)
 // to non-sensor cores {0, 1, 4, 5}. Ensures dynamically spawned helper/client threads never
 // spill onto Core 2/3 under heavy CPU stress. Returns count of threads pinned.

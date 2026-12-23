@@ -60,6 +60,10 @@ class AnalyzerConfig:
     luma_jump_thresh: float = 12.0
     p05_jump_thresh: float = 15.0
     p98_jump_thresh: float = 18.0
+    # Scene/FOV zoom framing transition guard (distinguishes zoom sweeping dark foreground from AE flash)
+    luma_scene_change_ncc_max: float = 0.65
+    luma_scene_change_mae_min: float = 16.0
+    luma_scene_change_min_std: float = 6.0
     # 4. Seam / tearing row-wise discontinuity thresholds
     seam_diff_thresh: float = 14.0
     seam_ratio_thresh: float = 3.5
@@ -307,6 +311,37 @@ def compute_chroma_means(cb: np.ndarray, cr: np.ndarray) -> Tuple[float, float]:
     return float(cb[y0:y1, x0:x1].mean()), float(cr[y0:y1, x0:x1].mean())
 
 
+def _compute_luma_thumb(y: np.ndarray) -> np.ndarray:
+    return cv2.resize(y, (80, 45), interpolation=cv2.INTER_AREA).astype(np.float32)
+
+
+def _compute_scene_change_metrics(prev_thumb: np.ndarray, cur_thumb: np.ndarray) -> Tuple[float, float, float]:
+    """Return (ncc, exposure_aligned_mae, min_std) to separate global AE jumps from FOV/zoom content shifts."""
+    p_mean = float(prev_thumb.mean())
+    c_mean = float(cur_thumb.mean())
+    p0 = prev_thumb - p_mean
+    c0 = cur_thumb - c_mean
+    p_std = float(p0.std())
+    c_std = float(c0.std())
+    min_std = min(p_std, c_std)
+    if p_std < 1e-3 or c_std < 1e-3:
+        ncc = 1.0
+    else:
+        ncc = float((p0 * c0).mean() / (p_std * c_std))
+    mae_shift = float(np.abs(c0 - p0).mean())
+    # Evaluate gain-matched MAE in the higher-luma frame's scale so shrinking a bright
+    # frame down to a dark frame's mean never artificially compresses structural differences.
+    if c_mean >= p_mean and p_mean >= 4.0:
+        mae_gain = float(np.abs(np.clip(prev_thumb * (c_mean / p_mean), 0.0, 255.0) - cur_thumb).mean())
+        aligned_mae = min(mae_shift, mae_gain)
+    elif p_mean > c_mean and c_mean >= 4.0:
+        mae_gain = float(np.abs(np.clip(cur_thumb * (p_mean / c_mean), 0.0, 255.0) - prev_thumb).mean())
+        aligned_mae = min(mae_shift, mae_gain)
+    else:
+        aligned_mae = mae_shift
+    return ncc, aligned_mae, min_std
+
+
 def detect_seam_tearing(y: np.ndarray, cb: np.ndarray, cr: np.ndarray, cfg: AnalyzerConfig) -> Dict[str, float]:
     """Detect row-wise frame tearing / horizontal seam discontinuity."""
     h, w = y.shape[:2]
@@ -467,9 +502,11 @@ def analyze_stream(
     top_overall: List[Tuple[float, dict, np.ndarray]] = []
 
     prev_stats: Optional[Dict[str, float]] = None
+    prev_y_thumb: Optional[np.ndarray] = None
     prev_cb: Optional[float] = None
     prev_cr: Optional[float] = None
     mag_window: List[float] = []
+    luma_scene_change_suppressed = 0
 
     mean_y_list: List[float] = []
     mag_max = -999.0
@@ -485,6 +522,7 @@ def analyze_stream(
         analyzed += 1
 
         st = compute_color_stats(bgr, y)
+        y_thumb = _compute_luma_thumb(y)
         cb_mean, cr_mean = compute_chroma_means(cb, cr)
         mean_y_list.append(st["mean_y"])
         if st["magenta_index"] > mag_max:
@@ -584,19 +622,35 @@ def analyze_stream(
                     delta_ab / max(1.0, cfg.cast_ab_thresh),
                 )
 
-        # 3. Exposure / luma jump
+        # 3. Exposure / luma jump (suppress genuine rapid-zoom/FOV framing sweeps across
+        #    high-contrast foregrounds while catching uniform/textured AE flashes & dropouts)
         if prev_stats is not None and (
             abs(d_y) >= cfg.luma_jump_thresh
             or abs(d_p05) >= cfg.p05_jump_thresh
             or abs(d_p98) >= cfg.p98_jump_thresh
         ):
-            frame_types.append("luma_jump")
-            counts["luma_jump"] += 1
-            severity += max(
-                abs(d_y) / max(1.0, cfg.luma_jump_thresh),
-                abs(d_p05) / max(1.0, cfg.p05_jump_thresh),
-                abs(d_p98) / max(1.0, cfg.p98_jump_thresh),
-            )
+            is_scene_fov_change = False
+            if prev_y_thumb is not None:
+                ncc, aligned_mae, min_std = _compute_scene_change_metrics(prev_y_thumb, y_thumb)
+                metrics["scene_ncc"] = round(ncc, 3)
+                metrics["scene_aligned_mae"] = round(aligned_mae, 2)
+                is_scene_fov_change = (
+                    min_std >= cfg.luma_scene_change_min_std
+                    and 12.0 <= st["mean_y"] <= 245.0
+                    and 12.0 <= prev_stats["mean_y"] <= 245.0
+                    and ncc < cfg.luma_scene_change_ncc_max
+                    and aligned_mae >= cfg.luma_scene_change_mae_min
+                )
+            if is_scene_fov_change:
+                luma_scene_change_suppressed += 1
+            else:
+                frame_types.append("luma_jump")
+                counts["luma_jump"] += 1
+                severity += max(
+                    abs(d_y) / max(1.0, cfg.luma_jump_thresh),
+                    abs(d_p05) / max(1.0, cfg.p05_jump_thresh),
+                    abs(d_p98) / max(1.0, cfg.p98_jump_thresh),
+                )
 
         # 4. Frame tearing / row-wise seam discontinuity
         seam = detect_seam_tearing(y, cb, cr, cfg)
@@ -635,6 +689,7 @@ def analyze_stream(
                     top_overall = top_overall[:max_kf]
 
         prev_stats = st
+        prev_y_thumb = y_thumb
         prev_cb = cb_mean
         prev_cr = cr_mean
         # Exclude obvious purple spikes from baseline window so consecutive spikes still show high d_mag
@@ -685,6 +740,7 @@ def analyze_stream(
     summary: Dict[str, object] = {
         "total_anomalies": len(anomalies),
         "counts_by_type": counts,
+        "luma_scene_change_suppressed": luma_scene_change_suppressed,
         "mean_y_min": round(min(mean_y_list), 2) if mean_y_list else 0.0,
         "mean_y_max": round(max(mean_y_list), 2) if mean_y_list else 0.0,
         "magenta_max": round(mag_max, 2) if analyzed > 0 else 0.0,

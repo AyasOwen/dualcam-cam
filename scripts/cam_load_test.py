@@ -80,6 +80,9 @@ def run_stage_snapshot(http: dbg.CamHttpClient, sample_sec: float = 0.6) -> dict
         "drq_stalls": drq.get("stalls", 0),
         "hal3_ms": drq.get("lastHal3LatencyMs", 0.0),
         "bottleneck": drq.get("bottleneckNode", ""),
+        "local_preview_fps": st.get("localPreviewFps", 0.0),
+        "local_preview_render_ms": st.get("localPreviewRenderMs", 0.0),
+        "local_preview_frames": st.get("localPreviewFrames", 0),
         "footprint": fp,
     }
 
@@ -132,7 +135,10 @@ def _run_video_iq_audit(recorded_clips: list, keyframe_root: str) -> dict:
             continue
         kf_dir = os.path.join(keyframe_root, label) if keyframe_root else ""
         try:
-            inp, wref = iq_an.resolve_prefix_paths(prefix)
+            if prefix.endswith(".nv12") and os.path.exists(prefix):
+                inp, wref = prefix, ""
+            else:
+                inp, wref = iq_an.resolve_prefix_paths(prefix)
             cfg = iq_an.AnalyzerConfig(max_keyframes=3)
             rep = iq_an.analyze_stream(inp, cfg, wide_ref_path=wref, keyframe_dir=kf_dir)
             clip_reports[label] = {
@@ -158,7 +164,8 @@ def main():
     ap.add_argument("--stress-cores", type=int, default=3, help="Background CPU burn cores")
     ap.add_argument("--ram-budget-mb", "--budget-mb", dest="ram_budget_mb", type=float, default=250.0,
                     help="Total Camera RSS/PSS SLA (MB)")
-    ap.add_argument("--no-mjpeg", action="store_true", help="Disable concurrent /stream/main client")
+    ap.add_argument("--no-mjpeg", action="store_true", help="Deprecated no-op (HTTP MJPEG is now off by default)")
+    ap.add_argument("--with-http-mjpeg", action="store_true", help="Enable optional concurrent HTTP /stream/main MJPEG client")
     ap.add_argument("--save-baseline", default="", help="Optional path to save JSON baseline")
     ap.add_argument("--compare", default="", help="Optional baseline JSON to diff against")
     ap.add_argument("--skip-perfetto", action="store_true", help="Skip 4s Perfetto trace capture")
@@ -184,10 +191,11 @@ def main():
         "checks": {},
     }
 
-    mjpeg_ctx = None if args.no_mjpeg else dbg.MjpegStreamClient()
+    mjpeg_ctx = dbg.MjpegStreamClient() if args.with_http_mjpeg else None
 
     with CpuStorm(args.stress_cores), dbg.TegrastatsMonitor(500) as tm, dbg.UmdLogWindow() as log_win, _IqClipGuard() as iq_guard:
-        # S1: Single-Wide idle baseline
+        # S1: Single-Wide idle baseline (ensure local preview demand is OFF at S1)
+        http.local_preview({"demand": "0"})
         http.main_cam("auto")
         http.zoom({"ratio": "1.0", "power_save": "1"})
         time.sleep(1.5)
@@ -198,16 +206,22 @@ def main():
         u0 = s1["umd_drops"]
         stalls0 = s1["drq_stalls"]
 
-        # S2: Start live concurrent MJPEG client + hot-reload config
+        # S2: Activate local 1280x720 full-res preview (+ optional HTTP MJPEG) + hot-reload config
+        lp_on, _ = http.local_preview({"demand": "1"})
+        report["feature_checks"]["local_preview_demand_on"] = bool(lp_on.get("localDemand"))
         if mjpeg_ctx is not None:
             mjpeg_ctx.__enter__()
         try:
             time.sleep(0.5)
             rel = http.reload_config()
             report["feature_checks"]["reload_config"] = (rel.get("result") in ("SUCCESS", "CAM_RESULT_SUCCESS"))
-            report["stages"]["S2_MjpegAndReload"] = run_stage_snapshot(http)
+            report["stages"]["S2_LocalPreviewAndReload"] = run_stage_snapshot(http)
 
-            # S3: Progressive SAT Zoom Sweep (1x->maxZoom, exercising ZoomDenoise + ColorMatch) + Rapid Drag
+            # S3: Progressive SAT Zoom Sweep (1x->maxZoom, exercising 1280x720 ZoomDenoise + ColorMatch) + Rapid Drag
+            s3_prev_path = ""
+            if args.check_video_iq:
+                s3_rec, _ = http.local_preview({"record": "start"})
+                s3_prev_path = s3_rec.get("recordingPath", "")
             zinfo, _ = http.zoom()
             max_z = float(zinfo.get("maxZoom", 8.0))
             sweep_pts = [r for r in (1.5, 2.3, 2.65, 4.0, 6.0, 8.0, 10.0, 12.0) if r <= max_z + 0.01]
@@ -226,6 +240,9 @@ def main():
                 zoom_lats.append(round(lat_ms, 2))
                 modes_seen.append(zres.get("powerMode"))
                 time.sleep(0.25)
+            if args.check_video_iq and s3_prev_path:
+                _, _ = http.local_preview({"record": "stop"})
+                iq_guard.add("S3_LocalPreviewSatZoom", s3_prev_path)
             s3 = run_stage_snapshot(http)
             s3["zoom_http_max_ms"] = max(zoom_lats) if zoom_lats else 0.0
             s3["modes_seen"] = modes_seen
@@ -334,6 +351,9 @@ def main():
             if mjpeg_ctx is not None:
                 mjpeg_ctx.__exit__(None, None, None)
 
+        lp_stats, _ = http.local_preview({"demand": "0"})
+        report["local_preview"] = lp_stats
+
         # S10: Automatic cooldown back to SINGLE_WIDE + Perfetto SLA
         http.main_cam("auto")
         http.zoom({"ratio": "1.0", "power_save": "1"})
@@ -383,7 +403,8 @@ def main():
         "zero_new_umd_drops": report["delta_umd_drops"] == 0,
         "zero_new_drq_stalls": report["delta_drq_stalls"] == 0,
         "zero_umd_errors": report["umd_errors"] == 0,
-        "concurrent_mjpeg_ok": (args.no_mjpeg or (report["mjpeg_frames"] > 10 and not report["mjpeg_error"])),
+        "concurrent_mjpeg_ok": ((not args.with_http_mjpeg) or (report["mjpeg_frames"] > 10 and not report["mjpeg_error"])),
+        "local_preview_active_ok": (report.get("local_preview", {}).get("renderedFrames", 0) > 10),
         "all_features_ok": all(report["feature_checks"].values()),
         "object_pool_active": (s10["pool_hits"] > s1["pool_hits"]),
     }
@@ -416,8 +437,12 @@ def main():
             f"{fp['nvargus_daemon']['rss_mb']:>5.1f} {fp['total_camera_rss_mb']:>6.1f} "
             f"{fp['total_camera_pss_est_mb']:>6.1f} {drops_s:>13}"
         )
+    lp_rep = report.get("local_preview", {})
     print(
-        f"\nPeak RSS={peak_ram:.1f} MB (PSS={peak_pss:.1f} MB) | MJPEG frames={report['mjpeg_frames']} | "
+        f"\nPeak RSS={peak_ram:.1f} MB (PSS={peak_pss:.1f} MB) | "
+        f"LocalPreview={lp_rep.get('renderedFrames', 0)}f ({lp_rep.get('previewFps', 0.0):.1f}fps, "
+        f"avg={lp_rep.get('avgRenderMs', 0.0):.2f}ms, max={lp_rep.get('maxRenderMs', 0.0):.2f}ms) | "
+        f"MJPEG frames={report['mjpeg_frames']} | "
         f"Zoom max={s3['zoom_http_max_ms']} ms | "
         f"DeltaDrops(W/T/U)={report['delta_wide_drops']}/{report['delta_tele_drops']}/{report['delta_umd_drops']} | "
         f"Stalls={report['delta_drq_stalls']} | UmdErr={report['umd_errors']}"

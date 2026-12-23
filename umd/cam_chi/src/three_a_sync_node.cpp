@@ -607,6 +607,7 @@ CamResult ThreeASyncController::UpdateStandaloneTele3A(const domain::FrameBuffer
 CamResult ThreeASyncController::SetMode(domain::ThreeASyncMode mode) {
     const auto prev = mode_.exchange(mode, std::memory_order_relaxed);
     bool unlock_standalone = false;
+    domain::Sensor3AControl unlock_ctrl{};
     {
         std::lock_guard<std::mutex> lock(mtx_);
         stats_.mode = mode;
@@ -625,6 +626,10 @@ CamResult ThreeASyncController::SetMode(domain::ThreeASyncMode mode) {
                 auto_wb_ratio_valid_ = false;
                 if (standalone_tele_relay_ && hw_locked_) {
                     unlock_standalone = true;
+                    unlock_ctrl = last_applied_;
+                    unlock_ctrl.manual_ae = false;
+                    unlock_ctrl.manual_awb = false;
+                    unlock_ctrl.apply_ccm = false;
                     standalone_tele_relay_ = false;
                     hw_locked_ = false;
                 }
@@ -655,11 +660,7 @@ CamResult ThreeASyncController::SetMode(domain::ThreeASyncMode mode) {
         }
     }
     if (unlock_standalone && slave_source_ && slave_source_->Supports3AControl()) {
-        domain::Sensor3AControl unlock{};
-        unlock.manual_ae = false;
-        unlock.manual_awb = false;
-        unlock.apply_ccm = false;
-        (void)slave_source_->Apply3AControl(unlock);
+        (void)slave_source_->Apply3AControl(unlock_ctrl);
     }
     UMD_LOG(UMD_LOG_3A_SYNC, "3A Sync mode changed: %s -> %s (hw_supported=%d)",
             domain::ThreeASyncModeToStr(prev), domain::ThreeASyncModeToStr(mode),
@@ -878,9 +879,14 @@ void ThreeASyncController::PreparePowerModeTransition(domain::SensorPowerMode ta
         // Only unlock to raw standalone AUTO 3A when 3A Sync is OFF or never locked
         slave_source_->SetInitial3ASeed(domain::Sensor3AControl{}, false);
         bool was_locked = false;
+        domain::Sensor3AControl unlock{};
         {
             std::lock_guard<std::mutex> lock(mtx_);
             was_locked = hw_locked_;
+            unlock = last_applied_;
+            unlock.manual_ae = false;
+            unlock.manual_awb = false;
+            unlock.apply_ccm = false;
             hw_locked_ = false;
             standalone_tele_relay_ = false;
             ema_initialized_ = false;
@@ -888,10 +894,6 @@ void ThreeASyncController::PreparePowerModeTransition(domain::SensorPowerMode ta
             last_feedback_ts_us_ = 0;
         }
         if (was_locked && slave_source_->Supports3AControl()) {
-            domain::Sensor3AControl unlock{};
-            unlock.manual_ae = false;
-            unlock.manual_awb = false;
-            unlock.apply_ccm = false;
             (void)slave_source_->Apply3AControl(unlock);
             UMD_LOG(UMD_LOG_3A_SYNC, "Unlocked TELE to standalone AUTO 3A for SINGLE_TELE mode");
         }
@@ -1127,10 +1129,35 @@ CamResult ThreeASyncController::ComputeMasterDecision(const domain::SyncedDualFr
         }
     }
 
-    // Mode OFF: unlock Slave back to independent AUTO once
+    // Mode OFF: unlock Slave back to independent AUTO once while preserving converged 3A state
+    // (never reset awb_gains to (1,1,1,1) so Argus Auto-AWB takes over smoothly without magenta shift).
     if (mode == domain::ThreeASyncMode::OFF) {
         if (hw_locked_) {
             out_decision.should_apply_hw = true;
+            out_decision.target_ctrl = last_applied_;
+            const bool last_awb_non_unit =
+                (std::fabs(last_applied_.awb_gains[0] - 1.0f) > 0.02f ||
+                 std::fabs(last_applied_.awb_gains[3] - 1.0f) > 0.02f);
+            if ((!last_applied_.manual_awb || !last_awb_non_unit) && tm.awb_valid) {
+                for (int i = 0; i < 4; ++i) {
+                    out_decision.target_ctrl.awb_gains[i] = ClampVal(tm.awb_gains[i], 0.5f, 8.0f);
+                }
+            } else if (!last_awb_non_unit && wm.awb_valid) {
+                out_decision.target_ctrl.awb_gains[0] = ClampVal(wm.awb_gains[0] * wb_trim_r_, 0.5f, 8.0f);
+                out_decision.target_ctrl.awb_gains[1] = ClampVal(wm.awb_gains[1], 0.5f, 8.0f);
+                out_decision.target_ctrl.awb_gains[2] = ClampVal(wm.awb_gains[2], 0.5f, 8.0f);
+                out_decision.target_ctrl.awb_gains[3] = ClampVal(wm.awb_gains[3] * wb_trim_b_, 0.5f, 8.0f);
+            }
+            if (!last_applied_.apply_ccm && tm.ccm_valid) {
+                for (int i = 0; i < 9; ++i) {
+                    out_decision.target_ctrl.ccm[i] = tm.ccm[i];
+                }
+            }
+            if (!last_applied_.manual_ae && tm.exposure_ns > 0ULL) {
+                out_decision.target_ctrl.exposure_ns = tm.exposure_ns;
+                out_decision.target_ctrl.analog_gain = tm.analog_gain;
+                out_decision.target_ctrl.isp_digital_gain = std::max(1.0f, tm.isp_digital_gain);
+            }
             out_decision.target_ctrl.manual_ae = false;
             out_decision.target_ctrl.manual_awb = false;
             out_decision.target_ctrl.apply_ccm = false;

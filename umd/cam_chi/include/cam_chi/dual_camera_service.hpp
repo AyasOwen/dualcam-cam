@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <cstdio>
 #include <deque>
 #include <functional>
 #include <memory>
@@ -46,6 +47,37 @@ struct ActiveFormatStatus {
     size_t tele_ring_capacity{0};
     std::vector<domain::SensorModeInfo> supported_modes;
     std::vector<domain::PixelFormat> supported_pixel_formats;
+};
+
+struct LocalPreviewFrame {
+    int width{0};
+    int height{0};
+    uint64_t wide_seq{0};
+    uint64_t tele_seq{0};
+    uint64_t render_ts_us{0};
+    uint64_t render_duration_us{0};
+    float zoom_ratio{1.0f};
+    float blend_alpha{0.0f};
+    bool has_wide{false};
+    bool has_tele{false};
+    bool center_fusion{false};
+    std::vector<uint8_t> bgr_data;
+};
+
+struct LocalPreviewStats {
+    bool demand_active{false};
+    bool local_demand_enabled{false};
+    bool recording_active{false};
+    int http_subscribers{0};
+    uint64_t rendered_frames{0};
+    uint64_t skipped_frames{0};
+    double preview_fps{0.0};
+    double last_render_ms{0.0};
+    double avg_render_ms{0.0};
+    double max_render_ms{0.0};
+    int width{0};
+    int height{0};
+    std::string recording_path;
 };
 
 struct InFlightRequest {
@@ -171,6 +203,13 @@ public:
     bool HasPreviewDemand() const noexcept;
     uint64_t GetPreviewSkippedCount() const noexcept;
 
+    // Decoupled local 1280x720 full-resolution preview demand, direct readout & lossless NV12 recording
+    void SetLocalPreviewDemand(bool enable) noexcept;
+    bool IsLocalPreviewDemand() const noexcept;
+    CamResult GetLatestPreviewFrame(LocalPreviewFrame& out_frame) const;
+    CamResult SetLocalPreviewRecording(bool enable, std::string* out_path = nullptr);
+    LocalPreviewStats GetLocalPreviewStats() const;
+
     domain::OverrideSettings GetCurrentSettings() const;
     domain::SyncStats GetSyncStats() const;
     ActiveFormatStatus GetFormatStatus() const;
@@ -204,6 +243,13 @@ private:
                        CamResult sync_status,
                        std::shared_ptr<domain::SyncedDualFrame> frame_ptr);
     void VideoWriterLoop();
+    void PreviewRenderLoop();
+    void PreviewRecWriterLoop();
+    CamResult RenderFullResPreviewForFrame(std::shared_ptr<domain::SyncedDualFrame> frame,
+                                           float cur_zoom,
+                                           uint64_t glare_sig,
+                                           std::shared_ptr<const LocalPreviewFrame>* out_frame = nullptr) const;
+    uint64_t ComputeGlareSignature(const domain::SyncedDualFrame& frame, bool streaming) const noexcept;
     CamResult ApplyMasterExposureComp(float ev);
     void HandleSceneActionHooks(const SceneEvalAction& action);
     void OnBacklightSceneHook(const SceneEvalAction& action);
@@ -291,6 +337,38 @@ private:
     std::atomic<int> preview_subscribers_{0};
     mutable std::atomic<uint32_t> pending_preview_snapshots_{0};
     mutable std::atomic<uint64_t> preview_skipped_count_{0};
+
+    // Local 1280x720 full-resolution preview renderer & lossless NV12 recording
+    std::atomic<bool> local_preview_demand_{false};
+    std::atomic<uint64_t> latest_frame_gen_{0};
+    std::atomic<uint64_t> preview_wake_gen_{0};
+    mutable std::mutex preview_render_cv_mtx_;
+    mutable std::condition_variable preview_render_cv_;
+    std::thread preview_render_thread_;
+    mutable std::mutex preview_render_exec_mtx_;
+    mutable cv::Mat preview_render_canvas_;
+
+    mutable std::mutex preview_frame_mtx_;
+    mutable std::shared_ptr<const LocalPreviewFrame> latest_preview_frame_;
+    mutable std::vector<std::shared_ptr<LocalPreviewFrame>> preview_frame_pool_;
+    mutable uint64_t preview_glare_sig_{0};
+    mutable std::atomic<uint64_t> local_preview_rendered_frames_{0};
+    mutable std::atomic<uint64_t> local_preview_last_render_us_{0};
+    mutable std::atomic<uint64_t> local_preview_total_render_us_{0};
+    mutable std::atomic<uint64_t> local_preview_max_render_us_{0};
+    mutable uint64_t local_preview_fps_win_start_us_{0};
+    mutable uint64_t local_preview_fps_win_frames_{0};
+    mutable double local_preview_fps_{0.0};
+
+    std::atomic<bool> local_preview_rec_active_{false};
+    core::BufferQueue<std::shared_ptr<const LocalPreviewFrame>> preview_rec_queue_{4, "PrevRecBufQ"};
+    std::thread preview_rec_thread_;
+    mutable std::mutex preview_rec_mtx_;
+    std::FILE* preview_rec_fp_{nullptr};
+    std::string preview_rec_path_;
+    uint64_t preview_rec_frames_{0};
+    int preview_rec_w_{0};
+    int preview_rec_h_{0};
 
     std::atomic<uint64_t> next_request_id_{1};
     std::atomic<bool> first_frame_seen_{false};

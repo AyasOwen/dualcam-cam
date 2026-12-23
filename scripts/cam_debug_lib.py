@@ -107,6 +107,10 @@ class CamHttpClient:
         data, _ = self.get_json("/streams")
         return data
 
+    def local_preview(self, params: dict = None) -> tuple:
+        q = ("?" + urllib.parse.urlencode(params)) if params else ""
+        return self.get_json(f"/local-preview{q}", timeout=8.0)
+
 
 class MjpegStreamClient:
     """Background MJPEG stream reader to simulate live UI preview during load tests."""
