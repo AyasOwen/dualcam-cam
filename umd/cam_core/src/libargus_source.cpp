@@ -1267,9 +1267,35 @@ CamResult LibArgusSource::Apply3AControl(const domain::Sensor3AControl& ctrl) {
             (void)iAuto->setColorCorrectionMatrixEnable(false);
         }
     } else {
-        (void)iAuto->setColorCorrectionMatrixEnable(false);
+        // Avoid resetting Argus Auto-AWB / CCM state redundantly (e.g. MASTER_SLAVE_AE -> OFF)
+        // and never force wbGains back to (1,1,1,1) when handing off to AWB_MODE_AUTO so
+        // Argus Auto-AWB takes over smoothly from the converged gains without a magenta window.
+        if (iAuto->getColorCorrectionMatrixEnable()) {
+            (void)iAuto->setColorCorrectionMatrixEnable(false);
+        }
         (void)iAuto->setAwbLock(false);
-        (void)iAuto->setAwbMode(Argus::AWB_MODE_AUTO);
+        if (iAuto->getAwbMode() != Argus::AWB_MODE_AUTO) {
+            auto clamp_wb = [](float v) {
+                if (v < 0.5f) return 0.5f;
+                if (v > 8.0f) return 8.0f;
+                return v;
+            };
+            const bool has_converged_gains =
+                (ctrl.awb_gains[0] >= 0.5f && ctrl.awb_gains[0] <= 8.0f) &&
+                (ctrl.awb_gains[1] >= 0.5f && ctrl.awb_gains[1] <= 8.0f) &&
+                (ctrl.awb_gains[2] >= 0.5f && ctrl.awb_gains[2] <= 8.0f) &&
+                (ctrl.awb_gains[3] >= 0.5f && ctrl.awb_gains[3] <= 8.0f) &&
+                (std::fabs(ctrl.awb_gains[0] - 1.0f) > 0.02f ||
+                 std::fabs(ctrl.awb_gains[3] - 1.0f) > 0.02f);
+            if (has_converged_gains) {
+                (void)iAuto->setWbGains(Argus::BayerTuple<float>(
+                    clamp_wb(ctrl.awb_gains[0]),
+                    clamp_wb(ctrl.awb_gains[1]),
+                    clamp_wb(ctrl.awb_gains[2]),
+                    clamp_wb(ctrl.awb_gains[3])));
+            }
+            (void)iAuto->setAwbMode(Argus::AWB_MODE_AUTO);
+        }
     }
 
     if (iSession->repeat(impl_->request.get()) != Argus::STATUS_OK) {

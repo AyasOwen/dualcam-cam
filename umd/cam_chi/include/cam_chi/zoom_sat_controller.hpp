@@ -210,6 +210,12 @@ private:
     std::atomic<float> noise_stress_{0.50f};
     mutable std::mutex tnr_mtx_;
     mutable cv::Mat tnr_prev_bgr_;
+    mutable cv::Mat scratch_blur_;
+    mutable cv::Mat scratch_y_up_;
+    mutable cv::Mat scratch_uv_up_;
+    mutable cv::Mat scratch_wide_view_;
+    mutable cv::Mat scratch_tele_bgr_;
+    mutable cv::Mat scratch_tele_view_;
     mutable float tnr_prev_z_{1.0f};
     mutable int tnr_prev_cam_{-1};
     mutable uint64_t tnr_prev_seq_{0};

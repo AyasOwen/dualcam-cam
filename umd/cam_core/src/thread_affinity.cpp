@@ -96,6 +96,28 @@ ThreadSchedResult ElevateCurrentThreadPriority(const char* thread_name,
     return ThreadSchedResult::kUnchangedNoPermission;
 }
 
+bool DemoteCurrentThreadPriority(const char* thread_name,
+                                 int nice_val,
+                                 bool use_batch_policy) noexcept {
+    const char* name = (thread_name && thread_name[0] != '\0') ? thread_name : "CAM_BgThread";
+    const int target_nice = (nice_val < 1) ? 1 : ((nice_val > 19) ? 19 : nice_val);
+    bool batch_applied = false;
+    if (use_batch_policy) {
+        struct sched_param sp{};
+        sp.sched_priority = 0;
+        batch_applied = (::pthread_setschedparam(::pthread_self(), SCHED_BATCH, &sp) == 0);
+    }
+    errno = 0;
+    const bool nice_applied = (::setpriority(PRIO_PROCESS, 0, target_nice) == 0);
+    UMD_LOG(UMD_LOG_PERF,
+            "thread=%s sched=%s nice=%d (applied=%d)",
+            name,
+            batch_applied ? "SCHED_BATCH" : "SCHED_OTHER",
+            target_nice,
+            (batch_applied || nice_applied) ? 1 : 0);
+    return batch_applied || nice_applied;
+}
+
 size_t EnforceProcessNonKmdAffinity() noexcept {
     cpu_set_t cpuset;
     if (!BuildNonSensorCpuSet(cpuset)) {

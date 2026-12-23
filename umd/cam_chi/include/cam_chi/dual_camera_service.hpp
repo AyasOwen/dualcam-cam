@@ -245,7 +245,7 @@ private:
     void VideoWriterLoop();
     void PreviewRenderLoop();
     void PreviewRecWriterLoop();
-    CamResult RenderFullResPreviewForFrame(const std::shared_ptr<domain::SyncedDualFrame>& frame,
+    CamResult RenderFullResPreviewForFrame(std::shared_ptr<domain::SyncedDualFrame> frame,
                                            float cur_zoom,
                                            uint64_t glare_sig,
                                            std::shared_ptr<const LocalPreviewFrame>* out_frame = nullptr) const;
@@ -340,13 +340,17 @@ private:
 
     // Local 1280x720 full-resolution preview renderer & lossless NV12 recording
     std::atomic<bool> local_preview_demand_{false};
+    std::atomic<uint64_t> latest_frame_gen_{0};
+    std::atomic<uint64_t> preview_wake_gen_{0};
     mutable std::mutex preview_render_cv_mtx_;
     mutable std::condition_variable preview_render_cv_;
     std::thread preview_render_thread_;
     mutable std::mutex preview_render_exec_mtx_;
+    mutable cv::Mat preview_render_canvas_;
 
     mutable std::mutex preview_frame_mtx_;
     mutable std::shared_ptr<const LocalPreviewFrame> latest_preview_frame_;
+    mutable std::vector<std::shared_ptr<LocalPreviewFrame>> preview_frame_pool_;
     mutable uint64_t preview_glare_sig_{0};
     mutable std::atomic<uint64_t> local_preview_rendered_frames_{0};
     mutable std::atomic<uint64_t> local_preview_last_render_us_{0};
