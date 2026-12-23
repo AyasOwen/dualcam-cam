@@ -440,21 +440,14 @@ void DualCameraService::SubmitFeederLoop() {
             aeb_active_.load(std::memory_order_relaxed) ||
             (aeb_hold_until > 0ULL && NowUs() < aeb_hold_until) ||
             (sync_engine_ && sync_engine_->IsPowerTransitionActive());
+        const bool zoom_changing = zoom_sat_ && zoom_sat_->IsZoomActivelyChanging(500U);
         const uint64_t eff_period_us =
             sync_engine_
                 ? std::max<uint64_t>(8333ULL, sync_engine_->GetEffectivePeriodUs())
                 : ((wide_profile_.fps > 0) ? (1000000ULL / static_cast<uint64_t>(wide_profile_.fps)) : 16667ULL);
-        // 3.3x effective frame period (exact 55ms @ 60fps, ~110ms @ 30fps, ~158ms @ 21fps)
-        const uint32_t steady_deadline = std::max<uint32_t>(
-            55U, static_cast<uint32_t>((33ULL * eff_period_us + 9999ULL) / 10000ULL));
-        if (!first_frame_seen_.load(std::memory_order_relaxed) && in_transition) {
-            // Allow cold hardware sensor startup (~200-350ms on Argus; scaled cleanly for <=21fps)
-            req.timeout_ms = std::max<uint32_t>(450U, steady_deadline * 4U);
-        } else if (in_transition) {
-            req.timeout_ms = std::max<uint32_t>(120U, steady_deadline);
-        } else {
-            req.timeout_ms = steady_deadline;
-        }
+        req.timeout_ms = ComputeEffectiveDeadlineMs(
+            eff_period_us, first_frame_seen_.load(std::memory_order_relaxed),
+            in_transition, zoom_changing);
 
         (void)ProcessRequest(req);
     }
@@ -731,9 +724,13 @@ void DualCameraService::ResultDispatchLoop() {
             aeb_active_.load(std::memory_order_relaxed) ||
             (aeb_hold_until > 0ULL && NowUs() < aeb_hold_until) ||
             (sync_engine_ && sync_engine_->IsPowerTransitionActive());
-        const uint32_t eff_timeout_ms =
-            in_transition_now ? std::max<uint32_t>(120U, inflight.req.timeout_ms)
-                              : inflight.req.timeout_ms;
+        const bool zoom_changing_now = zoom_sat_ && zoom_sat_->IsZoomActivelyChanging(500U);
+        uint32_t eff_timeout_ms = inflight.req.timeout_ms;
+        if (in_transition_now) {
+            eff_timeout_ms = std::max<uint32_t>(120U, eff_timeout_ms);
+        } else if (zoom_changing_now) {
+            eff_timeout_ms = std::max<uint32_t>(95U, eff_timeout_ms);
+        }
         std::shared_ptr<domain::SyncedDualFrame> frame_ptr;
         CamResult sync_res = sync_engine_->PopReadySyncedFrame(
             eff_timeout_ms, frame_ptr);
@@ -819,6 +816,8 @@ CamResult DualCameraService::TriggerSnapshot(SnapshotReport& out_report) {
     out_report = SnapshotReport{};
 
     // Auto-wake both sensors temporarily for native dual NV12 + dual.jpg capture if in single-cam mode
+    const bool woke_for_snap = (GetPowerMode() != domain::SensorPowerMode::DUAL_SYNC);
+    const uint64_t prev_3a_updates = three_a_sync_ ? three_a_sync_->GetStats().sync_updates : 0ULL;
     struct ScopedDualLease {
         DualCameraService* svc{nullptr};
         ~ScopedDualLease() { if (svc) svc->ReleaseDualLease(); }
@@ -836,6 +835,23 @@ CamResult DualCameraService::TriggerSnapshot(SnapshotReport& out_report) {
                 }
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        }
+        // When waking Tele from single-cam cold start with HW 3A Sync active, allow closed-loop
+        // 3A-Sync to lock & converge (typically 150-350ms, bounded at 800ms) before snapping!
+        if (woke_for_snap && three_a_sync_ &&
+            three_a_sync_->GetMode() != domain::ThreeASyncMode::OFF) {
+            const auto st0 = three_a_sync_->GetStats();
+            if (st0.hw_control_supported && !st0.converged) {
+                const uint64_t settle_min = NowUs() + 120000ULL;
+                const uint64_t conv_deadline = NowUs() + 800000ULL;
+                while (NowUs() < conv_deadline) {
+                    const auto st = three_a_sync_->GetStats();
+                    if (NowUs() >= settle_min && st.sync_updates > prev_3a_updates && st.converged) {
+                        break;
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                }
+            }
         }
     }
 
@@ -1163,6 +1179,26 @@ CamResult DualCameraService::SetZoomDenoise(bool enable) {
     return zoom_sat_->SetZoomDenoiseEnabled(enable);
 }
 
+uint32_t DualCameraService::ComputeEffectiveDeadlineMs(uint64_t eff_period_us,
+                                                       bool first_frame_seen,
+                                                       bool in_transition,
+                                                       bool zoom_changing) noexcept {
+    const uint64_t safe_p = std::max<uint64_t>(8333ULL, eff_period_us);
+    const uint32_t steady = std::max<uint32_t>(
+        55U, static_cast<uint32_t>((33ULL * safe_p + 5000ULL) / 10000ULL));
+    if (!first_frame_seen && in_transition) {
+        return std::max<uint32_t>(450U, steady * 4U);
+    }
+    if (in_transition) {
+        return std::max<uint32_t>(120U, steady);
+    }
+    if (zoom_changing) {
+        // Rapid SAT zoom transition under heavy CPU load: absorb transient VI/Argus jitter (>55ms)
+        return std::max<uint32_t>(95U, steady);
+    }
+    return steady;
+}
+
 float DualCameraService::ComputeNormalizedNoiseStress(
     const domain::FrameMetadata& meta,
     const domain::Sensor3ACapability& cap) noexcept {
@@ -1391,13 +1427,24 @@ void DualCameraService::MaybeAdaptIspDenoise(const domain::SyncedDualFrame& fram
         };
         const bool toe_en = shadow_toe_enable_.load(std::memory_order_relaxed);
         const float toe_max = shadow_toe_strength_.load(std::memory_order_relaxed);
-        // Sample Wide central 55% ROI (matches 1.80x handoff crop) & Tele central 70% ROI
-        const float wide_p05_y = sample_roi_p05(frame.wide, 22, 78, scene_p05_y);
-        const float tele_p05_y = sample_roi_p05(frame.tele, 15, 85, wide_p05_y);
+        // Convert studio-range NV12 Y [16..235] to full-range BGR luma [0..255] so Shadow-Toe
+        // analytical gamma matches the exact BGR domain where ApplyShadowToeBgr operates!
+        auto to_bgr_luma = [](const domain::FrameBuffer& fb, float y_val) -> float {
+            if (fb.format == domain::PixelFormat::NV12 ||
+                fb.format == domain::PixelFormat::NV21 ||
+                fb.format == domain::PixelFormat::I420) {
+                return std::max(0.0f, std::min(255.0f, (y_val - 16.0f) * 1.16438356f));
+            }
+            return y_val;
+        };
+        const float wide_p05_raw = sample_roi_p05(frame.wide, 22, 78, scene_p05_y);
+        const float tele_p05_raw = sample_roi_p05(frame.tele, 15, 85, wide_p05_raw);
+        const float wide_p05_bgr = to_bgr_luma(frame.wide, wide_p05_raw);
+        const float tele_p05_bgr = to_bgr_luma(frame.tele, tele_p05_raw);
         float wide_eff = 0.0f;
         float tele_eff = 0.0f;
         ZoomSatController::ComputeAlignedShadowToeStrengths(
-            wide_p05_y, tele_p05_y, toe_max, wide_eff, tele_eff);
+            wide_p05_bgr, tele_p05_bgr, toe_max, wide_eff, tele_eff);
         zoom_sat_->SetShadowToeParams(toe_en, wide_eff, tele_eff);
     }
 }

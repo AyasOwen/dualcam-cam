@@ -63,6 +63,11 @@ public:
                                                  float max_strength,
                                                  float& out_wide_eff,
                                                  float& out_tele_eff) noexcept;
+    // Solve additional midtone-preserving shadow gamma (>=1.0, anchored at v=128) aligning
+    // post-LSC/post-base-toe Tele BGR p05 onto aligned Wide BGR p05 (unit-testable).
+    static float SolveShadowToeGamma(float wide_p05_bgr,
+                                     float tele_p05_bgr,
+                                     float max_gamma = 2.60f) noexcept;
     void SetNoiseStress(float stress) noexcept {
         noise_stress_.store(std::max(0.0f, std::min(1.0f, stress)), std::memory_order_relaxed);
     }
@@ -189,6 +194,7 @@ private:
     bool shadow_toe_lut_ready_{false};
     mutable std::mutex tone_mtx_;
     mutable float tele_tone_gain_[3]{1.0f, 1.0f, 1.0f};
+    mutable float tele_p05_gamma_{1.0f};
     mutable uint64_t tele_tone_ts_us_{0};
     std::atomic<bool> power_save_{true};
     std::atomic<uint32_t> cooldown_ms_{2500};

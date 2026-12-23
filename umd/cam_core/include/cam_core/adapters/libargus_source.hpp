@@ -45,6 +45,21 @@ public:
     // Release residual CPU heap capacity on a FrameBuffer when switching to zero-copy DMA-BUF
     static void ReleaseFrameCpuData(domain::FrameBuffer& frame) noexcept;
 
+    // Clamp pre-seeded 3A exposure/gain/isp_gain to real sensor hardware limits while preserving
+    // total exposure product (spills clipped analog gain into exposure headroom & isp_digital_gain).
+    static void ClampSeedPreservingExposure(uint64_t seed_exp_ns,
+                                            float seed_gain,
+                                            float seed_isp_gain,
+                                            uint64_t min_exp_ns,
+                                            uint64_t max_exp_ns,
+                                            float min_gain,
+                                            float max_gain,
+                                            float min_isp_gain,
+                                            float max_isp_gain,
+                                            uint64_t& out_exp_ns,
+                                            float& out_gain,
+                                            float& out_isp_gain) noexcept;
+
     LibArgusSource();
     ~LibArgusSource() override;
 

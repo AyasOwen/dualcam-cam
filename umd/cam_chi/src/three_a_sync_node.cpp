@@ -313,8 +313,15 @@ bool ThreeASyncController::BuildCrossCameraSeed(domain::CameraId target_cam,
     }
 
     auto target_src = (target_cam == domain::CameraId::WIDE) ? master_source_ : slave_source_;
+    auto peer_src = (target_cam == domain::CameraId::WIDE) ? slave_source_ : master_source_;
     domain::Sensor3ACapability cap{};
-    if (target_src) {
+    if (target_src && target_src->IsOpen()) {
+        cap = target_src->Get3ACapability();
+    } else if (peer_src && peer_src->IsOpen()) {
+        // Unopened cold-start sensor has not queried real HW gain_range yet (e.g. default 16.0x vs
+        // real 10.625x); borrow currently open peer's HW capability prior (re-clamped in Open()).
+        cap = peer_src->Get3ACapability();
+    } else if (target_src) {
         cap = target_src->Get3ACapability();
     }
     if (cap.max_exp_ns <= cap.min_exp_ns) {

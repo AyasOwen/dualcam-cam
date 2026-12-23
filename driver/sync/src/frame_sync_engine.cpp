@@ -295,8 +295,13 @@ bool FrameSyncEngine::IsPowerTransitionActive() const noexcept {
     if (power_transition_active_.load(std::memory_order_relaxed)) {
         return true;
     }
+    const uint64_t now_us = SteadyNowUs();
     const uint64_t until = power_transition_until_us_.load(std::memory_order_relaxed);
-    return (until > 0ULL) && (SteadyNowUs() < until);
+    if (until > 0ULL && now_us < until) {
+        return true;
+    }
+    const uint64_t grace_until = dual_grace_until_us_.load(std::memory_order_relaxed);
+    return (grace_until > 0ULL) && (now_us < grace_until);
 }
 
 CamResult FrameSyncEngine::SetPowerMode(domain::SensorPowerMode mode) {
@@ -324,7 +329,9 @@ CamResult FrameSyncEngine::SetPowerMode(domain::SensorPowerMode mode) {
             CAM_TRACE_COUNTER(TRACE_MASK_SYNC, "PowerTransition_Active", 1);
         }
         ~PowerTransitionGuard() {
-            until_us.store(SteadyNowUs() + 100000ULL, std::memory_order_relaxed);
+            // Keep 300ms post-switch settle guard (>150ms dual_grace_until_us_) so VI/Argus
+            // phase alignment during rapid SAT zoom switches never hits a 55ms false drop!
+            until_us.store(SteadyNowUs() + 300000ULL, std::memory_order_relaxed);
             active.store(false, std::memory_order_relaxed);
             CAM_TRACE_COUNTER(TRACE_MASK_SYNC, "PowerTransition_Active", 0);
         }

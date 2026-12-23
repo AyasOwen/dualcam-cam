@@ -4060,6 +4060,187 @@ int main() {
         }
     }
 
+    // 41. QA Gate Regressions: Cold-start 3A-Sync Seed Conservation, Aligned BGR Shadow-Toe p05 Bridge,
+    //     and S3 Rapid SAT Zoom / Post-Transition CRM Deadline Protection
+    {
+        // 41a. Issue 1: Cold-start pre-seed MUST preserve total exposure when Tele's real analog gain
+        //      ceiling (10.625x) clips an uninitialized seed (e.g. 16.0x -> spills into isp_digital_gain!)
+        {
+            uint64_t out_exp = 0;
+            float out_gain = 0.0f, out_isp = 0.0f;
+            // Wide=16.17ms/10.625x * sens_ratio=1.81 -> pre-open seed had gain=16.0x, isp=1.20x
+            const double expected_et = 16170000.0 * 16.0 * 1.20;
+            cam::adapters::outbound::LibArgusSource::ClampSeedPreservingExposure(
+                16170000ULL, 16.0f, 1.20f,
+                100000ULL, 16170000ULL, 1.0f, 10.625f, 1.0f, 8.0f,
+                out_exp, out_gain, out_isp);
+            REQUIRE(out_exp == 16170000ULL);
+            REQUIRE(std::fabs(out_gain - 10.625f) < 0.01f);
+            REQUIRE(out_isp > 1.75f && out_isp < 1.86f);
+            const double actual_et = static_cast<double>(out_exp) *
+                                     static_cast<double>(out_gain) *
+                                     static_cast<double>(out_isp);
+            REQUIRE(std::fabs(actual_et - expected_et) / expected_et < 0.01);
+
+            // BuildCrossCameraSeed when Tele is not yet open MUST use open Master's real 10.625x cap!
+            struct ColdCapSource final : public cam::ports::ICameraSource {
+                bool open_{false};
+                float cap_max_gain_{16.0f};
+                explicit ColdCapSource(bool o, float mg) : open_(o), cap_max_gain_(mg) {}
+                CamResult Open(const cam::domain::CameraProfile&) override { open_ = true; return CAM_RESULT_SUCCESS; }
+                CamResult Close() override { open_ = false; return CAM_RESULT_SUCCESS; }
+                bool IsOpen() const override { return open_; }
+                CamResult ReadFrame(cam::domain::FrameBuffer&) override { return CAM_RESULT_E_TIMEOUT; }
+                bool Supports3AControl() const override { return true; }
+                cam::domain::Sensor3ACapability Get3ACapability() const override {
+                    cam::domain::Sensor3ACapability c{};
+                    c.supports_hw_ae = true;
+                    c.min_exp_ns = 100000ULL;
+                    c.max_exp_ns = 16170000ULL;
+                    c.min_gain = 1.0f;
+                    c.max_gain = cap_max_gain_;
+                    c.min_isp_gain = 1.0f;
+                    c.max_isp_gain = 8.0f;
+                    return c;
+                }
+            };
+            auto w_open = std::make_shared<ColdCapSource>(true, 10.625f);
+            auto t_closed = std::make_shared<ColdCapSource>(false, 16.0f);  // Unopened default 16.0x!
+            cam::application::ThreeASyncController cold_ctrl(t_closed);
+            cold_ctrl.SetMasterSource(w_open);
+            cold_ctrl.SetInitialSensRatio(1.81f);
+            cam::domain::FrameMetadata wm{};
+            wm.exposure_ns = 16170000ULL;
+            wm.analog_gain = 10.625f;
+            wm.isp_digital_gain = 1.0f;
+            cold_ctrl.RecordFrame3A(cam::domain::CameraId::WIDE, 1, wm, 81.0f);
+            cam::domain::Sensor3AControl seed{};
+            REQUIRE(cold_ctrl.BuildCrossCameraSeed(cam::domain::CameraId::TELE, seed));
+            REQUIRE(seed.analog_gain <= 10.63f);
+            REQUIRE(seed.isp_digital_gain > 1.75f);
+        }
+
+        // 41b. Issue 2: Aligned BGR shadow-floor gamma eliminates Tele(2.85x)-Wide(1.80x) p05=+15.0 jump
+        {
+            // Wide post-LUT BGR p05 = 18.0, Tele washed-out BGR p05 = 33.0 (+15.0 jump!)
+            const float g = cam::application::ZoomSatController::SolveShadowToeGamma(18.0f, 33.0f, 2.60f);
+            REQUIRE(g > 1.35f && g <= 2.60f);
+            const float mapped_t = 128.0f * std::pow(33.0f / 128.0f, g);
+            REQUIRE(std::fabs(mapped_t - 18.0f) < 1.5f);
+
+            // End-to-end RenderZoomJpeg handoff (2.30x -> 2.85x): washed-out Tele shadows (+18 higher p05)
+            // MUST converge to Wide's p05 in Pure Tele (2.85x) without shifting midtones!
+            const int W = 1280, H = 720;
+            cv::Mat wy(H, W, CV_8UC1, cv::Scalar(120));
+            cv::Mat ty(H, W, CV_8UC1, cv::Scalar(120));
+            uint32_t rng = 1234567U;
+            auto nxt = [&]() -> uint32_t { rng = rng * 1664525U + 1013904223U; return rng; };
+            // Rich ORB texture in central region + dark shadow blocks (Wide Y=32 -> BGR~19, Tele Y=54 -> BGR~44)
+            for (int i = 0; i < 100; ++i) {
+                const int x = 320 + static_cast<int>(nxt() % 600);
+                const int y = 180 + static_cast<int>(nxt() % 340);
+                const int rw = 24 + static_cast<int>(nxt() % 44);
+                const int rh = 20 + static_cast<int>(nxt() % 36);
+                const bool is_dark = (i % 4 == 0);
+                cv::rectangle(wy, cv::Rect(x, y, rw, rh), cv::Scalar(is_dark ? 30 : (140 + (i % 60))), -1);
+                cv::line(wy, cv::Point(x, y), cv::Point(x + rw, y + rh), cv::Scalar(220), 2);
+            }
+            cv::Mat M_245 = cv::getRotationMatrix2D(cv::Point2f(W * 0.5f, H * 0.5f), 0.0, 2.45);
+            cv::warpAffine(wy, ty, M_245, cv::Size(W, H), cv::INTER_LINEAR);
+            // Simulate washed-out Tele shadows (+22 haze in dark pixels < 90 while midtones stay ~120!)
+            for (int r = 0; r < H; ++r) {
+                uint8_t* p = ty.ptr<uint8_t>(r);
+                for (int c = 0; c < W; ++c) {
+                    if (p[c] < 100) {
+                        const float blend = static_cast<float>(100 - p[c]) / 100.0f;
+                        p[c] = static_cast<uint8_t>(std::min(235, static_cast<int>(p[c] + 28.0f * blend)));
+                    }
+                }
+            }
+
+            auto make_fb = [&](cam::domain::CameraId cid, const cv::Mat& ym, uint64_t seq) {
+                cam::domain::FrameBuffer fb{};
+                fb.valid = true;
+                fb.camera_id = cid;
+                fb.format = cam::domain::PixelFormat::NV12;
+                fb.width = W; fb.height = H; fb.stride = W; fb.uv_stride = W;
+                fb.seq = seq;
+                fb.data.resize(static_cast<size_t>(W) * H * 3U / 2U, 128U);
+                std::memcpy(fb.data.data(), ym.data, static_cast<size_t>(W) * H);
+                return fb;
+            };
+            cam::domain::SyncedDualFrame df{};
+            df.wide = make_fb(cam::domain::CameraId::WIDE, wy, 1);
+            df.tele = make_fb(cam::domain::CameraId::TELE, ty, 1);
+
+            cam::application::ZoomSatController sat_p05;
+            sat_p05.SetSmoothDurationMs(0U);
+            sat_p05.SetDefaultOpticalScale(2.45f);
+            sat_p05.SetShadowToeParams(false, 0.0f, 0.0f);  // Isolate RenderZoomJpeg's aligned p05 bridge!
+            REQUIRE(CAM_SUCCEEDED(sat_p05.OnSyncedFrame(df, true)));
+            REQUIRE(sat_p05.GetAlignment().valid);
+
+            auto measure_p05 = [](const std::vector<uint8_t>& jpg) -> double {
+                cv::Mat im = cv::imdecode(jpg, cv::IMREAD_COLOR);
+                cv::Mat roi = im(cv::Rect(im.cols * 20 / 100, im.rows * 18 / 100,
+                                          im.cols * 60 / 100, im.rows * 64 / 100));
+                cv::Mat ycrcb;
+                cv::cvtColor(roi, ycrcb, cv::COLOR_BGR2YCrCb);
+                std::vector<uint8_t> ys;
+                ys.reserve(static_cast<size_t>(roi.rows) * static_cast<size_t>(roi.cols));
+                for (int r = 0; r < ycrcb.rows; ++r) {
+                    const cv::Vec3b* p = ycrcb.ptr<cv::Vec3b>(r);
+                    for (int c = 0; c < ycrcb.cols; ++c) ys.push_back(p[c][0]);
+                }
+                std::sort(ys.begin(), ys.end());
+                return static_cast<double>(ys[(ys.size() * 5U) / 100U]);
+            };
+
+            // Measure Wide at 1.80x, then sweep through handoff (2.30x, 2.65x) so aligned p05 bridge learns,
+            // then measure Pure Tele at 2.85x
+            std::vector<uint8_t> j180, j230, j265, j285;
+            REQUIRE(CAM_SUCCEEDED(sat_p05.SetZoomRatio(1.80f)));
+            REQUIRE(CAM_SUCCEEDED(sat_p05.RenderZoomJpeg(df, 640, 360, 85, j180)));
+            const double p05_wide = measure_p05(j180);
+
+            REQUIRE(CAM_SUCCEEDED(sat_p05.SetZoomRatio(2.30f)));
+            for (int k = 0; k < 4; ++k) {
+                df.wide.seq = df.tele.seq = static_cast<uint64_t>(2 + k);
+                REQUIRE(CAM_SUCCEEDED(sat_p05.RenderZoomJpeg(df, 640, 360, 85, j230)));
+            }
+            REQUIRE(CAM_SUCCEEDED(sat_p05.SetZoomRatio(2.65f)));
+            for (int k = 0; k < 4; ++k) {
+                df.wide.seq = df.tele.seq = static_cast<uint64_t>(10 + k);
+                REQUIRE(CAM_SUCCEEDED(sat_p05.RenderZoomJpeg(df, 640, 360, 85, j265)));
+            }
+            REQUIRE(CAM_SUCCEEDED(sat_p05.SetZoomRatio(2.85f)));
+            df.wide.seq = df.tele.seq = 20;
+            REQUIRE(CAM_SUCCEEDED(sat_p05.RenderZoomJpeg(df, 640, 360, 85, j285)));
+            const double p05_tele = measure_p05(j285);
+            REQUIRE(std::fabs(p05_tele - p05_wide) <= 10.0);
+        }
+
+        // 41c. Issue 3: S3 rapid SAT zoom & post-transition CRM deadline protection (no 55.5ms false drop!)
+        {
+            // Steady 60fps stays 55ms; active SAT zoom relaxes to >=95ms; transition relaxes to >=120ms
+            REQUIRE(cam::application::DualCameraService::ComputeEffectiveDeadlineMs(16667ULL, true, false, false) == 55U);
+            REQUIRE(cam::application::DualCameraService::ComputeEffectiveDeadlineMs(16667ULL, true, false, true) >= 95U);
+            REQUIRE(cam::application::DualCameraService::ComputeEffectiveDeadlineMs(16667ULL, true, true, false) >= 120U);
+
+            // FrameSyncEngine::IsPowerTransitionActive() remains true past 150ms post-switch (covers dual_grace!)
+            auto w_ok = std::make_shared<MockCameraSource>(true, 0);
+            auto t_ok = std::make_shared<MockCameraSource>(true, 0);
+            cam::kmd_sync::FrameSyncEngine tr_eng(w_ok, t_ok);
+            REQUIRE(CAM_SUCCEEDED(tr_eng.Configure(wp, tp)));
+            REQUIRE(CAM_SUCCEEDED(tr_eng.SetPowerMode(cam::domain::SensorPowerMode::SINGLE_WIDE)));
+            REQUIRE(CAM_SUCCEEDED(tr_eng.Start()));
+            REQUIRE(CAM_SUCCEEDED(tr_eng.SetPowerMode(cam::domain::SensorPowerMode::DUAL_SYNC)));
+            std::this_thread::sleep_for(std::chrono::milliseconds(140));
+            REQUIRE(tr_eng.IsPowerTransitionActive());
+            REQUIRE(CAM_SUCCEEDED(tr_eng.Stop()));
+        }
+    }
+
     std::cout << "[test_camera_core] ALL TESTS PASSED!\n";
     return 0;
 }

@@ -321,6 +321,51 @@ void LibArgusSource::ReleaseFrameCpuData(domain::FrameBuffer& frame) noexcept {
     }
 }
 
+void LibArgusSource::ClampSeedPreservingExposure(uint64_t seed_exp_ns,
+                                                 float seed_gain,
+                                                 float seed_isp_gain,
+                                                 uint64_t min_exp_ns,
+                                                 uint64_t max_exp_ns,
+                                                 float min_gain,
+                                                 float max_gain,
+                                                 float min_isp_gain,
+                                                 float max_isp_gain,
+                                                 uint64_t& out_exp_ns,
+                                                 float& out_gain,
+                                                 float& out_isp_gain) noexcept {
+    const uint64_t lo_exp = std::max<uint64_t>(1ULL, min_exp_ns);
+    const uint64_t hi_exp = std::max(lo_exp, max_exp_ns);
+    const float lo_g = std::max(0.01f, min_gain);
+    const float hi_g = std::max(lo_g, max_gain);
+    const float lo_isp = std::max(1.0f, min_isp_gain);
+    const float hi_isp = std::max(lo_isp, max_isp_gain);
+
+    const double total_et = static_cast<double>(std::max<uint64_t>(1ULL, seed_exp_ns)) *
+                            static_cast<double>(std::max(0.01f, seed_gain)) *
+                            static_cast<double>(std::max(1.0f, seed_isp_gain));
+
+    uint64_t exp = std::max(lo_exp, std::min(hi_exp, seed_exp_ns));
+    double rem_gain = total_et / static_cast<double>(exp);
+    if (rem_gain < static_cast<double>(lo_g)) {
+        const uint64_t shorter = static_cast<uint64_t>(total_et / static_cast<double>(lo_g));
+        exp = std::max(lo_exp, std::min(hi_exp, shorter));
+        rem_gain = total_et / static_cast<double>(exp);
+    } else if (rem_gain > static_cast<double>(hi_g)) {
+        // Photon-first: consume remaining exposure headroom up to hi_exp BEFORE spilling to ISP digital gain
+        const uint64_t longer = static_cast<uint64_t>(total_et / static_cast<double>(hi_g));
+        exp = std::max(lo_exp, std::min(hi_exp, longer));
+        rem_gain = total_et / static_cast<double>(exp);
+    }
+
+    const float gain = std::max(lo_g, std::min(hi_g, static_cast<float>(rem_gain)));
+    const float isp_g = std::max(
+        lo_isp, std::min(hi_isp, static_cast<float>(rem_gain / static_cast<double>(std::max(0.01f, gain)))));
+
+    out_exp_ns = exp;
+    out_gain = gain;
+    out_isp_gain = isp_g;
+}
+
 CamResult LibArgusSource::SetOutputFormat(domain::PixelFormat fmt) {
     if (fmt != domain::PixelFormat::NV12 &&
         fmt != domain::PixelFormat::NV21 &&
@@ -711,19 +756,24 @@ CamResult LibArgusSource::Open(const domain::CameraProfile& profile) {
                     max_exp = impl_->frame_dur_ns - 500000ULL;
                 }
                 uint64_t exp = seed.exposure_ns;
-                if (exp < impl_->exp_range.min()) exp = impl_->exp_range.min();
-                if (exp > max_exp) exp = max_exp;
                 float gain = seed.analog_gain;
-                if (gain < impl_->gain_range.min()) gain = impl_->gain_range.min();
-                if (gain > impl_->gain_range.max()) gain = impl_->gain_range.max();
                 float isp_g = seed.isp_digital_gain;
-                if (isp_g < impl_->isp_gain_range.min()) isp_g = impl_->isp_gain_range.min();
-                if (isp_g > impl_->isp_gain_range.max()) isp_g = impl_->isp_gain_range.max();
+                ClampSeedPreservingExposure(
+                    seed.exposure_ns, seed.analog_gain, seed.isp_digital_gain,
+                    impl_->exp_range.min(), max_exp,
+                    impl_->gain_range.min(), impl_->gain_range.max(),
+                    impl_->isp_gain_range.min(), impl_->isp_gain_range.max(),
+                    exp, gain, isp_g);
                 (void)iAuto->setAeAntibandingMode(Argus::AE_ANTIBANDING_MODE_OFF);
                 (void)iSrcSettings->setExposureTimeRange(Argus::Range<uint64_t>(exp, exp));
                 (void)iSrcSettings->setGainRange(Argus::Range<float>(gain, gain));
                 (void)iAuto->setIspDigitalGainRange(Argus::Range<float>(isp_g, isp_g));
                 (void)iAuto->setAeLock(false);
+                UMD_LOG(UMD_LOG_3A_SYNC,
+                        "LibArgus sensor-id=%d pre-seeded initial 3A before repeat(): exp=%.2fms gain=%.2fx isp=%.2fx awb=(%.2f,%.2f)",
+                        profile.sensor_id, static_cast<double>(exp) / 1e6,
+                        static_cast<double>(gain), static_cast<double>(isp_g),
+                        static_cast<double>(seed.awb_gains[0]), static_cast<double>(seed.awb_gains[3]));
             }
             if (iAuto && seed.manual_awb) {
                 auto clamp_wb = [](float v) { return (v < 0.5f) ? 0.5f : ((v > 8.0f) ? 8.0f : v); };
@@ -738,10 +788,6 @@ CamResult LibArgusSource::Open(const domain::CameraProfile& profile) {
                     (void)iAuto->setColorCorrectionMatrix(ccm_vec);
                 }
             }
-            UMD_LOG(UMD_LOG_3A_SYNC,
-                    "LibArgus sensor-id=%d pre-seeded initial 3A before repeat(): exp=%.2fms gain=%.2fx awb=(%.2f,%.2f)",
-                    profile.sensor_id, static_cast<double>(seed.exposure_ns) / 1e6,
-                    seed.analog_gain, seed.awb_gains[0], seed.awb_gains[3]);
         }
     }
 

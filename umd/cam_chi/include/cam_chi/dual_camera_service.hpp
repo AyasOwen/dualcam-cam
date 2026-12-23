@@ -189,6 +189,12 @@ public:
     static float ComputeNormalizedNoiseStress(const domain::FrameMetadata& meta,
                                               const domain::Sensor3ACapability& cap) noexcept;
 
+    // Adaptive CRM frame-drop deadline (steady 55ms @ 60fps; relaxed on active SAT zoom & transitions)
+    static uint32_t ComputeEffectiveDeadlineMs(uint64_t eff_period_us,
+                                               bool first_frame_seen,
+                                               bool in_transition,
+                                               bool zoom_changing) noexcept;
+
 private:
     void SubmitFeederLoop();
     void ResultDispatchLoop();
