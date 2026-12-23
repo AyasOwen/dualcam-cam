@@ -317,12 +317,12 @@ void DeferredRequestQueue::WorkerLoop(size_t worker_idx) {
     std::snprintf(tname, sizeof(tname), "DRQ_Worker%zu", worker_idx);
     // Isolate DRQ workers off dedicated 60fps sensor cores (Core 2=CAM0, Core 3=CAM1)
     (void)PinCurrentThreadToNonSensorCores(tname);
-    // Elevate DRQ workers above SCHED_OTHER CPU stress (below KMD=20 and CHI_ResultPipe=15).
-    // Heavy BACKGROUND jobs (e.g. ZoomSatAlign ORB) temporarily yield out of SCHED_FIFO so they
-    // NEVER preempt nvargus-daemon or delay capture/ISP delivery!
-    constexpr int kDrqFifoPrio = 10;
+    // Elevate DRQ workers above SCHED_OTHER CPU stress (below KMD=10 and CHI_ResultPipe=8,
+    // above CHI_PrevRender=4). Heavy BACKGROUND jobs (e.g. ZoomSatAlign ORB) temporarily yield
+    // out of SCHED_FIFO so they NEVER preempt nvargus-daemon or delay capture/ISP delivery!
+    constexpr int kDrqFifoPrio = kDrqWorkerFifoPrio;
     const bool is_rt_worker =
-        (ElevateCurrentThreadPriority(tname, kDrqFifoPrio, -15) == ThreadSchedResult::kRtFifoApplied);
+        (ElevateCurrentThreadPriority(tname, kDrqFifoPrio, -12) == ThreadSchedResult::kRtFifoApplied);
 
     while (running_.load(std::memory_order_relaxed)) {
         std::shared_ptr<PendingEntry> entry;

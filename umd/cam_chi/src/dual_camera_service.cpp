@@ -40,7 +40,8 @@ DualCameraService::DualCameraService(
       kmd_control_(std::move(kmd_control)),
       frame_composer_(std::move(frame_composer)),
       capture_root_dir_(std::move(capture_root_dir)),
-      pipeline_depth_(pipeline_depth > 0 ? pipeline_depth : kDefaultPipelineDepth) {
+      pipeline_depth_(pipeline_depth > 0 ? pipeline_depth : kDefaultPipelineDepth),
+      preview_frame_pool_(std::make_shared<PreviewFrameBufferPool>(4U)) {
     if (three_a_sync_) {
         three_a_sync_->SetMasterSource(wide_source_);
     }
@@ -48,6 +49,22 @@ DualCameraService::DualCameraService(
 
 DualCameraService::~DualCameraService() {
     (void)Stop();
+    {
+        std::lock_guard<std::mutex> exec_lock(preview_render_exec_mtx_);
+        if (preview_canvas_locked_bytes_ > 0U) {
+            core::UnpinWorkingSetPages(preview_canvas_locked_addr_, preview_canvas_locked_bytes_);
+            preview_canvas_locked_addr_ = nullptr;
+            preview_canvas_locked_bytes_ = 0U;
+        }
+        preview_render_canvas_.release();
+    }
+    {
+        std::lock_guard<std::mutex> plock(preview_frame_mtx_);
+        latest_preview_frame_.reset();
+    }
+    if (preview_frame_pool_) {
+        preview_frame_pool_->Shutdown();
+    }
 }
 
 uint64_t DualCameraService::NowUs() {
@@ -252,9 +269,13 @@ CamResult DualCameraService::Initialize(const domain::CameraProfile& wide_profil
                 std::lock_guard<std::mutex> lock(frame_mutex_);
                 latest_frame_ = f;
             }
-            latest_frame_gen_.fetch_add(1, std::memory_order_release);
             if (HasPreviewDemand()) {
-                preview_render_cv_.notify_one();
+                (void)preview_handoff_q_.PushDropOldest(f);
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+                if (preview_render_sleeping_.load(std::memory_order_relaxed)) {
+                    std::lock_guard<std::mutex> lk(preview_render_cv_mtx_);
+                    preview_render_cv_.notify_one();
+                }
             }
             if (photo_capture_) {
                 photo_capture_->PushZslFrame(f);
@@ -391,12 +412,16 @@ CamResult DualCameraService::Stop() {
         sync_engine_->CancelWarmup();
     }
     power_cv_.notify_all();
-    preview_render_cv_.notify_all();
+    {
+        std::lock_guard<std::mutex> lk(preview_render_cv_mtx_);
+        preview_render_cv_.notify_all();
+    }
     inflight_has_req_cv_.notify_all();
     inflight_has_slot_cv_.notify_all();
     if (preview_render_thread_.joinable()) {
         preview_render_thread_.join();
     }
+    preview_handoff_q_.Clear();
     if (power_thread_.joinable()) {
         power_thread_.join();
     }
@@ -433,9 +458,9 @@ CamResult DualCameraService::Stop() {
 }
 
 void DualCameraService::SubmitFeederLoop() {
-    // Pin off dedicated 60fps sensor cores (Core 2=CAM0, Core 3=CAM1) and outrank preview/stress
+    // Pin off dedicated 60fps sensor cores (Core 2=CAM0, Core 3=CAM1); moderate RT tier below ResultPipe
     (void)core::PinCurrentThreadToNonSensorCores("CHI_ReqSubmit");
-    (void)core::ElevateCurrentThreadPriority("CHI_ReqSubmit", 12, -15);
+    (void)core::ElevateCurrentThreadPriority("CHI_ReqSubmit", core::kReqSubmitFifoPrio, -14);
 
     while (running_.load(std::memory_order_relaxed)) {
         {
@@ -719,9 +744,9 @@ void DualCameraService::ProcessResult(const InFlightRequest& inflight,
 }
 
 void DualCameraService::ResultDispatchLoop() {
-    // Pin off dedicated 60fps sensor cores (Core 2=CAM0, Core 3=CAM1) and elevate above SCHED_OTHER stress
+    // Pin off dedicated 60fps sensor cores (Core 2=CAM0, Core 3=CAM1); moderate RT tier (below KMD=10)
     (void)core::PinCurrentThreadToNonSensorCores("CHI_ResultPipe");
-    (void)core::ElevateCurrentThreadPriority("CHI_ResultPipe", 15, -20);
+    (void)core::ElevateCurrentThreadPriority("CHI_ResultPipe", core::kResultDispatchFifoPrio, -16);
     uint64_t loop_cnt = 0;
     uint64_t last_valid_frame_us = NowUs();
 
@@ -2049,6 +2074,7 @@ CamResult DualCameraService::ReconfigureFormat(int width, int height, int fps,
         std::lock_guard<std::mutex> fl(frame_mutex_);
         latest_frame_.reset();
     }
+    preview_handoff_q_.Clear();
     {
         std::lock_guard<std::mutex> cl(jpeg_cache_mtx_);
         cached_wide_seq_ = 0;
@@ -2140,7 +2166,8 @@ bool DualCameraService::IsOnDemandPreviewEnabled() const noexcept {
 
 void DualCameraService::RegisterPreviewSubscriber() noexcept {
     preview_subscribers_.fetch_add(1, std::memory_order_acq_rel);
-    preview_wake_gen_.fetch_add(1, std::memory_order_release);
+    preview_wake_gen_.fetch_add(1, std::memory_order_seq_cst);
+    std::lock_guard<std::mutex> lk(preview_render_cv_mtx_);
     preview_render_cv_.notify_one();
 }
 
@@ -2150,6 +2177,7 @@ void DualCameraService::UnregisterPreviewSubscriber() noexcept {
                           cur, cur - 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
     }
     if (cur <= 1 && !HasPreviewDemand()) {
+        preview_handoff_q_.Clear();
         {
             std::lock_guard<std::mutex> lock(jpeg_cache_mtx_);
             cached_wide_seq_ = 0;
@@ -2159,8 +2187,14 @@ void DualCameraService::UnregisterPreviewSubscriber() noexcept {
         {
             std::lock_guard<std::mutex> plock(preview_frame_mtx_);
             latest_preview_frame_.reset();
-            std::vector<std::shared_ptr<LocalPreviewFrame>>().swap(preview_frame_pool_);
+            local_preview_fps_win_start_us_ = 0ULL;
+            local_preview_fps_win_frames_ = 0ULL;
+            local_preview_fps_ = 0.0;
         }
+        if (preview_frame_pool_) {
+            preview_frame_pool_->ReleaseIdleBuffers();
+        }
+        std::lock_guard<std::mutex> lk(preview_render_cv_mtx_);
         preview_render_cv_.notify_one();
     }
 }
@@ -2186,9 +2220,11 @@ uint64_t DualCameraService::GetPreviewSkippedCount() const noexcept {
 void DualCameraService::SetLocalPreviewDemand(bool enable) noexcept {
     local_preview_demand_.store(enable, std::memory_order_release);
     if (enable) {
-        preview_wake_gen_.fetch_add(1, std::memory_order_release);
+        preview_wake_gen_.fetch_add(1, std::memory_order_seq_cst);
+        std::lock_guard<std::mutex> lk(preview_render_cv_mtx_);
         preview_render_cv_.notify_one();
     } else if (!HasPreviewDemand()) {
+        preview_handoff_q_.Clear();
         {
             std::lock_guard<std::mutex> lock(jpeg_cache_mtx_);
             cached_wide_seq_ = 0;
@@ -2198,8 +2234,14 @@ void DualCameraService::SetLocalPreviewDemand(bool enable) noexcept {
         {
             std::lock_guard<std::mutex> plock(preview_frame_mtx_);
             latest_preview_frame_.reset();
-            std::vector<std::shared_ptr<LocalPreviewFrame>>().swap(preview_frame_pool_);
+            local_preview_fps_win_start_us_ = 0ULL;
+            local_preview_fps_win_frames_ = 0ULL;
+            local_preview_fps_ = 0.0;
         }
+        if (preview_frame_pool_) {
+            preview_frame_pool_->ReleaseIdleBuffers();
+        }
+        std::lock_guard<std::mutex> lk(preview_render_cv_mtx_);
         preview_render_cv_.notify_one();
     }
 }
@@ -2346,24 +2388,33 @@ CamResult DualCameraService::RenderFullResPreviewForFrame(
         return CAM_FAILED(r) ? r : CAM_RESULT_E_FAILED;
     }
 
+    // Moderately pin the reused 1280x720 scratch canvas pages once (no-op on steady-state frames)
+    const size_t canvas_bytes =
+        preview_render_canvas_.isContinuous()
+            ? (preview_render_canvas_.total() * preview_render_canvas_.elemSize())
+            : (static_cast<size_t>(preview_render_canvas_.rows) * preview_render_canvas_.step);
+    if (preview_render_canvas_.data != preview_canvas_locked_addr_ && canvas_bytes > 0U) {
+        if (preview_canvas_locked_bytes_ > 0U) {
+            core::UnpinWorkingSetPages(preview_canvas_locked_addr_, preview_canvas_locked_bytes_);
+            preview_canvas_locked_addr_ = nullptr;
+            preview_canvas_locked_bytes_ = 0U;
+        }
+        size_t locked = 0U;
+        if (core::PinWorkingSetPages(preview_render_canvas_.data, canvas_bytes, &locked) ==
+                core::MemoryPinResult::kMlockApplied &&
+            locked > 0U) {
+            preview_canvas_locked_addr_ = preview_render_canvas_.data;
+            preview_canvas_locked_bytes_ = locked;
+        }
+    }
+
     const uint64_t render_us = (t1_us >= t0_us) ? (t1_us - t0_us) : 0ULL;
     const auto zstats = zoom_sat_->GetStats(GetPowerMode());
 
-    // Recycle a pre-faulted 2.76MB LocalPreviewFrame buffer (zero per-frame mmap/munmap TLB shootdowns!)
-    std::shared_ptr<LocalPreviewFrame> pf;
-    {
-        std::lock_guard<std::mutex> plock(preview_frame_mtx_);
-        for (size_t i = 0; i < preview_frame_pool_.size(); ++i) {
-            if (preview_frame_pool_[i] && preview_frame_pool_[i].use_count() == 1) {
-                pf = std::move(preview_frame_pool_[i]);
-                preview_frame_pool_.erase(preview_frame_pool_.begin() + static_cast<ptrdiff_t>(i));
-                break;
-            }
-        }
-    }
-    if (!pf) {
-        pf = std::make_shared<LocalPreviewFrame>();
-    }
+    // Acquire a pre-faulted, mlock-ed 2.76MB LocalPreviewFrame from the recyclable pool
+    // (zero per-frame heap alloc/free or mmap/munmap TLB shootdowns even during NV12 recording!)
+    std::shared_ptr<LocalPreviewFrame> pf =
+        preview_frame_pool_ ? preview_frame_pool_->Acquire() : std::make_shared<LocalPreviewFrame>();
     pf->width = preview_render_canvas_.cols;
     pf->height = preview_render_canvas_.rows;
     pf->wide_seq = w_seq;
@@ -2376,7 +2427,12 @@ CamResult DualCameraService::RenderFullResPreviewForFrame(
     pf->has_tele = has_tele;
     pf->center_fusion = zoom_sat_->IsCenterFusionEnabled();
     const size_t row_bytes = static_cast<size_t>(preview_render_canvas_.cols) * 3U;
-    pf->bgr_data.resize(row_bytes * static_cast<size_t>(preview_render_canvas_.rows));
+    const size_t total_bytes = row_bytes * static_cast<size_t>(preview_render_canvas_.rows);
+    if (preview_frame_pool_) {
+        preview_frame_pool_->PrepareBuffer(*pf, total_bytes);
+    } else {
+        pf->bgr_data.resize(total_bytes);
+    }
     if (preview_render_canvas_.isContinuous()) {
         std::memcpy(pf->bgr_data.data(), preview_render_canvas_.data, pf->bgr_data.size());
     } else {
@@ -2388,11 +2444,7 @@ CamResult DualCameraService::RenderFullResPreviewForFrame(
 
     {
         std::lock_guard<std::mutex> plock(preview_frame_mtx_);
-        auto prev_pf = std::move(latest_preview_frame_);
         latest_preview_frame_ = pf;
-        if (prev_pf && prev_pf.use_count() == 1 && preview_frame_pool_.size() < 3U) {
-            preview_frame_pool_.push_back(std::const_pointer_cast<LocalPreviewFrame>(std::move(prev_pf)));
-        }
         preview_glare_sig_ = base_sig;
         local_preview_rendered_frames_.fetch_add(1, std::memory_order_relaxed);
         local_preview_last_render_us_.store(render_us, std::memory_order_relaxed);
@@ -2402,14 +2454,15 @@ CamResult DualCameraService::RenderFullResPreviewForFrame(
                !local_preview_max_render_us_.compare_exchange_weak(
                    cur_max, render_us, std::memory_order_relaxed)) {
         }
-        if (local_preview_fps_win_start_us_ == 0ULL) {
+        const uint64_t dt_us =
+            (local_preview_fps_win_start_us_ > 0ULL && t1_us >= local_preview_fps_win_start_us_)
+                ? (t1_us - local_preview_fps_win_start_us_)
+                : 0ULL;
+        if (local_preview_fps_win_start_us_ == 0ULL || dt_us > 2000000ULL) {
             local_preview_fps_win_start_us_ = t1_us;
-            local_preview_fps_win_frames_ = 1ULL;
+            local_preview_fps_win_frames_ = 0ULL;
         } else {
             ++local_preview_fps_win_frames_;
-            const uint64_t dt_us = (t1_us >= local_preview_fps_win_start_us_)
-                                       ? (t1_us - local_preview_fps_win_start_us_)
-                                       : 0ULL;
             if (dt_us >= 500000ULL) {
                 local_preview_fps_ =
                     static_cast<double>(local_preview_fps_win_frames_) * 1e6 / static_cast<double>(dt_us);
@@ -2424,42 +2477,61 @@ CamResult DualCameraService::RenderFullResPreviewForFrame(
 }
 
 void DualCameraService::PreviewRenderLoop() {
-    // Isolate off sensor cores (Core 2/3) and strictly demote below ResultDispatchLoop / DRQ / KMD / nvargus
+    // Isolate off sensor cores (Core 2/3) and elevate to moderate low-RT tier (SCHED_FIFO=4,
+    // graceful fallback nice -10): strictly below CAM0/1_KMD(10) > ResultPipe(8) > DRQ(6) and
+    // strictly above SCHED_OTHER CPU stress (0) & CHI_PhotoWorker (nice +5).
     (void)core::PinCurrentThreadToNonSensorCores("CHI_PrevRender");
-    (void)core::DemoteCurrentThreadPriority("CHI_PrevRender", 10, true);
-    uint64_t last_frame_gen = 0;
+    (void)core::ElevateCurrentThreadPriority("CHI_PrevRender", core::kPreviewRenderFifoPrio, -10);
     uint64_t last_wake_gen = 0;
     uint64_t last_w_seq = 0;
     uint64_t last_t_seq = 0;
     float last_zoom = -1.0f;
     uint64_t last_sig = 0;
+    uint64_t lp_pulse_seq = 0;
 
     while (running_.load(std::memory_order_relaxed)) {
         if (!HasPreviewDemand()) {
-            // Reclaim scratch canvas when idle so RSS drops cleanly
+            preview_handoff_q_.Clear();
+            // Reclaim & unpin scratch canvas when idle so RSS drops cleanly
             std::lock_guard<std::mutex> exec_lock(preview_render_exec_mtx_);
             if (!HasPreviewDemand() && !preview_render_canvas_.empty()) {
+                if (preview_canvas_locked_bytes_ > 0U) {
+                    core::UnpinWorkingSetPages(preview_canvas_locked_addr_,
+                                               preview_canvas_locked_bytes_);
+                    preview_canvas_locked_addr_ = nullptr;
+                    preview_canvas_locked_bytes_ = 0U;
+                }
                 preview_render_canvas_.release();
             }
         }
-        {
+
+        const bool demand_now = HasPreviewDemand();
+        const uint64_t cur_wake_gen = preview_wake_gen_.load(std::memory_order_acquire);
+        if (!demand_now || (!preview_handoff_q_.HasReady() && cur_wake_gen == last_wake_gen)) {
             std::unique_lock<std::mutex> lk(preview_render_cv_mtx_);
+            preview_render_sleeping_.store(true, std::memory_order_relaxed);
+            std::atomic_thread_fence(std::memory_order_seq_cst);
             preview_render_cv_.wait_for(lk, std::chrono::milliseconds(50),
-                [this, last_frame_gen, last_wake_gen]() {
+                [this, last_wake_gen]() {
                     if (!running_.load(std::memory_order_relaxed)) return true;
                     if (!HasPreviewDemand()) return false;
-                    return latest_frame_gen_.load(std::memory_order_acquire) != last_frame_gen ||
+                    return preview_handoff_q_.HasReady() ||
                            preview_wake_gen_.load(std::memory_order_acquire) != last_wake_gen;
                 });
+            preview_render_sleeping_.store(false, std::memory_order_release);
             if (!running_.load(std::memory_order_relaxed)) break;
         }
 
-        last_frame_gen = latest_frame_gen_.load(std::memory_order_acquire);
-        last_wake_gen = preview_wake_gen_.load(std::memory_order_acquire);
         if (!HasPreviewDemand()) continue;
+        const bool woke_explicit =
+            (preview_wake_gen_.load(std::memory_order_acquire) != last_wake_gen);
+        last_wake_gen = preview_wake_gen_.load(std::memory_order_acquire);
 
+        // Drain bounded lock-free double-buffer handoff queue without touching frame_mutex_;
+        // fall back to latest_frame_ only on explicit demand-on/recording wake when queue is empty.
         std::shared_ptr<domain::SyncedDualFrame> frame;
-        {
+        bool popped = preview_handoff_q_.TryPop(frame);
+        if (!popped && woke_explicit) {
             std::lock_guard<std::mutex> flock(frame_mutex_);
             frame = latest_frame_;
         }
@@ -2478,6 +2550,10 @@ void DualCameraService::PreviewRenderLoop() {
         std::shared_ptr<const LocalPreviewFrame> pf;
         // Move frame in so RenderFullResPreviewForFrame releases the DMA-BUF slot right after render!
         if (CAM_SUCCEEDED(RenderFullResPreviewForFrame(std::move(frame), cur_zoom, glare_sig, &pf)) && pf) {
+            const uint64_t pulse_seq = ++lp_pulse_seq;
+            {
+                CAM_TRACE_FRAME_PULSE(TRACE_MASK_FRAME_PIPE, "LocalPreview_Frame", pulse_seq);
+            }
             last_w_seq = pf->wide_seq;
             last_t_seq = pf->tele_seq;
             last_zoom = pf->zoom_ratio;
@@ -2596,8 +2672,11 @@ CamResult DualCameraService::SetLocalPreviewRecording(bool enable, std::string* 
         preview_rec_queue_.Reset();
         local_preview_rec_active_.store(true, std::memory_order_release);
         preview_rec_thread_ = std::thread(&DualCameraService::PreviewRecWriterLoop, this);
-        preview_wake_gen_.fetch_add(1, std::memory_order_release);
-        preview_render_cv_.notify_one();
+        preview_wake_gen_.fetch_add(1, std::memory_order_seq_cst);
+        {
+            std::lock_guard<std::mutex> lk(preview_render_cv_mtx_);
+            preview_render_cv_.notify_one();
+        }
         if (out_path) *out_path = path;
         UMD_LOG(UMD_LOG_PIPELINE, "Local 1280x720 preview NV12 recording STARTED: %s", path.c_str());
         return CAM_RESULT_SUCCESS;
@@ -2662,6 +2741,17 @@ LocalPreviewStats DualCameraService::GetLocalPreviewStats() const {
     {
         std::lock_guard<std::mutex> plock(preview_frame_mtx_);
         st.preview_fps = local_preview_fps_;
+        if (st.preview_fps <= 0.0 && local_preview_fps_win_start_us_ > 0ULL &&
+            local_preview_fps_win_frames_ >= 2ULL) {
+            const uint64_t now_us = NowUs();
+            if (now_us > local_preview_fps_win_start_us_) {
+                const uint64_t dt_us = now_us - local_preview_fps_win_start_us_;
+                if (dt_us >= 100000ULL && dt_us <= 2000000ULL) {
+                    st.preview_fps = static_cast<double>(local_preview_fps_win_frames_) * 1e6 /
+                                     static_cast<double>(dt_us);
+                }
+            }
+        }
         if (latest_preview_frame_) {
             st.width = latest_preview_frame_->width;
             st.height = latest_preview_frame_->height;

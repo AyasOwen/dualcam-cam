@@ -445,8 +445,11 @@ domain::PhotoCaptureStatus PhotoCaptureService::GetLastStatus() const {
 }
 
 void PhotoCaptureService::WorkerLoop() {
-    // Pin async photo/HDR thread away from Core 2 (CAM0) & Core 3 (CAM1) to protect 60fps SLA!
-    (void)core::PinCurrentThreadToNonSensorCores("CHI_PhotoWorker");
+    // Isolate heavy S8 AebMertens HDR worker strictly onto Cores {4, 5} with positive nice (+5,
+    // strictly below CHI_PrevRender) so 60fps LocalPreview and CAM0/CAM1 Cores 2/3 never stall.
+    constexpr int kPhotoCores[2] = {4, 5};
+    (void)core::PinCurrentThreadToCores(kPhotoCores, 2U, "CHI_PhotoWorker");
+    (void)core::DemoteCurrentThreadPriority("CHI_PhotoWorker", core::kPhotoWorkerNice, false);
 
     while (running_.load(std::memory_order_relaxed)) {
         CaptureJob job{};

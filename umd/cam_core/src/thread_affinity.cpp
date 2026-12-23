@@ -3,10 +3,13 @@
 #include <dirent.h>
 #include <pthread.h>
 #include <sched.h>
+#include <sys/mman.h>
 #include <sys/resource.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <cerrno>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -39,6 +42,79 @@ bool IsKmdSensorThreadName(const char* comm) noexcept {
            (std::strcmp(comm, "CAM1_Tele_KMD") == 0);
 }
 
+bool IsPhotoWorkerThreadName(const char* comm) noexcept {
+    if (!comm) return false;
+    return (std::strcmp(comm, "CHI_PhotoWorker") == 0);
+}
+
+bool BuildCoreSubsetCpuSet(const int* cores, size_t count, cpu_set_t& out_set) noexcept {
+    if (!cores || count == 0U) {
+        return false;
+    }
+    const long ncpu = ::sysconf(_SC_NPROCESSORS_ONLN);
+    if (ncpu <= 0) {
+        return false;
+    }
+    CPU_ZERO(&out_set);
+    size_t added = 0U;
+    for (size_t i = 0; i < count; ++i) {
+        const int c = cores[i];
+        if (c >= 0 && static_cast<long>(c) < ncpu && c < CPU_SETSIZE) {
+            CPU_SET(c, &out_set);
+            ++added;
+        }
+    }
+    return added > 0U;
+}
+
+// Conservative working-set mlock cap (24 MB on 4GB Orin Nano) so hot frame pools stay resident
+// without ever starving kernel page cache or triggering OOM/kswapd pressure.
+constexpr size_t kMaxWorkingSetMlockBytes = 24U * 1024U * 1024U;
+std::atomic<size_t> g_pinned_working_set_bytes{0U};
+std::atomic<bool> g_mlock_fallback_logged{false};
+
+size_t GetPageSizeBytes() noexcept {
+    static const size_t kPageSize = []() noexcept -> size_t {
+        const long ps = ::sysconf(_SC_PAGESIZE);
+        return (ps > 0) ? static_cast<size_t>(ps) : 4096U;
+    }();
+    return kPageSize;
+}
+
+bool ComputeInwardPageRange(void* addr, size_t bytes, uintptr_t& out_start, size_t& out_len) noexcept {
+    out_start = 0U;
+    out_len = 0U;
+    if (!addr || bytes == 0U) {
+        return false;
+    }
+    const size_t pg = GetPageSizeBytes();
+    const uintptr_t p = reinterpret_cast<uintptr_t>(addr);
+    const uintptr_t end = p + bytes;
+    if (end <= p) {
+        return false;
+    }
+    const uintptr_t aligned_start = (p + pg - 1U) & ~(static_cast<uintptr_t>(pg) - 1U);
+    const uintptr_t aligned_end = end & ~(static_cast<uintptr_t>(pg) - 1U);
+    if (aligned_end <= aligned_start) {
+        return false;
+    }
+    out_start = aligned_start;
+    out_len = static_cast<size_t>(aligned_end - aligned_start);
+    return true;
+}
+
+void PreTouchPages(void* addr, size_t bytes) noexcept {
+    if (!addr || bytes == 0U) return;
+    const size_t pg = GetPageSizeBytes();
+    auto* ptr = static_cast<volatile uint8_t*>(addr);
+    for (size_t off = 0; off < bytes; off += pg) {
+        const uint8_t v = ptr[off];
+        ptr[off] = v;
+    }
+    const uint8_t tail = ptr[bytes - 1U];
+    ptr[bytes - 1U] = tail;
+}
+
 }  // namespace
 
 bool PinCurrentThreadToNonSensorCores(const char* thread_name) noexcept {
@@ -52,13 +128,24 @@ bool PinCurrentThreadToNonSensorCores(const char* thread_name) noexcept {
     return (::pthread_setaffinity_np(::pthread_self(), sizeof(cpuset), &cpuset) == 0);
 }
 
+bool PinCurrentThreadToCores(const int* cores, size_t count, const char* thread_name) noexcept {
+    if (thread_name && thread_name[0] != '\0') {
+        (void)::pthread_setname_np(::pthread_self(), thread_name);
+    }
+    cpu_set_t cpuset;
+    if (BuildCoreSubsetCpuSet(cores, count, cpuset)) {
+        return (::pthread_setaffinity_np(::pthread_self(), sizeof(cpuset), &cpuset) == 0);
+    }
+    return PinCurrentThreadToNonSensorCores(nullptr);
+}
+
 ThreadSchedResult ElevateCurrentThreadPriority(const char* thread_name,
                                                int fifo_priority,
                                                int fallback_nice) noexcept {
     const char* name = (thread_name && thread_name[0] != '\0') ? thread_name : "CAM_Thread";
-    // Clamp to moderate low-RT range [1..30] so camera threads outrank SCHED_OTHER CPU stress
-    // without ever preempting kernel IRQ/migration/watchdog threads or pinning CPU clocks.
-    const int clamped_prio = (fifo_priority < 1) ? 1 : ((fifo_priority > 30) ? 30 : fifo_priority);
+    // Clamp to moderate low-RT range [1..10] so camera threads stay strictly layered above
+    // SCHED_OTHER CPU stress without ever preempting kernel IRQ/migration/watchdog threads.
+    const int clamped_prio = ClampModerateRtPriority(fifo_priority);
     struct sched_param sp{};
     sp.sched_priority = clamped_prio;
     const int rt_rc = ::pthread_setschedparam(::pthread_self(), SCHED_FIFO, &sp);
@@ -101,21 +188,23 @@ bool DemoteCurrentThreadPriority(const char* thread_name,
                                  bool use_batch_policy) noexcept {
     const char* name = (thread_name && thread_name[0] != '\0') ? thread_name : "CAM_BgThread";
     const int target_nice = (nice_val < 1) ? 1 : ((nice_val > 19) ? 19 : nice_val);
-    bool batch_applied = false;
+    bool policy_applied = false;
+    struct sched_param sp{};
+    sp.sched_priority = 0;
     if (use_batch_policy) {
-        struct sched_param sp{};
-        sp.sched_priority = 0;
-        batch_applied = (::pthread_setschedparam(::pthread_self(), SCHED_BATCH, &sp) == 0);
+        policy_applied = (::pthread_setschedparam(::pthread_self(), SCHED_BATCH, &sp) == 0);
+    } else {
+        policy_applied = (::pthread_setschedparam(::pthread_self(), SCHED_OTHER, &sp) == 0);
     }
     errno = 0;
     const bool nice_applied = (::setpriority(PRIO_PROCESS, 0, target_nice) == 0);
     UMD_LOG(UMD_LOG_PERF,
             "thread=%s sched=%s nice=%d (applied=%d)",
             name,
-            batch_applied ? "SCHED_BATCH" : "SCHED_OTHER",
+            (use_batch_policy && policy_applied) ? "SCHED_BATCH" : "SCHED_OTHER",
             target_nice,
-            (batch_applied || nice_applied) ? 1 : 0);
-    return batch_applied || nice_applied;
+            (policy_applied || nice_applied) ? 1 : 0);
+    return policy_applied || nice_applied;
 }
 
 size_t EnforceProcessNonKmdAffinity() noexcept {
@@ -123,6 +212,9 @@ size_t EnforceProcessNonKmdAffinity() noexcept {
     if (!BuildNonSensorCpuSet(cpuset)) {
         return 0U;
     }
+    constexpr int kPhotoCores[2] = {4, 5};
+    cpu_set_t photo_cpuset;
+    const bool has_photo_cpuset = BuildCoreSubsetCpuSet(kPhotoCores, 2U, photo_cpuset);
     DIR* dir = ::opendir("/proc/self/task");
     if (!dir) {
         return 0U;
@@ -150,7 +242,9 @@ size_t EnforceProcessNonKmdAffinity() noexcept {
         if (IsKmdSensorThreadName(comm)) {
             continue;
         }
-        if (::sched_setaffinity(static_cast<pid_t>(tid_l), sizeof(cpuset), &cpuset) == 0) {
+        const cpu_set_t* target_set =
+            (has_photo_cpuset && IsPhotoWorkerThreadName(comm)) ? &photo_cpuset : &cpuset;
+        if (::sched_setaffinity(static_cast<pid_t>(tid_l), sizeof(*target_set), target_set) == 0) {
             ++pinned;
         }
     }
@@ -238,6 +332,77 @@ size_t BoostProcessNiceByName(const char* process_name, int nice_val) noexcept {
                 std::strerror(last_err != 0 ? last_err : EPERM));
     }
     return boosted_threads;
+}
+
+MemoryPinResult PinWorkingSetPages(void* addr, size_t bytes, size_t* out_locked_bytes) noexcept {
+    if (out_locked_bytes) *out_locked_bytes = 0U;
+    if (!addr || bytes == 0U) {
+        return MemoryPinResult::kSkipped;
+    }
+
+    uintptr_t aligned_start = 0U;
+    size_t aligned_len = 0U;
+    if (!ComputeInwardPageRange(addr, bytes, aligned_start, aligned_len)) {
+        PreTouchPages(addr, bytes);
+        return MemoryPinResult::kSkipped;
+    }
+
+    // Reserve from the moderate process-wide mlock budget atomically before calling mlock().
+    bool budget_reserved = false;
+    size_t cur = g_pinned_working_set_bytes.load(std::memory_order_relaxed);
+    while (aligned_len <= kMaxWorkingSetMlockBytes &&
+           cur <= (kMaxWorkingSetMlockBytes - aligned_len)) {
+        if (g_pinned_working_set_bytes.compare_exchange_weak(
+                cur, cur + aligned_len, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+            budget_reserved = true;
+            break;
+        }
+    }
+
+    void* const aligned_ptr = reinterpret_cast<void*>(aligned_start);
+    if (budget_reserved) {
+        PreTouchPages(addr, bytes);
+        errno = 0;
+        if (::mlock(aligned_ptr, aligned_len) == 0) {
+            if (out_locked_bytes) *out_locked_bytes = aligned_len;
+            return MemoryPinResult::kMlockApplied;
+        }
+        const int lock_err = errno;
+        g_pinned_working_set_bytes.fetch_sub(aligned_len, std::memory_order_acq_rel);
+        if (!g_mlock_fallback_logged.exchange(true, std::memory_order_relaxed)) {
+            UMD_LOG(UMD_LOG_MEM,
+                    "working-set mlock(%zu KB) unavailable (%s) -> silent MADV_WILLNEED fallback",
+                    aligned_len / 1024U, std::strerror(lock_err));
+        }
+    } else {
+        PreTouchPages(addr, bytes);
+    }
+
+    (void)::madvise(aligned_ptr, aligned_len, MADV_WILLNEED);
+    return MemoryPinResult::kMadviseWillNeedFallback;
+}
+
+void UnpinWorkingSetPages(void* addr, size_t locked_bytes) noexcept {
+    if (!addr || locked_bytes == 0U) {
+        return;
+    }
+    const size_t pg = GetPageSizeBytes();
+    const uintptr_t p = reinterpret_cast<uintptr_t>(addr);
+    const uintptr_t aligned_start = (p + pg - 1U) & ~(static_cast<uintptr_t>(pg) - 1U);
+    (void)::munlock(reinterpret_cast<void*>(aligned_start), locked_bytes);
+
+    size_t cur = g_pinned_working_set_bytes.load(std::memory_order_relaxed);
+    while (cur > 0U) {
+        const size_t next = (cur > locked_bytes) ? (cur - locked_bytes) : 0U;
+        if (g_pinned_working_set_bytes.compare_exchange_weak(
+                cur, next, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+            break;
+        }
+    }
+}
+
+size_t GetPinnedWorkingSetBytes() noexcept {
+    return g_pinned_working_set_bytes.load(std::memory_order_acquire);
 }
 
 }  // namespace cam::core
