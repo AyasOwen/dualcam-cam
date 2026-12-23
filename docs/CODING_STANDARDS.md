@@ -1,6 +1,6 @@
 # Camera 项目架构与编码规范（CODING_STANDARDS）
 
-> 本文档为 `/home/aa/Camera` 的**唯一架构与接口契约（SSOT）**。通用编码/反冗余/Self-Diff 纪律归全局 Skill `aya-eng`；硬件坑点、内存基线与 Trace/Log 排障见 [jetson-argus-camx-dev](../.agents/skills/jetson-argus-camx-dev/SKILL.md) 及 [trace-log-debug-workflow.md](../.agents/skills/jetson-argus-camx-dev/references/trace-log-debug-workflow.md)。
+> 本文档为 `/home/aa/Camera` 的**唯一架构与接口契约（SSOT）**。通用编码/反冗余/Self-Diff 纪律归全局 Skill `aya-eng`；内存、功耗与 SLA 基线见 [docs/PERF_BASELINE.md](PERF_BASELINE.md)。
 
 ---
 
@@ -8,17 +8,7 @@
 
 - **目录隔离**：所有代码、配置、脚本与文档严格限定在 `/home/aa/Camera` 内，严禁修改 `~/` 下其他目录。
 - **可逆系统安装**：内核 `.ko`、`/boot/*.dtbo`、`/boot/extlinux/extlinux.conf` 变更必须收口到 `driver/scripts/install.sh` 与 `driver/scripts/uninstall.sh`，先备份 `.orig.bak`，支持 `--check` / `--dry-run`，绝不擅自 `reboot`。
-
-| 目录 | 语言 / 构建 | 产物与职责 |
-| :--- | :--- | :--- |
-| `common/` | C / C++17 头文件 | 跨 KMD/UMD 共享 `CamResult`、独热 `LogMask`/`TraceMask` 与日志/Perfetto 宏 |
-| `config/` | `.txt` / `.pbtx` | 运行时热重载配置（`config/cam_override_settings.txt`）与官方 Perfetto `tracebox` 配置 |
-| `driver/` | C + DTS + Kbuild (GNU Make) | **KMD 内核层**：极简稳定 `nv_imx219.ko`、双摄 DTBO 与可逆安装脚本 |
-| `driver/sync/` | C++17 + CMake/Ninja | **`libcam_kmd_sync.so`**：KMD 域用户态控制（`FrameSyncEngine`、启停与预热门控） |
-| `umd/cam_core/` | C++17 + CMake/Ninja | **`libcam_core.so`（CamX）**：Domain 模型、纯虚 `ports/`、`DRQ`/`CamFence`/`CamPipeline` 及 Argus/Storage/Composer 适配器 |
-| `umd/cam_chi/` | C++17 + CMake/Ninja | **`libcam_chi.so`（CHI）**：`DualCameraService`、3A Sync、SceneAnalyzer、去反光、ZSL/HDR、SAT Zoom、逆 LSC 等全部算法 |
-| `apps/` | C++17 + CMake/Ninja | 顶层薄壳（`camera_preview_app`）：Composition Root 注入、CLI 解析与轻量 HTTP 调试界面，禁止写核心算法 |
-| `scripts/` | Bash / Python3 | Perfetto SLA（`scripts/test_trace_perf.py`）、四层诊断（`scripts/cam_tiered_verify.py`）、原生 NV12 验收（`scripts/verify_native_iq.py` / `scripts/verify_zoom_continuity.py`）、负载压测（`scripts/cam_load_test.py`）与离线抓包（`scripts/cam_diag.sh`） |
+- **分层链路**：`driver/`（`nv_imx219.ko` + DTBO，GNU Make Kbuild）→ `driver/sync/`（`libcam_kmd_sync.so`）→ `umd/cam_core/`（`libcam_core.so`）→ `umd/cam_chi/`（`libcam_chi.so`）→ `apps/preview_app/`（`camera_preview_app` 薄壳）。
 
 ---
 
@@ -27,7 +17,7 @@
 1. `umd/cam_core/include/cam_core/domain/` 与 `umd/cam_chi/` **严禁 `#include` 任何 OS、socket、GStreamer、Argus 或 sysfs 头文件**。
 2. 所有硬件/外部 I/O 能力必须先在 `umd/cam_core/include/cam_core/ports/` 定义纯虚接口（`ICameraSource`、`IConfigProvider`、`IKmdControl`、`IFrameComposer`），再在 `umd/cam_core/src/` 实现。
 3. 依赖注入统一在 `apps/preview_app/src/main.cpp` 完成；UMD/App/Tests 统一通过 `cmake -G Ninja -S . -B build && cmake --build build -j4` 构建（GNU Make 仅用于 `driver/` Kbuild）。
-4. 通用精简/反 AI-Slop 与 Self-Diff 纪律遵循 `aya-eng`；本项目热路径严禁逐像素加锁、堆分配或大结构体拷贝，场景未命中返回 `CAM_RESULT_SCENE_NOT_MATCHED`。内存度量口径与实机基线见 [trace-log-debug-workflow.md](../.agents/skills/jetson-argus-camx-dev/references/trace-log-debug-workflow.md)。
+4. 通用精简/反 AI-Slop 与 Self-Diff 纪律遵循 `aya-eng`；本项目热路径严禁逐像素加锁、堆分配或大结构体拷贝，场景未命中返回 `CAM_RESULT_SCENE_NOT_MATCHED`。内存度量口径与实机基线见 [docs/PERF_BASELINE.md](PERF_BASELINE.md)。
 
 ---
 
@@ -54,7 +44,7 @@
 ### 3.3 CamX `ICamNode` 拆分与 `DRQ 2.0` 调度规范（3A / EIS / OIS / AI 统一契约）
 - **万物皆 Node（强制拆分习惯）**：所有算法与管线功能必须实现 `cam::core::ICamNode`（`umd/cam_core/include/cam_core/cam_node.hpp`），严禁在 `DualCameraService` 中堆砌匿名 lambda。3A 已拆分为 `SceneAnalysisNode`、`AeSyncNode`、`AwbSyncNode`、`Slave3AIpcNode`；后续新增 **`EisNode`**、**`OisNode`**、AI 节点等一律按独立 `ICamNode` 接入。
 - **`PropertyBus`（`GetId`/`GetProperty`）与 `CheckDependenciesMet()`**：Node 间通过强类型 `PropertyId` 读写数据（支持单帧瞬态与跨帧 Sticky 属性）；DRQ 2.0 通过 `CheckDependenciesMet()` 同时校验 `wait_fences` 与 `required_properties`。
-- **共享优先级线程池 + 两段式 Early-Fence**：DRQ 2.0 采用 4 线程共享优先级队列（`CRITICAL > NORMAL > BACKGROUND`，绑定 `{0,1,4,5}`，任何就绪 Node 自动落到最空闲 Worker，与高通 CamX 一致），并限制 `max_concurrent_background = 1`。支持 TFE 式 `early_fence`（如 `SceneAnalysisNode` 填完 Overlay 即刻 Signal `Scene_EarlyFence` 放行 `StreamDispatchNode`，尾部非关键逻辑延后完成）。
+- **共享优先级线程池 + 两段式 Early-Fence**：DRQ 2.0 采用 4 线程共享优先级队列（`CRITICAL > NORMAL > BACKGROUND`，绑定 `{0,1,4,5}`，任何就绪 Node 自动落到最空闲 Worker，与高通 CamX 一致），并限制 `max_concurrent_background = 1`；采集与关键线程采用 `SCHED_FIFO` + `RLIMIT_NICE` 回退并与 `nvargus-daemon`/DRQ 协调调度。支持 TFE 式 `early_fence`（如 `SceneAnalysisNode` 填完 Overlay 即刻 Signal `Scene_EarlyFence` 放行 `StreamDispatchNode`，尾部非关键逻辑延后完成）。
 - **动态 `UsecaseTopology` 裁剪与 Detached 侧枝**：单摄态绝不提交双摄 Node（`AeSync`/`AwbSync`/`ZoomSatAlign`），消除无效调度与 Trace 噪音；低频重算力节点（`>3ms`，如 20ms `ZoomSatAlignNode`）必须标记 `BACKGROUND` + `detached = true`，将结果写入 Sticky `PropertyBus`，绝不阻塞 60Hz `Hal3ResultJoin`。
 
 ---
@@ -74,22 +64,4 @@
 ### 4.3 离线分离落盘与正交采样契约
 - **严格分目录落盘（默认不刷终端）**：KMD -> `logs/kmd/`（`scripts/cam_diag.sh grab-kmd`），UMD -> `logs/umd/cam_umd_*.log`（10MB 轮转，仅 `--console-log` 回显），Trace -> `logs/trace/`。
 - **Perfetto 双模抓取**：关键函数/异步 Span 使用 `CAM_TRACE_SCOPE` / `CAM_TRACE_ASYNC_*` / `CAM_TRACE_COUNTER`，传感器出帧统一发射 `0 -> frame_seq -> 0` 竖针脉冲。优先 `scripts/cam_diag.sh systrace [sec] [mask]`（`tools/tracebox` + `config/perfetto_camera.pbtx` -> `.pftrace`）；无 `trace_marker` 权限时自动降级 `.json`。
-- **严禁一次性全开 `umdVerboseMask` + `traceMask`**：公共 Trace/Log/热重载/内存采样统一封装于 `scripts/cam_debug_lib.py`；分层验证矩阵、负载压测与定期日志清理流程见 [trace-log-debug-workflow.md](../.agents/skills/jetson-argus-camx-dev/references/trace-log-debug-workflow.md)。
-
----
-
-## 5. 脚本可复现性与 Git 纪律
-
-- **Bash 脚本**：统一 `#!/usr/bin/env bash` + `set -euo pipefail`，动态读取 `KVER=$(uname -r)` 与本机 `PARTUUID`，支持幂等、`--check`、`--dry-run`。
-- **Git 原子提交**：遵循 Conventional Commits（`feat:` / `fix:` / `perf:` / `refactor:` / `docs:` / `chore:`），构建产物与运行期标定/抓拍文件由 `.gitignore` 排除；提交前按 `aya-eng` 执行 Self-Diff Audit，确保无越界文件、无残留调试配置与临时文件。
-
----
-
-## 6. 双目内参/外参 & IMU 联合标定契约（预留接口与刚体约束）
-
-- **热加载接口**：`config/cam_override_settings.txt` 预留 `stereoCalibPath=<path.yaml>`（标准 OpenCV `FileStorage` YAML/XML，含 `K0, D0, K1, D1` 及可选 `R, T`）。路径为空或文件不存在时，`OnlineSpatialAligner::LoadStereoCalibration()` 返回 `CAM_RESULT_SCENE_NOT_MATCHED` 并**零开销无缝回退至在线 ORB 4-DoF 对齐**；加载有效内参后自动对 ORB 特征点执行 `cv::undistortPoints` 去畸变并以 `tele_fx / wide_fx` 作为光学倍率先验。
-- **标定刚体约束（物理铁律）**：
-  1. **内参（$K, D$）**：仅与镜头光路和焦距相关；只要不拧动调焦环/不换镜头，整组模组拆装或装机后依然永久有效。
-  2. **双目外参（$R_{w\to t}, t_{w\to t}$）**：依赖 CAM0 与 CAM1 之间的**刚体相对位姿**；桌面软排线测试阶段无需做外参标定，须等双目固定至无人机刚性支架后再标定一次。
-  3. **相机-IMU 外参（$T_{\text{cam}\_\text{imu}}$）**：要求双目支架与 IMU 刚性固连在同一块机身/减震板上（三者相对位置不可松动）；若相机装在独立活动云台上，则不能使用固定外参，需结合云台编码器实时解算。
-  4. **3D 视差边界**：即使双目内外参 100% 精确，单一 2D 变换也无法同时对齐近景（~1m）与远景（~3m）；因此切换前融合必须采用**边缘梯度视差硬剔除 + 高频细节注入**（严禁对未对齐前景做原始像素覆盖）。
+- **严禁一次性全开 `umdVerboseMask` + `traceMask`**：公共 Trace/Log/热重载/内存采样统一封装于 `scripts/cam_debug_lib.py`；回归验收与基线刷新规则见 [docs/PERF_BASELINE.md](PERF_BASELINE.md)。
