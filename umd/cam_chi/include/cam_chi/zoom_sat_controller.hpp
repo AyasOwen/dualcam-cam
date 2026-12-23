@@ -156,6 +156,22 @@ public:
                             bool force_align = false,
                             const std::function<void()>& on_frames_consumed = nullptr);
 
+    // Render continuous aligned Zoom frame (Wide -> aligned cross-fade -> Tele) into BGR canvas
+    CamResult RenderZoomFrame(const domain::SyncedDualFrame& frame,
+                              int out_width,
+                              int out_height,
+                              cv::Mat& out_bgr,
+                              const ports::IFrameComposer::BgrTileHook& post_hook = nullptr,
+                              const ColorShadingCorrector* tele_lsc = nullptr,
+                              bool draw_hud = false) const;
+
+    // Draw compact SAT Zoom HUD bar onto an existing BGR canvas (e.g. HTTP MJPEG egress)
+    void DrawZoomHud(cv::Mat& canvas,
+                     bool has_wide,
+                     bool has_tele,
+                     float blend_alpha = -1.0f,
+                     bool center_fusion_active = false) const;
+
     // Render continuous aligned Zoom frame (Wide -> aligned cross-fade -> Tele) as JPEG
     CamResult RenderZoomJpeg(const domain::SyncedDualFrame& frame,
                              int out_width,

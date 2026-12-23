@@ -5062,6 +5062,125 @@ int main() {
         }
     }
 
+    // 46. Item 9: Local 1280x720 Full-Res Preview Decoupling, Lossless NV12 Recording & HTTP Downscale Egress
+    {
+        const std::string lp_dir = "/tmp/cam_test_local_preview_item9";
+        std::error_code ec;
+        std::filesystem::remove_all(lp_dir, ec);
+
+        struct Nv12PreviewMockSource final : public cam::ports::ICameraSource {
+            cam::domain::CameraProfile prof_{};
+            bool open_{false};
+            uint64_t seq_{0};
+            CamResult Open(const cam::domain::CameraProfile& p) override {
+                prof_ = p;
+                open_ = true;
+                return CAM_RESULT_SUCCESS;
+            }
+            CamResult ReadFrame(cam::domain::FrameBuffer& out) override {
+                if (!open_) return CAM_RESULT_E_NOT_READY;
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                out.camera_id = prof_.id;
+                out.format = cam::domain::PixelFormat::NV12;
+                out.width = prof_.width;
+                out.height = prof_.height;
+                out.stride = prof_.width;
+                out.uv_stride = prof_.width;
+                out.channels = 1;
+                const size_t y_bytes = static_cast<size_t>(prof_.width) * static_cast<size_t>(prof_.height);
+                out.data.assign(y_bytes + y_bytes / 2U, 128U);
+                for (int y = 0; y < prof_.height; ++y) {
+                    std::memset(out.data.data() + static_cast<size_t>(y) * static_cast<size_t>(prof_.width),
+                                static_cast<int>((40 + (y & 0x7F)) & 0xFF),
+                                static_cast<size_t>(prof_.width));
+                }
+                out.seq = ++seq_;
+                out.sof_ts_us = 2000000ULL + seq_ * 16667ULL;
+                out.eof_ts_us = out.sof_ts_us + 500ULL;
+                out.valid = true;
+                return CAM_RESULT_SUCCESS;
+            }
+            CamResult Close() override { open_ = false; return CAM_RESULT_SUCCESS; }
+            bool IsOpen() const override { return open_; }
+        };
+
+        auto w_lp = std::make_shared<Nv12PreviewMockSource>();
+        auto t_lp = std::make_shared<Nv12PreviewMockSource>();
+        auto cfg_lp = std::make_shared<cam::adapters::outbound::TxtConfigProvider>(
+            std::filesystem::exists("config/cam_override_settings.txt")
+                ? "config/cam_override_settings.txt"
+                : "../config/cam_override_settings.txt");
+        auto comp_lp = std::make_shared<MockComposer>();
+        cam::application::DualCameraService svc_lp(
+            w_lp, t_lp, cfg_lp, std::make_shared<MockKmdControl>(), comp_lp, lp_dir, 4);
+        cam::domain::CameraProfile wp_lp{cam::domain::CameraId::WIDE, 0, 1280, 720, 60, "WIDE"};
+        cam::domain::CameraProfile tp_lp{cam::domain::CameraId::TELE, 1, 1280, 720, 60, "TELE"};
+        REQUIRE(CAM_SUCCEEDED(svc_lp.Initialize(wp_lp, tp_lp)));
+        REQUIRE(CAM_SUCCEEDED(svc_lp.Start()));
+
+        // Wait for first frame
+        cam::application::LocalPreviewFrame pf{};
+        bool got_frame = false;
+        for (int i = 0; i < 40; ++i) {
+            if (CAM_SUCCEEDED(svc_lp.GetLatestPreviewFrame(pf)) && pf.width == 1280 && pf.height == 720) {
+                got_frame = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        REQUIRE(got_frame);
+        REQUIRE(pf.bgr_data.size() == 1280U * 720U * 3U);
+
+        // 46a. LocalPreviewDemand & HTTP subscriber compose HasPreviewDemand()
+        REQUIRE(!svc_lp.IsLocalPreviewDemand());
+        REQUIRE(!svc_lp.HasPreviewDemand());
+        svc_lp.SetLocalPreviewDemand(true);
+        REQUIRE(svc_lp.IsLocalPreviewDemand());
+        REQUIRE(svc_lp.HasPreviewDemand());
+
+        // Let background PreviewRenderLoop render several 1280x720 frames
+        std::this_thread::sleep_for(std::chrono::milliseconds(120));
+        const auto lp_st = svc_lp.GetLocalPreviewStats();
+        REQUIRE(lp_st.demand_active);
+        REQUIRE(lp_st.local_demand_enabled);
+        REQUIRE(lp_st.rendered_frames >= 2U);
+        REQUIRE(lp_st.width == 1280);
+        REQUIRE(lp_st.height == 720);
+
+        // 46b. HTTP GetLatestJpeg(ZOOM_SAT) reads 1280x720 cache & downscales only at HTTP egress
+        std::vector<uint8_t> jpg_stream, jpg_snap;
+        REQUIRE(CAM_SUCCEEDED(svc_lp.GetLatestJpeg(cam::domain::PreviewMode::ZOOM_SAT, jpg_stream, true)));
+        cv::Mat dec_stream = cv::imdecode(jpg_stream, cv::IMREAD_COLOR);
+        REQUIRE(!dec_stream.empty() && dec_stream.cols == 640 && dec_stream.rows == 360);
+
+        REQUIRE(CAM_SUCCEEDED(svc_lp.GetLatestJpeg(cam::domain::PreviewMode::ZOOM_SAT, jpg_snap, false)));
+        cv::Mat dec_snap = cv::imdecode(jpg_snap, cv::IMREAD_COLOR);
+        REQUIRE(!dec_snap.empty() && dec_snap.cols == 960 && dec_snap.rows == 540);
+
+        // 46c. Lossless 1280x720 NV12 recording produces valid 1280x720 NV12 frames + .meta.txt
+        std::string rec_path;
+        REQUIRE(CAM_SUCCEEDED(svc_lp.SetLocalPreviewRecording(true, &rec_path)));
+        REQUIRE(svc_lp.GetLocalPreviewStats().recording_active);
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        REQUIRE(CAM_SUCCEEDED(svc_lp.SetLocalPreviewRecording(false, &rec_path)));
+        REQUIRE(!svc_lp.GetLocalPreviewStats().recording_active);
+        REQUIRE(!rec_path.empty());
+        REQUIRE(std::filesystem::exists(rec_path));
+        const size_t nv12_frame_bytes = 1280U * 720U * 3U / 2U;
+        const size_t rec_bytes = std::filesystem::file_size(rec_path);
+        REQUIRE(rec_bytes >= nv12_frame_bytes);
+        REQUIRE((rec_bytes % nv12_frame_bytes) == 0U);
+        REQUIRE(std::filesystem::exists(rec_path + ".meta.txt"));
+
+        // 46d. Turning off LocalPreviewDemand with 0 HTTP subscribers clears HasPreviewDemand()
+        svc_lp.SetLocalPreviewDemand(false);
+        REQUIRE(!svc_lp.IsLocalPreviewDemand());
+        REQUIRE(!svc_lp.HasPreviewDemand());
+
+        REQUIRE(CAM_SUCCEEDED(svc_lp.Stop()));
+        std::filesystem::remove_all(lp_dir, ec);
+    }
+
     std::cout << "[test_camera_core] ALL TESTS PASSED!\n";
     return 0;
 }

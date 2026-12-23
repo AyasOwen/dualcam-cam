@@ -48,6 +48,7 @@ private:
     void ServeFormat(int client_fd, const std::string& path);
     void ServeCapturePhoto(int client_fd, const std::string& path);
     void ServeSnapshotMode(int client_fd, domain::PreviewMode mode);
+    void ServeLocalPreview(int client_fd, const std::string& path);
     static bool SendAll(int fd, const void* data, size_t len);
 
     std::shared_ptr<application::DualCameraService> service_;

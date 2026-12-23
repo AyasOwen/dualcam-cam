@@ -64,6 +64,11 @@ void CropZoomNv12ToBgr(const domain::FrameBuffer& fb, float zoom, int out_w, int
         const int cvt_code = (fb.format == domain::PixelFormat::NV21)
                                  ? cv::COLOR_YUV2BGR_NV21
                                  : cv::COLOR_YUV2BGR_NV12;
+        // Fast 1:1 NV12->BGR direct into dst when no denoise or resize is needed (avoids 2.76MB copy)
+        if (!(enable_denoise && z >= denoise_start) && cw == out_w && ch == out_h) {
+            cv::cvtColorTwoPlane(y_roi, uv_roi, dst, cvt_code);
+            return;
+        }
         // Fast YUV420-first downscale BEFORE cvtColor when shrinking to preview size (4x fewer pixels!)
         if (!(enable_denoise && z >= denoise_start) &&
             out_w >= 2 && out_h >= 2 && (out_w % 2 == 0) && (out_h % 2 == 0) &&
@@ -106,7 +111,7 @@ void CropZoomNv12ToBgr(const domain::FrameBuffer& fb, float zoom, int out_w, int
             roi_bgr, z, denoise_start, denoise_strength, noise_stress);
     }
     if (roi_bgr.cols == out_w && roi_bgr.rows == out_h) {
-        roi_bgr.copyTo(dst);
+        dst = std::move(roi_bgr);
     } else {
         // Use INTER_LANCZOS4 on high-res digital-zoom upscales (>640px wide) for crisp edges,
         // and INTER_CUBIC on <=640px debug MJPEG previews to cut CPU cost cleanly.
@@ -135,10 +140,40 @@ void ApplyNoiseGatedSharpen(cv::Mat& img, float digital_zoom, float min_start_zo
     cv::GaussianBlur(img, blur_im, cv::Size(3, 3), 0.85);
     const int rows = img.rows;
     const int n = img.cols * 3;
+#if defined(__aarch64__)
+    const int16x8_t v_thresh = vdupq_n_s16(static_cast<int16_t>(coring_thresh));
+    const int16x8_t v_neg_thresh = vdupq_n_s16(static_cast<int16_t>(-coring_thresh));
+    const int16x8_t v_amt = vdupq_n_s16(static_cast<int16_t>(amt_q8));
+#endif
     for (int y = 0; y < rows; ++y) {
-        uint8_t* p = img.ptr<uint8_t>(y);
-        const uint8_t* b = blur_im.ptr<uint8_t>(y);
-        for (int i = 0; i < n; ++i) {
+        uint8_t* __restrict__ p = img.ptr<uint8_t>(y);
+        const uint8_t* __restrict__ b = blur_im.ptr<uint8_t>(y);
+        int i = 0;
+#if defined(__aarch64__)
+        for (; i + 16 <= n; i += 16) {
+            const uint8x16_t vp = vld1q_u8(p + i);
+            const uint8x16_t vb = vld1q_u8(b + i);
+
+            auto proc_half = [&](uint8x8_t hp, uint8x8_t hb) -> uint8x8_t {
+                const int16x8_t sp = vreinterpretq_s16_u16(vmovl_u8(hp));
+                const int16x8_t sb = vreinterpretq_s16_u16(vmovl_u8(hb));
+                const int16x8_t d = vsubq_s16(sp, sb);
+                const uint16x8_t pos_m = vcgtq_s16(d, v_thresh);
+                const uint16x8_t neg_m = vcltq_s16(d, v_neg_thresh);
+                const int16x8_t pos_delta = vshrq_n_s16(vmulq_s16(vsubq_s16(d, v_thresh), v_amt), 8);
+                const int16x8_t neg_delta = vshrq_n_s16(vmulq_s16(vaddq_s16(d, v_thresh), v_amt), 8);
+                const int16x8_t delta = vorrq_s16(
+                    vandq_s16(pos_delta, vreinterpretq_s16_u16(pos_m)),
+                    vandq_s16(neg_delta, vreinterpretq_s16_u16(neg_m)));
+                return vqmovun_s16(vaddq_s16(sp, delta));
+            };
+
+            const uint8x8_t out_lo = proc_half(vget_low_u8(vp), vget_low_u8(vb));
+            const uint8x8_t out_hi = proc_half(vget_high_u8(vp), vget_high_u8(vb));
+            vst1q_u8(p + i, vcombine_u8(out_lo, out_hi));
+        }
+#endif
+        for (; i < n; ++i) {
             const int d = static_cast<int>(p[i]) - static_cast<int>(b[i]);
             if (d > coring_thresh) {
                 const int v = static_cast<int>(p[i]) + (((d - coring_thresh) * amt_q8) >> 8);
@@ -690,12 +725,47 @@ CamResult BlendCenterFeatheredFusionImpl(const cv::Mat& wide_view,
     const int rw = roi.width;
     const int rh = roi.height;
     for (int y = 0; y < rh; ++y) {
-        const uint8_t* w_row = wide_view.ptr<uint8_t>(roi.y + y) + roi.x * 3;
-        const uint8_t* t_row = tele_roi.ptr<uint8_t>(y);
-        const uint8_t* lp_row = tele_lp.ptr<uint8_t>(y);
-        const uint8_t* m_row = mask_roi.ptr<uint8_t>(y);
-        uint8_t* o_row = out_canvas.ptr<uint8_t>(roi.y + y) + roi.x * 3;
-        for (int x = 0; x < rw; ++x) {
+        const uint8_t* __restrict__ w_row = wide_view.ptr<uint8_t>(roi.y + y) + roi.x * 3;
+        const uint8_t* __restrict__ t_row = tele_roi.ptr<uint8_t>(y);
+        const uint8_t* __restrict__ lp_row = tele_lp.ptr<uint8_t>(y);
+        const uint8_t* __restrict__ m_row = mask_roi.ptr<uint8_t>(y);
+        uint8_t* __restrict__ o_row = out_canvas.ptr<uint8_t>(roi.y + y) + roi.x * 3;
+        int x = 0;
+#if defined(__aarch64__)
+        for (; x + 16 <= rw; x += 16) {
+            const uint8x16_t au = vld1q_u8(m_row + x);
+            const uint8x16_t au7 = vshrq_n_u8(au, 7);
+            const uint16x8_t a_lo = vaddq_u16(vmovl_u8(vget_low_u8(au)), vmovl_u8(vget_low_u8(au7)));
+            const uint16x8_t a_hi = vaddq_u16(vmovl_u8(vget_high_u8(au)), vmovl_u8(vget_high_u8(au7)));
+            const int16x8_t sa_lo = vreinterpretq_s16_u16(a_lo);
+            const int16x8_t sa_hi = vreinterpretq_s16_u16(a_hi);
+
+            const uint8x16x3_t wp = vld3q_u8(w_row + x * 3);
+            const uint8x16x3_t tp = vld3q_u8(t_row + x * 3);
+            const uint8x16x3_t lp = vld3q_u8(lp_row + x * 3);
+
+            auto blend_hp = [&](uint8x16_t w16, uint8x16_t t16, uint8x16_t l16) -> uint8x16_t {
+                auto half = [](uint8x8_t w8, uint8x8_t t8, uint8x8_t l8, int16x8_t a8) -> uint8x8_t {
+                    const int16x8_t d = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(t8)),
+                                                  vreinterpretq_s16_u16(vmovl_u8(l8)));
+                    const int32x4_t p0 = vshrq_n_s32(vmull_s16(vget_low_s16(d), vget_low_s16(a8)), 8);
+                    const int32x4_t p1 = vshrq_n_s32(vmull_s16(vget_high_s16(d), vget_high_s16(a8)), 8);
+                    const int16x8_t delta = vcombine_s16(vmovn_s32(p0), vmovn_s32(p1));
+                    const int16x8_t w_s = vreinterpretq_s16_u16(vmovl_u8(w8));
+                    return vqmovun_s16(vaddq_s16(w_s, delta));
+                };
+                return vcombine_u8(half(vget_low_u8(w16), vget_low_u8(t16), vget_low_u8(l16), sa_lo),
+                                   half(vget_high_u8(w16), vget_high_u8(t16), vget_high_u8(l16), sa_hi));
+            };
+
+            uint8x16x3_t out;
+            out.val[0] = blend_hp(wp.val[0], tp.val[0], lp.val[0]);
+            out.val[1] = blend_hp(wp.val[1], tp.val[1], lp.val[1]);
+            out.val[2] = blend_hp(wp.val[2], tp.val[2], lp.val[2]);
+            vst3q_u8(o_row + x * 3, out);
+        }
+#endif
+        for (; x < rw; ++x) {
             const int au = static_cast<int>(m_row[x]);
             const int c = x * 3;
             if (au == 0) {
@@ -841,12 +911,43 @@ CamResult BlendTransitionAntiGhostImpl(const cv::Mat& wide_view,
     cv::resize(alpha_small_u8, alpha_full_u8, cv::Size(W, H), 0, 0, cv::INTER_LINEAR);
 
     out_canvas.create(H, W, CV_8UC3);
+#if defined(__aarch64__)
+    const uint16x8_t v_256_ag = vdupq_n_u16(256);
+#endif
     for (int y = 0; y < H; ++y) {
-        const uint8_t* w_row = wide_view.ptr<uint8_t>(y);
-        const uint8_t* t_row = tele_view.ptr<uint8_t>(y);
-        const uint8_t* a_row = alpha_full_u8.ptr<uint8_t>(y);
-        uint8_t* o_row = out_canvas.ptr<uint8_t>(y);
-        for (int x = 0; x < W; ++x) {
+        const uint8_t* __restrict__ w_row = wide_view.ptr<uint8_t>(y);
+        const uint8_t* __restrict__ t_row = tele_view.ptr<uint8_t>(y);
+        const uint8_t* __restrict__ a_row = alpha_full_u8.ptr<uint8_t>(y);
+        uint8_t* __restrict__ o_row = out_canvas.ptr<uint8_t>(y);
+        int x = 0;
+#if defined(__aarch64__)
+        for (; x + 16 <= W; x += 16) {
+            const uint8x16_t au = vld1q_u8(a_row + x);
+            const uint8x16_t au7 = vshrq_n_u8(au, 7);
+            const uint16x8_t a_lo = vaddq_u16(vmovl_u8(vget_low_u8(au)), vmovl_u8(vget_low_u8(au7)));
+            const uint16x8_t a_hi = vaddq_u16(vmovl_u8(vget_high_u8(au)), vmovl_u8(vget_high_u8(au7)));
+            const uint16x8_t ia_lo = vsubq_u16(v_256_ag, a_lo);
+            const uint16x8_t ia_hi = vsubq_u16(v_256_ag, a_hi);
+
+            const uint8x16x3_t wp = vld3q_u8(w_row + x * 3);
+            const uint8x16x3_t tp = vld3q_u8(t_row + x * 3);
+
+            auto blend_ch = [&](uint8x16_t w16, uint8x16_t t16) -> uint8x16_t {
+                const uint16x8_t lo = vmlaq_u16(vmulq_u16(vmovl_u8(vget_low_u8(w16)), ia_lo),
+                                                vmovl_u8(vget_low_u8(t16)), a_lo);
+                const uint16x8_t hi = vmlaq_u16(vmulq_u16(vmovl_u8(vget_high_u8(w16)), ia_hi),
+                                                vmovl_u8(vget_high_u8(t16)), a_hi);
+                return vcombine_u8(vrshrn_n_u16(lo, 8), vrshrn_n_u16(hi, 8));
+            };
+
+            uint8x16x3_t out;
+            out.val[0] = blend_ch(wp.val[0], tp.val[0]);
+            out.val[1] = blend_ch(wp.val[1], tp.val[1]);
+            out.val[2] = blend_ch(wp.val[2], tp.val[2]);
+            vst3q_u8(o_row + x * 3, out);
+        }
+#endif
+        for (; x < W; ++x) {
             const uint32_t au = a_row[x];
             const uint32_t a = au + (au >> 7);  // exact 0->0, 255->256 fixed-point scale
             const uint32_t ia = 256U - a;
@@ -1466,14 +1567,14 @@ CamResult ZoomSatController::BlendTransitionAntiGhost(const cv::Mat& wide_view,
         wide_view, tele_view, tele_valid_small, global_alpha, nullptr, out_canvas, out_ghost_ratio);
 }
 
-CamResult ZoomSatController::RenderZoomJpeg(const domain::SyncedDualFrame& frame,
-                                            int out_width,
-                                            int out_height,
-                                            int jpeg_quality,
-                                            std::vector<uint8_t>& out_jpeg,
-                                            const ports::IFrameComposer::BgrTileHook& post_hook,
-                                            const ColorShadingCorrector* tele_lsc) const {
-    CAM_TRACE_SCOPE(TRACE_MASK_ZOOM, "SAT::RenderZoomJpeg");
+CamResult ZoomSatController::RenderZoomFrame(const domain::SyncedDualFrame& frame,
+                                             int out_width,
+                                             int out_height,
+                                             cv::Mat& out_bgr,
+                                             const ports::IFrameComposer::BgrTileHook& post_hook,
+                                             const ColorShadingCorrector* tele_lsc,
+                                             bool draw_hud) const {
+    CAM_TRACE_SCOPE(TRACE_MASK_ZOOM, "SAT::RenderZoomFrame");
 
     const float z = GetZoomRatio();
     const auto al = aligner_.GetAlignment();
@@ -2087,10 +2188,42 @@ CamResult ZoomSatController::RenderZoomJpeg(const domain::SyncedDualFrame& frame
         }
     }
 
-    // Compact SAT Zoom HUD bar
-    cv::rectangle(canvas, cv::Point(0, 0), cv::Point(out_width, 32),
+    if (draw_hud) {
+        DrawZoomHud(canvas, has_wide, has_tele, alpha, cf_weight_applied > 0.02f);
+    }
+
+    out_bgr = std::move(canvas);
+    return CAM_RESULT_SUCCESS;
+}
+
+void ZoomSatController::DrawZoomHud(cv::Mat& canvas,
+                                    bool has_wide,
+                                    bool has_tele,
+                                    float blend_alpha,
+                                    bool center_fusion_active) const {
+    if (canvas.empty() || canvas.cols < 64 || canvas.rows < 40) return;
+    const float z = GetZoomRatio();
+    const auto al = aligner_.GetAlignment();
+    float h_start = 1.55f, h_end = 1.85f, s = kDefaultOpticalScale;
+    ComputeHandoffParams(al, h_start, h_end, s);
+    const auto msrc = main_source_.load(std::memory_order_relaxed);
+    float alpha = blend_alpha;
+    if (alpha < 0.0f) {
+        if (!has_wide) alpha = 1.0f;
+        else if (!has_tele) alpha = 0.0f;
+        else if (msrc == domain::MainCameraSource::FORCE_WIDE) alpha = 0.0f;
+        else if (msrc == domain::MainCameraSource::FORCE_TELE) alpha = 1.0f;
+        else if (z <= h_start) alpha = 0.0f;
+        else if (z >= h_end) alpha = 1.0f;
+        else {
+            const float lin_a = (z - h_start) / std::max(0.01f, h_end - h_start);
+            alpha = lin_a * lin_a * (3.0f - 2.0f * lin_a);
+        }
+    }
+
+    cv::rectangle(canvas, cv::Point(0, 0), cv::Point(canvas.cols, 32),
                   cv::Scalar(16, 18, 22), cv::FILLED);
-    const char* active_str = (alpha <= 0.001f) ? (cf_weight_applied > 0.02f ? "WIDE+CF" : "WIDE")
+    const char* active_str = (alpha <= 0.001f) ? (center_fusion_active ? "WIDE+CF" : "WIDE")
                                                : ((alpha >= 0.999f) ? "TELE" : "FUSION");
     if (!has_wide && has_tele && z < h_start && msrc == domain::MainCameraSource::AUTO_SAT) {
         active_str = "WARMUP_WIDE";
@@ -2109,7 +2242,21 @@ CamResult ZoomSatController::RenderZoomJpeg(const domain::SyncedDualFrame& frame
                 cv::FONT_HERSHEY_SIMPLEX, 0.52,
                 al.locked ? cv::Scalar(80, 240, 140) : cv::Scalar(80, 200, 255),
                 1, cv::LINE_AA);
+}
 
+CamResult ZoomSatController::RenderZoomJpeg(const domain::SyncedDualFrame& frame,
+                                            int out_width,
+                                            int out_height,
+                                            int jpeg_quality,
+                                            std::vector<uint8_t>& out_jpeg,
+                                            const ports::IFrameComposer::BgrTileHook& post_hook,
+                                            const ColorShadingCorrector* tele_lsc) const {
+    CAM_TRACE_SCOPE(TRACE_MASK_ZOOM, "SAT::RenderZoomJpeg");
+    cv::Mat canvas;
+    CamResult r = RenderZoomFrame(frame, out_width, out_height, canvas, post_hook, tele_lsc, true);
+    if (CAM_FAILED(r)) {
+        return r;
+    }
     const std::vector<int> params = {cv::IMWRITE_JPEG_QUALITY, jpeg_quality};
     if (!cv::imencode(".jpg", canvas, out_jpeg, params)) {
         return CAM_RESULT_E_FAILED;
