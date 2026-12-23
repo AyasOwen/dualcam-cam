@@ -57,6 +57,12 @@ public:
     float GetSlaveSaturationGain() const noexcept {
         return slave_sat_gain_.load(std::memory_order_relaxed);
     }
+    // Optional Tele-specific calibrated 3x3 CCM (decoupled from Wide's spectrally different CCM).
+    // When disabled (default), 3A-Sync leaves Tele's native Tegra ISP CCM active unless a custom
+    // non-unity saturation gain is requested on Tele's own captured CCM.
+    void SetTeleCalibratedCcm(const float ccm[9], bool enable = true);
+    bool HasTeleCalibratedCcm() const noexcept;
+    bool IsAwbRampActive() const noexcept;
     static void ApplySaturationToCcm(const float in_ccm[9], float sat_gain, float out_ccm[9]) noexcept;
 
     // Sensor-agnostic photon-first exposure/gain allocation (unit-testable across arbitrary sensors):
@@ -147,6 +153,18 @@ private:
     float ema_awb_[4]{1.0f, 1.0f, 1.0f, 1.0f};
     float ema_ccm_[9]{1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f};
     bool ccm_initialized_{false};
+    float tele_self_ccm_[9]{1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f};
+    bool tele_self_ccm_initialized_{false};
+    float tele_cal_ccm_[9]{1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f};
+    bool has_tele_cal_ccm_{false};
+
+    // Staged 3-step AWB/CCM takeover ramp on OFF -> MASTER_SLAVE_ALL re-engagement
+    // (eliminates 1-2 frame Tegra ISP pipeline R/B overshoot purple flash)
+    static constexpr uint32_t kAwbRampTotalSteps = 3U;
+    bool awb_ramp_active_{false};
+    uint32_t awb_ramp_step_{0};
+    bool awb_ramp_start_valid_{false};
+    float awb_ramp_start_[4]{1.0f, 1.0f, 1.0f, 1.0f};
 
     // Sensor-agnostic closed-loop adaptation factors (handle lens F-stop / IR-cut / sensor swap)
     float sens_ratio_{1.0f};

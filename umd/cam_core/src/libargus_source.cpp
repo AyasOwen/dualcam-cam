@@ -335,6 +335,25 @@ bool LibArgusSource::CheckFrameIntervalGapMs(uint64_t prev_eof_us,
     return dt_us > threshold_us;
 }
 
+bool LibArgusSource::ShouldDisable50HzAntibandingForAutoAe(uint64_t frame_dur_ns) noexcept {
+    // 50Hz mains half-period is 10ms; the next multiple (20ms) cannot fit inside frame_dur_ns < 20ms
+    // (e.g. 60fps = 16.67ms), so 50Hz antibanding hard-caps Auto-AE at 10.00ms instead of ~16.17ms.
+    return (frame_dur_ns > 0ULL) && (frame_dur_ns < 20000000ULL);
+}
+
+uint64_t LibArgusSource::ComputeAutoAeMaxExposureNs(uint64_t min_exp_ns,
+                                                    uint64_t max_exp_ns,
+                                                    uint64_t frame_dur_ns) noexcept {
+    uint64_t max_e = max_exp_ns;
+    if (frame_dur_ns > 500000ULL && max_e > frame_dur_ns - 500000ULL) {
+        max_e = frame_dur_ns - 500000ULL;
+    }
+    if (max_e < min_exp_ns) {
+        max_e = min_exp_ns;
+    }
+    return max_e;
+}
+
 void LibArgusSource::ClampSeedPreservingExposure(uint64_t seed_exp_ns,
                                                  float seed_gain,
                                                  float seed_isp_gain,
@@ -743,16 +762,25 @@ CamResult LibArgusSource::Open(const domain::CameraProfile& profile) {
         }
     }
 
-    // Set 50Hz antibanding upfront so auto-AE boots directly on 10ms mains grid
-    // instead of starting at 16.67ms and stepping ~1s later during SINGLE_TELE -> DUAL_SYNC!
+    // Configure Auto-AE antibanding & exposure range: at >50fps (e.g. 60fps 16.67ms), disable
+    // 50Hz antibanding so indoor/low-light Auto-AE can extend up to ~16.17ms instead of locking at 10.00ms.
     {
         auto* iAutoInit = Argus::interface_cast<Argus::IAutoControlSettings>(
             iRequest->getAutoControlSettings());
         if (iAutoInit) {
-            (void)iAutoInit->setAeAntibandingMode(Argus::AE_ANTIBANDING_MODE_50HZ);
+            const auto init_ab = ShouldDisable50HzAntibandingForAutoAe(impl_->frame_dur_ns)
+                                     ? Argus::AE_ANTIBANDING_MODE_OFF
+                                     : Argus::AE_ANTIBANDING_MODE_50HZ;
+            (void)iAutoInit->setAeAntibandingMode(init_ab);
             impl_->default_ae_regions.clear();
             (void)iAutoInit->getAeRegions(&impl_->default_ae_regions);
             impl_->has_custom_ae_region = false;
+        }
+        if (iSrcSettings) {
+            const uint64_t auto_max_exp = ComputeAutoAeMaxExposureNs(
+                impl_->exp_range.min(), impl_->exp_range.max(), impl_->frame_dur_ns);
+            (void)iSrcSettings->setExposureTimeRange(
+                Argus::Range<uint64_t>(impl_->exp_range.min(), auto_max_exp));
         }
     }
 
@@ -1200,8 +1228,13 @@ CamResult LibArgusSource::Apply3AControl(const domain::Sensor3AControl& ctrl) {
         // Official Argus manual-exposure pattern: AeLock=false so tight Range(x,x) takes effect immediately
         (void)iAuto->setAeLock(false);
     } else {
-        (void)iAuto->setAeAntibandingMode(Argus::AE_ANTIBANDING_MODE_50HZ);
-        (void)iSrc->setExposureTimeRange(impl_->exp_range);
+        const auto auto_ab = ShouldDisable50HzAntibandingForAutoAe(impl_->frame_dur_ns)
+                                 ? Argus::AE_ANTIBANDING_MODE_OFF
+                                 : Argus::AE_ANTIBANDING_MODE_50HZ;
+        const uint64_t auto_max_exp = ComputeAutoAeMaxExposureNs(
+            impl_->exp_range.min(), impl_->exp_range.max(), impl_->frame_dur_ns);
+        (void)iAuto->setAeAntibandingMode(auto_ab);
+        (void)iSrc->setExposureTimeRange(Argus::Range<uint64_t>(impl_->exp_range.min(), auto_max_exp));
         (void)iSrc->setGainRange(impl_->gain_range);
         (void)iAuto->setIspDigitalGainRange(impl_->isp_gain_range);
         (void)iAuto->setAeLock(false);

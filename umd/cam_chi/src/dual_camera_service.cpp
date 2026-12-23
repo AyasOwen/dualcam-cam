@@ -170,6 +170,10 @@ CamResult DualCameraService::ReloadConfig(domain::OverrideSettings* out_applied)
         (void)tele_source_->SetIspTuning(init_isp);
         last_tele_isp_tuning_ = init_isp;
         has_tele_isp_tuning_ = true;
+        if (tele_source_->IsOpen() && three_a_sync_ &&
+            three_a_sync_->GetMode() == domain::ThreeASyncMode::OFF) {
+            (void)tele_source_->SetExposureCompensation(loaded.tele_standalone_ev_comp);
+        }
     }
 
     UMD_LOG(UMD_LOG_CONFIG,
@@ -988,6 +992,15 @@ CamResult DualCameraService::SetPowerMode(domain::SensorPowerMode mode) {
     CamResult res = sync_engine_->SetPowerMode(mode);
     if (three_a_sync_) {
         three_a_sync_->OnPowerModeChanged(mode);
+        if (tele_source_ && tele_source_->IsOpen() &&
+            three_a_sync_->GetMode() == domain::ThreeASyncMode::OFF) {
+            float tele_ev = 0.0f;
+            {
+                std::lock_guard<std::mutex> lock(settings_mutex_);
+                tele_ev = settings_.tele_standalone_ev_comp;
+            }
+            (void)tele_source_->SetExposureCompensation(tele_ev);
+        }
     }
     if (scene_analyzer_ && prev_mode != mode) {
         scene_analyzer_->ResetGlareTracks();
@@ -1117,9 +1130,13 @@ void DualCameraService::PowerTransitionLoop() {
 
 CamResult DualCameraService::SetThreeASyncMode(domain::ThreeASyncMode mode) {
     if (!three_a_sync_) return CAM_RESULT_E_NOT_READY;
+    const auto prev = three_a_sync_->GetMode();
     CamResult res = three_a_sync_->SetMode(mode);
+    if (prev != mode && zoom_sat_) {
+        zoom_sat_->ResetToneMatch();
+    }
     // When unlocking Tele to standalone AUTO AE (3A OFF), apply configurable EV compensation
-    // so narrow-FOV Tele is not pulled dark by bright upper background walls; reset to 0 when synced.
+    // so optically darker narrow-FOV Tele matches Wide brightness; reset to 0 when synced.
     if (tele_source_ && tele_source_->IsOpen()) {
         float tele_ev = 0.0f;
         if (mode == domain::ThreeASyncMode::OFF) {
