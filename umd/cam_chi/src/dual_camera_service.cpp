@@ -3,6 +3,9 @@
 
 #include <malloc.h>
 #include <pthread.h>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 #include <chrono>
 #include <cmath>
@@ -49,15 +52,6 @@ DualCameraService::DualCameraService(
 
 DualCameraService::~DualCameraService() {
     (void)Stop();
-    {
-        std::lock_guard<std::mutex> exec_lock(preview_render_exec_mtx_);
-        if (preview_canvas_locked_bytes_ > 0U) {
-            core::UnpinWorkingSetPages(preview_canvas_locked_addr_, preview_canvas_locked_bytes_);
-            preview_canvas_locked_addr_ = nullptr;
-            preview_canvas_locked_bytes_ = 0U;
-        }
-        preview_render_canvas_.release();
-    }
     {
         std::lock_guard<std::mutex> plock(preview_frame_mtx_);
         latest_preview_frame_.reset();
@@ -1004,18 +998,28 @@ CamResult DualCameraService::SetVideoStreamEnabled(bool enable, std::string* out
 }
 
 void DualCameraService::VideoWriterLoop() {
-    // Isolate disk I/O writer off sensor cores (Core 2=CAM0, Core 3=CAM1) and mark SCHED_BATCH
-    // (no root required) so 165MB/s NV12 disk writes NEVER preempt CHI_ResultPipe under 5-core load!
+    // Isolate disk I/O writer off sensor cores (Core 2=CAM0, Core 3=CAM1) and demote cleanly
+    // so NV12 disk writes + Tele inverse LSC NEVER preempt CHI_ResultPipe under load!
     (void)core::PinCurrentThreadToNonSensorCores("CHI_VideoRec");
-    struct sched_param sp{};
-    sp.sched_priority = 0;
-    (void)::pthread_setschedparam(::pthread_self(), SCHED_BATCH, &sp);
+    (void)core::DemoteCurrentThreadPriority("CHI_VideoRec", 12, true);
+    domain::FrameBuffer tele_lsc_buf;
     while (video_writer_running_.load(std::memory_order_relaxed)) {
         std::shared_ptr<domain::SyncedDualFrame> f;
         CamResult r = video_queue_.PopWait(f, 50);
         if (CAM_SUCCEEDED(r) && f) {
             CAM_TRACE_SCOPE(TRACE_MASK_PIPELINE, "VideoStream::WriteNV12");
-            (void)video_recorder_.WriteDualFrame(*f);
+            const domain::FrameBuffer* tele_to_write = &f->tele;
+            if (tele_lsc_ && tele_lsc_->IsActive() &&
+                f->tele.HasValidPixels() &&
+                f->tele.format == domain::PixelFormat::NV12) {
+                // Apply CAM1 inverse LSC into reusable FrameBuffer (0 heap churn, ~2.9ms NEON)
+                // so _cam1_tele.nv12 matches corrected preview/photo color neutrality!
+                if (CAM_SUCCEEDED(tele_lsc_->ApplyNv12ToCopy(f->tele, tele_lsc_buf))) {
+                    tele_to_write = &tele_lsc_buf;
+                }
+            }
+            (void)video_recorder_.WriteFrames(f->wide, *tele_to_write);
+            f.reset();
         }
     }
 }
@@ -2377,46 +2381,35 @@ CamResult DualCameraService::RenderFullResPreviewForFrame(
         }
     }
 
+    // Acquire a pre-faulted, mlock-ed 2.76MB LocalPreviewFrame from the recyclable pool and render
+    // directly into its buffer (eliminates 2.76MB scratch canvas RAM + 2.76MB per-frame memcpy!).
+    std::shared_ptr<LocalPreviewFrame> pf =
+        preview_frame_pool_ ? preview_frame_pool_->Acquire() : std::make_shared<LocalPreviewFrame>();
+    const size_t row_bytes = static_cast<size_t>(out_w) * 3U;
+    const size_t total_bytes = row_bytes * static_cast<size_t>(out_h);
+    if (preview_frame_pool_) {
+        preview_frame_pool_->PrepareBuffer(*pf, total_bytes);
+    } else {
+        pf->bgr_data.resize(total_bytes);
+    }
+    cv::Mat pf_canvas(out_h, out_w, CV_8UC3, pf->bgr_data.data());
+
     const uint64_t t0_us = NowUs();
     CamResult r = zoom_sat_->RenderZoomFrame(
-        *frame, out_w, out_h, preview_render_canvas_, glare_hook, tele_lsc_.get(), false);
+        *frame, out_w, out_h, pf_canvas, glare_hook, tele_lsc_.get(), false);
     // Release input SyncedDualFrame (and its zero-copy NvBufSurface DMA-BUF ring slots) IMMEDIATELY
-    // before buffer copy, stats, and recording queue push so KMD capture ring NEVER overflows!
+    // before stats and recording queue push so KMD capture ring NEVER overflows!
     frame.reset();
     const uint64_t t1_us = NowUs();
-    if (CAM_FAILED(r) || preview_render_canvas_.empty()) {
+    if (CAM_FAILED(r) || pf_canvas.empty()) {
         return CAM_FAILED(r) ? r : CAM_RESULT_E_FAILED;
-    }
-
-    // Moderately pin the reused 1280x720 scratch canvas pages once (no-op on steady-state frames)
-    const size_t canvas_bytes =
-        preview_render_canvas_.isContinuous()
-            ? (preview_render_canvas_.total() * preview_render_canvas_.elemSize())
-            : (static_cast<size_t>(preview_render_canvas_.rows) * preview_render_canvas_.step);
-    if (preview_render_canvas_.data != preview_canvas_locked_addr_ && canvas_bytes > 0U) {
-        if (preview_canvas_locked_bytes_ > 0U) {
-            core::UnpinWorkingSetPages(preview_canvas_locked_addr_, preview_canvas_locked_bytes_);
-            preview_canvas_locked_addr_ = nullptr;
-            preview_canvas_locked_bytes_ = 0U;
-        }
-        size_t locked = 0U;
-        if (core::PinWorkingSetPages(preview_render_canvas_.data, canvas_bytes, &locked) ==
-                core::MemoryPinResult::kMlockApplied &&
-            locked > 0U) {
-            preview_canvas_locked_addr_ = preview_render_canvas_.data;
-            preview_canvas_locked_bytes_ = locked;
-        }
     }
 
     const uint64_t render_us = (t1_us >= t0_us) ? (t1_us - t0_us) : 0ULL;
     const auto zstats = zoom_sat_->GetStats(GetPowerMode());
 
-    // Acquire a pre-faulted, mlock-ed 2.76MB LocalPreviewFrame from the recyclable pool
-    // (zero per-frame heap alloc/free or mmap/munmap TLB shootdowns even during NV12 recording!)
-    std::shared_ptr<LocalPreviewFrame> pf =
-        preview_frame_pool_ ? preview_frame_pool_->Acquire() : std::make_shared<LocalPreviewFrame>();
-    pf->width = preview_render_canvas_.cols;
-    pf->height = preview_render_canvas_.rows;
+    pf->width = pf_canvas.cols;
+    pf->height = pf_canvas.rows;
     pf->wide_seq = w_seq;
     pf->tele_seq = t_seq;
     pf->render_ts_us = t1_us;
@@ -2426,19 +2419,22 @@ CamResult DualCameraService::RenderFullResPreviewForFrame(
     pf->has_wide = has_wide;
     pf->has_tele = has_tele;
     pf->center_fusion = zoom_sat_->IsCenterFusionEnabled();
-    const size_t row_bytes = static_cast<size_t>(preview_render_canvas_.cols) * 3U;
-    const size_t total_bytes = row_bytes * static_cast<size_t>(preview_render_canvas_.rows);
-    if (preview_frame_pool_) {
-        preview_frame_pool_->PrepareBuffer(*pf, total_bytes);
-    } else {
-        pf->bgr_data.resize(total_bytes);
-    }
-    if (preview_render_canvas_.isContinuous()) {
-        std::memcpy(pf->bgr_data.data(), preview_render_canvas_.data, pf->bgr_data.size());
-    } else {
-        for (int y = 0; y < preview_render_canvas_.rows; ++y) {
-            std::memcpy(pf->bgr_data.data() + static_cast<size_t>(y) * row_bytes,
-                        preview_render_canvas_.ptr<uint8_t>(y), row_bytes);
+    // Safety fallback only if a non-NV12 path reallocated pf_canvas away from pf->bgr_data
+    if (pf_canvas.data != pf->bgr_data.data()) {
+        const size_t out_row_bytes = static_cast<size_t>(pf_canvas.cols) * 3U;
+        const size_t out_total_bytes = out_row_bytes * static_cast<size_t>(pf_canvas.rows);
+        if (preview_frame_pool_) {
+            preview_frame_pool_->PrepareBuffer(*pf, out_total_bytes);
+        } else {
+            pf->bgr_data.resize(out_total_bytes);
+        }
+        if (pf_canvas.isContinuous()) {
+            std::memcpy(pf->bgr_data.data(), pf_canvas.data, out_total_bytes);
+        } else {
+            for (int y = 0; y < pf_canvas.rows; ++y) {
+                std::memcpy(pf->bgr_data.data() + static_cast<size_t>(y) * out_row_bytes,
+                            pf_canvas.ptr<uint8_t>(y), out_row_bytes);
+            }
         }
     }
 
@@ -2492,17 +2488,6 @@ void DualCameraService::PreviewRenderLoop() {
     while (running_.load(std::memory_order_relaxed)) {
         if (!HasPreviewDemand()) {
             preview_handoff_q_.Clear();
-            // Reclaim & unpin scratch canvas when idle so RSS drops cleanly
-            std::lock_guard<std::mutex> exec_lock(preview_render_exec_mtx_);
-            if (!HasPreviewDemand() && !preview_render_canvas_.empty()) {
-                if (preview_canvas_locked_bytes_ > 0U) {
-                    core::UnpinWorkingSetPages(preview_canvas_locked_addr_,
-                                               preview_canvas_locked_bytes_);
-                    preview_canvas_locked_addr_ = nullptr;
-                    preview_canvas_locked_bytes_ = 0U;
-                }
-                preview_render_canvas_.release();
-            }
         }
 
         const bool demand_now = HasPreviewDemand();
@@ -2569,8 +2554,6 @@ void DualCameraService::PreviewRecWriterLoop() {
     (void)core::PinCurrentThreadToNonSensorCores("CHI_PrevRec");
     (void)core::DemoteCurrentThreadPriority("CHI_PrevRec", 12, true);
 
-    cv::Mat i420;
-    std::vector<uint8_t> uv_buf;
     while (local_preview_rec_active_.load(std::memory_order_relaxed)) {
         std::shared_ptr<const LocalPreviewFrame> pf;
         CamResult r = preview_rec_queue_.PopWait(pf, 50);
@@ -2585,22 +2568,38 @@ void DualCameraService::PreviewRecWriterLoop() {
                                : bgr(cv::Rect(0, 0, pf->width & ~1, pf->height & ~1));
         const int ew = bgr_even.cols;
         const int eh = bgr_even.rows;
-        cv::cvtColor(bgr_even, i420, cv::COLOR_BGR2YUV_I420);
+        // Reuse pre-allocated preview_rec_i420_ & preview_rec_uv_buf_ (0 runtime mmap/kcompactd0!)
+        cv::cvtColor(bgr_even, preview_rec_i420_, cv::COLOR_BGR2YUV_I420);
+        // Release pooled preview frame slot immediately after BGR->I420 conversion!
+        pf.reset();
 
         const size_t y_bytes = static_cast<size_t>(ew) * static_cast<size_t>(eh);
         const size_t uv_plane_bytes = y_bytes / 4U;
-        uv_buf.resize(uv_plane_bytes * 2U);
-        const uint8_t* u_ptr = i420.data + y_bytes;
-        const uint8_t* v_ptr = u_ptr + uv_plane_bytes;
-        for (size_t i = 0; i < uv_plane_bytes; ++i) {
-            uv_buf[i * 2U + 0U] = u_ptr[i];
-            uv_buf[i * 2U + 1U] = v_ptr[i];
+        const size_t uv_total = uv_plane_bytes * 2U;
+        if (preview_rec_uv_buf_.size() != uv_total) {
+            preview_rec_uv_buf_.resize(uv_total);
+        }
+        const uint8_t* __restrict__ u_ptr = preview_rec_i420_.data + y_bytes;
+        const uint8_t* __restrict__ v_ptr = u_ptr + uv_plane_bytes;
+        uint8_t* __restrict__ uv_dst = preview_rec_uv_buf_.data();
+        size_t i = 0;
+#if defined(__aarch64__)
+        for (; i + 16U <= uv_plane_bytes; i += 16U) {
+            uint8x16x2_t uv16;
+            uv16.val[0] = vld1q_u8(u_ptr + i);
+            uv16.val[1] = vld1q_u8(v_ptr + i);
+            vst2q_u8(uv_dst + i * 2U, uv16);
+        }
+#endif
+        for (; i < uv_plane_bytes; ++i) {
+            uv_dst[i * 2U + 0U] = u_ptr[i];
+            uv_dst[i * 2U + 1U] = v_ptr[i];
         }
 
         std::lock_guard<std::mutex> lk(preview_rec_mtx_);
         if (preview_rec_fp_) {
-            (void)std::fwrite(i420.data, 1, y_bytes, preview_rec_fp_);
-            (void)std::fwrite(uv_buf.data(), 1, uv_buf.size(), preview_rec_fp_);
+            (void)std::fwrite(preview_rec_i420_.data, 1, y_bytes, preview_rec_fp_);
+            (void)std::fwrite(preview_rec_uv_buf_.data(), 1, uv_total, preview_rec_fp_);
             ++preview_rec_frames_;
             preview_rec_w_ = ew;
             preview_rec_h_ = eh;
@@ -2659,15 +2658,28 @@ CamResult DualCameraService::SetLocalPreviewRecording(bool enable, std::string* 
             std::to_string(std::max(1, wide_profile_.fps)) + "fps.nv12";
         std::FILE* fp = std::fopen(path.c_str(), "wb");
         if (!fp) return CAM_RESULT_E_IO;
-        (void)std::setvbuf(fp, nullptr, _IOFBF, 512U * 1024U);
 
         {
             std::lock_guard<std::mutex> lk(preview_rec_mtx_);
+            // Pre-allocate & reuse stdio + I420 + UV recording buffers upfront so 60fps
+            // recording never triggers >64KB mmap/munmap churn or wakes kcompactd0!
+            constexpr size_t kRecIoBytes = 512U * 1024U;
+            if (preview_rec_io_buf_.size() != kRecIoBytes) {
+                preview_rec_io_buf_.resize(kRecIoBytes);
+            }
+            const int pre_w = (wide_profile_.width >= 16) ? (wide_profile_.width & ~1) : 1280;
+            const int pre_h = (wide_profile_.height >= 16) ? (wide_profile_.height & ~1) : 720;
+            preview_rec_i420_.create((pre_h * 3) / 2, pre_w, CV_8UC1);
+            const size_t uv_pre = (static_cast<size_t>(pre_w) * static_cast<size_t>(pre_h)) / 2U;
+            if (preview_rec_uv_buf_.size() < uv_pre) {
+                preview_rec_uv_buf_.resize(uv_pre);
+            }
+            (void)std::setvbuf(fp, preview_rec_io_buf_.data(), _IOFBF, preview_rec_io_buf_.size());
             preview_rec_fp_ = fp;
             preview_rec_path_ = path;
             preview_rec_frames_ = 0;
-            preview_rec_w_ = 1280;
-            preview_rec_h_ = 720;
+            preview_rec_w_ = pre_w;
+            preview_rec_h_ = pre_h;
         }
         preview_rec_queue_.Reset();
         local_preview_rec_active_.store(true, std::memory_order_release);
@@ -2696,6 +2708,7 @@ CamResult DualCameraService::SetLocalPreviewRecording(bool enable, std::string* 
     {
         std::lock_guard<std::mutex> lk(preview_rec_mtx_);
         if (preview_rec_fp_) {
+            adapters::outbound::YuvFileStorage::DropPageCache(preview_rec_fp_);
             std::fclose(preview_rec_fp_);
             preview_rec_fp_ = nullptr;
         }

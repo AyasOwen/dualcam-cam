@@ -620,9 +620,6 @@ private:
     mutable std::condition_variable preview_render_cv_;
     std::thread preview_render_thread_;
     mutable std::mutex preview_render_exec_mtx_;
-    mutable cv::Mat preview_render_canvas_;
-    mutable void* preview_canvas_locked_addr_{nullptr};
-    mutable size_t preview_canvas_locked_bytes_{0};
 
     mutable std::mutex preview_frame_mtx_;
     mutable std::shared_ptr<const LocalPreviewFrame> latest_preview_frame_;
@@ -637,10 +634,15 @@ private:
     mutable double local_preview_fps_{0.0};
 
     std::atomic<bool> local_preview_rec_active_{false};
-    core::BufferQueue<std::shared_ptr<const LocalPreviewFrame>> preview_rec_queue_{4, "PrevRecBufQ"};
+    // Bounded depth=2 ensures preview_frame_pool_(4) never misses during 60fps recording
+    // (1 latest_preview_frame_ + <=2 queued + 1 active render = 4 slots).
+    core::BufferQueue<std::shared_ptr<const LocalPreviewFrame>> preview_rec_queue_{2, "PrevRecBufQ"};
     std::thread preview_rec_thread_;
     mutable std::mutex preview_rec_mtx_;
     std::FILE* preview_rec_fp_{nullptr};
+    std::vector<char> preview_rec_io_buf_;
+    cv::Mat preview_rec_i420_;
+    std::vector<uint8_t> preview_rec_uv_buf_;
     std::string preview_rec_path_;
     uint64_t preview_rec_frames_{0};
     int preview_rec_w_{0};

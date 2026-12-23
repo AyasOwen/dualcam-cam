@@ -213,9 +213,14 @@ private:
     mutable cv::Mat scratch_blur_;
     mutable cv::Mat scratch_y_up_;
     mutable cv::Mat scratch_uv_up_;
+    mutable cv::Mat scratch_tele_y_;
+    mutable cv::Mat scratch_tele_uv_;
     mutable cv::Mat scratch_wide_view_;
     mutable cv::Mat scratch_tele_bgr_;
     mutable cv::Mat scratch_tele_view_;
+    mutable cv::Mat scratch_cf_half_;
+    mutable cv::Mat scratch_cf_half_blur_;
+    mutable cv::Mat scratch_cf_lp_;
     mutable float tnr_prev_z_{1.0f};
     mutable int tnr_prev_cam_{-1};
     mutable uint64_t tnr_prev_seq_{0};

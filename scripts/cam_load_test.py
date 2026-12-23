@@ -131,6 +131,124 @@ class ArgusNiceGuard:
         }
 
 
+class CameraRtGuard:
+    """Opportunistically applies moderate SCHED_FIFO (<=10) to camera KMD/RT threads under sudo.
+
+    When camera_preview_app runs unprivileged (no CAP_SYS_NICE), its internal pthread_setschedparam
+    falls back to SCHED_OTHER nice -10, allowing kernel threads such as kcompactd0 / kworker to
+    preempt CAM0_Wide_KMD / CAM1_Tele_KMD on Cores 2/3 under memory pressure. Under root, this guard
+    applies the exact tiered FIFO priorities (<=10, strictly below IRQ/watchdog kernel RT threads)
+    and cleanly restores every thread on exit. Never touches CPU/EMC clocks or jetson_clocks.
+    """
+
+    DEFAULT_THREAD_PRIOS = {
+        "CAM0_Wide_KMD": 10,
+        "CAM1_Tele_KMD": 10,
+        "CHI_ResultPipe": 8,
+        "CHI_ReqSubmit": 7,
+        "DRQ_Worker": 6,
+        "CHI_PrevRender": 4,
+    }
+
+    def __init__(self, process_name: str = "camera_preview_app", thread_prios: dict = None):
+        self.process_name = process_name
+        raw_map = dict(self.DEFAULT_THREAD_PRIOS if thread_prios is None else thread_prios)
+        # Strictly clamp every RT priority into moderate [1..10] range
+        self.thread_prios = {str(k): max(1, min(10, int(v))) for k, v in raw_map.items()}
+        self.pid = 0
+        self.applied = False
+        self.restored = False
+        self.reason = ""
+        self._orig_sched = {}  # tid -> (policy, prio, comm)
+
+    @staticmethod
+    def _scan_thread_comms(pid: int) -> dict:
+        out = {}
+        task_dir = f"/proc/{pid}/task"
+        try:
+            for name in os.listdir(task_dir):
+                if not name.isdigit():
+                    continue
+                tid = int(name)
+                try:
+                    with open(os.path.join(task_dir, name, "comm"), "r", encoding="utf-8", errors="replace") as f:
+                        out[tid] = f.read().strip()
+                except OSError:
+                    continue
+        except OSError:
+            pass
+        return out
+
+    def _apply_for_pid(self) -> int:
+        if not hasattr(os, "sched_setscheduler") or not hasattr(os, "SCHED_FIFO"):
+            self.reason = "unsupported-os"
+            return 0
+        if self.pid <= 0:
+            self.pid = dbg._find_pid(self.process_name, exact=True)
+        if self.pid <= 0:
+            self.reason = "process-not-found"
+            return 0
+        added = 0
+        for tid, comm in self._scan_thread_comms(self.pid).items():
+            if tid in self._orig_sched:
+                continue
+            target_prio = self.thread_prios.get(comm)
+            if target_prio is None:
+                continue
+            try:
+                cur_pol = os.sched_getscheduler(tid)
+                cur_param = os.sched_getparam(tid)
+                cur_prio = int(cur_param.sched_priority)
+                if cur_pol == os.SCHED_FIFO and cur_prio >= target_prio:
+                    continue
+                os.sched_setscheduler(tid, os.SCHED_FIFO, os.sched_param(target_prio))
+                self._orig_sched[tid] = (cur_pol, cur_prio, comm)
+                added += 1
+            except OSError:
+                continue
+        if len(self._orig_sched) > 0:
+            self.applied = True
+            self.reason = "applied"
+        elif not self.reason:
+            self.reason = "already-protected"
+        return added
+
+    def refresh(self) -> int:
+        """Re-scan threads (e.g. after entering DUAL_SYNC spawns CAM1_Tele_KMD) and protect new ones."""
+        if not hasattr(os, "geteuid") or os.geteuid() != 0:
+            return 0
+        return self._apply_for_pid()
+
+    def __enter__(self):
+        if not hasattr(os, "geteuid") or os.geteuid() != 0:
+            self.reason = "non-root"
+            return self
+        self._apply_for_pid()
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        restored_cnt = 0
+        for tid, (orig_pol, orig_prio, _comm) in list(self._orig_sched.items()):
+            try:
+                os.sched_setscheduler(tid, orig_pol, os.sched_param(orig_prio))
+                restored_cnt += 1
+            except OSError:
+                continue
+        self.restored = (len(self._orig_sched) == 0) or (restored_cnt > 0)
+
+    def summary(self) -> dict:
+        return {
+            "process": self.process_name,
+            "pid": self.pid,
+            "thread_prios": dict(self.thread_prios),
+            "applied": self.applied,
+            "threads_adjusted": len(self._orig_sched),
+            "adjusted_comms": sorted({v[2] for v in self._orig_sched.values()}),
+            "restored": self.restored,
+            "reason": self.reason,
+        }
+
+
 def _run_perfetto_strict_gate(trace_file: str, gap_thresh_ms: float = 22.0) -> dict:
     """Invoke cam_trace_analyzer.py --strict on a captured .pftrace file."""
     analyzer = os.path.join(SCRIPT_DIR, "cam_trace_analyzer.py")
@@ -332,8 +450,9 @@ def main():
 
     mjpeg_ctx = dbg.MjpegStreamClient() if args.with_http_mjpeg else None
     argus_guard = ArgusNiceGuard(process_name="nvargus-daemon", target_nice=-5)
+    cam_rt_guard = CameraRtGuard(process_name="camera_preview_app")
 
-    with argus_guard, CpuStorm(args.stress_cores), dbg.TegrastatsMonitor(500) as tm, dbg.UmdLogWindow() as log_win, _IqClipGuard() as iq_guard:
+    with argus_guard, cam_rt_guard, CpuStorm(args.stress_cores), dbg.TegrastatsMonitor(500) as tm, dbg.UmdLogWindow() as log_win, _IqClipGuard() as iq_guard:
         # S1: Single-Wide idle baseline (ensure local preview demand is OFF at S1)
         http.local_preview({"demand": "0"})
         http.main_cam("auto")
@@ -397,6 +516,7 @@ def main():
             http.zoom({"ratio": "1.0", "power_save": "0"})
             m_dual, _ = http.mode("dual")
             time.sleep(0.6)
+            cam_rt_guard.refresh()
             report["feature_checks"]["main_cam_pin"] = (
                 mc_w.get("mainSource") == "WIDE"
                 and mc_t.get("mainSource") == "TELE"
@@ -503,6 +623,7 @@ def main():
 
         if not args.skip_perfetto:
             # Keep LocalPreview active during Perfetto capture so LocalPreview_Frame is verified under --strict
+            cam_rt_guard.refresh()
             http.local_preview({"demand": "1"})
             try:
                 time.sleep(0.25)
@@ -520,6 +641,7 @@ def main():
                 http.local_preview({"demand": "0"})
 
     report["argus_protection"] = argus_guard.summary()
+    report["camera_rt_protection"] = cam_rt_guard.summary()
     report["power_mw"] = tm.summary()
     report["mjpeg_frames"] = mjpeg_ctx.frames if mjpeg_ctx else 0
     report["mjpeg_error"] = mjpeg_ctx.error if mjpeg_ctx else ""

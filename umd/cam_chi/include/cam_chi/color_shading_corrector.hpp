@@ -99,7 +99,18 @@ public:
                        float u0 = 0.0f, float v0 = 0.0f,
                        float uw = 1.0f, float vh = 1.0f) const;
 
-    // Produce an inverse-LSC corrected native NV12 copy (for /capture-yuv without mutating ring buffer)
+    // Apply inverse LSC in-place on planar NV12/NV21 buffers (operates on 2x2 UV block grid = 1/4 pixels;
+    // ideal for 1280x720 YUV-domain SAT Cross-Fade without extra BGR conversion).
+    CamResult ApplyNv12PlanesInPlace(uint8_t* y_data, int y_stride,
+                                     uint8_t* uv_data, int uv_stride,
+                                     int width, int height,
+                                     bool is_nv21 = false,
+                                     float u0 = 0.0f, float v0 = 0.0f,
+                                     float uw = 1.0f, float vh = 1.0f,
+                                     bool apply_chroma_smooth = false) const;
+
+    // Produce an inverse-LSC corrected native NV12 copy (for /capture-yuv & video without mutating ring buffer;
+    // preserves dst.data capacity across calls for zero per-frame heap churn!)
     CamResult ApplyNv12ToCopy(const domain::FrameBuffer& src, domain::FrameBuffer& dst) const;
 
     // Midtone-preserving shadow-toe LUT (256 bytes, <0.12ms on 640x360, 0MB RAM):

@@ -5352,11 +5352,105 @@ int main() {
         const double ms_wide = bench_zoom(1.0f, 8);
         const double ms_xfade = bench_zoom(2.60f, 6);
         const double ms_tele = bench_zoom(4.0f, 8);
-        std::cout << "[test_camera_core] 1280x720 SAT render avg: 1.0x=" << ms_wide
+        std::cout << "[test_camera_core] 1280x720 SAT render avg (unaligned): 1.0x=" << ms_wide
                   << "ms 2.60x=" << ms_xfade << "ms 4.0x=" << ms_tele << "ms\n";
-        REQUIRE(ms_wide < 15.0);
-        REQUIRE(ms_xfade < 25.0);
-        REQUIRE(ms_tele < 15.0);
+        REQUIRE(ms_wide < 10.0);
+        REQUIRE(ms_xfade < 13.0);
+        REQUIRE(ms_tele < 12.0);
+
+        // 48b. Realistic S3 aligned (al.valid=true) + active Tele LSC 1280x720 render budget (<13ms):
+        //      Covers BOTH pre-handoff Center Fusion (2.20x) and Cross-Fade (2.65x) + Pure Tele (4.0x)!
+        {
+            const std::string bench_lsc_path = "/tmp/cam_test_bench_lsc_48b.txt";
+            {
+                std::ofstream ofs(bench_lsc_path);
+                ofs << "version=2\ngrid_w=32\ngrid_h=18\ncenter_rg=0.90\ncenter_bg=0.95\n"
+                    << "edge_rg_before=1.78\nblack_floor=4.5\nsat_gain=1.00\n";
+                for (int gy = 0; gy < 18; ++gy) {
+                    for (int gx = 0; gx < 32; ++gx) {
+                        const float dx = (static_cast<float>(gx) - 15.5f) / 15.5f;
+                        const float dy = (static_cast<float>(gy) - 8.5f) / 8.5f;
+                        const float r2 = std::min(1.0f, dx * dx + dy * dy);
+                        const float gr = 1.10f - 0.45f * r2;
+                        const float gb = 1.04f - 0.18f * r2;
+                        if (gx > 0) ofs << ' ';
+                        ofs << gr << "," << gb;
+                    }
+                    ofs << '\n';
+                }
+            }
+            cam::application::ColorShadingCorrector bench_lsc(bench_lsc_path);
+            REQUIRE(CAM_SUCCEEDED(bench_lsc.LoadFromFile()));
+            bench_lsc.SetEnabled(true);
+            REQUIRE(bench_lsc.IsActive());
+
+            const int W = 1280, H = 720;
+            cv::Mat wy(H, W, CV_8UC1, cv::Scalar(115));
+            uint32_t rng = 777123U;
+            auto nxt = [&]() -> uint32_t { rng = rng * 1664525U + 1013904223U; return rng; };
+            for (int i = 0; i < 160; ++i) {
+                const int x = 220 + static_cast<int>(nxt() % 800);
+                const int y = 110 + static_cast<int>(nxt() % 480);
+                const int rw = 18 + static_cast<int>(nxt() % 48);
+                const int rh = 16 + static_cast<int>(nxt() % 40);
+                cv::rectangle(wy, cv::Rect(x, y, rw, rh), cv::Scalar(35 + (i % 180)), -1);
+                cv::line(wy, cv::Point(x, y), cv::Point(x + rw, y + rh), cv::Scalar(230), 2);
+            }
+            cv::Mat M_245 = cv::getRotationMatrix2D(cv::Point2f(W * 0.5f, H * 0.5f), 0.5, 2.45);
+            cv::Mat ty;
+            cv::warpAffine(wy, ty, M_245, cv::Size(W, H), cv::INTER_LINEAR);
+
+            auto make_fb_aligned = [&](cam::domain::CameraId cid, const cv::Mat& ym, uint64_t seq) {
+                cam::domain::FrameBuffer fb{};
+                fb.valid = true;
+                fb.camera_id = cid;
+                fb.format = cam::domain::PixelFormat::NV12;
+                fb.width = W; fb.height = H; fb.stride = W; fb.uv_stride = W;
+                fb.seq = seq;
+                fb.data.resize(static_cast<size_t>(W) * H * 3U / 2U, 128U);
+                std::memcpy(fb.data.data(), ym.data, static_cast<size_t>(W) * H);
+                return fb;
+            };
+            cam::domain::SyncedDualFrame df_al{};
+            df_al.wide = make_fb_aligned(cam::domain::CameraId::WIDE, wy, 1);
+            df_al.tele = make_fb_aligned(cam::domain::CameraId::TELE, ty, 1);
+
+            cam::application::ZoomSatController sat_al;
+            sat_al.SetSmoothDurationMs(0U);
+            sat_al.SetDefaultOpticalScale(2.45f);
+            sat_al.SetShadowToeParams(true, 0.55f, 0.55f);
+            REQUIRE(CAM_SUCCEEDED(sat_al.OnSyncedFrame(df_al, true)));
+            REQUIRE(sat_al.GetAlignment().valid && sat_al.GetAlignment().inliers >= 25);
+
+            cv::Mat out_al;
+            auto bench_al = [&](float z, int iters) -> double {
+                REQUIRE(CAM_SUCCEEDED(sat_al.SetZoomRatio(z)));
+                REQUIRE(CAM_SUCCEEDED(sat_al.RenderZoomFrame(df_al, 1280, 720, out_al, nullptr, &bench_lsc)));
+                REQUIRE(out_al.cols == 1280 && out_al.rows == 720);
+                const auto t0 = std::chrono::steady_clock::now();
+                for (int i = 0; i < iters; ++i) {
+                    ++df_al.wide.seq;
+                    ++df_al.tele.seq;
+                    // Perturb zoom slightly within band on Pure Tele to exercise smooth-zoom LSC path
+                    if (z >= 3.5f) {
+                        (void)sat_al.SetZoomRatio(z + 0.02f * static_cast<float>(i));
+                    }
+                    REQUIRE(CAM_SUCCEEDED(sat_al.RenderZoomFrame(df_al, 1280, 720, out_al, nullptr, &bench_lsc)));
+                }
+                const auto t1 = std::chrono::steady_clock::now();
+                return std::chrono::duration<double, std::milli>(t1 - t0).count() / static_cast<double>(iters);
+            };
+
+            const double ms_cf_al = bench_al(2.20f, 6);
+            const double ms_xf_al = bench_al(2.65f, 6);
+            const double ms_tele_al = bench_al(4.00f, 6);
+            std::cout << "[test_camera_core] 1280x720 SAT render avg (aligned+LSC): 2.20x(CF)=" << ms_cf_al
+                      << "ms 2.65x(XF)=" << ms_xf_al << "ms 4.00x(Tele)=" << ms_tele_al << "ms\n";
+            REQUIRE(ms_cf_al < 13.0);
+            REQUIRE(ms_xf_al < 13.0);
+            REQUIRE(ms_tele_al < 12.0);
+            (void)std::remove(bench_lsc_path.c_str());
+        }
     }
 
     // 49. DemoteCurrentThreadPriority (SCHED_BATCH + nice >= 10) & early DMA-BUF slot release in PreviewRenderLoop
@@ -5635,6 +5729,200 @@ int main() {
             ppool->Shutdown();
         }
         REQUIRE(cam::core::GetPinnedWorkingSetBytes() == baseline_pinned);
+    }
+
+    // 53. Item10 Final Pass: NV12 LSC reuse/parity, NEON NV12->BGR parity, VideoWriter Tele LSC & PreviewRec reuse
+    {
+        // 53a. ApplyNv12ToCopy preserves dst.data capacity (zero heap churn) & fixes CRA pink edge shading
+        const std::string lsc_path =
+            std::filesystem::exists("config/lenses/cam1_lsc_3.6mm.txt")
+                ? "config/lenses/cam1_lsc_3.6mm.txt"
+                : "../config/lenses/cam1_lsc_3.6mm.txt";
+        cam::application::ColorShadingCorrector lsc;
+        REQUIRE(CAM_SUCCEEDED(lsc.LoadFromFile(lsc_path)));
+        lsc.SetEnabled(true);
+
+        const int W = 1280, H = 720;
+        cv::Mat raw_bgr(H, W, CV_8UC3);
+        for (int y = 0; y < H; ++y) {
+            const float dy = (static_cast<float>(y) - H * 0.5f) / (H * 0.5f);
+            uint8_t* row = raw_bgr.ptr<uint8_t>(y);
+            for (int x = 0; x < W; ++x) {
+                const float dx = (static_cast<float>(x) - W * 0.5f) / (W * 0.5f);
+                const float r2 = std::min(1.0f, dx * dx + dy * dy);
+                const uint8_t g = 128;
+                const uint8_t r = static_cast<uint8_t>(std::min(230.0f, 128.0f * (1.0f + 0.72f * r2)));
+                const uint8_t b = static_cast<uint8_t>(std::min(230.0f, 128.0f * (1.0f + 0.14f * r2)));
+                row[x * 3 + 0] = b;
+                row[x * 3 + 1] = g;
+                row[x * 3 + 2] = r;
+            }
+        }
+        cv::Mat i420;
+        cv::cvtColor(raw_bgr, i420, cv::COLOR_BGR2YUV_I420);
+        cam::domain::FrameBuffer tele_fb{};
+        tele_fb.valid = true;
+        tele_fb.camera_id = cam::domain::CameraId::TELE;
+        tele_fb.format = cam::domain::PixelFormat::NV12;
+        tele_fb.width = W;
+        tele_fb.height = H;
+        tele_fb.stride = W;
+        tele_fb.uv_stride = W;
+        tele_fb.seq = 1;
+        tele_fb.data.resize(static_cast<size_t>(W) * H * 3U / 2U);
+        std::memcpy(tele_fb.data.data(), i420.data, static_cast<size_t>(W) * H);
+        const size_t uv_n = static_cast<size_t>(W) * H / 4U;
+        const uint8_t* up = i420.data + static_cast<size_t>(W) * H;
+        const uint8_t* vp = up + uv_n;
+        uint8_t* dst_uv = tele_fb.data.data() + static_cast<size_t>(W) * H;
+        for (size_t i = 0; i < uv_n; ++i) {
+            dst_uv[i * 2U + 0U] = up[i];
+            dst_uv[i * 2U + 1U] = vp[i];
+        }
+
+        cam::domain::FrameBuffer nv12_out;
+        REQUIRE(CAM_SUCCEEDED(lsc.ApplyNv12ToCopy(tele_fb, nv12_out)));
+        const uint8_t* ptr_first = nv12_out.data.data();
+        const size_t cap_first = nv12_out.data.capacity();
+        REQUIRE(CAM_SUCCEEDED(lsc.ApplyNv12ToCopy(tele_fb, nv12_out)));
+        REQUIRE(nv12_out.data.data() == ptr_first);
+        REQUIRE(nv12_out.data.capacity() == cap_first);
+
+        auto measure_edge_rg = [&](const cam::domain::FrameBuffer& fb) -> double {
+            cv::Mat ym(fb.height, fb.width, CV_8UC1, const_cast<uint8_t*>(fb.YPlane()),
+                       static_cast<size_t>(fb.YStride()));
+            cv::Mat uvm(fb.height / 2, fb.width / 2, CV_8UC2, const_cast<uint8_t*>(fb.UvPlane()),
+                        static_cast<size_t>(fb.UvStride()));
+            cv::Mat bgr;
+            cv::cvtColorTwoPlane(ym, uvm, bgr, cv::COLOR_YUV2BGR_NV12);
+            cv::Rect edge(20, 20, 120, 120);
+            cv::Scalar m = cv::mean(bgr(edge));
+            return m[2] / std::max(1.0, m[1]);
+        };
+        const double raw_edge_rg = measure_edge_rg(tele_fb);
+        const double cor_edge_rg = measure_edge_rg(nv12_out);
+        REQUIRE(raw_edge_rg > 1.45);
+        REQUIRE(cor_edge_rg < 1.15);
+
+        // 53b. NEON NV12->BGR parity via RenderZoomFrame(1.0x) vs OpenCV cvtColorTwoPlane
+        cam::application::ZoomSatController sat_parity;
+        sat_parity.SetSmoothDurationMs(0);
+        sat_parity.SetZoomRatio(1.0f);
+        sat_parity.SetShadowToeParams(false, 0.0f, 0.0f);
+        cam::domain::SyncedDualFrame df_par{};
+        df_par.wide = tele_fb;
+        df_par.wide.camera_id = cam::domain::CameraId::WIDE;
+        cv::Mat neon_bgr, ref_bgr;
+        REQUIRE(CAM_SUCCEEDED(sat_parity.RenderZoomFrame(df_par, W, H, neon_bgr, nullptr, nullptr, false)));
+        cv::Mat ym(H, W, CV_8UC1, tele_fb.data.data());
+        cv::Mat uvm(H / 2, W / 2, CV_8UC2, tele_fb.data.data() + static_cast<size_t>(W) * H);
+        cv::cvtColorTwoPlane(ym, uvm, ref_bgr, cv::COLOR_YUV2BGR_NV12);
+        cv::Mat diff_par;
+        cv::absdiff(neon_bgr, ref_bgr, diff_par);
+        double max_diff = 0.0;
+        cv::minMaxLoc(diff_par.reshape(1), nullptr, &max_diff);
+        const cv::Scalar mean_diff = cv::mean(diff_par);
+        REQUIRE(max_diff <= 3.0);
+        REQUIRE((mean_diff[0] + mean_diff[1] + mean_diff[2]) / 3.0 < 1.0);
+
+        // 53c. DualCameraService VideoWriterLoop applies active Tele LSC to _cam1_tele.nv12 +
+        //      SetLocalPreviewRecording start/stop/restart succeeds with pre-allocated buffers!
+        class PinkTeleMockSource : public cam::ports::ICameraSource {
+        public:
+            PinkTeleMockSource(cam::domain::CameraId cid, const cam::domain::FrameBuffer& tmpl)
+                : cid_(cid), tmpl_(tmpl) {}
+            CamResult Open(const cam::domain::CameraProfile& p) override {
+                prof_ = p;
+                open_ = true;
+                return CAM_RESULT_SUCCESS;
+            }
+            CamResult ReadFrame(cam::domain::FrameBuffer& out) override {
+                if (!open_) return CAM_RESULT_E_NOT_READY;
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                out = tmpl_;
+                out.camera_id = cid_;
+                out.seq = ++seq_;
+                out.sof_ts_us = 2000000ULL + out.seq * 16667ULL;
+                out.eof_ts_us = out.sof_ts_us + 1000ULL;
+                return CAM_RESULT_SUCCESS;
+            }
+            CamResult Close() override { open_ = false; return CAM_RESULT_SUCCESS; }
+            bool IsOpen() const override { return open_; }
+            cam::domain::CameraProfile GetActiveProfile() const override { return prof_; }
+        private:
+            cam::domain::CameraId cid_;
+            cam::domain::FrameBuffer tmpl_;
+            cam::domain::CameraProfile prof_{};
+            bool open_{false};
+            uint64_t seq_{0};
+        };
+
+        cam::domain::FrameBuffer wide_neutral = tele_fb;
+        wide_neutral.camera_id = cam::domain::CameraId::WIDE;
+        std::memset(wide_neutral.data.data(), 128, static_cast<size_t>(W) * H);
+        std::memset(wide_neutral.data.data() + static_cast<size_t>(W) * H, 128, static_cast<size_t>(W) * H / 2U);
+
+        const std::string tmp_rec_dir = "/tmp/cam_test_item10_rec";
+        std::error_code ec;
+        std::filesystem::remove_all(tmp_rec_dir, ec);
+        auto w_src = std::make_shared<PinkTeleMockSource>(cam::domain::CameraId::WIDE, wide_neutral);
+        auto t_src = std::make_shared<PinkTeleMockSource>(cam::domain::CameraId::TELE, tele_fb);
+        const std::string cfg_override_path =
+            std::filesystem::exists("config/cam_override_settings.txt")
+                ? "config/cam_override_settings.txt"
+                : "../config/cam_override_settings.txt";
+        auto cfg_p = std::make_shared<cam::adapters::outbound::TxtConfigProvider>(cfg_override_path);
+        cam::application::DualCameraService svc_rec(
+            w_src, t_src, cfg_p, std::make_shared<MockKmdControl>(),
+            std::make_shared<MockComposer>(), tmp_rec_dir, 4);
+        cam::domain::CameraProfile wp_r{cam::domain::CameraId::WIDE, 0, W, H, 60, "WIDE"};
+        cam::domain::CameraProfile tp_r{cam::domain::CameraId::TELE, 1, W, H, 60, "TELE"};
+        REQUIRE(CAM_SUCCEEDED(svc_rec.Initialize(wp_r, tp_r)));
+        REQUIRE(CAM_SUCCEEDED(svc_rec.Start()));
+        REQUIRE(CAM_SUCCEEDED(svc_rec.SetPowerMode(cam::domain::SensorPowerMode::DUAL_SYNC)));
+        REQUIRE(svc_rec.GetTeleLscStatus().calibrated);
+        REQUIRE(CAM_SUCCEEDED(svc_rec.SetTeleLscEnabled(true)));
+
+        // Record dual NV12 video -> _cam1_tele.nv12 MUST have LSC applied (edge R/G < 1.15)!
+        std::string vid_pfx;
+        REQUIRE(CAM_SUCCEEDED(svc_rec.SetVideoStreamEnabled(true, &vid_pfx)));
+        std::this_thread::sleep_for(std::chrono::milliseconds(160));
+        REQUIRE(CAM_SUCCEEDED(svc_rec.SetVideoStreamEnabled(false)));
+        const std::string tele_nv12_path = vid_pfx + "_cam1_tele.nv12";
+        std::ifstream tif(tele_nv12_path, std::ios::binary);
+        REQUIRE(tif.is_open());
+        const size_t frame_bytes = static_cast<size_t>(W) * H * 3U / 2U;
+        cam::domain::FrameBuffer rec_tele{};
+        rec_tele.valid = true;
+        rec_tele.format = cam::domain::PixelFormat::NV12;
+        rec_tele.width = W;
+        rec_tele.height = H;
+        rec_tele.stride = W;
+        rec_tele.uv_stride = W;
+        rec_tele.data.resize(frame_bytes);
+        tif.read(reinterpret_cast<char*>(rec_tele.data.data()), static_cast<std::streamsize>(frame_bytes));
+        REQUIRE(static_cast<size_t>(tif.gcount()) == frame_bytes);
+        const double rec_edge_rg = measure_edge_rg(rec_tele);
+        REQUIRE(rec_edge_rg < 1.15);
+
+        // Start/stop/restart local 1280x720 preview NV12 recording (reusing pre-allocated buffers)
+        svc_rec.SetLocalPreviewDemand(true);
+        std::string lp_path1, lp_path2;
+        REQUIRE(CAM_SUCCEEDED(svc_rec.SetLocalPreviewRecording(true, &lp_path1)));
+        std::this_thread::sleep_for(std::chrono::milliseconds(140));
+        REQUIRE(CAM_SUCCEEDED(svc_rec.SetLocalPreviewRecording(false)));
+        REQUIRE(std::filesystem::exists(lp_path1));
+        REQUIRE(std::filesystem::file_size(lp_path1) >= frame_bytes);
+
+        REQUIRE(CAM_SUCCEEDED(svc_rec.SetLocalPreviewRecording(true, &lp_path2)));
+        std::this_thread::sleep_for(std::chrono::milliseconds(120));
+        REQUIRE(CAM_SUCCEEDED(svc_rec.SetLocalPreviewRecording(false)));
+        REQUIRE(std::filesystem::exists(lp_path2));
+        REQUIRE(std::filesystem::file_size(lp_path2) >= frame_bytes);
+
+        svc_rec.SetLocalPreviewDemand(false);
+        REQUIRE(CAM_SUCCEEDED(svc_rec.Stop()));
+        std::filesystem::remove_all(tmp_rec_dir, ec);
     }
 
     std::cout << "[test_camera_core] ALL TESTS PASSED!\n";

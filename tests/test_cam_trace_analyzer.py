@@ -297,6 +297,73 @@ class TestCamTraceAnalyzerStrict(unittest.TestCase):
             self.assertFalse(guard.applied)
             self.assertEqual(guard.reason, "non-root")
 
+    def test_camera_rt_guard_clamp_apply_refresh_restore(self):
+        from unittest import mock
+
+        # Priority clamping strictly <= 10 and default KMD=10 mapping
+        rt_default = load_test.CameraRtGuard()
+        self.assertEqual(rt_default.thread_prios.get("CAM0_Wide_KMD"), 10)
+        self.assertEqual(rt_default.thread_prios.get("CAM1_Tele_KMD"), 10)
+        self.assertLessEqual(max(rt_default.thread_prios.values()), 10)
+
+        rt_clamped = load_test.CameraRtGuard(thread_prios={"CAM0_Wide_KMD": 55, "CHI_PrevRender": 0})
+        self.assertEqual(rt_clamped.thread_prios["CAM0_Wide_KMD"], 10)
+        self.assertEqual(rt_clamped.thread_prios["CHI_PrevRender"], 1)
+
+        # Non-root graceful skip
+        with mock.patch.object(os, "geteuid", return_value=1000):
+            g_nr = load_test.CameraRtGuard()
+            with g_nr:
+                pass
+            self.assertFalse(g_nr.applied)
+            self.assertEqual(g_nr.reason, "non-root")
+
+        # Root apply + refresh (late CAM1_Tele_KMD) + clean restore
+        fake_threads = {
+            101: "CAM0_Wide_KMD",
+            102: "CHI_ResultPipe",
+            103: "CHI_PrevRender",
+            104: "HTTP_Server",
+        }
+        cur_sched = {tid: (os.SCHED_OTHER, 0) for tid in (101, 102, 103, 104, 105)}
+        set_calls = []
+
+        def fake_getsched(tid):
+            return cur_sched[tid][0]
+
+        def fake_getparam(tid):
+            return os.sched_param(cur_sched[tid][1])
+
+        def fake_setsched(tid, policy, param):
+            set_calls.append((tid, policy, param.sched_priority))
+            cur_sched[tid] = (policy, param.sched_priority)
+
+        with mock.patch.object(os, "geteuid", return_value=0), \
+             mock.patch.object(dbg, "_find_pid", return_value=999), \
+             mock.patch.object(load_test.CameraRtGuard, "_scan_thread_comms",
+                               side_effect=lambda _pid: dict(fake_threads)), \
+             mock.patch.object(os, "sched_getscheduler", side_effect=fake_getsched), \
+             mock.patch.object(os, "sched_getparam", side_effect=fake_getparam), \
+             mock.patch.object(os, "sched_setscheduler", side_effect=fake_setsched):
+            g = load_test.CameraRtGuard()
+            with g:
+                self.assertTrue(g.applied)
+                self.assertEqual(cur_sched[101], (os.SCHED_FIFO, 10))
+                self.assertEqual(cur_sched[102], (os.SCHED_FIFO, 8))
+                self.assertEqual(cur_sched[103], (os.SCHED_FIFO, 4))
+                self.assertEqual(cur_sched[104], (os.SCHED_OTHER, 0))
+                # Lazily spawned CAM1_Tele_KMD on DUAL_SYNC entry
+                fake_threads[105] = "CAM1_Tele_KMD"
+                g.refresh()
+                self.assertEqual(cur_sched[105], (os.SCHED_FIFO, 10))
+            # All elevated threads cleanly restored on exit
+            self.assertTrue(g.restored)
+            for tid in (101, 102, 103, 105):
+                self.assertEqual(cur_sched[tid], (os.SCHED_OTHER, 0))
+            summ = g.summary()
+            self.assertEqual(summ["threads_adjusted"], 4)
+            self.assertTrue(summ["restored"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

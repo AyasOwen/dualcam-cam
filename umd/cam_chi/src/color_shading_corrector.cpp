@@ -828,8 +828,16 @@ CamResult ColorShadingCorrector::ApplyBgr(uint8_t* bgr, int width, int height, i
     CAM_TRACE_SCOPE(TRACE_MASK_LSC, "LSC::ApplyBgr");
     const uint64_t t0 = SteadyNowUs();
 
+    // Keep 2D expanded gain cache for static full-FOV or <=640x360 canvases (where cache hit
+    // rate is ~100%); for larger zoomed ROIs (e.g. 1280x720 smooth zoom where u0/v0/uw/vh change
+    // every frame), use L1-resident stack per-row gain expansion to avoid rebuilding 3.68MB/frame!
+    const bool is_full_fov =
+        (std::fabs(u0) <= 1e-5f && std::fabs(v0) <= 1e-5f &&
+         std::fabs(uw - 1.0f) <= 1e-5f && std::fabs(vh - 1.0f) <= 1e-5f);
+    const int64_t total_pixels = static_cast<int64_t>(width) * static_cast<int64_t>(height);
     const bool use_2d_cache =
-        (static_cast<int64_t>(width) * static_cast<int64_t>(height)) <= kMaxCachedGainPixels;
+        (total_pixels <= kMaxCachedGainPixels) &&
+        (is_full_fov || total_pixels <= (640LL * 360LL));
     std::shared_ptr<const ExpandedGainMap> gain_map;
     if (use_2d_cache) {
         std::shared_ptr<ExpandedGainMap> recycled;
@@ -930,27 +938,59 @@ CamResult ColorShadingCorrector::ApplyBgr(uint8_t* bgr, int width, int height, i
         }
     }
 
-    // Fallback per-row expansion buffers only for oversized still frames (>1280x720)
-    std::vector<uint8_t> fb_x0;
-    std::vector<uint8_t> fb_x1;
-    std::vector<uint16_t> fb_tx_q8;
-    std::vector<uint16_t> fb_gr_q8;
-    std::vector<uint16_t> fb_gb_q8;
+    // Stack-allocated 2-row cached horizontal gain expansion (runs horizontal interpolation only
+    // 18 times instead of 720 times -> 40x fewer horizontal ops, 100% L1-resident + NEON vertical blend!).
+    uint8_t fb_x0_stack[2048];
+    uint8_t fb_x1_stack[2048];
+    uint16_t fb_tx_stack[2048];
+    uint16_t fb_gr_stack[2048];
+    uint16_t fb_gb_stack[2048];
+    uint16_t h_gr0_stack[2048];
+    uint16_t h_gr1_stack[2048];
+    uint16_t h_gb0_stack[2048];
+    uint16_t h_gb1_stack[2048];
+    std::vector<uint8_t> fb_x0_heap, fb_x1_heap;
+    std::vector<uint16_t> fb_tx_heap, fb_gr_heap, fb_gb_heap;
+    std::vector<uint16_t> h_gr0_heap, h_gr1_heap, h_gb0_heap, h_gb1_heap;
+    uint8_t* fb_x0_p = fb_x0_stack;
+    uint8_t* fb_x1_p = fb_x1_stack;
+    uint16_t* fb_tx_p = fb_tx_stack;
+    uint16_t* fb_gr_p = fb_gr_stack;
+    uint16_t* fb_gb_p = fb_gb_stack;
+    uint16_t* h_gr0_p = h_gr0_stack;
+    uint16_t* h_gr1_p = h_gr1_stack;
+    uint16_t* h_gb0_p = h_gb0_stack;
+    uint16_t* h_gb1_p = h_gb1_stack;
     if (!gain_map) {
-        fb_x0.resize(static_cast<size_t>(width));
-        fb_x1.resize(static_cast<size_t>(width));
-        fb_tx_q8.resize(static_cast<size_t>(width));
-        fb_gr_q8.resize(static_cast<size_t>(width));
-        fb_gb_q8.resize(static_cast<size_t>(width));
+        if (width > 2048) {
+            fb_x0_heap.resize(static_cast<size_t>(width));
+            fb_x1_heap.resize(static_cast<size_t>(width));
+            fb_tx_heap.resize(static_cast<size_t>(width));
+            fb_gr_heap.resize(static_cast<size_t>(width));
+            fb_gb_heap.resize(static_cast<size_t>(width));
+            h_gr0_heap.resize(static_cast<size_t>(width));
+            h_gr1_heap.resize(static_cast<size_t>(width));
+            h_gb0_heap.resize(static_cast<size_t>(width));
+            h_gb1_heap.resize(static_cast<size_t>(width));
+            fb_x0_p = fb_x0_heap.data();
+            fb_x1_p = fb_x1_heap.data();
+            fb_tx_p = fb_tx_heap.data();
+            fb_gr_p = fb_gr_heap.data();
+            fb_gb_p = fb_gb_heap.data();
+            h_gr0_p = h_gr0_heap.data();
+            h_gr1_p = h_gr1_heap.data();
+            h_gb0_p = h_gb0_heap.data();
+            h_gb1_p = h_gb1_heap.data();
+        }
         const float inv_w = (width > 1) ? (uw / static_cast<float>(width - 1)) : 0.0f;
         for (int x = 0; x < width; ++x) {
             const float nx = ClampF(u0 + static_cast<float>(x) * inv_w, 0.0f, 1.0f);
             const float fx = ClampF(nx * static_cast<float>(kGridW) - 0.5f, 0.0f,
                                     static_cast<float>(kGridW - 1));
             const int x0 = static_cast<int>(fx);
-            fb_x0[x] = static_cast<uint8_t>(x0);
-            fb_x1[x] = static_cast<uint8_t>(std::min(kGridW - 1, x0 + 1));
-            fb_tx_q8[x] = static_cast<uint16_t>(std::lround((fx - static_cast<float>(x0)) * 256.0f));
+            fb_x0_p[x] = static_cast<uint8_t>(x0);
+            fb_x1_p[x] = static_cast<uint8_t>(std::min(kGridW - 1, x0 + 1));
+            fb_tx_p[x] = static_cast<uint16_t>(std::lround((fx - static_cast<float>(x0)) * 256.0f));
         }
     }
 
@@ -960,8 +1000,21 @@ CamResult ColorShadingCorrector::ApplyBgr(uint8_t* bgr, int width, int height, i
     const bool do_dehaze = snap->do_dehaze;
     const bool do_sat = snap->do_sat;
 
-    int row_gr[kGridW];
-    int row_gb[kGridW];
+    int cached_gy0 = -1;
+    int cached_gy1 = -1;
+    auto expand_grid_row = [&](int gy, uint16_t* dst_r, uint16_t* dst_b) {
+        const uint16_t* gr_src = snap->gain_r_q8 + gy * kGridW;
+        const uint16_t* gb_src = snap->gain_b_q8 + gy * kGridW;
+        for (int x = 0; x < width; ++x) {
+            const int i0 = fb_x0_p[x];
+            const int i1 = fb_x1_p[x];
+            const int tx = fb_tx_p[x];
+            dst_r[x] = static_cast<uint16_t>(static_cast<int>(gr_src[i0]) +
+                                             (((static_cast<int>(gr_src[i1]) - static_cast<int>(gr_src[i0])) * tx) >> 8));
+            dst_b[x] = static_cast<uint16_t>(static_cast<int>(gb_src[i0]) +
+                                             (((static_cast<int>(gb_src[i1]) - static_cast<int>(gb_src[i0])) * tx) >> 8));
+        }
+    };
     const float inv_h = (height > 1) ? (vh / static_cast<float>(height - 1)) : 0.0f;
 
     for (int y = 0; y < height; ++y) {
@@ -977,32 +1030,65 @@ CamResult ColorShadingCorrector::ApplyBgr(uint8_t* bgr, int width, int height, i
                                     static_cast<float>(kGridH - 1));
             const int y0 = static_cast<int>(fy);
             const int y1 = std::min(kGridH - 1, y0 + 1);
-            const int ty_q8 = static_cast<int>((fy - static_cast<float>(y0)) * 256.0f);
+            const uint16_t ty_q8 = static_cast<uint16_t>((fy - static_cast<float>(y0)) * 256.0f);
+            const uint16_t ity_q8 = static_cast<uint16_t>(256U - ty_q8);
 
-            const uint16_t* gr0 = snap->gain_r_q8 + y0 * kGridW;
-            const uint16_t* gr1 = snap->gain_r_q8 + y1 * kGridW;
-            const uint16_t* gb0 = snap->gain_b_q8 + y0 * kGridW;
-            const uint16_t* gb1 = snap->gain_b_q8 + y1 * kGridW;
-            for (int gx = 0; gx < kGridW; ++gx) {
-                row_gr[gx] = static_cast<int>(gr0[gx]) +
-                             (((static_cast<int>(gr1[gx]) - static_cast<int>(gr0[gx])) * ty_q8) >> 8);
-                row_gb[gx] = static_cast<int>(gb0[gx]) +
-                             (((static_cast<int>(gb1[gx]) - static_cast<int>(gb0[gx])) * ty_q8) >> 8);
+            if (y0 != cached_gy0) {
+                if (y0 == cached_gy1) {
+                    std::memcpy(h_gr0_p, h_gr1_p, static_cast<size_t>(width) * sizeof(uint16_t));
+                    std::memcpy(h_gb0_p, h_gb1_p, static_cast<size_t>(width) * sizeof(uint16_t));
+                } else {
+                    expand_grid_row(y0, h_gr0_p, h_gb0_p);
+                }
+                cached_gy0 = y0;
             }
-            const uint8_t* __restrict__ x0_p = fb_x0.data();
-            const uint8_t* __restrict__ x1_p = fb_x1.data();
-            const uint16_t* __restrict__ tx_p = fb_tx_q8.data();
-            uint16_t* __restrict__ dst_gr = fb_gr_q8.data();
-            uint16_t* __restrict__ dst_gb = fb_gb_q8.data();
-            for (int x = 0; x < width; ++x) {
-                const int i0 = x0_p[x];
-                const int i1 = x1_p[x];
-                const int tx = tx_p[x];
-                dst_gr[x] = static_cast<uint16_t>(row_gr[i0] + (((row_gr[i1] - row_gr[i0]) * tx) >> 8));
-                dst_gb[x] = static_cast<uint16_t>(row_gb[i0] + (((row_gb[i1] - row_gb[i0]) * tx) >> 8));
+            if (y1 != cached_gy1) {
+                if (y1 == y0) {
+                    std::memcpy(h_gr1_p, h_gr0_p, static_cast<size_t>(width) * sizeof(uint16_t));
+                    std::memcpy(h_gb1_p, h_gb0_p, static_cast<size_t>(width) * sizeof(uint16_t));
+                } else {
+                    expand_grid_row(y1, h_gr1_p, h_gb1_p);
+                }
+                cached_gy1 = y1;
             }
-            gr_row_pix = dst_gr;
-            gb_row_pix = dst_gb;
+
+            if (ty_q8 == 0U || y0 == y1) {
+                gr_row_pix = h_gr0_p;
+                gb_row_pix = h_gb0_p;
+            } else {
+                uint16_t* __restrict__ dst_gr = fb_gr_p;
+                uint16_t* __restrict__ dst_gb = fb_gb_p;
+                int x = 0;
+#if defined(__aarch64__)
+                const uint16x8_t v_w0 = vdupq_n_u16(ity_q8);
+                const uint16x8_t v_w1 = vdupq_n_u16(ty_q8);
+                for (; x + 8 <= width; x += 8) {
+                    const uint16x8_t r0 = vld1q_u16(h_gr0_p + x);
+                    const uint16x8_t r1 = vld1q_u16(h_gr1_p + x);
+                    const uint32x4_t rlo = vmlal_u16(vmull_u16(vget_low_u16(r0), vget_low_u16(v_w0)),
+                                                     vget_low_u16(r1), vget_low_u16(v_w1));
+                    const uint32x4_t rhi = vmlal_u16(vmull_u16(vget_high_u16(r0), vget_high_u16(v_w0)),
+                                                     vget_high_u16(r1), vget_high_u16(v_w1));
+                    vst1q_u16(dst_gr + x, vcombine_u16(vshrn_n_u32(rlo, 8), vshrn_n_u32(rhi, 8)));
+
+                    const uint16x8_t b0 = vld1q_u16(h_gb0_p + x);
+                    const uint16x8_t b1 = vld1q_u16(h_gb1_p + x);
+                    const uint32x4_t blo = vmlal_u16(vmull_u16(vget_low_u16(b0), vget_low_u16(v_w0)),
+                                                     vget_low_u16(b1), vget_low_u16(v_w1));
+                    const uint32x4_t bhi = vmlal_u16(vmull_u16(vget_high_u16(b0), vget_high_u16(v_w0)),
+                                                     vget_high_u16(b1), vget_high_u16(v_w1));
+                    vst1q_u16(dst_gb + x, vcombine_u16(vshrn_n_u32(blo, 8), vshrn_n_u32(bhi, 8)));
+                }
+#endif
+                for (; x < width; ++x) {
+                    dst_gr[x] = static_cast<uint16_t>((static_cast<uint32_t>(h_gr0_p[x]) * ity_q8 +
+                                                       static_cast<uint32_t>(h_gr1_p[x]) * ty_q8) >> 8);
+                    dst_gb[x] = static_cast<uint16_t>((static_cast<uint32_t>(h_gb0_p[x]) * ity_q8 +
+                                                       static_cast<uint32_t>(h_gb1_p[x]) * ty_q8) >> 8);
+                }
+                gr_row_pix = dst_gr;
+                gb_row_pix = dst_gb;
+            }
         }
 
         uint8_t* __restrict__ p = bgr + static_cast<size_t>(y) * static_cast<size_t>(stride);
@@ -1014,99 +1100,109 @@ CamResult ColorShadingCorrector::ApplyBgr(uint8_t* bgr, int width, int height, i
             const uint16x8_t v_256_16 = vdupq_n_u16(256);
             const uint8x8_t v_232_8 = vdup_n_u8(232);
             const uint8x8_t v_22_8 = vdup_n_u8(22);
-            const uint8x8_t v_bf_8 = vdup_n_u8(static_cast<uint8_t>(std::max(0, std::min(35, static_cast<int>(std::lround(snap->black_floor))))));
-            const uint16x8_t v_dscale_q8 = vdupq_n_u16(
-                do_dehaze ? static_cast<uint16_t>(std::lround(256.0f * 255.0f / (255.0f - snap->black_floor))) : 256U);
+            const uint8x16_t v_bf_16 = vdupq_n_u8(static_cast<uint8_t>(std::max(0, std::min(35, static_cast<int>(std::lround(snap->black_floor))))));
+            const uint16x8_t v_dscale_q7 = vdupq_n_u16(
+                do_dehaze ? static_cast<uint16_t>(std::lround(128.0f * 255.0f / (255.0f - snap->black_floor))) : 128U);
             const int16x8_t v_sat_extra_q8 = vdupq_n_s16(
                 static_cast<int16_t>(std::lround((snap->sat_gain - 1.0f) * 256.0f)));
             const uint8x8_t v_52_8 = vdup_n_u8(52);
             const uint8x8_t v_77_8 = vdup_n_u8(77);
             const uint8x8_t v_150_8 = vdup_n_u8(150);
             const uint8x8_t v_29_8 = vdup_n_u8(29);
+            const uint8x8_t v_116_8 = vdup_n_u8(116);
+            const uint8x8_t v_146_8 = vdup_n_u8(146);
 
-            for (; x + 8 <= width; x += 8) {
-                uint8x8x3_t px = vld3_u8(p);
-                const uint8x8_t b_in8 = px.val[0];
-                const uint8x8_t g_in8 = px.val[1];
-                const uint8x8_t r_in8 = px.val[2];
+            auto dehaze16 = [&](uint8x16_t v16) -> uint8x16_t {
+                const uint8x16_t low_m = vcleq_u8(v16, v_bf_16);
+                const uint8x16_t toe = vshrq_n_u8(v16, 2);
+                const uint8x16_t sub = vqsubq_u8(v16, v_bf_16);
+                const uint16x8_t lo = vmulq_u16(vmovl_u8(vget_low_u8(sub)), v_dscale_q7);
+                const uint16x8_t hi = vmulq_u16(vmovl_u8(vget_high_u8(sub)), v_dscale_q7);
+                const uint8x16_t hi16 = vcombine_u8(vqrshrn_n_u16(lo, 7), vqrshrn_n_u16(hi, 7));
+                return vbslq_u8(low_m, toe, hi16);
+            };
 
-                const uint16x8_t gr_q8 = vld1q_u16(gr_row_pix + x);
-                const uint16x8_t gb_q8 = vld1q_u16(gb_row_pix + x);
+            auto scale_guard8 = [&](uint8x8_t in8, uint8x8_t g8, uint16x8_t g_q8, bool any_clip) -> uint8x8_t {
+                const uint16x8_t in16 = vmovl_u8(in8);
+                // Convert Q8 [0..512] -> Q7 [0..256]: max 255*256=65280 fits 100% in uint16x8_t!
+                const uint16x8_t g_q7 = vrshrq_n_u16(g_q8, 1);
+                uint16x8_t sc16 = vminq_u16(v_255_16, vrshrq_n_u16(vmulq_u16(in16, g_q7), 7));
+                if (__builtin_expect(any_clip, 0)) {
+                    const uint8x8_t exc = vmin_u8(v_22_8, vqsub_u8(in8, v_232_8));
+                    const uint16x8_t t_q8 = vshrq_n_u16(vmull_u8(exc, v_116_8), 3);
+                    const uint16x8_t fl = vminq_u16(in16, vmovl_u8(g8));
+                    const uint16x8_t diff = vqsubq_u16(fl, sc16);
+                    const uint16x8_t add = vshrq_n_u16(vmulq_u16(diff, vminq_u16(v_256_16, t_q8)), 8);
+                    const uint16x8_t mask = vcltq_u16(g_q8, v_256_16);
+                    sc16 = vaddq_u16(sc16, vandq_u16(add, mask));
+                }
+                return vqmovn_u16(sc16);
+            };
 
-                const uint16x8_t r_in16 = vmovl_u8(r_in8);
-                const uint16x8_t g_in16 = vmovl_u8(g_in8);
-                const uint16x8_t b_in16 = vmovl_u8(b_in8);
+            for (; x + 16 <= width; x += 16) {
+                uint8x16x3_t px = vld3q_u8(p);
+                const uint8x16_t b_in16 = px.val[0];
+                const uint8x16_t g_in16 = px.val[1];
+                const uint8x16_t r_in16 = px.val[2];
 
-                // Fixed-point Q8 inverse LSC multiply (saturating u16 -> u8)
-                uint32x4_t nr_lo = vmlal_u16(vdupq_n_u32(128), vget_low_u16(r_in16), vget_low_u16(gr_q8));
-                uint32x4_t nr_hi = vmlal_u16(vdupq_n_u32(128), vget_high_u16(r_in16), vget_high_u16(gr_q8));
-                uint16x8_t r_sc16 = vminq_u16(v_255_16, vcombine_u16(vqshrn_n_u32(nr_lo, 8), vqshrn_n_u32(nr_hi, 8)));
+                const uint16x8_t gr_lo = vld1q_u16(gr_row_pix + x);
+                const uint16x8_t gr_hi = vld1q_u16(gr_row_pix + x + 8);
+                const uint16x8_t gb_lo = vld1q_u16(gb_row_pix + x);
+                const uint16x8_t gb_hi = vld1q_u16(gb_row_pix + x + 8);
 
-                uint32x4_t nb_lo = vmlal_u16(vdupq_n_u32(128), vget_low_u16(b_in16), vget_low_u16(gb_q8));
-                uint32x4_t nb_hi = vmlal_u16(vdupq_n_u32(128), vget_high_u16(b_in16), vget_high_u16(gb_q8));
-                uint16x8_t b_sc16 = vminq_u16(v_255_16, vcombine_u16(vqshrn_n_u32(nb_lo, 8), vqshrn_n_u32(nb_hi, 8)));
-
-                // Branchless clipped-highlight guard (R/B >= 232 and gain < 1.0 -> protect neutral floor min(ch, G))
-                const uint8x8_t r_exc = vmin_u8(v_22_8, vqsub_u8(r_in8, v_232_8));
-                const uint16x8_t r_t_q8 = vshrq_n_u16(vmull_u8(r_exc, vdup_n_u8(116)), 3);  // * (256/22) ~ *11.63
-                const uint16x8_t r_fl = vminq_u16(r_in16, g_in16);
-                const uint16x8_t r_diff = vqsubq_u16(r_fl, r_sc16);
-                const uint16x8_t r_add = vshrq_n_u16(vmulq_u16(r_diff, vminq_u16(v_256_16, r_t_q8)), 8);
-                const uint16x8_t r_mask = vcltq_u16(gr_q8, v_256_16);
-                r_sc16 = vaddq_u16(r_sc16, vandq_u16(r_add, r_mask));
-
-                const uint8x8_t b_exc = vmin_u8(v_22_8, vqsub_u8(b_in8, v_232_8));
-                const uint16x8_t b_t_q8 = vshrq_n_u16(vmull_u8(b_exc, vdup_n_u8(116)), 3);
-                const uint16x8_t b_fl = vminq_u16(b_in16, g_in16);
-                const uint16x8_t b_diff = vqsubq_u16(b_fl, b_sc16);
-                const uint16x8_t b_add = vshrq_n_u16(vmulq_u16(b_diff, vminq_u16(v_256_16, b_t_q8)), 8);
-                const uint16x8_t b_mask = vcltq_u16(gb_q8, v_256_16);
-                b_sc16 = vaddq_u16(b_sc16, vandq_u16(b_add, b_mask));
-
-                uint8x8_t nr8 = vqmovn_u16(r_sc16);
-                uint8x8_t ng8 = g_in8;
-                uint8x8_t nb8 = vqmovn_u16(b_sc16);
+#if defined(__aarch64__)
+                const bool any_clip_r = (vmaxvq_u8(r_in16) >= 232U);
+                const bool any_clip_b = (vmaxvq_u8(b_in16) >= 232U);
+#else
+                const bool any_clip_r = true;
+                const bool any_clip_b = true;
+#endif
+                uint8x16_t nr16 = vcombine_u8(
+                    scale_guard8(vget_low_u8(r_in16), vget_low_u8(g_in16), gr_lo, any_clip_r),
+                    scale_guard8(vget_high_u8(r_in16), vget_high_u8(g_in16), gr_hi, any_clip_r));
+                uint8x16_t ng16 = g_in16;
+                uint8x16_t nb16 = vcombine_u8(
+                    scale_guard8(vget_low_u8(b_in16), vget_low_u8(g_in16), gb_lo, any_clip_b),
+                    scale_guard8(vget_high_u8(b_in16), vget_high_u8(g_in16), gb_hi, any_clip_b));
 
                 if (do_dehaze) {
-                    auto dehaze_vec = [&](uint8x8_t v8) -> uint8x8_t {
-                        const uint8x8_t low_m = vcle_u8(v8, v_bf_8);
-                        const uint8x8_t toe = vshr_n_u8(v8, 2);
-                        const uint16x8_t sub = vmovl_u8(vqsub_u8(v8, v_bf_8));
-                        const uint32x4_t lo = vmlal_u16(vdupq_n_u32(128), vget_low_u16(sub), vget_low_u16(v_dscale_q8));
-                        const uint32x4_t hi = vmlal_u16(vdupq_n_u32(128), vget_high_u16(sub), vget_high_u16(v_dscale_q8));
-                        const uint8x8_t hi8 = vqmovn_u16(vcombine_u16(vqshrn_n_u32(lo, 8), vqshrn_n_u32(hi, 8)));
-                        return vbsl_u8(low_m, toe, hi8);
-                    };
-                    nr8 = dehaze_vec(nr8);
-                    ng8 = dehaze_vec(ng8);
-                    nb8 = dehaze_vec(nb8);
+                    nr16 = dehaze16(nr16);
+                    ng16 = dehaze16(ng16);
+                    nb16 = dehaze16(nb16);
                 }
 
                 if (do_sat) {
-                    const uint16x8_t luma16 = vshrq_n_u16(
-                        vmlal_u8(vmlal_u8(vmull_u8(nr8, v_77_8), ng8, v_150_8), nb8, v_29_8), 8);
-                    const uint8x8_t luma8 = vmovn_u16(luma16);
-                    // Shadow taper weight [52..108]: (luma - 52) * 256 / 56 ~ (luma - 52) * 4.57
-                    const uint8x8_t w_raw = vqsub_u8(luma8, v_52_8);
-                    const uint16x8_t w_q8 = vminq_u16(v_256_16, vshrq_n_u16(vmull_u8(w_raw, vdup_n_u8(146)), 5));
-                    const int16x8_t extra_q8 = vshrq_n_s16(vmulq_s16(v_sat_extra_q8, vreinterpretq_s16_u16(w_q8)), 8);
-                    const int16x8_t luma_s16 = vreinterpretq_s16_u16(luma16);
-
-                    auto sat_vec = [&](uint8x8_t v8) -> uint8x8_t {
-                        const int16x8_t v_s16 = vreinterpretq_s16_u16(vmovl_u8(v8));
-                        const int16x8_t delta = vshrq_n_s16(vmulq_s16(vsubq_s16(v_s16, luma_s16), extra_q8), 8);
-                        return vqmovun_s16(vaddq_s16(v_s16, delta));
+                    auto sat_half = [&](uint8x8_t& r8, uint8x8_t& g8, uint8x8_t& b8) {
+                        const uint16x8_t luma16 = vshrq_n_u16(
+                            vmlal_u8(vmlal_u8(vmull_u8(r8, v_77_8), g8, v_150_8), b8, v_29_8), 8);
+                        const uint8x8_t luma8 = vmovn_u16(luma16);
+                        const uint8x8_t w_raw = vqsub_u8(luma8, v_52_8);
+                        const uint16x8_t w_q8 = vminq_u16(v_256_16, vshrq_n_u16(vmull_u8(w_raw, v_146_8), 5));
+                        const int16x8_t extra_q8 = vshrq_n_s16(vmulq_s16(v_sat_extra_q8, vreinterpretq_s16_u16(w_q8)), 8);
+                        const int16x8_t luma_s16 = vreinterpretq_s16_u16(luma16);
+                        auto sat_ch = [&](uint8x8_t v8) -> uint8x8_t {
+                            const int16x8_t v_s16 = vreinterpretq_s16_u16(vmovl_u8(v8));
+                            const int16x8_t delta = vshrq_n_s16(vmulq_s16(vsubq_s16(v_s16, luma_s16), extra_q8), 8);
+                            return vqmovun_s16(vaddq_s16(v_s16, delta));
+                        };
+                        r8 = sat_ch(r8);
+                        g8 = sat_ch(g8);
+                        b8 = sat_ch(b8);
                     };
-                    nr8 = sat_vec(nr8);
-                    ng8 = sat_vec(ng8);
-                    nb8 = sat_vec(nb8);
+                    uint8x8_t r_lo = vget_low_u8(nr16), g_lo = vget_low_u8(ng16), b_lo = vget_low_u8(nb16);
+                    uint8x8_t r_hi = vget_high_u8(nr16), g_hi = vget_high_u8(ng16), b_hi = vget_high_u8(nb16);
+                    sat_half(r_lo, g_lo, b_lo);
+                    sat_half(r_hi, g_hi, b_hi);
+                    nr16 = vcombine_u8(r_lo, r_hi);
+                    ng16 = vcombine_u8(g_lo, g_hi);
+                    nb16 = vcombine_u8(b_lo, b_hi);
                 }
 
-                px.val[0] = nb8;
-                px.val[1] = ng8;
-                px.val[2] = nr8;
-                vst3_u8(p, px);
-                p += 24;
+                px.val[0] = nb16;
+                px.val[1] = ng16;
+                px.val[2] = nr16;
+                vst3q_u8(p, px);
+                p += 48;
             }
         }
 #endif
@@ -1171,123 +1267,327 @@ CamResult ColorShadingCorrector::ApplyBgr(uint8_t* bgr, int width, int height, i
     return CAM_RESULT_SUCCESS;
 }
 
-CamResult ColorShadingCorrector::ApplyNv12ToCopy(const domain::FrameBuffer& src,
-                                                 domain::FrameBuffer& dst) const {
+CamResult ColorShadingCorrector::ApplyNv12PlanesInPlace(uint8_t* y_data, int y_stride,
+                                                        uint8_t* uv_data, int uv_stride,
+                                                        int width, int height,
+                                                        bool is_nv21,
+                                                        float u0, float v0,
+                                                        float uw, float vh,
+                                                        bool apply_chroma_smooth) const {
     auto snap = AcquireActiveLut();
     if (!snap) {
         return CAM_RESULT_SCENE_NOT_MATCHED;
     }
-    if (!src.HasValidPixels() || src.format != domain::PixelFormat::NV12) {
+    if (!y_data || !uv_data || width < 2 || height < 2 ||
+        (width & 1) != 0 || (height & 1) != 0 ||
+        y_stride < width || uv_stride < width) {
         return CAM_RESULT_E_INVALID_PARAM;
     }
 
-    CAM_TRACE_SCOPE(TRACE_MASK_LSC, "LSC::ApplyNv12Copy");
+    CAM_TRACE_SCOPE(TRACE_MASK_LSC, "LSC::ApplyNv12InPlace");
     const uint64_t t0 = SteadyNowUs();
+    const int hw = width / 2;
+    const int hh = height / 2;
 
-    const int w = src.width;
-    const int h = src.height;
-    const int ys = src.YStride();
-    const int uvs = src.UvStride();
-    const uint8_t* src_y = src.YPlane();
-    const uint8_t* src_uv = src.UvPlane();
-    if (!src_y || !src_uv) return CAM_RESULT_E_NOT_READY;
-
-    dst = domain::FrameBuffer{};
-    dst.valid = true;
-    dst.camera_id = src.camera_id;
-    dst.seq = src.seq;
-    dst.sof_ts_us = src.sof_ts_us;
-    dst.eof_ts_us = src.eof_ts_us;
-    dst.format = domain::PixelFormat::NV12;
-    dst.width = w;
-    dst.height = h;
-    dst.stride = w;
-    dst.uv_stride = w;
-    dst.meta = src.meta;
-
-    const size_t y_bytes = static_cast<size_t>(w) * static_cast<size_t>(h);
-    dst.data.resize(y_bytes + y_bytes / 2U);
-    uint8_t* dst_y = dst.data.data();
-    uint8_t* dst_uv = dst.data.data() + y_bytes;
-
-    const int hw = w / 2;
-    const int hh = h / 2;
+    // 18-row cached horizontal gain expansion on hw (640 for 1280x720 -> 1.25KB/row, 100% L1-hot!)
     uint8_t x0_stack[2048];
     uint8_t x1_stack[2048];
     uint16_t tx_stack[2048];
-    std::vector<uint8_t> x0_heap;
-    std::vector<uint8_t> x1_heap;
-    std::vector<uint16_t> tx_heap;
+    uint16_t h_gr0_stack[2048], h_gr1_stack[2048], h_gb0_stack[2048], h_gb1_stack[2048];
+    uint16_t cur_gr_stack[2048], cur_gb_stack[2048];
+    std::vector<uint8_t> x0_heap, x1_heap;
+    std::vector<uint16_t> tx_heap, h_gr0_heap, h_gr1_heap, h_gb0_heap, h_gb1_heap, cur_gr_heap, cur_gb_heap;
     uint8_t* x0_arr = x0_stack;
     uint8_t* x1_arr = x1_stack;
-    uint16_t* tx_q8_arr = tx_stack;
+    uint16_t* tx_arr = tx_stack;
+    uint16_t* h_gr0 = h_gr0_stack;
+    uint16_t* h_gr1 = h_gr1_stack;
+    uint16_t* h_gb0 = h_gb0_stack;
+    uint16_t* h_gb1 = h_gb1_stack;
+    uint16_t* cur_gr = cur_gr_stack;
+    uint16_t* cur_gb = cur_gb_stack;
     if (hw > 2048) {
         x0_heap.resize(static_cast<size_t>(hw));
         x1_heap.resize(static_cast<size_t>(hw));
         tx_heap.resize(static_cast<size_t>(hw));
+        h_gr0_heap.resize(static_cast<size_t>(hw));
+        h_gr1_heap.resize(static_cast<size_t>(hw));
+        h_gb0_heap.resize(static_cast<size_t>(hw));
+        h_gb1_heap.resize(static_cast<size_t>(hw));
+        cur_gr_heap.resize(static_cast<size_t>(hw));
+        cur_gb_heap.resize(static_cast<size_t>(hw));
         x0_arr = x0_heap.data();
         x1_arr = x1_heap.data();
-        tx_q8_arr = tx_heap.data();
+        tx_arr = tx_heap.data();
+        h_gr0 = h_gr0_heap.data();
+        h_gr1 = h_gr1_heap.data();
+        h_gb0 = h_gb0_heap.data();
+        h_gb1 = h_gb1_heap.data();
+        cur_gr = cur_gr_heap.data();
+        cur_gb = cur_gb_heap.data();
     }
-    const float inv_hw = (hw > 1) ? (1.0f / static_cast<float>(hw - 1)) : 0.0f;
+    const float inv_hw = (hw > 1) ? (uw / static_cast<float>(hw - 1)) : 0.0f;
     for (int hx = 0; hx < hw; ++hx) {
-        const float nx = static_cast<float>(hx) * inv_hw;
+        const float nx = ClampF(u0 + static_cast<float>(hx) * inv_hw, 0.0f, 1.0f);
         const float fx = ClampF(nx * static_cast<float>(kGridW) - 0.5f, 0.0f,
                                 static_cast<float>(kGridW - 1));
         const int x0 = static_cast<int>(fx);
         x0_arr[hx] = static_cast<uint8_t>(x0);
         x1_arr[hx] = static_cast<uint8_t>(std::min(kGridW - 1, x0 + 1));
-        tx_q8_arr[hx] = static_cast<uint16_t>(std::lround((fx - static_cast<float>(x0)) * 256.0f));
+        tx_arr[hx] = static_cast<uint16_t>(std::lround((fx - static_cast<float>(x0)) * 256.0f));
     }
+
+    int cached_gy0 = -1, cached_gy1 = -1;
+    auto expand_grid_row = [&](int gy, uint16_t* dst_r, uint16_t* dst_b) {
+        const uint16_t* gr_src = snap->gain_r_q8 + gy * kGridW;
+        const uint16_t* gb_src = snap->gain_b_q8 + gy * kGridW;
+        for (int hx = 0; hx < hw; ++hx) {
+            const int i0 = x0_arr[hx];
+            const int i1 = x1_arr[hx];
+            const int tx = tx_arr[hx];
+            dst_r[hx] = static_cast<uint16_t>(static_cast<int>(gr_src[i0]) +
+                                              (((static_cast<int>(gr_src[i1]) - static_cast<int>(gr_src[i0])) * tx) >> 8));
+            dst_b[hx] = static_cast<uint16_t>(static_cast<int>(gb_src[i0]) +
+                                              (((static_cast<int>(gb_src[i1]) - static_cast<int>(gb_src[i0])) * tx) >> 8));
+        }
+    };
 
     const uint8_t* __restrict__ dehaze_lut = snap->dehaze_lut;
     const int16_t* __restrict__ sat_lut = snap->sat_extra_q8_lut;
     const uint16_t* __restrict__ clip_lut = snap->clip_t_q8_lut;
     const bool do_dehaze = snap->do_dehaze;
     const bool do_sat = snap->do_sat;
+    const float inv_hh = (hh > 1) ? (vh / static_cast<float>(hh - 1)) : 0.0f;
 
-    int row_gr[kGridW];
-    int row_gb[kGridW];
-    const float inv_hh = (hh > 1) ? (1.0f / static_cast<float>(hh - 1)) : 0.0f;
+#if defined(__aarch64__)
+    const int16x8_t v_126 = vdupq_n_s16(126);
+    const int16x8_t v_128_s = vdupq_n_s16(128);
+    const int16x8_t v_32 = vdupq_n_s16(32);
+    const int16x8_t v_75 = vdupq_n_s16(75);
+    const int16x8_t v_129 = vdupq_n_s16(129);
+    const int16x8_t v_102 = vdupq_n_s16(102);
+    const int16x8_t v_25 = vdupq_n_s16(25);
+    const int16x8_t v_52 = vdupq_n_s16(52);
+    const uint16x8_t v_255_16 = vdupq_n_u16(255);
+    const uint16x8_t v_256_16 = vdupq_n_u16(256);
+    const uint8x8_t v_232_8 = vdup_n_u8(232);
+    const uint8x8_t v_22_8 = vdup_n_u8(22);
+    const uint8x8_t v_116_8 = vdup_n_u8(116);
+    const uint8x8_t v_bf_8 = vdup_n_u8(static_cast<uint8_t>(std::max(0, std::min(35, static_cast<int>(std::lround(snap->black_floor))))));
+    const uint16x8_t v_dscale_q7 = vdupq_n_u16(
+        do_dehaze ? static_cast<uint16_t>(std::lround(128.0f * 255.0f / (255.0f - snap->black_floor))) : 128U);
+    const int16x8_t v_sat_extra_q8 = vdupq_n_s16(static_cast<int16_t>(std::lround((snap->sat_gain - 1.0f) * 256.0f)));
+    const uint8x8_t v_52_u8 = vdup_n_u8(52);
+    const uint8x8_t v_77_u8 = vdup_n_u8(77);
+    const uint8x8_t v_150_u8 = vdup_n_u8(150);
+    const uint8x8_t v_29_u8 = vdup_n_u8(29);
+    const uint8x8_t v_146_u8 = vdup_n_u8(146);
+    const uint16x8_t v_66_u = vdupq_n_u16(66);
+    const uint16x8_t v_129_u = vdupq_n_u16(129);
+    const uint16x8_t v_25_u = vdupq_n_u16(25);
+    const uint16x8_t v_16_u = vdupq_n_u16(16);
+    const int16x8_t v_38 = vdupq_n_s16(38);
+    const int16x8_t v_74 = vdupq_n_s16(74);
+    const int16x8_t v_112 = vdupq_n_s16(112);
+    const int16x8_t v_94 = vdupq_n_s16(94);
+    const int16x8_t v_18 = vdupq_n_s16(18);
+#endif
 
     for (int hy = 0; hy < hh; ++hy) {
-        const float ny = static_cast<float>(hy) * inv_hh;
+        const float ny = ClampF(v0 + static_cast<float>(hy) * inv_hh, 0.0f, 1.0f);
         const float fy = ClampF(ny * static_cast<float>(kGridH) - 0.5f, 0.0f,
                                 static_cast<float>(kGridH - 1));
         const int y0 = static_cast<int>(fy);
         const int y1 = std::min(kGridH - 1, y0 + 1);
-        const int ty_q8 = static_cast<int>((fy - static_cast<float>(y0)) * 256.0f);
+        const uint16_t ty_q8 = static_cast<uint16_t>((fy - static_cast<float>(y0)) * 256.0f);
+        const uint16_t ity_q8 = static_cast<uint16_t>(256U - ty_q8);
 
-        const uint16_t* gr0 = snap->gain_r_q8 + y0 * kGridW;
-        const uint16_t* gr1 = snap->gain_r_q8 + y1 * kGridW;
-        const uint16_t* gb0 = snap->gain_b_q8 + y0 * kGridW;
-        const uint16_t* gb1 = snap->gain_b_q8 + y1 * kGridW;
-        for (int gx = 0; gx < kGridW; ++gx) {
-            row_gr[gx] = static_cast<int>(gr0[gx]) + (((static_cast<int>(gr1[gx]) - static_cast<int>(gr0[gx])) * ty_q8) >> 8);
-            row_gb[gx] = static_cast<int>(gb0[gx]) + (((static_cast<int>(gb1[gx]) - static_cast<int>(gb0[gx])) * ty_q8) >> 8);
+        if (y0 != cached_gy0) {
+            if (y0 == cached_gy1) {
+                std::memcpy(h_gr0, h_gr1, static_cast<size_t>(hw) * sizeof(uint16_t));
+                std::memcpy(h_gb0, h_gb1, static_cast<size_t>(hw) * sizeof(uint16_t));
+            } else {
+                expand_grid_row(y0, h_gr0, h_gb0);
+            }
+            cached_gy0 = y0;
+        }
+        if (y1 != cached_gy1) {
+            if (y1 == y0) {
+                std::memcpy(h_gr1, h_gr0, static_cast<size_t>(hw) * sizeof(uint16_t));
+                std::memcpy(h_gb1, h_gb0, static_cast<size_t>(hw) * sizeof(uint16_t));
+            } else {
+                expand_grid_row(y1, h_gr1, h_gb1);
+            }
+            cached_gy1 = y1;
         }
 
-        const uint8_t* sy0 = src_y + static_cast<size_t>(hy * 2) * static_cast<size_t>(ys);
-        const uint8_t* sy1 = src_y + static_cast<size_t>(hy * 2 + 1) * static_cast<size_t>(ys);
-        const uint8_t* suv = src_uv + static_cast<size_t>(hy) * static_cast<size_t>(uvs);
-        uint8_t* dy0 = dst_y + static_cast<size_t>(hy * 2) * static_cast<size_t>(w);
-        uint8_t* dy1 = dst_y + static_cast<size_t>(hy * 2 + 1) * static_cast<size_t>(w);
-        uint8_t* duv = dst_uv + static_cast<size_t>(hy) * static_cast<size_t>(w);
+        const uint16_t* __restrict__ gr_row = h_gr0;
+        const uint16_t* __restrict__ gb_row = h_gb0;
+        if (ty_q8 != 0U && y0 != y1) {
+            int hx = 0;
+#if defined(__aarch64__)
+            const uint16x8_t v_w0 = vdupq_n_u16(ity_q8);
+            const uint16x8_t v_w1 = vdupq_n_u16(ty_q8);
+            for (; hx + 8 <= hw; hx += 8) {
+                const uint16x8_t r0 = vld1q_u16(h_gr0 + hx);
+                const uint16x8_t r1 = vld1q_u16(h_gr1 + hx);
+                const uint32x4_t rlo = vmlal_u16(vmull_u16(vget_low_u16(r0), vget_low_u16(v_w0)),
+                                                 vget_low_u16(r1), vget_low_u16(v_w1));
+                const uint32x4_t rhi = vmlal_u16(vmull_u16(vget_high_u16(r0), vget_high_u16(v_w0)),
+                                                 vget_high_u16(r1), vget_high_u16(v_w1));
+                vst1q_u16(cur_gr + hx, vcombine_u16(vshrn_n_u32(rlo, 8), vshrn_n_u32(rhi, 8)));
 
-        for (int hx = 0; hx < hw; ++hx) {
-            const int i0 = x0_arr[hx];
-            const int i1 = x1_arr[hx];
-            const int tx = tx_q8_arr[hx];
-            const uint32_t gr_q8 = static_cast<uint32_t>(row_gr[i0] + (((row_gr[i1] - row_gr[i0]) * tx) >> 8));
-            const uint32_t gb_q8 = static_cast<uint32_t>(row_gb[i0] + (((row_gb[i1] - row_gb[i0]) * tx) >> 8));
+                const uint16x8_t b0 = vld1q_u16(h_gb0 + hx);
+                const uint16x8_t b1 = vld1q_u16(h_gb1 + hx);
+                const uint32x4_t blo = vmlal_u16(vmull_u16(vget_low_u16(b0), vget_low_u16(v_w0)),
+                                                 vget_low_u16(b1), vget_low_u16(v_w1));
+                const uint32x4_t bhi = vmlal_u16(vmull_u16(vget_high_u16(b0), vget_high_u16(v_w0)),
+                                                 vget_high_u16(b1), vget_high_u16(v_w1));
+                vst1q_u16(cur_gb + hx, vcombine_u16(vshrn_n_u32(blo, 8), vshrn_n_u32(bhi, 8)));
+            }
+#endif
+            for (; hx < hw; ++hx) {
+                cur_gr[hx] = static_cast<uint16_t>((static_cast<uint32_t>(h_gr0[hx]) * ity_q8 +
+                                                    static_cast<uint32_t>(h_gr1[hx]) * ty_q8) >> 8);
+                cur_gb[hx] = static_cast<uint16_t>((static_cast<uint32_t>(h_gb0[hx]) * ity_q8 +
+                                                    static_cast<uint32_t>(h_gb1[hx]) * ty_q8) >> 8);
+            }
+            gr_row = cur_gr;
+            gb_row = cur_gb;
+        }
 
+        uint8_t* __restrict__ py0 = y_data + static_cast<size_t>(hy * 2) * static_cast<size_t>(y_stride);
+        uint8_t* __restrict__ py1 = y_data + static_cast<size_t>(hy * 2 + 1) * static_cast<size_t>(y_stride);
+        uint8_t* __restrict__ puv = uv_data + static_cast<size_t>(hy) * static_cast<size_t>(uv_stride);
+        int hx = 0;
+
+#if defined(__aarch64__)
+        for (; hx + 8 <= hw; hx += 8) {
             const int px = hx * 2;
-            const int cb = static_cast<int>(suv[px]) - 128;
-            const int cr = static_cast<int>(suv[px + 1]) - 128;
-            const int y_avg = (static_cast<int>(sy0[px]) + static_cast<int>(sy0[px + 1]) +
-                               static_cast<int>(sy1[px]) + static_cast<int>(sy1[px + 1]) + 2) >> 2;
+            const uint8x16_t vy0 = vld1q_u8(py0 + px);
+            const uint8x16_t vy1 = vld1q_u8(py1 + px);
+            // 2x2 average Y for each of the 8 chroma blocks
+            const uint8x16_t vy_v = vrhaddq_u8(vy0, vy1);
+            const uint8x8x2_t vy_uzp = vuzp_u8(vget_low_u8(vy_v), vget_high_u8(vy_v));
+            const uint8x8_t y_avg8 = vrhadd_u8(vy_uzp.val[0], vy_uzp.val[1]);
 
-            // Pure fixed-point Q8 BT.601 studio-range YUV -> RGB (matches OpenCV COLOR_YUV2BGR_NV12!)
+            const uint8x8x2_t uv_in = vld2_u8(puv + px);
+            const uint8x8_t u8 = is_nv21 ? uv_in.val[1] : uv_in.val[0];
+            const uint8x8_t v8 = is_nv21 ? uv_in.val[0] : uv_in.val[1];
+
+            // BT.601 studio-range YUV -> RGB (exact Q6 int16x8_t, zero overflow!)
+            const int16x8_t yc = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(y_avg8)), v_126);
+            const int16x8_t yt = vaddq_s16(vsubq_s16(vmulq_s16(yc, v_75), vshrq_n_s16(yc, 1)), v_32);
+            const int16x8_t cb_s = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(u8)), v_128_s);
+            const int16x8_t cr_s = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(v8)), v_128_s);
+            const uint8x8_t r_in8 = vqmovun_s16(vaddq_s16(vshrq_n_s16(vaddq_s16(yt, vmulq_s16(cr_s, v_102)), 6), v_128_s));
+            const uint8x8_t g_in8 = vqmovun_s16(vaddq_s16(vshrq_n_s16(vsubq_s16(yt, vmlaq_s16(vmulq_s16(cb_s, v_25), cr_s, v_52)), 6), v_128_s));
+            const uint8x8_t b_in8 = vqmovun_s16(vaddq_s16(vshrq_n_s16(vaddq_s16(yt, vmulq_s16(cb_s, v_129)), 6), v_128_s));
+
+            const uint16x8_t gr_q8 = vld1q_u16(gr_row + hx);
+            const uint16x8_t gb_q8 = vld1q_u16(gb_row + hx);
+            const uint16x8_t r_in16 = vmovl_u8(r_in8);
+            const uint16x8_t g_in16 = vmovl_u8(g_in8);
+            const uint16x8_t b_in16 = vmovl_u8(b_in8);
+
+            const uint16x8_t r_raw = vcombine_u16(
+                vrshrn_n_u32(vmull_u16(vget_low_u16(r_in16), vget_low_u16(gr_q8)), 8),
+                vrshrn_n_u32(vmull_u16(vget_high_u16(r_in16), vget_high_u16(gr_q8)), 8));
+            const uint16x8_t b_raw = vcombine_u16(
+                vrshrn_n_u32(vmull_u16(vget_low_u16(b_in16), vget_low_u16(gb_q8)), 8),
+                vrshrn_n_u32(vmull_u16(vget_high_u16(b_in16), vget_high_u16(gb_q8)), 8));
+            uint16x8_t r_sc = vminq_u16(v_255_16, r_raw);
+            uint16x8_t b_sc = vminq_u16(v_255_16, b_raw);
+
+            if (__builtin_expect(vmaxv_u8(vorr_u8(r_in8, b_in8)) >= 232U, 0)) {
+                const uint8x8_t r_exc = vmin_u8(v_22_8, vqsub_u8(r_in8, v_232_8));
+                const uint16x8_t r_t = vshrq_n_u16(vmull_u8(r_exc, v_116_8), 3);
+                const uint16x8_t r_add = vshrq_n_u16(vmulq_u16(vqsubq_u16(vminq_u16(r_in16, g_in16), r_sc),
+                                                               vminq_u16(v_256_16, r_t)), 8);
+                r_sc = vaddq_u16(r_sc, vandq_u16(r_add, vcltq_u16(gr_q8, v_256_16)));
+
+                const uint8x8_t b_exc = vmin_u8(v_22_8, vqsub_u8(b_in8, v_232_8));
+                const uint16x8_t b_t = vshrq_n_u16(vmull_u8(b_exc, v_116_8), 3);
+                const uint16x8_t b_add = vshrq_n_u16(vmulq_u16(vqsubq_u16(vminq_u16(b_in16, g_in16), b_sc),
+                                                               vminq_u16(v_256_16, b_t)), 8);
+                b_sc = vaddq_u16(b_sc, vandq_u16(b_add, vcltq_u16(gb_q8, v_256_16)));
+            }
+
+            uint8x8_t nr8 = vqmovn_u16(r_sc);
+            uint8x8_t ng8 = g_in8;
+            uint8x8_t nb8 = vqmovn_u16(b_sc);
+
+            if (do_dehaze) {
+                auto dh8 = [&](uint8x8_t v8_in) -> uint8x8_t {
+                    const uint8x8_t low_m = vcle_u8(v8_in, v_bf_8);
+                    const uint8x8_t toe = vshr_n_u8(v8_in, 2);
+                    const uint16x8_t sub = vmovl_u8(vqsub_u8(v8_in, v_bf_8));
+                    const uint8x8_t hi8 = vqrshrn_n_u16(vmulq_u16(sub, v_dscale_q7), 7);
+                    return vbsl_u8(low_m, toe, hi8);
+                };
+                nr8 = dh8(nr8);
+                ng8 = dh8(ng8);
+                nb8 = dh8(nb8);
+            }
+
+            if (do_sat) {
+                const uint16x8_t luma16 = vshrq_n_u16(
+                    vmlal_u8(vmlal_u8(vmull_u8(nr8, v_77_u8), ng8, v_150_u8), nb8, v_29_u8), 8);
+                const uint8x8_t w_raw = vqsub_u8(vmovn_u16(luma16), v_52_u8);
+                const uint16x8_t w_q8 = vminq_u16(v_256_16, vshrq_n_u16(vmull_u8(w_raw, v_146_u8), 5));
+                const int16x8_t extra_q8 = vshrq_n_s16(vmulq_s16(v_sat_extra_q8, vreinterpretq_s16_u16(w_q8)), 8);
+                const int16x8_t luma_s16 = vreinterpretq_s16_u16(luma16);
+                auto sat_ch = [&](uint8x8_t v8_in) -> uint8x8_t {
+                    const int16x8_t v_s16 = vreinterpretq_s16_u16(vmovl_u8(v8_in));
+                    const int16x8_t delta = vshrq_n_s16(vmulq_s16(vsubq_s16(v_s16, luma_s16), extra_q8), 8);
+                    return vqmovun_s16(vaddq_s16(v_s16, delta));
+                };
+                nr8 = sat_ch(nr8);
+                ng8 = sat_ch(ng8);
+                nb8 = sat_ch(nb8);
+            }
+
+            const int16x8_t nr_s = vreinterpretq_s16_u16(vmovl_u8(nr8));
+            const int16x8_t ng_s = vreinterpretq_s16_u16(vmovl_u8(ng8));
+            const int16x8_t nb_s = vreinterpretq_s16_u16(vmovl_u8(nb8));
+
+            // Inverse BT.601 studio-range RGB -> Y, Cb, Cr (unsigned uint16 for y_sum: max 56100 <= 65535!)
+            const uint16x8_t y_sum = vmlaq_u16(
+                vmlaq_u16(vmulq_u16(vmovl_u8(nr8), v_66_u), vmovl_u8(ng8), v_129_u),
+                vmovl_u8(nb8), v_25_u);
+            const uint16x8_t y_new = vaddq_u16(v_16_u, vrshrq_n_u16(y_sum, 8));
+            const int16x8_t dy_s = vsubq_s16(vreinterpretq_s16_u16(y_new),
+                                             vreinterpretq_s16_u16(vmovl_u8(y_avg8)));
+            const int16x8_t dy_lo = vzip1q_s16(dy_s, dy_s);
+            const int16x8_t dy_hi = vzip2q_s16(dy_s, dy_s);
+
+            const uint8x8_t y0_lo = vqmovun_s16(vaddq_s16(vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(vy0))), dy_lo));
+            const uint8x8_t y0_hi = vqmovun_s16(vaddq_s16(vreinterpretq_s16_u16(vmovl_u8(vget_high_u8(vy0))), dy_hi));
+            const uint8x8_t y1_lo = vqmovun_s16(vaddq_s16(vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(vy1))), dy_lo));
+            const uint8x8_t y1_hi = vqmovun_s16(vaddq_s16(vreinterpretq_s16_u16(vmovl_u8(vget_high_u8(vy1))), dy_hi));
+            vst1q_u8(py0 + px, vcombine_u8(y0_lo, y0_hi));
+            vst1q_u8(py1 + px, vcombine_u8(y1_lo, y1_hi));
+
+            const int16x8_t cb_sum = vsubq_s16(vmulq_s16(nb_s, v_112),
+                                               vmlaq_s16(vmulq_s16(nr_s, v_38), ng_s, v_74));
+            const int16x8_t cr_sum = vsubq_s16(vmulq_s16(nr_s, v_112),
+                                               vmlaq_s16(vmulq_s16(ng_s, v_94), nb_s, v_18));
+            const uint8x8_t out_u = vqmovun_s16(vaddq_s16(v_128_s, vrshrq_n_s16(cb_sum, 8)));
+            const uint8x8_t out_v = vqmovun_s16(vaddq_s16(v_128_s, vrshrq_n_s16(cr_sum, 8)));
+            uint8x8x2_t uv_out;
+            uv_out.val[0] = is_nv21 ? out_v : out_u;
+            uv_out.val[1] = is_nv21 ? out_u : out_v;
+            vst2_u8(puv + px, uv_out);
+        }
+#endif
+        for (; hx < hw; ++hx) {
+            const uint32_t gr_q8 = gr_row[hx];
+            const uint32_t gb_q8 = gb_row[hx];
+            const int px = hx * 2;
+            const int cb = static_cast<int>(puv[is_nv21 ? (px + 1) : px]) - 128;
+            const int cr = static_cast<int>(puv[is_nv21 ? px : (px + 1)]) - 128;
+            const int y_avg = (static_cast<int>(py0[px]) + static_cast<int>(py0[px + 1]) +
+                               static_cast<int>(py1[px]) + static_cast<int>(py1[px + 1]) + 2) >> 2;
             const int c_y = std::max(0, y_avg - 16);
             const int y_sc = 298 * c_y + 128;
             const int r_in = ClampU8((y_sc + 409 * cr) >> 8);
@@ -1297,7 +1597,6 @@ CamResult ColorShadingCorrector::ApplyNv12ToCopy(const domain::FrameBuffer& src,
             int nr = static_cast<int>((static_cast<uint32_t>(r_in) * gr_q8 + 128U) >> 8);
             int ng = g_in;
             int nb = static_cast<int>((static_cast<uint32_t>(b_in) * gb_q8 + 128U) >> 8);
-
             if (__builtin_expect((r_in | b_in) >= 232, 0)) {
                 if (r_in >= 232 && gr_q8 < 256U) {
                     const int fl = (r_in < g_in) ? r_in : g_in;
@@ -1312,7 +1611,6 @@ CamResult ColorShadingCorrector::ApplyNv12ToCopy(const domain::FrameBuffer& src,
             }
             if (nr > 255) nr = 255;
             if (nb > 255) nb = 255;
-
             if (do_dehaze) {
                 nr = dehaze_lut[nr];
                 ng = dehaze_lut[ng];
@@ -1327,27 +1625,25 @@ CamResult ColorShadingCorrector::ApplyNv12ToCopy(const domain::FrameBuffer& src,
                     nb = ClampU8(nb + (((nb - luma) * extra_q8) >> 8));
                 }
             }
-
-            // Inverse BT.601 studio-range RGB -> NV12 (exact match to OpenCV COLOR_YUV2BGR_NV12)
             const int y_new = 16 + ((66 * nr + 129 * ng + 25 * nb + 128) >> 8);
             const int dy = y_new - y_avg;
-            dy0[px]     = static_cast<uint8_t>(ClampU8(static_cast<int>(sy0[px]) + dy));
-            dy0[px + 1] = static_cast<uint8_t>(ClampU8(static_cast<int>(sy0[px + 1]) + dy));
-            dy1[px]     = static_cast<uint8_t>(ClampU8(static_cast<int>(sy1[px]) + dy));
-            dy1[px + 1] = static_cast<uint8_t>(ClampU8(static_cast<int>(sy1[px + 1]) + dy));
-
-            duv[px]     = static_cast<uint8_t>(ClampU8(128 + ((-38 * nr - 74 * ng + 112 * nb + 128) >> 8)));
-            duv[px + 1] = static_cast<uint8_t>(ClampU8(128 + ((112 * nr - 94 * ng - 18 * nb + 128) >> 8)));
+            py0[px]     = static_cast<uint8_t>(ClampU8(static_cast<int>(py0[px]) + dy));
+            py0[px + 1] = static_cast<uint8_t>(ClampU8(static_cast<int>(py0[px + 1]) + dy));
+            py1[px]     = static_cast<uint8_t>(ClampU8(static_cast<int>(py1[px]) + dy));
+            py1[px + 1] = static_cast<uint8_t>(ClampU8(static_cast<int>(py1[px + 1]) + dy));
+            const uint8_t u_out = static_cast<uint8_t>(ClampU8(128 + ((-38 * nr - 74 * ng + 112 * nb + 128) >> 8)));
+            const uint8_t v_out = static_cast<uint8_t>(ClampU8(128 + ((112 * nr - 94 * ng - 18 * nb + 128) >> 8)));
+            puv[is_nv21 ? (px + 1) : px] = u_out;
+            puv[is_nv21 ? px : (px + 1)] = v_out;
         }
     }
 
-    // Layer 2: Post-LSC half-res UV separable [1,2,1]/4 3x3 chroma noise filter (<0.25ms, 0 luma blur)
-    // Suppresses R/B gain-amplified Cr/Cb blotch noise while preserving 100% native Y-plane sharpness.
-    if (chroma_smooth_.load(std::memory_order_relaxed) && hw >= 3 && hh >= 3) {
-        std::vector<uint8_t> uv_h(static_cast<size_t>(w) * static_cast<size_t>(hh));
+    if (apply_chroma_smooth && chroma_smooth_.load(std::memory_order_relaxed) && hw >= 3 && hh >= 3) {
+        thread_local std::vector<uint8_t> uv_h;
+        uv_h.resize(static_cast<size_t>(width) * static_cast<size_t>(hh));
         for (int hy = 0; hy < hh; ++hy) {
-            const uint8_t* src_r = dst_uv + static_cast<size_t>(hy) * static_cast<size_t>(w);
-            uint8_t* tmp_r = uv_h.data() + static_cast<size_t>(hy) * static_cast<size_t>(w);
+            const uint8_t* src_r = uv_data + static_cast<size_t>(hy) * static_cast<size_t>(uv_stride);
+            uint8_t* tmp_r = uv_h.data() + static_cast<size_t>(hy) * static_cast<size_t>(width);
             tmp_r[0] = src_r[0];
             tmp_r[1] = src_r[1];
             for (int hx = 1; hx < hw - 1; ++hx) {
@@ -1360,11 +1656,17 @@ CamResult ColorShadingCorrector::ApplyNv12ToCopy(const domain::FrameBuffer& src,
             tmp_r[last + 1] = src_r[last + 1];
         }
         for (int hy = 1; hy < hh - 1; ++hy) {
-            const uint8_t* r0 = uv_h.data() + static_cast<size_t>(hy - 1) * static_cast<size_t>(w);
-            const uint8_t* r1 = uv_h.data() + static_cast<size_t>(hy) * static_cast<size_t>(w);
-            const uint8_t* r2 = uv_h.data() + static_cast<size_t>(hy + 1) * static_cast<size_t>(w);
-            uint8_t* out_r = dst_uv + static_cast<size_t>(hy) * static_cast<size_t>(w);
-            for (int px = 0; px < w; ++px) {
+            const uint8_t* r0 = uv_h.data() + static_cast<size_t>(hy - 1) * static_cast<size_t>(width);
+            const uint8_t* r1 = uv_h.data() + static_cast<size_t>(hy) * static_cast<size_t>(width);
+            const uint8_t* r2 = uv_h.data() + static_cast<size_t>(hy + 1) * static_cast<size_t>(width);
+            uint8_t* out_r = uv_data + static_cast<size_t>(hy) * static_cast<size_t>(uv_stride);
+            int px = 0;
+#if defined(__aarch64__)
+            for (; px + 16 <= width; px += 16) {
+                vst1q_u8(out_r + px, vrhaddq_u8(vrhaddq_u8(vld1q_u8(r0 + px), vld1q_u8(r2 + px)), vld1q_u8(r1 + px)));
+            }
+#endif
+            for (; px < width; ++px) {
                 out_r[px] = static_cast<uint8_t>((r0[px] + 2 * r1[px] + r2[px] + 2) >> 2);
             }
         }
@@ -1372,9 +1674,73 @@ CamResult ColorShadingCorrector::ApplyNv12ToCopy(const domain::FrameBuffer& src,
 
     const uint64_t exec_us = SteadyNowUs() - t0;
     CAM_TRACE_COUNTER(TRACE_MASK_LSC, "LSC_ApplyNv12_us", static_cast<int64_t>(exec_us));
-    UMD_LOG_VERBOSE(UMD_LOG_LSC, "ApplyNv12Copy %dx%d exec=%lluus",
-                    w, h, static_cast<unsigned long long>(exec_us));
     return CAM_RESULT_SUCCESS;
+}
+
+CamResult ColorShadingCorrector::ApplyNv12ToCopy(const domain::FrameBuffer& src,
+                                                 domain::FrameBuffer& dst) const {
+    auto snap = AcquireActiveLut();
+    if (!snap) {
+        return CAM_RESULT_SCENE_NOT_MATCHED;
+    }
+    if (!src.HasValidPixels() || src.format != domain::PixelFormat::NV12) {
+        return CAM_RESULT_E_INVALID_PARAM;
+    }
+
+    CAM_TRACE_SCOPE(TRACE_MASK_LSC, "LSC::ApplyNv12Copy");
+    const int w = src.width;
+    const int h = src.height;
+    const int ys = src.YStride();
+    const int uvs = src.UvStride();
+    const uint8_t* src_y = src.YPlane();
+    const uint8_t* src_uv = src.UvPlane();
+    if (!src_y || !src_uv) return CAM_RESULT_E_NOT_READY;
+
+    // Preserve dst.data capacity across calls so 60fps VideoWriterLoop incurs ZERO mmap/munmap churn!
+    dst.valid = true;
+    dst.camera_id = src.camera_id;
+    dst.seq = src.seq;
+    dst.sof_ts_us = src.sof_ts_us;
+    dst.eof_ts_us = src.eof_ts_us;
+    dst.format = domain::PixelFormat::NV12;
+    dst.width = w;
+    dst.height = h;
+    dst.stride = w;
+    dst.uv_stride = w;
+    dst.channels = 1;
+    dst.dmabuf_fd = -1;
+    dst.ext_y_ptr = nullptr;
+    dst.ext_uv_ptr = nullptr;
+    dst.ext_v_ptr = nullptr;
+    dst.native_owner.reset();
+    dst.meta = src.meta;
+
+    const size_t y_bytes = static_cast<size_t>(w) * static_cast<size_t>(h);
+    const size_t uv_bytes = y_bytes / 2U;
+    dst.data.resize(y_bytes + uv_bytes);
+    uint8_t* dst_y = dst.data.data();
+    uint8_t* dst_uv = dst.data.data() + y_bytes;
+
+    if (ys == w) {
+        std::memcpy(dst_y, src_y, y_bytes);
+    } else {
+        for (int r = 0; r < h; ++r) {
+            std::memcpy(dst_y + static_cast<size_t>(r) * static_cast<size_t>(w),
+                        src_y + static_cast<size_t>(r) * static_cast<size_t>(ys),
+                        static_cast<size_t>(w));
+        }
+    }
+    const int hh = h / 2;
+    if (uvs == w) {
+        std::memcpy(dst_uv, src_uv, uv_bytes);
+    } else {
+        for (int r = 0; r < hh; ++r) {
+            std::memcpy(dst_uv + static_cast<size_t>(r) * static_cast<size_t>(w),
+                        src_uv + static_cast<size_t>(r) * static_cast<size_t>(uvs),
+                        static_cast<size_t>(w));
+        }
+    }
+    return ApplyNv12PlanesInPlace(dst_y, w, dst_uv, w, w, h, false, 0.0f, 0.0f, 1.0f, 1.0f, true);
 }
 
 void ColorShadingCorrector::BuildShadowToeLut(uint8_t out_lut[256], float eff_strength) noexcept {
