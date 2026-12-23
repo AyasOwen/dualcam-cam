@@ -1285,6 +1285,36 @@ void ZoomSatController::ResetAlignment() {
     UMD_LOG(UMD_LOG_ZOOM, "SAT Online Alignment reset requested");
 }
 
+void ZoomSatController::ResetToneMatch() noexcept {
+    {
+        std::lock_guard<std::mutex> tlock(tone_mtx_);
+        tele_tone_gain_[0] = 1.0f;
+        tele_tone_gain_[1] = 1.0f;
+        tele_tone_gain_[2] = 1.0f;
+        tele_p05_gamma_ = 1.0f;
+        tele_tone_ts_us_ = 0ULL;
+        wide_ref_p05_ = -1.0f;
+        wide_ref_p05_ts_us_ = 0ULL;
+    }
+    {
+        std::lock_guard<std::mutex> tnrlock(tnr_mtx_);
+        tnr_prev_bgr_.release();
+        tnr_prev_cam_ = -1;
+        tnr_prev_seq_ = 0ULL;
+    }
+    UMD_LOG(UMD_LOG_ZOOM, "SAT Tele tone-match & TNR history reset");
+}
+
+void ZoomSatController::GetToneMatchState(float out_gain[3], float& out_p05_gamma) const noexcept {
+    std::lock_guard<std::mutex> tlock(tone_mtx_);
+    if (out_gain) {
+        out_gain[0] = tele_tone_gain_[0];
+        out_gain[1] = tele_tone_gain_[1];
+        out_gain[2] = tele_tone_gain_[2];
+    }
+    out_p05_gamma = tele_p05_gamma_;
+}
+
 void ZoomSatController::ComputeHandoffParams(const domain::SpatialAlignment& al,
                                              float& out_start,
                                              float& out_end,

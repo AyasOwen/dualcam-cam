@@ -51,6 +51,16 @@ public:
                                         double& out_dt_ms,
                                         uint64_t threshold_us = 25000ULL) noexcept;
 
+    // Auto-AE 50Hz antibanding policy: at >50fps (frame_dur < 20ms, e.g. 60fps 16.67ms),
+    // 50Hz antibanding locks exposure ceiling at 10.00ms, throwing away ~62% photon headroom
+    // and causing optically darker Tele sensors to underexpose by 30-41 Y in 3A-Sync OFF.
+    static bool ShouldDisable50HzAntibandingForAutoAe(uint64_t frame_dur_ns) noexcept;
+
+    // Safe Auto-AE upper exposure bound within active frame duration (~16.17ms at 60fps).
+    static uint64_t ComputeAutoAeMaxExposureNs(uint64_t min_exp_ns,
+                                               uint64_t max_exp_ns,
+                                               uint64_t frame_dur_ns) noexcept;
+
     // Clamp pre-seeded 3A exposure/gain/isp_gain to real sensor hardware limits while preserving
     // total exposure product (spills clipped analog gain into exposure headroom & isp_digital_gain).
     static void ClampSeedPreservingExposure(uint64_t seed_exp_ns,

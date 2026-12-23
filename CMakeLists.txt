@@ -34,3 +34,10 @@ add_executable(test_camera_core tests/test_camera_core.cpp)
 target_compile_options(test_camera_core PRIVATE -Wall -Wextra -Wpedantic)
 target_link_libraries(test_camera_core PRIVATE preview_app_core cam_chi cam_kmd_sync cam_core /usr/lib/aarch64-linux-gnu/libjpeg.so.8 opencv_imgcodecs opencv_imgproc opencv_core)
 add_test(NAME test_camera_core COMMAND test_camera_core)
+find_package(Python3 COMPONENTS Interpreter)
+if(Python3_FOUND)
+  add_test(
+    NAME test_cam_iq_video_analyzer
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/test_cam_iq_video_analyzer.py
+  )
+endif()

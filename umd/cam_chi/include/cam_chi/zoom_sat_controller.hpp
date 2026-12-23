@@ -137,6 +137,9 @@ public:
 
     // Trigger explicit re-calibration (e.g. from /zoom?recal=1)
     void ResetAlignment();
+    // Reset learned Tele->Wide tone bridge, shadow p05 gamma & TNR history (called on 3A-Sync mode toggle)
+    void ResetToneMatch() noexcept;
+    void GetToneMatchState(float out_gain[3], float& out_p05_gamma) const noexcept;
     CamResult LoadStereoCalibration(const std::string& path) {
         return aligner_.LoadStereoCalibration(path);
     }

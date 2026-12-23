@@ -94,6 +94,65 @@ def _cleanup_video_files(prefix: str):
             pass
 
 
+def _extract_video_prefix(resp: dict) -> str:
+    return resp.get("outputPrefix") or resp.get("prefix") or ""
+
+
+class _IqClipGuard:
+    """Tracks recorded NV12 clip prefixes and auto-cleans them on exception or post-audit."""
+
+    def __init__(self):
+        self.clips = []
+
+    def add(self, label: str, prefix: str):
+        if prefix:
+            self.clips.append((label, prefix))
+
+    def cleanup(self):
+        for _, pfx in self.clips:
+            _cleanup_video_files(pfx)
+        self.clips.clear()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        if exc_type is not None:
+            self.cleanup()
+
+
+def _run_video_iq_audit(recorded_clips: list, keyframe_root: str) -> dict:
+    """Invoke cam_iq_video_analyzer on recorded NV12 prefixes (zero-token post-run screening)."""
+    import cam_iq_video_analyzer as iq_an  # noqa: E402
+
+    clip_reports = {}
+    all_clean = True
+    for label, prefix in recorded_clips:
+        if not prefix:
+            continue
+        kf_dir = os.path.join(keyframe_root, label) if keyframe_root else ""
+        try:
+            inp, wref = iq_an.resolve_prefix_paths(prefix)
+            cfg = iq_an.AnalyzerConfig(max_keyframes=3)
+            rep = iq_an.analyze_stream(inp, cfg, wide_ref_path=wref, keyframe_dir=kf_dir)
+            clip_reports[label] = {
+                "status": rep["status"],
+                "analyzed_frames": rep["analyzed_frames"],
+                "summary": rep["summary"],
+                "exported_keyframes": rep["exported_keyframes"],
+            }
+            if rep["status"] != "PASS":
+                all_clean = False
+        except Exception as exc:
+            clip_reports[label] = {"status": "ERROR", "error": str(exc)}
+            all_clean = False
+    return {
+        "enabled": True,
+        "status": "PASS" if (clip_reports and all_clean) else ("SKIPPED" if not clip_reports else "FAIL"),
+        "clips": clip_reports,
+    }
+
+
 def main():
     ap = argparse.ArgumentParser(description="10-Stage Full-Feature Camera Load Test Harness")
     ap.add_argument("--stress-cores", type=int, default=3, help="Background CPU burn cores")
@@ -103,6 +162,16 @@ def main():
     ap.add_argument("--save-baseline", default="", help="Optional path to save JSON baseline")
     ap.add_argument("--compare", default="", help="Optional baseline JSON to diff against")
     ap.add_argument("--skip-perfetto", action="store_true", help="Skip 4s Perfetto trace capture")
+    ap.add_argument(
+        "--check-video-iq",
+        action="store_true",
+        help="Record native NV12 clips during 3A-Sync/video stages and screen for purple frames, color cast, luma jumps & tearing via cam_iq_video_analyzer.py",
+    )
+    ap.add_argument(
+        "--iq-keyframe-dir",
+        default="",
+        help="Optional directory for anomaly keyframe PNGs (1-3 frames max, only written on IQ failure)",
+    )
     args = ap.parse_args()
 
     http = dbg.CamHttpClient()
@@ -117,7 +186,7 @@ def main():
 
     mjpeg_ctx = None if args.no_mjpeg else dbg.MjpegStreamClient()
 
-    with CpuStorm(args.stress_cores), dbg.TegrastatsMonitor(500) as tm, dbg.UmdLogWindow() as log_win:
+    with CpuStorm(args.stress_cores), dbg.TegrastatsMonitor(500) as tm, dbg.UmdLogWindow() as log_win, _IqClipGuard() as iq_guard:
         # S1: Single-Wide idle baseline
         http.main_cam("auto")
         http.zoom({"ratio": "1.0", "power_save": "1"})
@@ -180,12 +249,19 @@ def main():
             report["stages"]["S4_MainCamAndMode"] = run_stage_snapshot(http)
 
             # S5: Dual-Cam 3A Sync matrix (all -> ae_only -> off -> all)
+            s5_vid_prefix = ""
+            if args.check_video_iq:
+                s5_vstart, _ = http.video("start")
+                s5_vid_prefix = _extract_video_prefix(s5_vstart)
             r3_ae, _ = http.three_a_sync("ae_only")
             time.sleep(0.3)
             r3_off, _ = http.three_a_sync("off")
             time.sleep(0.3)
             r3_all, _ = http.three_a_sync("all")
             time.sleep(0.4)
+            if args.check_video_iq and s5_vid_prefix:
+                _, _ = http.video("stop")
+                iq_guard.add("S5_ThreeASyncToggle", s5_vid_prefix)
             report["feature_checks"]["three_a_matrix"] = (
                 r3_ae.get("mode") == "MASTER_SLAVE_AE"
                 and r3_off.get("mode") == "OFF"
@@ -241,10 +317,14 @@ def main():
             yuv_res, _ = http.capture_yuv()
             report["feature_checks"]["capture_yuv"] = (yuv_res.get("result") in ("SUCCESS", "CAM_RESULT_SUCCESS"))
             vid_start, _ = http.video("start")
+            vid_prefix = _extract_video_prefix(vid_start)
             time.sleep(2.5)
             s9 = run_stage_snapshot(http)
             vid_stop, _ = http.video("stop")
-            _cleanup_video_files(vid_start.get("prefix", ""))
+            if args.check_video_iq and vid_prefix:
+                iq_guard.add("S9_NativeVideo", vid_prefix)
+            else:
+                _cleanup_video_files(vid_prefix)
             report["feature_checks"]["video_nv12"] = (
                 vid_start.get("result") in ("SUCCESS", "CAM_RESULT_SUCCESS")
                 and vid_stop.get("result") in ("SUCCESS", "CAM_RESULT_SUCCESS")
@@ -284,6 +364,14 @@ def main():
     report["peak_camera_rss_mb"] = peak_ram
     report["peak_camera_pss_mb"] = peak_pss
 
+    ts = time.strftime("%Y%m%d_%H%M%S")
+    if args.check_video_iq:
+        kf_dir = args.iq_keyframe_dir or os.path.join(dbg.TRACE_DIR, f"iq_keyframes_{ts}")
+        try:
+            report["video_iq"] = _run_video_iq_audit(iq_guard.clips, kf_dir)
+        finally:
+            iq_guard.cleanup()
+
     checks = {
         "single_wide_boot_and_cooldown": (s1["mode"] == "SINGLE_WIDE" and s10["mode"] == "SINGLE_WIDE"),
         "zoom_http_non_blocking_lt_30ms": s3["zoom_http_max_ms"] < 30.0,
@@ -299,9 +387,10 @@ def main():
         "all_features_ok": all(report["feature_checks"].values()),
         "object_pool_active": (s10["pool_hits"] > s1["pool_hits"]),
     }
+    if args.check_video_iq:
+        checks["video_iq_clean"] = (report.get("video_iq", {}).get("status") == "PASS")
     report["checks"] = checks
 
-    ts = time.strftime("%Y%m%d_%H%M%S")
     out_path = os.path.join(dbg.TRACE_DIR, f"load_report_{ts}.json")
     os.makedirs(dbg.TRACE_DIR, exist_ok=True)
     with open(out_path, "w", encoding="utf-8") as f:

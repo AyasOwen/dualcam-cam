@@ -48,6 +48,7 @@ public:
     domain::ThreeASyncMode GetMode() const noexcept;
     void SetMaxSlewEvPerStep(float max_ev);
     void SetInitialSensRatio(float ratio);
+    void SetInitialWbTrim(float r_trim, float b_trim);
     void SetPreferExposureOverIspGain(bool enable);
     bool IsPreferExposureOverIspGain() const noexcept {
         return prefer_exp_over_isp_gain_.load(std::memory_order_relaxed);
@@ -57,6 +58,15 @@ public:
     float GetSlaveSaturationGain() const noexcept {
         return slave_sat_gain_.load(std::memory_order_relaxed);
     }
+    // Optional Tele-specific calibrated 3x3 CCM override for spectrally different sensors.
+    // When disabled (default), 3A-Sync applies Master (Wide)'s clean scene-illuminant CCM
+    // (same-CFA IMX219 pairing) so LibArgus AWB_MODE_MANUAL never leaves Tele on a CRA-skewed
+    // or uncoupled native CCM, falling back to Tele's own captured CCM only if Wide has none.
+    void SetTeleCalibratedCcm(const float ccm[9], bool enable = true);
+    bool HasTeleCalibratedCcm() const noexcept;
+    // Legacy query kept for API compatibility (OFF -> MASTER_SLAVE_ALL now commits calibrated
+    // AWB + CCM atomically on Frame 0 with zero multi-step purple ramp).
+    bool IsAwbRampActive() const noexcept;
     static void ApplySaturationToCcm(const float in_ccm[9], float sat_gain, float out_ccm[9]) noexcept;
 
     // Sensor-agnostic photon-first exposure/gain allocation (unit-testable across arbitrary sensors):
@@ -147,6 +157,22 @@ private:
     float ema_awb_[4]{1.0f, 1.0f, 1.0f, 1.0f};
     float ema_ccm_[9]{1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f};
     bool ccm_initialized_{false};
+    float tele_self_ccm_[9]{1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f};
+    bool tele_self_ccm_initialized_{false};
+    float tele_cal_ccm_[9]{1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f};
+    bool has_tele_cal_ccm_{false};
+
+    // Live Tele/Wide Auto-AWB neutral-center calibration ratio (tracked whenever Tele runs Auto-AWB,
+    // used to seed cold-start OFF/AE -> MASTER_SLAVE_ALL before closed-loop wb_trim has been learned)
+    bool auto_wb_ratio_valid_{false};
+    float auto_wb_ratio_r_{1.0f};
+    float auto_wb_ratio_b_{1.0f};
+    uint64_t last_unlock_ts_us_{0};
+
+    // Optional calibrated initial WB trim prior (0 = auto-seed from live center-neutral ratio)
+    bool has_initial_wb_trim_{false};
+    float initial_wb_trim_r_{1.0f};
+    float initial_wb_trim_b_{1.0f};
 
     // Sensor-agnostic closed-loop adaptation factors (handle lens F-stop / IR-cut / sensor swap)
     float sens_ratio_{1.0f};
