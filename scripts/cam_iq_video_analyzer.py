@@ -64,15 +64,19 @@ class AnalyzerConfig:
     luma_scene_change_ncc_max: float = 0.65
     luma_scene_change_mae_min: float = 16.0
     luma_scene_change_min_std: float = 6.0
-    # Smooth zoom ramp across high-contrast textured foreground/background (NCC~0.66..0.95):
+    # Smooth zoom ramp across high-contrast textured foreground/background (NCC~0.66..0.985):
     # Pure zoom shifts textured edges symmetrically (|signed median(cur - prev)| ~ 0..2 even when
-    # unsigned raw_med is 11..17 on detailed rooms), whereas global AE flashes (including zoom + AE)
-    # shift the majority of pixels monotonically in one direction (|signed_med| >= 14).
-    luma_scene_change_localized_ncc_max: float = 0.96
-    luma_scene_change_localized_mae_min: float = 10.0
-    luma_scene_change_localized_p95_min: float = 35.0
+    # unsigned raw_med is 11..17 on detailed rooms), whereas pure AE flashes have NCC >= 0.997,
+    # aligned_mae <= 5.2, aligned_p95 <= 11, and zoom+AE flashes shift the majority of pixels
+    # monotonically (|signed_med| >= 10 when |dY|>=12, >= 18 when |dY|<12). For quantile-tail-only
+    # triggers (|dY| < luma_jump_thresh, e.g. bright wall entering p98 during foreground zoom sweep),
+    # allow up to luma_scene_change_tail_signed_med_max (11.0).
+    luma_scene_change_localized_ncc_max: float = 0.985
+    luma_scene_change_localized_mae_min: float = 7.0
+    luma_scene_change_localized_p95_min: float = 28.0
     luma_scene_change_localized_raw_med_max: float = 10.0
     luma_scene_change_localized_signed_med_max: float = 9.0
+    luma_scene_change_tail_signed_med_max: float = 11.0
     # 4. Seam / tearing row-wise discontinuity thresholds
     seam_diff_thresh: float = 14.0
     seam_ratio_thresh: float = 3.5
@@ -475,6 +479,12 @@ def _annotate_keyframe(bgr: np.ndarray, rec: dict) -> np.ndarray:
     )
     if "d_rg" in m:
         banner += f" dRG={m['d_rg']:+.3f} dBG={m['d_bg']:+.3f} dAB={m['delta_ab']:.1f}"
+    if "luma_jump" in rec["types"] and "scene_ncc" in m:
+        banner += (
+            f" dP05={m['d_p05']:+.0f} dP98={m['d_p98']:+.0f}"
+            f" ncc={m['scene_ncc']:.2f} mae={m['scene_aligned_mae']:.1f}"
+            f" smed={m['scene_signed_med']:+.1f}"
+        )
     cv2.rectangle(out, (0, 0), (w, 28), (18, 18, 18), -1)
     cv2.putText(out, banner[:140], (8, 19), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (0, 230, 255), 1, cv2.LINE_AA)
     if "seam_tearing" in rec["types"]:
@@ -670,11 +680,17 @@ def analyze_stream(
                     ncc < cfg.luma_scene_change_ncc_max
                     and aligned_mae >= cfg.luma_scene_change_mae_min
                 )
+                tail_only_jump = (abs(d_y) < cfg.luma_jump_thresh)
+                signed_med_cap = (
+                    cfg.luma_scene_change_tail_signed_med_max
+                    if tail_only_jump
+                    else cfg.luma_scene_change_localized_signed_med_max
+                )
                 localized_zoom_sweep = (
                     ncc < cfg.luma_scene_change_localized_ncc_max
                     and aligned_mae >= cfg.luma_scene_change_localized_mae_min
                     and aligned_p95 >= cfg.luma_scene_change_localized_p95_min
-                    and abs(signed_med) <= cfg.luma_scene_change_localized_signed_med_max
+                    and abs(signed_med) <= signed_med_cap
                 )
                 is_scene_fov_change = valid_scene_bounds and (large_fov_cut or localized_zoom_sweep)
             if is_scene_fov_change:

@@ -831,8 +831,14 @@ void HttpMjpegServer::ServeZoom(int client_fd, const std::string& path) {
             (void)service_->SetZoomSmoothMs(static_cast<uint32_t>(ms));
         }
     }
-    // Apply ratio BEFORE power_save so combined queries like ?power_save=1&ratio=1.0
-    // evaluate desired power mode using the newly requested zoom ratio!
+    // Apply power_save=0 BEFORE ratio so ?ratio=1.0&power_save=0 never triggers a spurious
+    // SAT power-save downgrade during SetZoomRatio; apply power_save=1 AFTER ratio so
+    // ?power_save=1&ratio=1.0 evaluates desired power mode using the newly requested zoom!
+    const bool disable_power_save = (path.find("power_save=0") != std::string::npos);
+    const bool enable_power_save = (path.find("power_save=1") != std::string::npos);
+    if (disable_power_save) {
+        (void)service_->SetSatPowerSave(false);
+    }
     const auto rpos = path.find("ratio=");
     if (rpos != std::string::npos) {
         const float r = std::strtof(path.c_str() + rpos + 6, nullptr);
@@ -840,10 +846,8 @@ void HttpMjpegServer::ServeZoom(int client_fd, const std::string& path) {
             (void)service_->SetZoomRatio(r);
         }
     }
-    if (path.find("power_save=1") != std::string::npos) {
+    if (enable_power_save) {
         (void)service_->SetSatPowerSave(true);
-    } else if (path.find("power_save=0") != std::string::npos) {
-        (void)service_->SetSatPowerSave(false);
     }
 
     const auto z = service_->GetZoomStats();

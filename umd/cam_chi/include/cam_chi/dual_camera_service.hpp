@@ -509,6 +509,9 @@ public:
                                                bool zoom_changing = false) noexcept;
 
 private:
+    CamResult ExecutePowerModeLocked(domain::SensorPowerMode mode);
+    std::shared_ptr<core::CamFence> RequestPowerModeAsyncImpl(domain::SensorPowerMode mode,
+                                                              bool from_sat);
     void SubmitFeederLoop();
     void ResultDispatchLoop();
     void PowerTransitionLoop();
@@ -661,9 +664,14 @@ private:
     std::thread result_thread_;
 
     // Async Sensor Power-Transition Worker + StandbyReady_Fence (off HTTP & DRQ critical paths)
+    // Lock order: power_exec_mtx_ -> power_mtx_ (never inverted).
+    mutable std::mutex power_exec_mtx_;
     mutable std::mutex power_mtx_;
     std::condition_variable power_cv_;
+    std::atomic<uint64_t> power_epoch_{0};
     bool has_pending_power_req_{false};
+    bool pending_power_from_sat_{false};
+    uint64_t pending_power_epoch_{0};
     domain::SensorPowerMode pending_power_target_{domain::SensorPowerMode::SINGLE_WIDE};
     std::shared_ptr<core::CamFence> pending_standby_fence_;
     std::atomic<int> dual_lease_count_{0};

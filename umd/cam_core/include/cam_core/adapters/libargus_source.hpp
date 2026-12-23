@@ -76,6 +76,36 @@ public:
                                             float& out_gain,
                                             float& out_isp_gain) noexcept;
 
+    // Safe AEB bracket exposure/gain allocation: reserves a 1.5ms VTS safety margin below
+    // frame_dur_ns so +EV brackets never stretch 60fps frame duration, preferring analog gain
+    // headroom before extending exposure or ISP digital gain (preserving 50Hz antibanding grid).
+    static void ComputeAebBracketExposure(uint64_t base_exp_ns,
+                                          float base_gain,
+                                          float base_isp_gain,
+                                          float ev_offset,
+                                          uint64_t min_exp_ns,
+                                          uint64_t max_exp_ns,
+                                          uint64_t frame_dur_ns,
+                                          float min_gain,
+                                          float max_gain,
+                                          float min_isp_gain,
+                                          float max_isp_gain,
+                                          uint64_t& out_exp_ns,
+                                          float& out_gain,
+                                          float& out_isp_gain) noexcept;
+
+    // When lazy StillStream is enabled and still resolution matches the active NV12 preview
+    // stream (e.g. 1280x720@60fps), capture AEB bursts directly on the active preview stream
+    // via ICaptureMetadata::getCaptureId() to eliminate synchronous OutputStream create/destroy
+    // stalls inside nvargus-daemon while saving ~35-55MB RAM.
+    static bool ShouldUsePreviewAebTap(bool lazy_still_stream,
+                                       bool has_still_stream,
+                                       uint32_t still_w,
+                                       uint32_t still_h,
+                                       int preview_w,
+                                       int preview_h,
+                                       domain::PixelFormat output_fmt) noexcept;
+
     LibArgusSource();
     ~LibArgusSource() override;
 

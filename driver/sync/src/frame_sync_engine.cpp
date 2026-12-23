@@ -5,6 +5,7 @@
 #include <sched.h>
 #include <unistd.h>
 
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -521,12 +522,17 @@ void FrameSyncEngine::ProducerLoop(bool is_wide) {
     auto& warmed = is_wide ? wide_warmed_ : tele_warmed_;
     auto& src = is_wide ? wide_source_ : tele_source_;
 
-    uint64_t frames = 0;
+    uint64_t log_frames = 0;
     uint64_t boot_frames = 0;
     uint64_t prev_exp_ns = 0;
     float prev_gain = 0.0f;
     int stable_ae_streak = 0;
     uint64_t win_start = SteadyNowUs();
+    constexpr size_t kFpsRingCap = 64U;
+    std::array<uint64_t, kFpsRingCap> ts_ring{};
+    size_t ts_head = 0U;
+    size_t ts_count = 0U;
+    uint64_t last_fps_publish_us = 0ULL;
 
     const bool use_cpu_pool = !(src && src->SupportsZeroCopy());
     while (running.load(std::memory_order_relaxed)) {
@@ -563,6 +569,12 @@ void FrameSyncEngine::ProducerLoop(bool is_wide) {
                         is_wide ? "WIDE" : "TELE",
                         static_cast<unsigned long long>(boot_frames),
                         static_cast<double>(cur_exp) / 1e6, cur_gain, stable_ae_streak);
+                // Reset FPS window on warm-up exit so discarded boot frames never pollute FPS denominator!
+                win_start = SteadyNowUs();
+                log_frames = 0ULL;
+                ts_head = 0U;
+                ts_count = 0U;
+                last_fps_publish_us = 0ULL;
                 warmed.store(true, std::memory_order_relaxed);
                 warmup_cv_.notify_all();
             }
@@ -577,22 +589,77 @@ void FrameSyncEngine::ProducerLoop(bool is_wide) {
             OnSensorFrame(is_wide, std::move(fb));
         }
 
-        ++frames;
+        ++log_frames;
         const uint64_t now = SteadyNowUs();
+        ts_ring[ts_head] = now;
+        ts_head = (ts_head + 1U) % kFpsRingCap;
+        if (ts_count < kFpsRingCap) ++ts_count;
+        if (ts_count >= 3U && (last_fps_publish_us == 0ULL || (now - last_fps_publish_us) >= 50000ULL)) {
+            const double sliding_fps =
+                ComputeSlidingProducerFps(ts_ring.data(), kFpsRingCap, ts_head, ts_count, now);
+            if (sliding_fps > 0.0) {
+                std::lock_guard<std::mutex> lock(sync_mtx_);
+                if (is_wide) stats_.wide_fps = sliding_fps;
+                else stats_.tele_fps = sliding_fps;
+                last_fps_publish_us = now;
+            }
+        }
         const double sec = static_cast<double>(now - win_start) / 1e6;
         if (sec >= 1.0) {
-            const double fps = static_cast<double>(frames) / sec;
-            {
-                std::lock_guard<std::mutex> lock(sync_mtx_);
-                if (is_wide) stats_.wide_fps = fps;
-                else stats_.tele_fps = fps;
-            }
+            const double fps = static_cast<double>(log_frames) / sec;
             UMD_LOG(UMD_LOG_PERF, "%s producer FPS=%.1f",
                     is_wide ? "WIDE" : "TELE", fps);
-            frames = 0;
+            log_frames = 0;
             win_start = now;
         }
     }
+}
+
+double FrameSyncEngine::ComputeSlidingProducerFps(const uint64_t* ring,
+                                                  size_t cap,
+                                                  size_t head,
+                                                  size_t count,
+                                                  uint64_t now_us) noexcept {
+    if (!ring || cap < 2U || count < 2U) {
+        return 0.0;
+    }
+    const size_t eff_count = std::min(count, cap);
+    const size_t newest_idx = (head + cap - 1U) % cap;
+    const uint64_t newest_ts = ring[newest_idx];
+    if (now_us > newest_ts && (now_us - newest_ts) > 2000000ULL) {
+        return 0.0;
+    }
+
+    size_t best_intervals = 0U;
+    uint64_t best_span = 0ULL;
+    for (size_t k = 1U; k < eff_count; ++k) {
+        const size_t idx = (newest_idx + cap - k) % cap;
+        const uint64_t ts = ring[idx];
+        if (ts > newest_ts) {
+            break;
+        }
+        const uint64_t span = newest_ts - ts;
+        if (span > 650000ULL && best_intervals >= 2U) {
+            break;
+        }
+        best_intervals = k;
+        best_span = span;
+        if (span >= 480000ULL) {
+            break;
+        }
+    }
+    if (best_intervals < 2U) {
+        return 0.0;
+    }
+
+    uint64_t eff_span = best_span;
+    if (now_us > newest_ts && (now_us - newest_ts) > 250000ULL) {
+        eff_span = best_span + (now_us - newest_ts);
+    }
+    if (eff_span < 80000ULL) {
+        return 0.0;
+    }
+    return static_cast<double>(best_intervals) * 1e6 / static_cast<double>(eff_span);
 }
 
 void FrameSyncEngine::OnSensorFrame(bool is_wide, std::shared_ptr<domain::FrameBuffer> frame) {

@@ -86,6 +86,14 @@ public:
         return effective_period_us_.load(std::memory_order_relaxed);
     }
 
+    // Zero-heap sliding ~500ms producer FPS estimator (unit-testable; avoids 1s tumbling lag
+    // and warm-up denominator pollution across mode switches).
+    static double ComputeSlidingProducerFps(const uint64_t* ring,
+                                            size_t cap,
+                                            size_t head,
+                                            size_t count,
+                                            uint64_t now_us) noexcept;
+
 private:
     using FramePtr = std::shared_ptr<domain::FrameBuffer>;
 

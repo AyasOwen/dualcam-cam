@@ -6067,6 +6067,188 @@ int main() {
         std::filesystem::remove_all(tmp_snap_dir, ec);
     }
 
+    // 56. Item 10 final hardening:
+    //     (a) LibArgusSource AEB bracket exposure/gain allocation (1.5ms VTS safety margin,
+    //         analog-gain-first on +1.5EV preserving 50Hz grid & 60fps period) + preview-tap gate
+    //     (b) FrameSyncEngine sliding ~500ms producer FPS estimator
+    //     (c) DualCameraService S4 power-mode serialization (stale SAT async SINGLE_WIDE must
+    //         NEVER overwrite explicit SetSatPowerSave(false) + SetPowerMode(DUAL_SYNC))
+    {
+        // 56a: ComputeAebBracketExposure & ShouldUsePreviewAebTap
+        {
+            using cam::adapters::outbound::LibArgusSource;
+            constexpr uint64_t kFrameDur60 = 16666667ULL;
+            constexpr uint64_t kMinExp = 13000ULL;
+            constexpr uint64_t kMaxExp = 683000000ULL;
+            constexpr uint64_t kSafeAebCeil60 = kFrameDur60 - 1500000ULL;  // 15.167ms
+
+            // Case 1: Indoor 50Hz base (10ms, gain=2.0, isp=1.0) -> +1.5EV stays at 10ms via analog gain!
+            uint64_t e_pos = 0ULL, e_neg = 0ULL, e_zero = 0ULL;
+            float g_pos = 0.0f, g_neg = 0.0f, g_zero = 0.0f;
+            float isp_pos = 0.0f, isp_neg = 0.0f, isp_zero = 0.0f;
+            LibArgusSource::ComputeAebBracketExposure(
+                10000000ULL, 2.0f, 1.0f, +1.5f,
+                kMinExp, kMaxExp, kFrameDur60, 1.0f, 10.625f, 1.0f, 8.0f,
+                e_pos, g_pos, isp_pos);
+            REQUIRE(e_pos == 10000000ULL);
+            REQUIRE(std::fabs(g_pos - 2.0f * std::exp2(1.5f)) < 0.05f);
+            REQUIRE(std::fabs(isp_pos - 1.0f) < 0.02f);
+
+            // Case 2: Dim scene near max exposure (16.0ms, gain=6.0) -> +1.5EV clamps exp <= 15.17ms
+            //         and spills cleanly into max analog gain + ISP digital gain (never exceeds 60fps!)
+            uint64_t e_dim = 0ULL;
+            float g_dim = 0.0f, isp_dim = 0.0f;
+            LibArgusSource::ComputeAebBracketExposure(
+                16000000ULL, 6.0f, 1.0f, +1.5f,
+                kMinExp, kMaxExp, kFrameDur60, 1.0f, 10.625f, 1.0f, 8.0f,
+                e_dim, g_dim, isp_dim);
+            REQUIRE(e_dim <= kSafeAebCeil60);
+            REQUIRE(std::fabs(g_dim - 10.625f) < 0.02f);
+            const double target_et = 16000000.0 * 6.0 * std::exp2(1.5);
+            const double actual_et = static_cast<double>(e_dim) * static_cast<double>(g_dim) * static_cast<double>(isp_dim);
+            REQUIRE(std::fabs(actual_et - target_et) / target_et < 0.01);
+
+            // Case 3: -1.5EV drops analog gain before shortening exposure; 0EV preserves exact base
+            LibArgusSource::ComputeAebBracketExposure(
+                10000000ULL, 4.0f, 1.0f, -1.5f,
+                kMinExp, kMaxExp, kFrameDur60, 1.0f, 10.625f, 1.0f, 8.0f,
+                e_neg, g_neg, isp_neg);
+            REQUIRE(e_neg == 10000000ULL);
+            REQUIRE(std::fabs(g_neg - 4.0f * std::exp2(-1.5f)) < 0.05f);
+
+            LibArgusSource::ComputeAebBracketExposure(
+                10000000ULL, 2.0f, 1.0f, 0.0f,
+                kMinExp, kMaxExp, kFrameDur60, 1.0f, 10.625f, 1.0f, 8.0f,
+                e_zero, g_zero, isp_zero);
+            REQUIRE(e_zero == 10000000ULL);
+            REQUIRE(std::fabs(g_zero - 2.0f) < 0.01f);
+            REQUIRE(std::fabs(isp_zero - 1.0f) < 0.01f);
+
+            // Preview-stream AEB tap eligibility: same-res NV12 + lazy + no eager still stream
+            REQUIRE(LibArgusSource::ShouldUsePreviewAebTap(
+                true, false, 1280U, 720U, 1280, 720, cam::domain::PixelFormat::NV12));
+            REQUIRE(!LibArgusSource::ShouldUsePreviewAebTap(
+                false, false, 1280U, 720U, 1280, 720, cam::domain::PixelFormat::NV12));
+            REQUIRE(!LibArgusSource::ShouldUsePreviewAebTap(
+                true, true, 1280U, 720U, 1280, 720, cam::domain::PixelFormat::NV12));
+            REQUIRE(!LibArgusSource::ShouldUsePreviewAebTap(
+                true, false, 3280U, 2464U, 1280, 720, cam::domain::PixelFormat::NV12));
+            REQUIRE(!LibArgusSource::ShouldUsePreviewAebTap(
+                true, false, 1280U, 720U, 1280, 720, cam::domain::PixelFormat::BGR));
+        }
+
+        // 56b: FrameSyncEngine sliding ~500ms producer FPS estimator
+        {
+            std::array<uint64_t, 64> ring{};
+            size_t head = 0U;
+            size_t count = 0U;
+            // Push 40 steady 60fps timestamps (16667us apart)
+            uint64_t ts = 1000000ULL;
+            for (int i = 0; i < 40; ++i) {
+                ring[head] = ts;
+                head = (head + 1U) % ring.size();
+                if (count < ring.size()) ++count;
+                ts += 16667ULL;
+            }
+            const double fps60 = cam::kmd_sync::FrameSyncEngine::ComputeSlidingProducerFps(
+                ring.data(), ring.size(), head, count, ts - 16667ULL);
+            REQUIRE(fps60 >= 59.5 && fps60 <= 60.5);
+            // Stale (>2s idle) decays honestly to 0.0
+            const double fps_idle = cam::kmd_sync::FrameSyncEngine::ComputeSlidingProducerFps(
+                ring.data(), ring.size(), head, count, ts + 2500000ULL);
+            REQUIRE(fps_idle == 0.0);
+        }
+
+        // 56c: S4 power-mode transition race regression:
+        //      Queued SAT async downgrade + SetSatPowerSave(false) + explicit SetPowerMode(DUAL_SYNC)
+        //      MUST remain DUAL_SYNC and sustain ~60fps producer/preview FPS without rogue teardown!
+        {
+            class Steady60MockSource final : public cam::ports::ICameraSource {
+            public:
+                explicit Steady60MockSource(cam::domain::CameraId cid) : cid_(cid) {}
+                CamResult Open(const cam::domain::CameraProfile& p) override {
+                    prof_ = p;
+                    open_ = true;
+                    return CAM_RESULT_SUCCESS;
+                }
+                CamResult Close() override {
+                    open_ = false;
+                    return CAM_RESULT_SUCCESS;
+                }
+                CamResult ReadFrame(cam::domain::FrameBuffer& out_frame) override {
+                    if (!open_) return CAM_RESULT_E_NOT_READY;
+                    std::this_thread::sleep_for(std::chrono::milliseconds(16));
+                    const int w = prof_.width;
+                    const int h = prof_.height;
+                    out_frame.camera_id = cid_;
+                    out_frame.seq = ++seq_;
+                    out_frame.width = w;
+                    out_frame.height = h;
+                    out_frame.stride = w;
+                    out_frame.uv_stride = w;
+                    out_frame.format = cam::domain::PixelFormat::NV12;
+                    out_frame.valid = true;
+                    const auto now_us = static_cast<uint64_t>(
+                        std::chrono::duration_cast<std::chrono::microseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch())
+                            .count());
+                    out_frame.sof_ts_us = now_us;
+                    out_frame.eof_ts_us = now_us;
+                    out_frame.data.assign(static_cast<size_t>(w) * h * 3U / 2U, 128U);
+                    out_frame.meta.exposure_ns = 10000000ULL;
+                    out_frame.meta.analog_gain = 2.0f;
+                    out_frame.meta.frame_duration_ns = 16666667ULL;
+                    return CAM_RESULT_SUCCESS;
+                }
+                bool IsOpen() const override { return open_; }
+                cam::domain::CameraProfile GetActiveProfile() const override { return prof_; }
+
+            private:
+                cam::domain::CameraId cid_;
+                cam::domain::CameraProfile prof_{};
+                std::atomic<bool> open_{false};
+                uint64_t seq_{0};
+            };
+
+            const std::string cfg_override_path =
+                std::filesystem::exists("config/cam_override_settings.txt")
+                    ? "config/cam_override_settings.txt"
+                    : "../config/cam_override_settings.txt";
+            auto cfg_p = std::make_shared<cam::adapters::outbound::TxtConfigProvider>(cfg_override_path);
+            auto w_src = std::make_shared<Steady60MockSource>(cam::domain::CameraId::WIDE);
+            auto t_src = std::make_shared<Steady60MockSource>(cam::domain::CameraId::TELE);
+            cam::application::DualCameraService svc_s4(
+                w_src, t_src, cfg_p, std::make_shared<MockKmdControl>(),
+                std::make_shared<MockComposer>(), "/tmp/cam_test_item10_s4", 4);
+            cam::domain::CameraProfile wp{cam::domain::CameraId::WIDE, 0, 320, 180, 60, "WIDE"};
+            cam::domain::CameraProfile tp{cam::domain::CameraId::TELE, 1, 320, 180, 60, "TELE"};
+            REQUIRE(CAM_SUCCEEDED(svc_s4.Initialize(wp, tp)));
+            REQUIRE(CAM_SUCCEEDED(svc_s4.Start()));
+            svc_s4.SetLocalPreviewDemand(true);
+
+            // Start in DUAL_SYNC with power_save=true, then race an async SINGLE_WIDE request
+            // immediately against SetSatPowerSave(false) + explicit SetPowerMode(DUAL_SYNC).
+            REQUIRE(CAM_SUCCEEDED(svc_s4.SetPowerMode(cam::domain::SensorPowerMode::DUAL_SYNC)));
+            REQUIRE(CAM_SUCCEEDED(svc_s4.SetSatPowerSave(true)));
+            auto stale_f = svc_s4.RequestPowerModeAsync(cam::domain::SensorPowerMode::SINGLE_WIDE);
+            REQUIRE(CAM_SUCCEEDED(svc_s4.SetSatPowerSave(false)));
+            REQUIRE(CAM_SUCCEEDED(svc_s4.SetPowerMode(cam::domain::SensorPowerMode::DUAL_SYNC)));
+            // Let CHI_PowerCtrl loop tick multiple times (>450ms) and verify mode NEVER reverts
+            std::this_thread::sleep_for(std::chrono::milliseconds(550));
+            REQUIRE(svc_s4.GetPowerMode() == cam::domain::SensorPowerMode::DUAL_SYNC);
+            const auto st_s4 = svc_s4.GetSyncStats();
+            const auto lp_s4 = svc_s4.GetLocalPreviewStats();
+            REQUIRE(st_s4.wide_fps >= 50.0);
+            REQUIRE(st_s4.tele_fps >= 50.0);
+            REQUIRE(lp_s4.preview_fps >= 50.0);
+
+            svc_s4.SetLocalPreviewDemand(false);
+            REQUIRE(CAM_SUCCEEDED(svc_s4.Stop()));
+            std::error_code ec;
+            std::filesystem::remove_all("/tmp/cam_test_item10_s4", ec);
+        }
+    }
+
     std::cout << "[test_camera_core] ALL TESTS PASSED!\n";
     return 0;
 }
