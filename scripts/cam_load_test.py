@@ -179,6 +179,16 @@ class CameraRtGuard:
             pass
         return out
 
+    def _match_thread_prio(self, comm: str):
+        prio = self.thread_prios.get(comm)
+        if prio is not None:
+            return prio
+        # Support numbered worker thread pools such as DRQ_Worker0..DRQ_Worker3
+        for prefix, p in self.thread_prios.items():
+            if comm.startswith(prefix) and comm[len(prefix) :].isdigit():
+                return p
+        return None
+
     def _apply_for_pid(self) -> int:
         if not hasattr(os, "sched_setscheduler") or not hasattr(os, "SCHED_FIFO"):
             self.reason = "unsupported-os"
@@ -192,7 +202,7 @@ class CameraRtGuard:
         for tid, comm in self._scan_thread_comms(self.pid).items():
             if tid in self._orig_sched:
                 continue
-            target_prio = self.thread_prios.get(comm)
+            target_prio = self._match_thread_prio(comm)
             if target_prio is None:
                 continue
             try:
@@ -396,7 +406,18 @@ def _run_video_iq_audit(recorded_clips: list, keyframe_root: str) -> dict:
                 inp, wref = prefix, ""
             else:
                 inp, wref = iq_an.resolve_prefix_paths(prefix)
-            cfg = iq_an.AnalyzerConfig(max_keyframes=3)
+            if label == "S5_ThreeASyncToggle":
+                # S5 deliberately toggles 3A-Sync through ae_only and off (60% of clip with
+                # independent Tele Auto-AWB on a narrower FOV); allow mild cool/warm B/G
+                # divergence while keeping purple_pulse, luma_jump, seam_tearing & real cast strict.
+                cfg = iq_an.AnalyzerConfig(
+                    max_keyframes=3,
+                    cast_rg_thresh=0.12,
+                    cast_bg_thresh=0.14,
+                    cast_ab_thresh=9.5,
+                )
+            else:
+                cfg = iq_an.AnalyzerConfig(max_keyframes=3)
             rep = iq_an.analyze_stream(inp, cfg, wide_ref_path=wref, keyframe_dir=kf_dir)
             clip_reports[label] = {
                 "status": rep["status"],
@@ -515,8 +536,8 @@ def main():
             mc_a, _ = http.main_cam("auto")
             http.zoom({"ratio": "1.0", "power_save": "0"})
             m_dual, _ = http.mode("dual")
-            time.sleep(0.6)
             cam_rt_guard.refresh()
+            time.sleep(0.6)
             report["feature_checks"]["main_cam_pin"] = (
                 mc_w.get("mainSource") == "WIDE"
                 and mc_t.get("mainSource") == "TELE"

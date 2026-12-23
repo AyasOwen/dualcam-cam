@@ -197,12 +197,67 @@ class OverrideConfigGuard:
                 pass
 
 
+def _read_proc_cmdline(pid: int) -> list:
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            raw = f.read()
+        if not raw:
+            return []
+        return [part.decode("utf-8", errors="replace") for part in raw.split(b"\x00") if part]
+    except OSError:
+        return []
+
+
 def _find_pid(pattern: str, exact: bool = False) -> int:
-    cmd = ["pgrep", "-x", pattern] if exact else ["pgrep", "-f", pattern]
-    res = subprocess.run(cmd, capture_output=True, text=True)
-    if res.returncode != 0 or not res.stdout.strip():
+    self_pid = os.getpid()
+    parent_pid = os.getppid() if hasattr(os, "getppid") else 0
+
+    def _pgrep_pids(cmd: list) -> list:
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        if res.returncode != 0 or not res.stdout.strip():
+            return []
+        out = []
+        for line in res.stdout.strip().splitlines():
+            s = line.strip()
+            if s.isdigit():
+                pid = int(s)
+                if pid != self_pid:
+                    out.append(pid)
+        return out
+
+    if exact:
+        if len(pattern) <= 15:
+            pids = _pgrep_pids(["pgrep", "-x", pattern])
+            return pids[0] if pids else 0
+        # Linux /proc/<pid>/comm truncates process names to 15 chars (TASK_COMM_LEN - 1):
+        # match truncated comm first and validate argv[0] basename against full pattern, then
+        # fall back to pgrep -f with strict argv[0] basename validation (never matching scripts).
+        comm_prefix = pattern[:15]
+        for pid in _pgrep_pids(["pgrep", "-x", comm_prefix]):
+            cmdline = _read_proc_cmdline(pid)
+            if cmdline and os.path.basename(cmdline[0]) == pattern:
+                return pid
+        for pid in _pgrep_pids(["pgrep", "-f", pattern]):
+            if pid == parent_pid:
+                continue
+            cmdline = _read_proc_cmdline(pid)
+            if cmdline and os.path.basename(cmdline[0]) == pattern:
+                return pid
         return 0
-    return int(res.stdout.strip().splitlines()[0])
+
+    pids = _pgrep_pids(["pgrep", "-f", pattern])
+    if not pids:
+        return 0
+    for pid in pids:
+        if pid == parent_pid:
+            continue
+        cmdline = _read_proc_cmdline(pid)
+        if cmdline and pattern in cmdline[0]:
+            return pid
+    for pid in pids:
+        if pid != parent_pid:
+            return pid
+    return 0
 
 
 def _read_proc_cpu_ticks(pid: int) -> int:

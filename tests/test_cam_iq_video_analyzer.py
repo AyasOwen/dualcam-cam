@@ -318,6 +318,64 @@ class TestCamIqVideoAnalyzer(unittest.TestCase):
                 jump_frames = [a["frame_index"] for a in rep["anomalies"] if "luma_jump" in a["types"]]
                 self.assertIn(2, jump_frames, f"case {name} missed luma_jump: {rep}")
 
+    def test_textured_room_zoom_suppressed_while_zoom_plus_ae_and_color_cast_thresholds_hold(self):
+        """Richly textured zoom with unsigned raw_med > 10 but |signed_med| ~ 0 must pass;
+        simultaneous zoom + AE gain/offset must still fail, and mild cool B/G (<0.12, dAB<9) must not false-fail."""
+        w, h = 320, 180
+        yy, xx = np.mgrid[0:h, 0:w]
+        # Richly textured room (posters, monitors, desk pattern + dark foreground jacket)
+        # where zooming shifts >50% of pixels across textured gradients (unsigned raw_med > 12)
+        scene_y = (
+            185.0
+            + 38.0 * np.sin(xx * 0.23) * np.cos(yy * 0.19)
+            + 24.0 * np.sin((xx + yy) * 0.14)
+        )
+        # Sloped dark foreground jacket silhouette (avoids artificial horizontal scanline tear)
+        fg = (xx >= int(w * 0.18)) & (xx <= int(w * 0.56)) & (yy >= (h * 0.22 + 0.18 * np.abs(xx - w * 0.37)))
+        scene_y[fg] = 36.0 + 14.0 * np.sin(xx[fg] * 0.31 + yy[fg] * 0.27)
+        base = np.clip(scene_y, 16, 240).astype(np.uint8)
+        uv = np.full((h // 2, w // 2, 2), 128, dtype=np.uint8)
+
+        def zoom_y(z: float) -> np.ndarray:
+            cw, ch = max(16, int(round(w / z))), max(16, int(round(h / z)))
+            x0, y0 = (w - cw) // 2, (h - ch) // 2
+            return cv2.resize(base[y0 : y0 + ch, x0 : x0 + cw], (w, h), interpolation=cv2.INTER_LINEAR)
+
+        def to_nv12(ym: np.ndarray) -> bytes:
+            return np.clip(ym, 0, 255).astype(np.uint8).tobytes() + uv.tobytes()
+
+        z10 = zoom_y(1.00)
+        z13 = zoom_y(1.30)
+        t0, t1 = iq._compute_luma_thumb(z10), iq._compute_luma_thumb(z13)
+        _, _, _, _, raw_med, signed_med = iq._compute_scene_change_metrics(t0, t1)
+        self.assertGreater(raw_med, 10.0)
+        self.assertLess(abs(signed_med), 6.0)
+
+        with tempfile.TemporaryDirectory() as td:
+            p_zoom = os.path.join(td, f"tex_zoom_{w}x{h}_60fps.nv12")
+            write_nv12_stream(p_zoom, [to_nv12(z10), to_nv12(z10), to_nv12(z13), to_nv12(z10)])
+            rep_zoom = iq.analyze_stream(p_zoom, iq.AnalyzerConfig(width=w, height=h))
+            self.assertEqual(rep_zoom["summary"]["counts_by_type"]["luma_jump"], 0, rep_zoom)
+            self.assertEqual(rep_zoom["status"], "PASS")
+
+            # Simultaneous zoom + AE gain (1.25x) on the exact same textured scene MUST fail luma_jump
+            p_flash = os.path.join(td, f"tex_zoom_ae_{w}x{h}_60fps.nv12")
+            z13_bright = np.clip(z13.astype(np.float32) * 1.25, 0, 255)
+            write_nv12_stream(p_flash, [to_nv12(z10), to_nv12(z10), to_nv12(z13_bright), to_nv12(z13_bright)])
+            rep_flash = iq.analyze_stream(p_flash, iq.AnalyzerConfig(width=w, height=h))
+            self.assertGreaterEqual(rep_flash["summary"]["counts_by_type"]["luma_jump"], 1, rep_flash)
+
+            # Mild cool standalone Auto-AWB drift (dRG~0.01, dBG~0.105, dAB~7.5 < 9.0) must not false-fail
+            wide_bgr = np.full((h, w, 3), (125, 130, 125), dtype=np.uint8)   # B/G=0.962, R/G=0.962
+            tele_bgr = np.full((h, w, 3), (139, 130, 126), dtype=np.uint8)   # B/G=1.069 (dBG=+0.107, dAB~7.0)
+            wp = os.path.join(td, f"mild_wide_{w}x{h}_60fps.nv12")
+            tp = os.path.join(td, f"mild_tele_{w}x{h}_60fps.nv12")
+            write_nv12_stream(wp, [make_nv12_from_bgr(wide_bgr)] * 4)
+            write_nv12_stream(tp, [make_nv12_from_bgr(tele_bgr)] * 4)
+            rep_mild = iq.analyze_stream(tp, iq.AnalyzerConfig(width=w, height=h), wide_ref_path=wp)
+            self.assertEqual(rep_mild["summary"]["counts_by_type"]["color_cast"], 0, rep_mild)
+            self.assertEqual(rep_mild["status"], "PASS")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

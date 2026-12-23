@@ -860,28 +860,50 @@ CamResult DualCameraService::TriggerSnapshot(SnapshotReport& out_report) {
         ~ScopedDualLease() { if (svc) svc->ReleaseDualLease(); }
     } lease{this};
     auto ready_fence = AcquireDualLease();
+    std::shared_ptr<domain::SyncedDualFrame> dual_snap;
     if (ready_fence) {
-        (void)ready_fence->Wait(1600);
-        // Wait briefly for first synced dual frame to arrive in latest_frame_
-        const uint64_t deadline = NowUs() + 350000ULL;
+        (void)ready_fence->Wait(2200);
+        // Wait for first synced dual frame to arrive in latest_frame_ (absorbs cold TELE
+        // warm-up TIMEOUT_CONTINUE where FrameSyncEngine temporarily passes WIDE-only frames
+        // until TELE delivers its first post-warmup frame, without stalling single-cam faults).
+        const uint64_t dual_wait_us = woke_for_snap ? 1800000ULL : 500000ULL;
+        const uint64_t deadline = NowUs() + dual_wait_us;
         while (NowUs() < deadline) {
             {
                 std::lock_guard<std::mutex> lock(frame_mutex_);
-                if (latest_frame_ && latest_frame_->wide.valid && latest_frame_->tele.valid) {
+                if (latest_frame_ && latest_frame_->wide.HasValidPixels() &&
+                    latest_frame_->tele.HasValidPixels()) {
+                    dual_snap = latest_frame_;
                     break;
                 }
+            }
+            const bool transition_done =
+                ready_fence->IsSignaled() &&
+                (!sync_engine_ || !sync_engine_->IsPowerTransitionActive()) &&
+                (GetPowerMode() == domain::SensorPowerMode::DUAL_SYNC);
+            if (transition_done &&
+                ((wide_source_ && !wide_source_->IsOpen()) ||
+                 (tele_source_ && !tele_source_->IsOpen()))) {
+                break;
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(15));
         }
         // When waking Tele from single-cam cold start with HW 3A Sync active, allow closed-loop
         // 3A-Sync to lock & converge (typically 150-350ms, bounded at 800ms) before snapping!
-        if (woke_for_snap && three_a_sync_ &&
+        if (dual_snap && woke_for_snap && three_a_sync_ &&
             three_a_sync_->GetMode() != domain::ThreeASyncMode::OFF) {
             const auto st0 = three_a_sync_->GetStats();
             if (st0.hw_control_supported && !st0.converged) {
                 const uint64_t settle_min = NowUs() + 120000ULL;
                 const uint64_t conv_deadline = NowUs() + 800000ULL;
                 while (NowUs() < conv_deadline) {
+                    {
+                        std::lock_guard<std::mutex> lock(frame_mutex_);
+                        if (latest_frame_ && latest_frame_->wide.HasValidPixels() &&
+                            latest_frame_->tele.HasValidPixels()) {
+                            dual_snap = latest_frame_;
+                        }
+                    }
                     const auto st = three_a_sync_->GetStats();
                     if (NowUs() >= settle_min && st.sync_updates > prev_3a_updates && st.converged) {
                         break;
@@ -897,10 +919,30 @@ CamResult DualCameraService::TriggerSnapshot(SnapshotReport& out_report) {
     std::shared_ptr<domain::SyncedDualFrame> snap;
     {
         std::lock_guard<std::mutex> lock(frame_mutex_);
-        snap = latest_frame_;
+        if (latest_frame_ && latest_frame_->wide.HasValidPixels() &&
+            latest_frame_->tele.HasValidPixels()) {
+            snap = latest_frame_;
+        } else if (dual_snap) {
+            snap = dual_snap;
+        } else {
+            snap = latest_frame_;
+        }
     }
 
-    if (!snap || (!snap->wide.valid && !snap->tele.valid)) {
+    const bool both_sensors_open =
+        (wide_source_ && wide_source_->IsOpen() && tele_source_ && tele_source_->IsOpen());
+    if (!snap || (!snap->wide.HasValidPixels() && !snap->tele.HasValidPixels())) {
+        (void)pipeline_.SetStreamEnabled(domain::StreamType::SNAPSHOT, false);
+        return CAM_RESULT_E_NOT_READY;
+    }
+    if (both_sensors_open &&
+        (!snap->wide.HasValidPixels() || !snap->tele.HasValidPixels())) {
+        UMD_LOG_WARN(UMD_LOG_PIPELINE,
+                     "TriggerSnapshot aborted: dual sensors open but incomplete pair (W#%llu valid=%d, T#%llu valid=%d)",
+                     static_cast<unsigned long long>(snap->wide.seq),
+                     snap->wide.HasValidPixels() ? 1 : 0,
+                     static_cast<unsigned long long>(snap->tele.seq),
+                     snap->tele.HasValidPixels() ? 1 : 0);
         (void)pipeline_.SetStreamEnabled(domain::StreamType::SNAPSHOT, false);
         return CAM_RESULT_E_NOT_READY;
     }
@@ -2191,8 +2233,8 @@ void DualCameraService::UnregisterPreviewSubscriber() noexcept {
         {
             std::lock_guard<std::mutex> plock(preview_frame_mtx_);
             latest_preview_frame_.reset();
-            local_preview_fps_win_start_us_ = 0ULL;
-            local_preview_fps_win_frames_ = 0ULL;
+            local_preview_ts_head_ = 0U;
+            local_preview_ts_count_ = 0U;
             local_preview_fps_ = 0.0;
         }
         if (preview_frame_pool_) {
@@ -2238,8 +2280,8 @@ void DualCameraService::SetLocalPreviewDemand(bool enable) noexcept {
         {
             std::lock_guard<std::mutex> plock(preview_frame_mtx_);
             latest_preview_frame_.reset();
-            local_preview_fps_win_start_us_ = 0ULL;
-            local_preview_fps_win_frames_ = 0ULL;
+            local_preview_ts_head_ = 0U;
+            local_preview_ts_count_ = 0U;
             local_preview_fps_ = 0.0;
         }
         if (preview_frame_pool_) {
@@ -2288,6 +2330,51 @@ uint64_t DualCameraService::ComputeGlareSignature(const domain::SyncedDualFrame&
            ((zoom_sat_ && zoom_sat_->IsAntiGhostEnabled()) ? 4ULL : 0ULL) |
            (glare_overlay ? 2ULL : 0ULL) |
            (glare_active ? 1ULL : 0ULL);
+}
+
+double DualCameraService::ComputeSlidingLocalPreviewFpsLocked(uint64_t now_us) const noexcept {
+    if (local_preview_ts_count_ < 2U) {
+        return 0.0;
+    }
+    const size_t newest_idx =
+        (local_preview_ts_head_ + kLocalPreviewFpsRingCap - 1U) % kLocalPreviewFpsRingCap;
+    const uint64_t newest_ts = local_preview_ts_ring_[newest_idx];
+    if (now_us > newest_ts && (now_us - newest_ts) > 2000000ULL) {
+        return 0.0;
+    }
+
+    size_t best_intervals = 0U;
+    uint64_t best_span = 0ULL;
+    for (size_t k = 1U; k < local_preview_ts_count_; ++k) {
+        const size_t idx =
+            (newest_idx + kLocalPreviewFpsRingCap - k) % kLocalPreviewFpsRingCap;
+        const uint64_t ts = local_preview_ts_ring_[idx];
+        if (ts > newest_ts) {
+            break;
+        }
+        const uint64_t span = newest_ts - ts;
+        if (span > 650000ULL && best_intervals >= 2U) {
+            break;
+        }
+        best_intervals = k;
+        best_span = span;
+        if (span >= 480000ULL) {
+            break;
+        }
+    }
+    if (best_intervals < 2U) {
+        return local_preview_fps_;
+    }
+
+    uint64_t eff_span = best_span;
+    if (now_us > newest_ts && (now_us - newest_ts) > 250000ULL) {
+        // Honest fail-closed decay if rendering stalls between stats queries
+        eff_span = best_span + (now_us - newest_ts);
+    }
+    if (eff_span < 100000ULL) {
+        return local_preview_fps_;
+    }
+    return static_cast<double>(best_intervals) * 1e6 / static_cast<double>(eff_span);
 }
 
 CamResult DualCameraService::RenderFullResPreviewForFrame(
@@ -2450,22 +2537,12 @@ CamResult DualCameraService::RenderFullResPreviewForFrame(
                !local_preview_max_render_us_.compare_exchange_weak(
                    cur_max, render_us, std::memory_order_relaxed)) {
         }
-        const uint64_t dt_us =
-            (local_preview_fps_win_start_us_ > 0ULL && t1_us >= local_preview_fps_win_start_us_)
-                ? (t1_us - local_preview_fps_win_start_us_)
-                : 0ULL;
-        if (local_preview_fps_win_start_us_ == 0ULL || dt_us > 2000000ULL) {
-            local_preview_fps_win_start_us_ = t1_us;
-            local_preview_fps_win_frames_ = 0ULL;
-        } else {
-            ++local_preview_fps_win_frames_;
-            if (dt_us >= 500000ULL) {
-                local_preview_fps_ =
-                    static_cast<double>(local_preview_fps_win_frames_) * 1e6 / static_cast<double>(dt_us);
-                local_preview_fps_win_start_us_ = t1_us;
-                local_preview_fps_win_frames_ = 0ULL;
-            }
+        local_preview_ts_ring_[local_preview_ts_head_] = t1_us;
+        local_preview_ts_head_ = (local_preview_ts_head_ + 1U) % kLocalPreviewFpsRingCap;
+        if (local_preview_ts_count_ < kLocalPreviewFpsRingCap) {
+            ++local_preview_ts_count_;
         }
+        local_preview_fps_ = ComputeSlidingLocalPreviewFpsLocked(t1_us);
     }
 
     if (out_frame) *out_frame = pf;
@@ -2753,18 +2830,7 @@ LocalPreviewStats DualCameraService::GetLocalPreviewStats() const {
     st.max_render_ms = static_cast<double>(max_us) / 1000.0;
     {
         std::lock_guard<std::mutex> plock(preview_frame_mtx_);
-        st.preview_fps = local_preview_fps_;
-        if (st.preview_fps <= 0.0 && local_preview_fps_win_start_us_ > 0ULL &&
-            local_preview_fps_win_frames_ >= 2ULL) {
-            const uint64_t now_us = NowUs();
-            if (now_us > local_preview_fps_win_start_us_) {
-                const uint64_t dt_us = now_us - local_preview_fps_win_start_us_;
-                if (dt_us >= 100000ULL && dt_us <= 2000000ULL) {
-                    st.preview_fps = static_cast<double>(local_preview_fps_win_frames_) * 1e6 /
-                                     static_cast<double>(dt_us);
-                }
-            }
-        }
+        st.preview_fps = ComputeSlidingLocalPreviewFpsLocked(NowUs());
         if (latest_preview_frame_) {
             st.width = latest_preview_frame_->width;
             st.height = latest_preview_frame_->height;

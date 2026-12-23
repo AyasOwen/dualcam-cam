@@ -522,6 +522,7 @@ private:
                                            float cur_zoom,
                                            uint64_t glare_sig,
                                            std::shared_ptr<const LocalPreviewFrame>* out_frame = nullptr) const;
+    double ComputeSlidingLocalPreviewFpsLocked(uint64_t now_us) const noexcept;
     uint64_t ComputeGlareSignature(const domain::SyncedDualFrame& frame, bool streaming) const noexcept;
     CamResult ApplyMasterExposureComp(float ev);
     void HandleSceneActionHooks(const SceneEvalAction& action);
@@ -629,8 +630,10 @@ private:
     mutable std::atomic<uint64_t> local_preview_last_render_us_{0};
     mutable std::atomic<uint64_t> local_preview_total_render_us_{0};
     mutable std::atomic<uint64_t> local_preview_max_render_us_{0};
-    mutable uint64_t local_preview_fps_win_start_us_{0};
-    mutable uint64_t local_preview_fps_win_frames_{0};
+    static constexpr size_t kLocalPreviewFpsRingCap = 64U;
+    mutable std::array<uint64_t, kLocalPreviewFpsRingCap> local_preview_ts_ring_{};
+    mutable size_t local_preview_ts_head_{0};
+    mutable size_t local_preview_ts_count_{0};
     mutable double local_preview_fps_{0.0};
 
     std::atomic<bool> local_preview_rec_active_{false};

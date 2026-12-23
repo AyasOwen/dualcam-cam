@@ -5925,6 +5925,148 @@ int main() {
         std::filesystem::remove_all(tmp_rec_dir, ec);
     }
 
+    // 55. Sliding 500ms LocalPreview FPS stability across mode switch + TriggerSnapshot absorbing
+    //     delayed TELE first frame after warm-up TIMEOUT_CONTINUE (and fail-closed on missing TELE)
+    {
+        class DelayedTeleMockSource final : public cam::ports::ICameraSource {
+        public:
+            DelayedTeleMockSource(cam::domain::CameraId cid, int delay_open_ms, bool stall_forever)
+                : cid_(cid), delay_open_ms_(delay_open_ms), stall_forever_(stall_forever) {}
+
+            CamResult Open(const cam::domain::CameraProfile& p) override {
+                prof_ = p;
+                open_ = true;
+                open_tp_ = std::chrono::steady_clock::now();
+                return CAM_RESULT_SUCCESS;
+            }
+            CamResult Close() override {
+                open_ = false;
+                return CAM_RESULT_SUCCESS;
+            }
+            CamResult ReadFrame(cam::domain::FrameBuffer& out_frame) override {
+                if (!open_) return CAM_RESULT_E_NOT_READY;
+                std::this_thread::sleep_for(std::chrono::milliseconds(16));
+                if (stall_forever_) {
+                    return CAM_RESULT_E_TIMEOUT;
+                }
+                if (delay_open_ms_ > 0) {
+                    const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                std::chrono::steady_clock::now() - open_tp_)
+                                                .count();
+                    if (elapsed_ms < delay_open_ms_) {
+                        return CAM_RESULT_E_TIMEOUT;
+                    }
+                }
+                const int w = prof_.width;
+                const int h = prof_.height;
+                out_frame.camera_id = cid_;
+                out_frame.seq = ++seq_;
+                out_frame.width = w;
+                out_frame.height = h;
+                out_frame.stride = w;
+                out_frame.uv_stride = w;
+                out_frame.format = cam::domain::PixelFormat::NV12;
+                out_frame.valid = true;
+                const auto now_us = static_cast<uint64_t>(
+                    std::chrono::duration_cast<std::chrono::microseconds>(
+                        std::chrono::steady_clock::now().time_since_epoch())
+                        .count());
+                out_frame.sof_ts_us = now_us;
+                out_frame.eof_ts_us = now_us;
+                out_frame.data.assign(static_cast<size_t>(w) * h * 3U / 2U, 128U);
+                out_frame.meta.exposure_ns = 10000000ULL;
+                out_frame.meta.analog_gain = 2.0f;
+                out_frame.meta.frame_duration_ns = 16666667ULL;
+                return CAM_RESULT_SUCCESS;
+            }
+            bool IsOpen() const override { return open_; }
+            cam::domain::CameraProfile GetActiveProfile() const override { return prof_; }
+
+        private:
+            cam::domain::CameraId cid_;
+            int delay_open_ms_{0};
+            bool stall_forever_{false};
+            cam::domain::CameraProfile prof_{};
+            std::atomic<bool> open_{false};
+            std::chrono::steady_clock::time_point open_tp_{};
+            uint64_t seq_{0};
+        };
+
+        const int W = 320;
+        const int H = 180;
+        const std::string tmp_snap_dir = "/tmp/cam_test_item10_snap";
+        std::error_code ec;
+        std::filesystem::remove_all(tmp_snap_dir, ec);
+        const std::string cfg_override_path =
+            std::filesystem::exists("config/cam_override_settings.txt")
+                ? "config/cam_override_settings.txt"
+                : "../config/cam_override_settings.txt";
+        auto cfg_p = std::make_shared<cam::adapters::outbound::TxtConfigProvider>(cfg_override_path);
+
+        // 55a: TELE takes 450ms after Open() to deliver its first frame (simulating warm-up
+        //      TIMEOUT_CONTINUE) -> TriggerSnapshot MUST wait and return BOTH W#>0 and T#>0!
+        {
+            auto w_src = std::make_shared<DelayedTeleMockSource>(cam::domain::CameraId::WIDE, 0, false);
+            auto t_src = std::make_shared<DelayedTeleMockSource>(cam::domain::CameraId::TELE, 450, false);
+            cam::application::DualCameraService svc_snap(
+                w_src, t_src, cfg_p, std::make_shared<MockKmdControl>(),
+                std::make_shared<MockComposer>(), tmp_snap_dir, 4);
+            cam::domain::CameraProfile wp{cam::domain::CameraId::WIDE, 0, W, H, 60, "WIDE"};
+            cam::domain::CameraProfile tp{cam::domain::CameraId::TELE, 1, W, H, 60, "TELE"};
+            REQUIRE(CAM_SUCCEEDED(svc_snap.Initialize(wp, tp)));
+            REQUIRE(CAM_SUCCEEDED(svc_snap.Start()));
+            REQUIRE(svc_snap.GetPowerMode() == cam::domain::SensorPowerMode::SINGLE_WIDE);
+
+            // Also verify LocalPreview sliding FPS stays live (~55-65fps) after mode switches
+            svc_snap.SetLocalPreviewDemand(true);
+            std::this_thread::sleep_for(std::chrono::milliseconds(150));
+
+            cam::application::SnapshotReport rep{};
+            CamResult snap_res = svc_snap.TriggerSnapshot(rep);
+            REQUIRE(CAM_SUCCEEDED(snap_res));
+            REQUIRE(rep.wide_seq > 0ULL);
+            REQUIRE(rep.tele_seq > 0ULL);
+            REQUIRE(!rep.wide_nv12_path.empty());
+            REQUIRE(!rep.tele_nv12_path.empty());
+            REQUIRE(std::filesystem::exists(rep.wide_nv12_path));
+            REQUIRE(std::filesystem::exists(rep.tele_nv12_path));
+
+            // Switch to DUAL_SYNC and let sliding 500ms window settle -> live FPS > 50fps
+            REQUIRE(CAM_SUCCEEDED(svc_snap.SetSatPowerSave(false)));
+            REQUIRE(CAM_SUCCEEDED(svc_snap.SetPowerMode(cam::domain::SensorPowerMode::DUAL_SYNC)));
+            std::this_thread::sleep_for(std::chrono::milliseconds(600));
+            const auto lp_st = svc_snap.GetLocalPreviewStats();
+            REQUIRE(lp_st.rendered_frames >= 20ULL);
+            REQUIRE(lp_st.preview_fps >= 50.0);
+
+            svc_snap.SetLocalPreviewDemand(false);
+            REQUIRE(svc_snap.GetLocalPreviewStats().preview_fps == 0.0);
+            REQUIRE(CAM_SUCCEEDED(svc_snap.Stop()));
+        }
+
+        // 55b: TELE opens cleanly but delivers 0 frames (permanently stalled) -> TriggerSnapshot
+        //      MUST fail closed with CAM_RESULT_E_NOT_READY instead of returning empty T#0 ()!
+        {
+            auto w_src = std::make_shared<DelayedTeleMockSource>(cam::domain::CameraId::WIDE, 0, false);
+            auto t_src = std::make_shared<DelayedTeleMockSource>(cam::domain::CameraId::TELE, 0, true);
+            cam::application::DualCameraService svc_fail(
+                w_src, t_src, cfg_p, std::make_shared<MockKmdControl>(),
+                std::make_shared<MockComposer>(), tmp_snap_dir, 4);
+            cam::domain::CameraProfile wp{cam::domain::CameraId::WIDE, 0, W, H, 60, "WIDE"};
+            cam::domain::CameraProfile tp{cam::domain::CameraId::TELE, 1, W, H, 60, "TELE"};
+            REQUIRE(CAM_SUCCEEDED(svc_fail.Initialize(wp, tp)));
+            REQUIRE(CAM_SUCCEEDED(svc_fail.Start()));
+            std::this_thread::sleep_for(std::chrono::milliseconds(80));
+            cam::application::SnapshotReport rep{};
+            CamResult snap_res = svc_fail.TriggerSnapshot(rep);
+            REQUIRE(snap_res == CAM_RESULT_E_NOT_READY);
+            REQUIRE(rep.tele_nv12_path.empty());
+            REQUIRE(CAM_SUCCEEDED(svc_fail.Stop()));
+        }
+
+        std::filesystem::remove_all(tmp_snap_dir, ec);
+    }
+
     std::cout << "[test_camera_core] ALL TESTS PASSED!\n";
     return 0;
 }

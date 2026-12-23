@@ -318,14 +318,16 @@ class TestCamTraceAnalyzerStrict(unittest.TestCase):
             self.assertFalse(g_nr.applied)
             self.assertEqual(g_nr.reason, "non-root")
 
-        # Root apply + refresh (late CAM1_Tele_KMD) + clean restore
+        # Root apply + refresh (late CAM1_Tele_KMD + numbered DRQ_Worker0..3) + clean restore
         fake_threads = {
             101: "CAM0_Wide_KMD",
             102: "CHI_ResultPipe",
             103: "CHI_PrevRender",
             104: "HTTP_Server",
+            106: "DRQ_Worker0",
+            107: "DRQ_Worker2",
         }
-        cur_sched = {tid: (os.SCHED_OTHER, 0) for tid in (101, 102, 103, 104, 105)}
+        cur_sched = {tid: (os.SCHED_OTHER, 0) for tid in (101, 102, 103, 104, 105, 106, 107)}
         set_calls = []
 
         def fake_getsched(tid):
@@ -352,17 +354,58 @@ class TestCamTraceAnalyzerStrict(unittest.TestCase):
                 self.assertEqual(cur_sched[102], (os.SCHED_FIFO, 8))
                 self.assertEqual(cur_sched[103], (os.SCHED_FIFO, 4))
                 self.assertEqual(cur_sched[104], (os.SCHED_OTHER, 0))
+                self.assertEqual(cur_sched[106], (os.SCHED_FIFO, 6))
+                self.assertEqual(cur_sched[107], (os.SCHED_FIFO, 6))
                 # Lazily spawned CAM1_Tele_KMD on DUAL_SYNC entry
                 fake_threads[105] = "CAM1_Tele_KMD"
                 g.refresh()
                 self.assertEqual(cur_sched[105], (os.SCHED_FIFO, 10))
             # All elevated threads cleanly restored on exit
             self.assertTrue(g.restored)
-            for tid in (101, 102, 103, 105):
+            for tid in (101, 102, 103, 105, 106, 107):
                 self.assertEqual(cur_sched[tid], (os.SCHED_OTHER, 0))
             summ = g.summary()
-            self.assertEqual(summ["threads_adjusted"], 4)
+            self.assertEqual(summ["threads_adjusted"], 6)
             self.assertTrue(summ["restored"])
+
+    def test_find_pid_handles_over_15_char_linux_comm_truncation_without_self_match(self):
+        from unittest import mock
+
+        self_pid = os.getpid()
+        calls = []
+
+        def fake_run(cmd, capture_output=True, text=True):
+            calls.append(cmd)
+            if cmd == ["pgrep", "-x", "camera_preview_"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout=f"{self_pid}\n42424\n51515\n", stderr="")
+            if cmd == ["pgrep", "-f", "camera_preview_app"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout=f"{self_pid}\n42424\n61616\n", stderr="")
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="")
+
+        fake_cmdlines = {
+            self_pid: ["python3", "scripts/cam_load_test.py", "camera_preview_app"],
+            42424: ["python3", "/tmp/helper.py", "camera_preview_app"],
+            51515: ["/home/aa/Camera/build/bin/camera_preview_app", "--port", "8080"],
+            61616: ["/home/aa/Camera/build/bin/camera_preview_app", "--port", "8080"],
+        }
+
+        with mock.patch.object(subprocess, "run", side_effect=fake_run), \
+             mock.patch.object(dbg, "_read_proc_cmdline", side_effect=lambda p: fake_cmdlines.get(p, [])):
+            # Exact match for 18-char process name matches truncated 15-char comm + cmdline basename
+            self.assertEqual(dbg._find_pid("camera_preview_app", exact=True), 51515)
+            self.assertIn(["pgrep", "-x", "camera_preview_"], calls)
+
+        # Fallback to pgrep -f when comm was renamed, still strictly rejecting python wrapper scripts
+        def fake_run_fallback(cmd, capture_output=True, text=True):
+            if cmd == ["pgrep", "-x", "camera_preview_"]:
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="")
+            if cmd == ["pgrep", "-f", "camera_preview_app"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout=f"{self_pid}\n42424\n61616\n", stderr="")
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="")
+
+        with mock.patch.object(subprocess, "run", side_effect=fake_run_fallback), \
+             mock.patch.object(dbg, "_read_proc_cmdline", side_effect=lambda p: fake_cmdlines.get(p, [])):
+            self.assertEqual(dbg._find_pid("camera_preview_app", exact=True), 61616)
 
 
 if __name__ == "__main__":
