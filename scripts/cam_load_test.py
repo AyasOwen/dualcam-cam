@@ -144,6 +144,7 @@ class CameraRtGuard:
     DEFAULT_THREAD_PRIOS = {
         "CAM0_Wide_KMD": 10,
         "CAM1_Tele_KMD": 10,
+        "EglStrmComm": 9,
         "CHI_ResultPipe": 8,
         "CHI_ReqSubmit": 7,
         "DRQ_Worker": 6,
@@ -183,8 +184,10 @@ class CameraRtGuard:
         prio = self.thread_prios.get(comm)
         if prio is not None:
             return prio
-        # Support numbered worker thread pools such as DRQ_Worker0..DRQ_Worker3
+        # Support numbered worker thread pools (DRQ_Worker0..3) and libargus EGLStream IPC relays (EglStrmComm*)
         for prefix, p in self.thread_prios.items():
+            if prefix == "EglStrmComm" and comm.startswith(prefix):
+                return p
             if comm.startswith(prefix) and comm[len(prefix) :].isdigit():
                 return p
         return None

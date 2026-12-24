@@ -47,6 +47,23 @@ bool IsPhotoWorkerThreadName(const char* comm) noexcept {
     return (std::strcmp(comm, "CHI_PhotoWorker") == 0);
 }
 
+void ElevateTidModerateRt(pid_t tid, int fifo_prio, int fallback_nice) noexcept {
+    const int clamped_prio = ClampModerateRtPriority(fifo_prio);
+    const int cur_pol = ::sched_getscheduler(tid);
+    struct sched_param cur_sp{};
+    if (cur_pol == SCHED_FIFO && ::sched_getparam(tid, &cur_sp) == 0 &&
+        cur_sp.sched_priority >= clamped_prio) {
+        return;
+    }
+    struct sched_param sp{};
+    sp.sched_priority = clamped_prio;
+    if (::sched_setscheduler(tid, SCHED_FIFO, &sp) == 0) {
+        return;
+    }
+    const int target_nice = (fallback_nice < -20) ? -20 : ((fallback_nice > 0) ? 0 : fallback_nice);
+    (void)::setpriority(PRIO_PROCESS, static_cast<id_t>(tid), target_nice);
+}
+
 bool BuildCoreSubsetCpuSet(const int* cores, size_t count, cpu_set_t& out_set) noexcept {
     if (!cores || count == 0U) {
         return false;
@@ -207,6 +224,11 @@ bool DemoteCurrentThreadPriority(const char* thread_name,
     return policy_applied || nice_applied;
 }
 
+bool IsEglStreamCommThreadName(const char* comm) noexcept {
+    if (!comm) return false;
+    return (std::strncmp(comm, "EglStrmComm", 11) == 0);
+}
+
 size_t EnforceProcessNonKmdAffinity() noexcept {
     cpu_set_t cpuset;
     if (!BuildNonSensorCpuSet(cpuset)) {
@@ -242,10 +264,15 @@ size_t EnforceProcessNonKmdAffinity() noexcept {
         if (IsKmdSensorThreadName(comm)) {
             continue;
         }
+        const pid_t tid = static_cast<pid_t>(tid_l);
         const cpu_set_t* target_set =
             (has_photo_cpuset && IsPhotoWorkerThreadName(comm)) ? &photo_cpuset : &cpuset;
-        if (::sched_setaffinity(static_cast<pid_t>(tid_l), sizeof(*target_set), target_set) == 0) {
+        if (::sched_setaffinity(tid, sizeof(*target_set), target_set) == 0) {
             ++pinned;
+        }
+        // Protect libargus internal EglStrmComm* IPC relays from kcompactd0/CPU-storm preemption
+        if (IsEglStreamCommThreadName(comm)) {
+            ElevateTidModerateRt(tid, kEglStreamCommFifoPrio, -15);
         }
     }
     ::closedir(dir);

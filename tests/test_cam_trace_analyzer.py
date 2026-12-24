@@ -300,10 +300,11 @@ class TestCamTraceAnalyzerStrict(unittest.TestCase):
     def test_camera_rt_guard_clamp_apply_refresh_restore(self):
         from unittest import mock
 
-        # Priority clamping strictly <= 10 and default KMD=10 mapping
+        # Priority clamping strictly <= 10 and default KMD=10 / EglStrmComm=9 mapping
         rt_default = load_test.CameraRtGuard()
         self.assertEqual(rt_default.thread_prios.get("CAM0_Wide_KMD"), 10)
         self.assertEqual(rt_default.thread_prios.get("CAM1_Tele_KMD"), 10)
+        self.assertEqual(rt_default.thread_prios.get("EglStrmComm"), 9)
         self.assertLessEqual(max(rt_default.thread_prios.values()), 10)
 
         rt_clamped = load_test.CameraRtGuard(thread_prios={"CAM0_Wide_KMD": 55, "CHI_PrevRender": 0})
@@ -318,7 +319,7 @@ class TestCamTraceAnalyzerStrict(unittest.TestCase):
             self.assertFalse(g_nr.applied)
             self.assertEqual(g_nr.reason, "non-root")
 
-        # Root apply + refresh (late CAM1_Tele_KMD + numbered DRQ_Worker0..3) + clean restore
+        # Root apply + refresh (late CAM1_Tele_KMD + numbered DRQ_Worker0..3 + EglStrmComm*) + clean restore
         fake_threads = {
             101: "CAM0_Wide_KMD",
             102: "CHI_ResultPipe",
@@ -326,8 +327,9 @@ class TestCamTraceAnalyzerStrict(unittest.TestCase):
             104: "HTTP_Server",
             106: "DRQ_Worker0",
             107: "DRQ_Worker2",
+            108: "EglStrmComm*021",
         }
-        cur_sched = {tid: (os.SCHED_OTHER, 0) for tid in (101, 102, 103, 104, 105, 106, 107)}
+        cur_sched = {tid: (os.SCHED_OTHER, 0) for tid in (101, 102, 103, 104, 105, 106, 107, 108, 109)}
         set_calls = []
 
         def fake_getsched(tid):
@@ -356,16 +358,19 @@ class TestCamTraceAnalyzerStrict(unittest.TestCase):
                 self.assertEqual(cur_sched[104], (os.SCHED_OTHER, 0))
                 self.assertEqual(cur_sched[106], (os.SCHED_FIFO, 6))
                 self.assertEqual(cur_sched[107], (os.SCHED_FIFO, 6))
-                # Lazily spawned CAM1_Tele_KMD on DUAL_SYNC entry
+                self.assertEqual(cur_sched[108], (os.SCHED_FIFO, 9))
+                # Lazily spawned CAM1_Tele_KMD & EglStrmComm*A81 on DUAL_SYNC / StillStream entry
                 fake_threads[105] = "CAM1_Tele_KMD"
+                fake_threads[109] = "EglStrmComm*A81"
                 g.refresh()
                 self.assertEqual(cur_sched[105], (os.SCHED_FIFO, 10))
+                self.assertEqual(cur_sched[109], (os.SCHED_FIFO, 9))
             # All elevated threads cleanly restored on exit
             self.assertTrue(g.restored)
-            for tid in (101, 102, 103, 105, 106, 107):
+            for tid in (101, 102, 103, 105, 106, 107, 108, 109):
                 self.assertEqual(cur_sched[tid], (os.SCHED_OTHER, 0))
             summ = g.summary()
-            self.assertEqual(summ["threads_adjusted"], 6)
+            self.assertEqual(summ["threads_adjusted"], 8)
             self.assertTrue(summ["restored"])
 
     def test_find_pid_handles_over_15_char_linux_comm_truncation_without_self_match(self):

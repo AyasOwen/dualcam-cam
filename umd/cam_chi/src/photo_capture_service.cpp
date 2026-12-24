@@ -1,10 +1,10 @@
 #include "cam_chi/photo_capture_service.hpp"
 
-#include <malloc.h>
 #include <pthread.h>
 #include <sched.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -76,6 +76,8 @@ CamResult PhotoCaptureService::Stop() {
     }
     work_bgr_.release();
     std::vector<uint8_t>().swap(work_jpg_);
+    work_aeb_bgr_.clear();
+    work_mertens_.Release();
     {
         std::lock_guard<std::mutex> lock(zsl_mtx_);
         zsl_ring_.clear();
@@ -108,6 +110,13 @@ void PhotoCaptureService::ClearZsl() {
 
 CamResult PhotoCaptureService::FuseMertensFast(const std::vector<cv::Mat>& bgr_list,
                                                cv::Mat& out_bgr) {
+    MertensScratch local_scratch;
+    return FuseMertensFastWithScratch(bgr_list, out_bgr, local_scratch);
+}
+
+CamResult PhotoCaptureService::FuseMertensFastWithScratch(const std::vector<cv::Mat>& bgr_list,
+                                                          cv::Mat& out_bgr,
+                                                          MertensScratch& scratch) {
     if (bgr_list.size() < 2U) {
         return CAM_RESULT_E_INVALID_PARAM;
     }
@@ -122,7 +131,7 @@ CamResult PhotoCaptureService::FuseMertensFast(const std::vector<cv::Mat>& bgr_l
         }
     }
 
-    // Small images: direct 3-level pyramid without half-res split
+    // Small images: direct average without half-res split
     if (full_sz.width < 32 || full_sz.height < 32) {
         cv::Mat acc(full_sz, CV_32FC3, cv::Scalar(0, 0, 0));
         const float w = 1.0f / static_cast<float>(N);
@@ -145,24 +154,102 @@ CamResult PhotoCaptureService::FuseMertensFast(const std::vector<cv::Mat>& bgr_l
         return lut;
     }();
 
-    // 1. Half-resolution downscale (4x fewer pixels -> ~10x faster Laplacian pyramid & ~70% less peak RAM)
-    std::vector<cv::Mat> half_u8(N);
-    for (size_t k = 0; k < N; ++k) {
-        cv::pyrDown(bgr_list[k], half_u8[k]);
+    const int hw = std::max(1, (full_sz.width + 1) / 2);
+    const int hh = std::max(1, (full_sz.height + 1) / 2);
+    const cv::Size half_sz(hw, hh);
+
+    int n_levels = 1;
+    int min_dim = std::min(hw, hh);
+    while (min_dim >= 32 && n_levels < 5) {
+        min_dim /= 2;
+        ++n_levels;
     }
-    const int hw = half_u8[0].cols;
-    const int hh = half_u8[0].rows;
+    std::array<cv::Size, 5> lvl_sz{};
+    {
+        cv::Size sz = half_sz;
+        for (int lvl = 0; lvl < n_levels; ++lvl) {
+            lvl_sz[static_cast<size_t>(lvl)] = sz;
+            sz = cv::Size((sz.width + 1) / 2, (sz.height + 1) / 2);
+        }
+    }
 
-    // 2. Single-pass LUT-accelerated Mertens weights (contrast * saturation * well-exposedness) at half-res
+    // Single contiguous 64B-aligned slab backing all half-res intermediate buffers:
+    // eliminates ~25 per-HDR cv::Mat mmap()/munmap() calls that trigger mm->mmap_lock PI stalls!
+    auto align64 = [](size_t n) noexcept -> size_t { return (n + 63U) & ~static_cast<size_t>(63U); };
+    const size_t px_half = static_cast<size_t>(hw) * static_cast<size_t>(hh);
+    const size_t px_lvl1 = (n_levels > 1)
+                               ? (static_cast<size_t>(lvl_sz[1].width) * static_cast<size_t>(lvl_sz[1].height))
+                               : 0U;
+    size_t slab_bytes = 64U;
+    slab_bytes += N * align64(px_half * 3U);                   // half_u8[N]
+    slab_bytes += N * align64(px_half * sizeof(float));        // weights[N]
+    slab_bytes += N * align64(px_half);                        // w_half_u8[N]
+    slab_bytes += align64(px_half * sizeof(float));            // weight_sum
+    slab_bytes += align64(px_half);                            // gray
+    slab_bytes += align64(px_half * sizeof(int16_t));          // lap16
+    for (int lvl = 0; lvl < n_levels; ++lvl) {
+        const size_t px = static_cast<size_t>(lvl_sz[static_cast<size_t>(lvl)].width) *
+                          static_cast<size_t>(lvl_sz[static_cast<size_t>(lvl)].height);
+        slab_bytes += align64(px * 3U * sizeof(float));        // res_pyr[lvl]
+    }
+    slab_bytes += align64(px_half * 3U * sizeof(float));       // img_buf_a
+    slab_bytes += align64(px_lvl1 * 3U * sizeof(float));       // img_buf_b
+    slab_bytes += align64(px_half * 3U * sizeof(float));       // up_buf
+    slab_bytes += align64(px_lvl1 * sizeof(float));            // w_buf_a
+    slab_bytes += align64(px_lvl1 * sizeof(float));            // w_buf_b
+    slab_bytes += align64(px_half * 3U);                       // fused_half_u8
+
+    if (scratch.slab.size() < slab_bytes) {
+        scratch.slab.resize(slab_bytes);
+    }
+    uintptr_t raw_base = reinterpret_cast<uintptr_t>(scratch.slab.data());
+    uint8_t* cursor = reinterpret_cast<uint8_t*>((raw_base + 63U) & ~static_cast<uintptr_t>(63U));
+    auto alloc_bytes = [&](size_t bytes) noexcept -> uint8_t* {
+        uint8_t* p = cursor;
+        cursor += align64(bytes);
+        return p;
+    };
+
+    std::vector<cv::Mat> half_u8(N);
     std::vector<cv::Mat> weights(N);
-    cv::Mat weight_sum(hh, hw, CV_32FC1, cv::Scalar(1e-6f));
-    cv::Mat gray(hh, hw, CV_8UC1);
-    cv::Mat lap16(hh, hw, CV_16SC1);
+    std::vector<cv::Mat> w_half_u8(N);
+    for (size_t k = 0; k < N; ++k) {
+        half_u8[k] = cv::Mat(half_sz, CV_8UC3, alloc_bytes(px_half * 3U));
+    }
+    for (size_t k = 0; k < N; ++k) {
+        weights[k] = cv::Mat(half_sz, CV_32FC1, alloc_bytes(px_half * sizeof(float)));
+    }
+    for (size_t k = 0; k < N; ++k) {
+        w_half_u8[k] = cv::Mat(half_sz, CV_8UC1, alloc_bytes(px_half));
+    }
+    cv::Mat weight_sum(half_sz, CV_32FC1, alloc_bytes(px_half * sizeof(float)));
+    cv::Mat gray(half_sz, CV_8UC1, alloc_bytes(px_half));
+    cv::Mat lap16(half_sz, CV_16SC1, alloc_bytes(px_half * sizeof(int16_t)));
 
+    std::array<cv::Mat, 5> res_pyr{};
+    for (int lvl = 0; lvl < n_levels; ++lvl) {
+        const cv::Size sz = lvl_sz[static_cast<size_t>(lvl)];
+        const size_t px = static_cast<size_t>(sz.width) * static_cast<size_t>(sz.height);
+        res_pyr[static_cast<size_t>(lvl)] = cv::Mat(sz, CV_32FC3, alloc_bytes(px * 3U * sizeof(float)));
+        res_pyr[static_cast<size_t>(lvl)].setTo(cv::Scalar(0.0f, 0.0f, 0.0f));
+    }
+    uint8_t* const img_buf_a = alloc_bytes(px_half * 3U * sizeof(float));
+    uint8_t* const img_buf_b = alloc_bytes(px_lvl1 * 3U * sizeof(float));
+    uint8_t* const up_buf = alloc_bytes(px_half * 3U * sizeof(float));
+    uint8_t* const w_buf_a = alloc_bytes(px_lvl1 * sizeof(float));
+    uint8_t* const w_buf_b = alloc_bytes(px_lvl1 * sizeof(float));
+    cv::Mat fused_half_u8(half_sz, CV_8UC3, alloc_bytes(px_half * 3U));
+
+    // 1. Half-resolution box downscale (INTER_AREA: exact 2x2 average, ~3x faster than 5x5 pyrDown)
+    for (size_t k = 0; k < N; ++k) {
+        cv::resize(bgr_list[k], half_u8[k], half_sz, 0.0, 0.0, cv::INTER_AREA);
+    }
+
+    // 2. Single-pass LUT-accelerated Mertens weights (contrast * saturation * well-exposedness)
+    weight_sum.setTo(cv::Scalar(1e-6f));
     for (size_t k = 0; k < N; ++k) {
         cv::cvtColor(half_u8[k], gray, cv::COLOR_BGR2GRAY);
         cv::Laplacian(gray, lap16, CV_16S, 1);
-        weights[k].create(hh, hw, CV_32FC1);
 
         for (int y = 0; y < hh; ++y) {
             const uint8_t* __restrict__ bgr = half_u8[k].ptr<uint8_t>(y);
@@ -173,13 +260,10 @@ CamResult PhotoCaptureService::FuseMertensFast(const std::vector<cv::Mat>& bgr_l
                 const int b = bgr[x * 3 + 0];
                 const int g = bgr[x * 3 + 1];
                 const int r = bgr[x * 3 + 2];
-                // Contrast (floor 0.02 so flat sky/walls still follow well-exposedness cleanly)
                 const float c = static_cast<float>(std::abs(static_cast<int>(lap[x]))) * (1.0f / 255.0f) + 0.02f;
-                // Saturation approximation (range/255 avoids per-pixel sqrt while matching stddev closely)
                 const int mx = std::max(b, std::max(g, r));
                 const int mn = std::min(b, std::min(g, r));
                 const float s = static_cast<float>(mx - mn) * (1.0f / 255.0f) + 0.02f;
-                // Well-exposedness via 256-entry L1-resident LUT (0 expf() calls per pixel!)
                 const float e = kExpLut[static_cast<size_t>(b)] *
                                 kExpLut[static_cast<size_t>(g)] *
                                 kExpLut[static_cast<size_t>(r)];
@@ -190,84 +274,143 @@ CamResult PhotoCaptureService::FuseMertensFast(const std::vector<cv::Mat>& bgr_l
         }
     }
 
-    // Normalize weights so sum_k W_k(x,y) == 1.0
-    for (size_t k = 0; k < N; ++k) {
-        cv::divide(weights[k], weight_sum, weights[k]);
-    }
-
-    // 3. Multi-scale Laplacian Pyramid Exposure Fusion at half-res (capped at 5 levels -> <15ms!)
-    int n_levels = 1;
-    int min_dim = std::min(hw, hh);
-    while (min_dim >= 32 && n_levels < 5) {
-        min_dim /= 2;
-        ++n_levels;
-    }
-
-    std::vector<cv::Mat> res_pyr(static_cast<size_t>(n_levels));
-    {
-        cv::Size sz(hw, hh);
-        for (int lvl = 0; lvl < n_levels; ++lvl) {
-            res_pyr[static_cast<size_t>(lvl)] = cv::Mat::zeros(sz, CV_32FC3);
-            sz = cv::Size((sz.width + 1) / 2, (sz.height + 1) / 2);
-        }
-    }
-
-    std::vector<cv::Mat> img_pyr(static_cast<size_t>(n_levels));
-    std::vector<cv::Mat> w_pyr(static_cast<size_t>(n_levels));
-    cv::Mat up_tmp, band, w3_f, wband;
-    for (size_t k = 0; k < N; ++k) {
-        half_u8[k].convertTo(img_pyr[0], CV_32FC3, 1.0 / 255.0);
-        w_pyr[0] = weights[k];
-        for (int lvl = 1; lvl < n_levels; ++lvl) {
-            cv::pyrDown(img_pyr[static_cast<size_t>(lvl - 1)], img_pyr[static_cast<size_t>(lvl)]);
-            cv::pyrDown(w_pyr[static_cast<size_t>(lvl - 1)], w_pyr[static_cast<size_t>(lvl)]);
-        }
-        // Accumulate Laplacian levels 0..n_levels-2 and coarsest Gaussian level n_levels-1
-        // using OpenCV's NEON-vectorized cv::multiply / cv::add (fast even under -O0 builds!)
-        for (int lvl = 0; lvl < n_levels; ++lvl) {
-            if (lvl + 1 < n_levels) {
-                cv::pyrUp(img_pyr[static_cast<size_t>(lvl + 1)], up_tmp,
-                          img_pyr[static_cast<size_t>(lvl)].size());
-                cv::subtract(img_pyr[static_cast<size_t>(lvl)], up_tmp, band);
-            } else {
-                band = img_pyr[static_cast<size_t>(lvl)];
+    // Normalize weights and populate 8-bit weight maps for Stage 4 in one pass
+    for (int y = 0; y < hh; ++y) {
+        const float* __restrict__ srow = weight_sum.ptr<float>(y);
+        for (size_t k = 0; k < N; ++k) {
+            float* __restrict__ wrow = weights[k].ptr<float>(y);
+            uint8_t* __restrict__ w8row = w_half_u8[k].ptr<uint8_t>(y);
+            for (int x = 0; x < hw; ++x) {
+                const float wn = wrow[x] / srow[x];
+                wrow[x] = wn;
+                const int wi = static_cast<int>(wn * 255.0f + 0.5f);
+                w8row[x] = static_cast<uint8_t>(wi < 0 ? 0 : (wi > 255 ? 255 : wi));
             }
-            cv::cvtColor(w_pyr[static_cast<size_t>(lvl)], w3_f, cv::COLOR_GRAY2BGR);
-            cv::multiply(band, w3_f, wband);
-            cv::add(res_pyr[static_cast<size_t>(lvl)], wband, res_pyr[static_cast<size_t>(lvl)]);
         }
     }
 
-    // Collapse half-res Laplacian pyramid
-    cv::Mat fused_half = res_pyr[static_cast<size_t>(n_levels - 1)];
-    for (int lvl = n_levels - 2; lvl >= 0; --lvl) {
-        cv::pyrUp(fused_half, up_tmp, res_pyr[static_cast<size_t>(lvl)].size());
-        cv::add(up_tmp, res_pyr[static_cast<size_t>(lvl)], fused_half);
-    }
-    cv::min(fused_half, 1.0f, fused_half);
-    cv::max(fused_half, 0.0f, fused_half);
-    cv::Mat fused_half_u8;
-    fused_half.convertTo(fused_half_u8, CV_8UC3, 255.0);
-
-    // 4. Full-res Level-0 Detail Reconstruction (mathematically equivalent to Level 0 of full-res
-    //    Mertens pyramid: out_full = pyrUp(fused_half) + sum_k G0(W_k) * (I_k - pyrUp(G1(I_k))),
-    //    using OpenCV NEON-vectorized CV_16SC3 arithmetic with ZERO 1280x720 CV_32FC3 allocations!)
-    cv::Mat base_full;
-    cv::pyrUp(fused_half_u8, base_full, full_sz);
-
-    cv::Mat detail_acc(full_sz, CV_16SC3, cv::Scalar(0, 0, 0));
-    cv::Mat up_u8, diff16, w_half_u8, w_full_u8, w3_u8, wdiff16;
+    // 3. Multi-scale Laplacian Pyramid Exposure Fusion at half-res (fused accumulate, 0 heap allocs!)
     for (size_t k = 0; k < N; ++k) {
-        cv::pyrUp(half_u8[k], up_u8, full_sz);
-        cv::subtract(bgr_list[k], up_u8, diff16, cv::noArray(), CV_16SC3);
-        weights[k].convertTo(w_half_u8, CV_8UC1, 255.0);
-        cv::resize(w_half_u8, w_full_u8, full_sz, 0, 0, cv::INTER_LINEAR);
-        cv::cvtColor(w_full_u8, w3_u8, cv::COLOR_GRAY2BGR);
-        cv::multiply(diff16, w3_u8, wdiff16, 1.0 / 255.0, CV_16SC3);
-        cv::add(detail_acc, wdiff16, detail_acc);
+        cv::Mat cur_img(lvl_sz[0], CV_32FC3, img_buf_a);
+        half_u8[k].convertTo(cur_img, CV_32FC3, 1.0 / 255.0);
+        cv::Mat cur_w = weights[k];
+        uint8_t* nxt_img_ptr = img_buf_b;
+        uint8_t* alt_img_ptr = img_buf_a;
+        uint8_t* nxt_w_ptr = w_buf_a;
+        uint8_t* alt_w_ptr = w_buf_b;
+
+        for (int lvl = 0; lvl < n_levels; ++lvl) {
+            const cv::Size csz = lvl_sz[static_cast<size_t>(lvl)];
+            cv::Mat& dst_res = res_pyr[static_cast<size_t>(lvl)];
+            if (lvl + 1 < n_levels) {
+                const cv::Size nsz = lvl_sz[static_cast<size_t>(lvl + 1)];
+                cv::Mat nxt_img(nsz, CV_32FC3, nxt_img_ptr);
+                cv::pyrDown(cur_img, nxt_img, nsz);
+                cv::Mat up_img(csz, CV_32FC3, up_buf);
+                cv::pyrUp(nxt_img, up_img, csz);
+
+                for (int y = 0; y < csz.height; ++y) {
+                    const float* __restrict__ cp = cur_img.ptr<float>(y);
+                    const float* __restrict__ up = up_img.ptr<float>(y);
+                    const float* __restrict__ wp = cur_w.ptr<float>(y);
+                    float* __restrict__ rp = dst_res.ptr<float>(y);
+                    for (int x = 0; x < csz.width; ++x) {
+                        const float wv = wp[x];
+                        const int x3 = x * 3;
+                        rp[x3 + 0] += (cp[x3 + 0] - up[x3 + 0]) * wv;
+                        rp[x3 + 1] += (cp[x3 + 1] - up[x3 + 1]) * wv;
+                        rp[x3 + 2] += (cp[x3 + 2] - up[x3 + 2]) * wv;
+                    }
+                }
+
+                cv::Mat nxt_w(nsz, CV_32FC1, nxt_w_ptr);
+                cv::pyrDown(cur_w, nxt_w, nsz);
+                cur_img = nxt_img;
+                cur_w = nxt_w;
+                std::swap(nxt_img_ptr, alt_img_ptr);
+                std::swap(nxt_w_ptr, alt_w_ptr);
+            } else {
+                for (int y = 0; y < csz.height; ++y) {
+                    const float* __restrict__ cp = cur_img.ptr<float>(y);
+                    const float* __restrict__ wp = cur_w.ptr<float>(y);
+                    float* __restrict__ rp = dst_res.ptr<float>(y);
+                    for (int x = 0; x < csz.width; ++x) {
+                        const float wv = wp[x];
+                        const int x3 = x * 3;
+                        rp[x3 + 0] += cp[x3 + 0] * wv;
+                        rp[x3 + 1] += cp[x3 + 1] * wv;
+                        rp[x3 + 2] += cp[x3 + 2] * wv;
+                    }
+                }
+            }
+        }
     }
 
-    cv::add(base_full, detail_acc, out_bgr, cv::noArray(), CV_8UC3);
+    // Collapse half-res Laplacian pyramid in-place into res_pyr[0]
+    for (int lvl = n_levels - 2; lvl >= 0; --lvl) {
+        const cv::Size csz = lvl_sz[static_cast<size_t>(lvl)];
+        cv::Mat up_img(csz, CV_32FC3, up_buf);
+        cv::pyrUp(res_pyr[static_cast<size_t>(lvl + 1)], up_img, csz);
+        cv::add(up_img, res_pyr[static_cast<size_t>(lvl)], res_pyr[static_cast<size_t>(lvl)]);
+    }
+    for (int y = 0; y < hh; ++y) {
+        const float* __restrict__ src = res_pyr[0].ptr<float>(y);
+        uint8_t* __restrict__ dst = fused_half_u8.ptr<uint8_t>(y);
+        const int n3 = hw * 3;
+        for (int i = 0; i < n3; ++i) {
+            const float v = src[i];
+            const int iv = (v <= 0.0f) ? 0 : ((v >= 1.0f) ? 255 : static_cast<int>(v * 255.0f + 0.5f));
+            dst[i] = static_cast<uint8_t>(iv);
+        }
+    }
+
+    // 4. Zero-Allocation Full-Res Level-0 Detail Reconstruction:
+    //    out = INTER_LINEAR(fused_half) + sum_k W_k * (I_k - INTER_LINEAR(half_u8[k]))
+    //    Replaces 25.8MB of full-res CV_16SC3/CV_8UC3 intermediates with a single cache-hot pass!
+    out_bgr.create(full_sz, CV_8UC3);
+    cv::resize(fused_half_u8, out_bgr, full_sz, 0.0, 0.0, cv::INTER_LINEAR);
+
+    std::vector<const uint8_t*> bgr_r(N);
+    std::vector<const uint8_t*> h0_r(N);
+    std::vector<const uint8_t*> h1_r(N);
+    std::vector<const uint8_t*> w_r(N);
+
+    for (int y = 0; y < full_sz.height; ++y) {
+        const int hy0 = std::min(hh - 1, y >> 1);
+        const int hy1 = (y & 1) ? std::min(hh - 1, hy0 + 1) : std::max(0, hy0 - 1);
+        uint8_t* __restrict__ out_row = out_bgr.ptr<uint8_t>(y);
+        for (size_t k = 0; k < N; ++k) {
+            bgr_r[k] = bgr_list[k].ptr<uint8_t>(y);
+            h0_r[k] = half_u8[k].ptr<uint8_t>(hy0);
+            h1_r[k] = half_u8[k].ptr<uint8_t>(hy1);
+            w_r[k] = w_half_u8[k].ptr<uint8_t>(hy0);
+        }
+        for (int x = 0; x < full_sz.width; ++x) {
+            const int hx0 = std::min(hw - 1, x >> 1);
+            const int hx1 = (x & 1) ? std::min(hw - 1, hx0 + 1) : std::max(0, hx0 - 1);
+            const int i0 = hx0 * 3;
+            const int i1 = hx1 * 3;
+            const int x3 = x * 3;
+            int acc0 = 0;
+            int acc1 = 0;
+            int acc2 = 0;
+            for (size_t k = 0; k < N; ++k) {
+                const int wk = static_cast<int>(w_r[k][hx0]);
+                const uint8_t* __restrict__ r0 = h0_r[k];
+                const uint8_t* __restrict__ r1 = h1_r[k];
+                const uint8_t* __restrict__ br = bgr_r[k];
+                const int lp0 = (9 * r0[i0 + 0] + 3 * r0[i1 + 0] + 3 * r1[i0 + 0] + r1[i1 + 0] + 8) >> 4;
+                const int lp1 = (9 * r0[i0 + 1] + 3 * r0[i1 + 1] + 3 * r1[i0 + 1] + r1[i1 + 1] + 8) >> 4;
+                const int lp2 = (9 * r0[i0 + 2] + 3 * r0[i1 + 2] + 3 * r1[i0 + 2] + r1[i1 + 2] + 8) >> 4;
+                acc0 += wk * (static_cast<int>(br[x3 + 0]) - lp0);
+                acc1 += wk * (static_cast<int>(br[x3 + 1]) - lp1);
+                acc2 += wk * (static_cast<int>(br[x3 + 2]) - lp2);
+            }
+            out_row[x3 + 0] = static_cast<uint8_t>(detail::ClampByte(static_cast<int>(out_row[x3 + 0]) + ((acc0 + 128) >> 8)));
+            out_row[x3 + 1] = static_cast<uint8_t>(detail::ClampByte(static_cast<int>(out_row[x3 + 1]) + ((acc1 + 128) >> 8)));
+            out_row[x3 + 2] = static_cast<uint8_t>(detail::ClampByte(static_cast<int>(out_row[x3 + 2]) + ((acc2 + 128) >> 8)));
+        }
+    }
     return CAM_RESULT_SUCCESS;
 }
 
@@ -467,14 +610,9 @@ void PhotoCaptureService::WorkerLoop() {
         }
 
         domain::PhotoCaptureStatus result = ExecuteJob(std::move(job));
-        // Gently reclaim temporary Mertens HDR / AEB scratch buffers (2MB pad) ONLY after HDR/AEB
-        // captures; skipping ZSL avoids frequent mmap_lock contention stalling CAM0_Wide_KMD!
-        const bool is_hdr_capture =
-            (result.aeb_frames_used > 0) ||
-            (result.executed_mode.rfind("HDR", 0) == 0);
-        if (is_hdr_capture) {
-            (void)::malloc_trim(2 * 1024 * 1024);
-        }
+        // Scratch buffers (work_bgr_, work_jpg_, work_aeb_bgr_, work_mertens_) are reused across
+        // captures and released cleanly in Stop(); avoiding runtime malloc_trim() eliminates
+        // mm->mmap_lock write-lock priority inversion against 60fps CAM0_Wide_KMD under CPU storm.
 
         {
             std::lock_guard<std::mutex> lock(job_mtx_);
@@ -528,55 +666,74 @@ domain::PhotoCaptureStatus PhotoCaptureService::ExecuteJob(CaptureJob&& job) {
         CamResult aeb_res = job.primary_source->CaptureAebBurst(evs, aeb_frames, 1800);
         if (job.aeb_gate_cb) job.aeb_gate_cb(false);
 
-        std::vector<cv::Mat> bgr_list;
-        bgr_list.reserve(3);
+        // Reuse worker-owned work_aeb_bgr_ slots (0 mmap/munmap per HDR capture!)
+        if (work_aeb_bgr_.size() < 3U) {
+            work_aeb_bgr_.resize(3U);
+        }
+        size_t bgr_count = 0U;
         for (const auto& fb : aeb_frames) {
-            cv::Mat bgr;
-            if (Nv12ToBgrZeroCopy(fb, bgr)) {
-                bgr_list.push_back(std::move(bgr));
+            if (bgr_count >= work_aeb_bgr_.size()) {
+                work_aeb_bgr_.emplace_back();
+            }
+            if (Nv12ToBgrZeroCopy(fb, work_aeb_bgr_[bgr_count])) {
+                ++bgr_count;
             }
         }
+        if (!aeb_frames.empty()) {
+            tele_isp_gain = aeb_frames.back().meta.isp_digital_gain;
+            if (job.save_nv12 && aeb_frames.back().HasValidPixels()) {
+                st.nv12_path = dir + "/photo_" + ts + "_hdr_" + std::to_string(job.capture_id) +
+                               detail::PixelFormatFileExt(aeb_frames.back().format);
+                (void)adapters::outbound::YuvFileStorage::SaveFrameNv12(aeb_frames.back(), st.nv12_path);
+            }
+        }
+        // Return all StillStream DMA-BUF ring slots BEFORE Mertens fusion (<2ms hold!)
+        aeb_frames.clear();
 
         // Graceful fallback: if StillStream missed a frame, fill from ZSL preview ring!
-        if (bgr_list.size() > 0 && bgr_list.size() < 3 && zsl_best) {
+        if (bgr_count > 0U && bgr_count < 3U && zsl_best) {
             const domain::FrameBuffer& zp =
                 zsl_best->wide.HasValidPixels() ? zsl_best->wide : zsl_best->tele;
-            cv::Mat z_bgr;
-            if (Nv12ToBgrZeroCopy(zp, z_bgr)) {
-                if (z_bgr.size() != bgr_list[0].size()) {
-                    cv::resize(z_bgr, z_bgr, bgr_list[0].size(), 0, 0, cv::INTER_CUBIC);
+            cv::Mat& dst_slot = work_aeb_bgr_[bgr_count];
+            if (Nv12ToBgrZeroCopy(zp, dst_slot)) {
+                if (dst_slot.size() != work_aeb_bgr_[0].size()) {
+                    cv::Mat resized;
+                    cv::resize(dst_slot, resized, work_aeb_bgr_[0].size(), 0, 0, cv::INTER_CUBIC);
+                    dst_slot = std::move(resized);
                 }
-                bgr_list.push_back(std::move(z_bgr));
+                ++bgr_count;
                 hdr_degraded = true;
                 UMD_LOG(UMD_LOG_CAPTURE,
                         "AEB partial (%zu/3, %s): supplemented with ZSL preview frame for Mertens HDR",
-                        aeb_frames.size(), CamResultToStr(aeb_res));
+                        bgr_count - 1U, CamResultToStr(aeb_res));
             }
         }
 
-        if (bgr_list.size() >= 2 && CAM_SUCCEEDED(FuseMertensFast(bgr_list, final_bgr))) {
-            hdr_used = true;
-            st.aeb_frames_used = static_cast<int>(bgr_list.size());
-            st.executed_mode = hdr_degraded ? "HDR_AEB_DEGRADED" : "HDR_AEB";
-            st.status = hdr_degraded ? CAM_RESULT_E_DEGRADED : CAM_RESULT_SUCCESS;
-            st.detail = hdr_degraded ? "AEB supplemented with ZSL frame" : "3-frame AEB Mertens HDR";
-            if (!aeb_frames.empty()) {
-                tele_isp_gain = aeb_frames.back().meta.isp_digital_gain;
-                if (job.save_nv12 && aeb_frames.back().HasValidPixels()) {
-                    st.nv12_path = dir + "/photo_" + ts + "_hdr_" + std::to_string(job.capture_id) +
-                                   detail::PixelFormatFileExt(aeb_frames.back().format);
-                    (void)adapters::outbound::YuvFileStorage::SaveFrameNv12(aeb_frames.back(), st.nv12_path);
-                }
-            }
-            // Release all ZSL & AEB source frames before JPEG encode / disk I/O
+        if (bgr_count >= 2U) {
+            // Drop ZSL preview DMA-BUF reference BEFORE heavy Mertens fusion & JPEG encode!
             zsl_best.reset();
-            aeb_frames.clear();
-            bgr_list.clear();
+            std::vector<cv::Mat> bgr_views(work_aeb_bgr_.begin(),
+                                           work_aeb_bgr_.begin() + static_cast<std::ptrdiff_t>(bgr_count));
+            if (CAM_SUCCEEDED(FuseMertensFastWithScratch(bgr_views, final_bgr, work_mertens_))) {
+                hdr_used = true;
+                st.aeb_frames_used = static_cast<int>(bgr_count);
+                st.executed_mode = hdr_degraded ? "HDR_AEB_DEGRADED" : "HDR_AEB";
+                st.status = hdr_degraded ? CAM_RESULT_E_DEGRADED : CAM_RESULT_SUCCESS;
+                st.detail = hdr_degraded ? "AEB supplemented with ZSL frame" : "3-frame AEB Mertens HDR";
+            } else {
+                // Fallback to the 0EV AEB frame already converted in work_aeb_bgr_ without holding zsl_best
+                work_aeb_bgr_[bgr_count - 1U].copyTo(final_bgr);
+                hdr_used = true;
+                hdr_degraded = true;
+                st.executed_mode = "ZSL_FALLBACK";
+                st.status = CAM_RESULT_E_DEGRADED;
+                st.detail = "Mertens HDR fusion failed; saved 0EV AEB frame";
+                UMD_LOG(UMD_LOG_CAPTURE, "Mertens HDR fusion failed, degrading cleanly to 0EV frame");
+            }
         } else {
             UMD_LOG(UMD_LOG_CAPTURE, "AEB burst unavailable (%s), degrading cleanly to ZSL",
                     CamResultToStr(aeb_res));
             hdr_degraded = true;
-            aeb_frames.clear();
         }
     }
 

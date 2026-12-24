@@ -6464,6 +6464,159 @@ int main() {
             REQUIRE(std::fabs(rg_high - 1.0) < 0.045);
             REQUIRE(std::fabs(rg_high - 1.0) < std::fabs(rg_low - 1.0));
         }
+        // 58. EglStrmComm* RT protection & zero-mmap MertensScratch / HDR DMA-BUF release
+        {
+            // 58a. EglStrmComm* priority hierarchy & thread-name matcher + affinity isolation
+            REQUIRE(cam::core::kEglStreamCommFifoPrio == 9);
+            REQUIRE(cam::core::kEglStreamCommFifoPrio < cam::core::kKmdCaptureFifoPrio);
+            REQUIRE(cam::core::kEglStreamCommFifoPrio > cam::core::kResultDispatchFifoPrio);
+            REQUIRE(cam::core::kEglStreamCommFifoPrio <= cam::core::kMaxModerateRtFifoPrio);
+            REQUIRE(cam::core::IsEglStreamCommThreadName("EglStrmComm*021"));
+            REQUIRE(cam::core::IsEglStreamCommThreadName("EglStrmComm*A81"));
+            REQUIRE(!cam::core::IsEglStreamCommThreadName("CHI_PhotoWorker"));
+            REQUIRE(!cam::core::IsEglStreamCommThreadName("CAM0_Wide_KMD"));
+            REQUIRE(!cam::core::IsEglStreamCommThreadName(nullptr));
+
+            const long ncpu = ::sysconf(_SC_NPROCESSORS_ONLN);
+            std::atomic<bool> egl_ready{false};
+            std::atomic<bool> egl_release{false};
+            bool egl_off_sensor_cores = false;
+            std::thread egl_thr([&]() {
+                (void)::pthread_setname_np(::pthread_self(), "EglStrmComm*T99");
+                egl_ready.store(true, std::memory_order_release);
+                while (!egl_release.load(std::memory_order_acquire)) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+                if (ncpu < 6) {
+                    egl_off_sensor_cores = true;
+                } else {
+                    cpu_set_t set;
+                    CPU_ZERO(&set);
+                    if (::pthread_getaffinity_np(::pthread_self(), sizeof(set), &set) == 0) {
+                        egl_off_sensor_cores = !CPU_ISSET(2, &set) && !CPU_ISSET(3, &set) &&
+                                               (CPU_ISSET(0, &set) || CPU_ISSET(1, &set) ||
+                                                CPU_ISSET(4, &set) || CPU_ISSET(5, &set));
+                    }
+                }
+            });
+            while (!egl_ready.load(std::memory_order_acquire)) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            (void)cam::core::EnforceProcessNonKmdAffinity();
+            egl_release.store(true, std::memory_order_release);
+            egl_thr.join();
+            REQUIRE(egl_off_sensor_cores);
+
+            // 58b. MertensScratch zero-realloc steady-state reuse at 1280x720x3
+            const int W = 1280, H = 720;
+            cv::Mat ev_neg(H, W, CV_8UC3, cv::Scalar(15, 15, 15));
+            cv::Mat ev_zero(H, W, CV_8UC3, cv::Scalar(70, 70, 70));
+            cv::Mat ev_pos(H, W, CV_8UC3, cv::Scalar(155, 155, 155));
+            cv::rectangle(ev_neg, cv::Rect(W / 2, 0, W / 2, H), cv::Scalar(140, 150, 160), cv::FILLED);
+            cv::rectangle(ev_zero, cv::Rect(W / 2, 0, W / 2, H), cv::Scalar(255, 255, 255), cv::FILLED);
+            cv::rectangle(ev_pos, cv::Rect(W / 2, 0, W / 2, H), cv::Scalar(255, 255, 255), cv::FILLED);
+            cam::application::PhotoCaptureService::MertensScratch scratch;
+            cv::Mat fused;
+            REQUIRE(CAM_SUCCEEDED(cam::application::PhotoCaptureService::FuseMertensFastWithScratch(
+                {ev_neg, ev_pos, ev_zero}, fused, scratch)));
+            const uint8_t* slab_ptr_1 = scratch.slab.data();
+            const size_t slab_cap_1 = scratch.slab.capacity();
+            const uint8_t* out_ptr_1 = fused.data;
+            REQUIRE(slab_ptr_1 != nullptr && slab_cap_1 > 0U && out_ptr_1 != nullptr);
+
+            const auto t_warm0 = std::chrono::steady_clock::now();
+            REQUIRE(CAM_SUCCEEDED(cam::application::PhotoCaptureService::FuseMertensFastWithScratch(
+                {ev_neg, ev_pos, ev_zero}, fused, scratch)));
+            const double warm_ms = std::chrono::duration<double, std::milli>(
+                                       std::chrono::steady_clock::now() - t_warm0)
+                                       .count();
+            // Steady-state 2nd HDR fusion MUST reuse slab & output buffer with zero realloc/mmap!
+            REQUIRE(scratch.slab.data() == slab_ptr_1);
+            REQUIRE(scratch.slab.capacity() == slab_cap_1);
+            REQUIRE(fused.data == out_ptr_1);
+            const cv::Scalar left_m = cv::mean(fused(cv::Rect(80, 180, 200, 200)));
+            const cv::Scalar right_m = cv::mean(fused(cv::Rect(W / 2 + 80, 180, 200, 200)));
+            REQUIRE(left_m[1] > 85.0);
+            REQUIRE(right_m[1] < 225.0 && right_m[1] > 100.0);
+            std::cout << "[test_camera_core] FuseMertensFastWithScratch warm 1280x720x3 latency = "
+                      << warm_ms << " ms (slab=" << (slab_cap_1 / (1024U * 1024U)) << " MB)\n";
+            scratch.Release();
+            REQUIRE(scratch.slab.empty());
+
+            // 58c. HDR_AEB releases all ZSL & AEB DMA-BUF owners cleanly before return
+            struct MockAebSource final : public cam::ports::ICameraSource {
+                std::vector<std::weak_ptr<int>> issued_owners;
+                CamResult Open(const cam::domain::CameraProfile&) override { return CAM_RESULT_SUCCESS; }
+                CamResult ReadFrame(cam::domain::FrameBuffer&) override { return CAM_RESULT_E_TIMEOUT; }
+                CamResult Close() override { return CAM_RESULT_SUCCESS; }
+                bool IsOpen() const override { return true; }
+                bool SupportsStillStream() const override { return true; }
+                CamResult CaptureAebBurst(const std::vector<float>& evs,
+                                          std::vector<cam::domain::FrameBuffer>& out_frames,
+                                          uint32_t) override {
+                    out_frames.clear();
+                    const uint8_t yvals[3] = {50, 180, 110};
+                    for (size_t i = 0; i < evs.size(); ++i) {
+                        cam::domain::FrameBuffer fb{};
+                        fb.valid = true;
+                        fb.camera_id = cam::domain::CameraId::WIDE;
+                        fb.format = cam::domain::PixelFormat::NV12;
+                        fb.width = 160;
+                        fb.height = 90;
+                        fb.stride = 160;
+                        fb.uv_stride = 160;
+                        fb.seq = i + 1;
+                        fb.data.assign(160U * 90U * 3U / 2U, yvals[i % 3]);
+                        std::memset(fb.data.data() + 160U * 90U, 128, 160U * 90U / 2U);
+                        auto tok = std::make_shared<int>(static_cast<int>(i + 1));
+                        issued_owners.push_back(tok);
+                        fb.native_owner = tok;
+                        out_frames.push_back(std::move(fb));
+                    }
+                    return CAM_RESULT_SUCCESS;
+                }
+            };
+
+            const std::string tmp_hdr_dir = "/tmp/cam_test_item10_hdr_release";
+            std::error_code ec;
+            std::filesystem::remove_all(tmp_hdr_dir, ec);
+            cam::application::PhotoCaptureService pcs_hdr(tmp_hdr_dir);
+            REQUIRE(CAM_SUCCEEDED(pcs_hdr.Start()));
+            auto mock_src = std::make_shared<MockAebSource>();
+            auto zsl_sf = std::make_shared<cam::domain::SyncedDualFrame>();
+            zsl_sf->wide.valid = true;
+            zsl_sf->wide.camera_id = cam::domain::CameraId::WIDE;
+            zsl_sf->wide.format = cam::domain::PixelFormat::NV12;
+            zsl_sf->wide.width = 160;
+            zsl_sf->wide.height = 90;
+            zsl_sf->wide.stride = 160;
+            zsl_sf->wide.uv_stride = 160;
+            zsl_sf->wide.seq = 10;
+            zsl_sf->wide.data.assign(160U * 90U * 3U / 2U, 120);
+            std::memset(zsl_sf->wide.data.data() + 160U * 90U, 128, 160U * 90U / 2U);
+            auto zsl_tok = std::make_shared<int>(99);
+            std::weak_ptr<int> zsl_weak = zsl_tok;
+            zsl_sf->wide.native_owner = zsl_tok;
+            zsl_tok.reset();
+            pcs_hdr.PushZslFrame(zsl_sf);
+            zsl_sf.reset();
+
+            cam::domain::PhotoCaptureStatus hst{};
+            REQUIRE(CAM_SUCCEEDED(pcs_hdr.TriggerCapture(
+                cam::domain::PhotoMode::HDR, false, cam::domain::SceneDecision::BACKLIGHT, {},
+                mock_src, nullptr, true, hst, cam::domain::CameraId::WIDE, nullptr)));
+            REQUIRE(hst.executed_mode == "HDR_AEB");
+            REQUIRE(hst.aeb_frames_used == 3);
+            REQUIRE(!hst.jpeg_path.empty() && std::filesystem::exists(hst.jpeg_path));
+            REQUIRE(mock_src->issued_owners.size() == 3U);
+            for (const auto& w : mock_src->issued_owners) {
+                REQUIRE(w.expired());
+            }
+            pcs_hdr.ClearZsl();
+            REQUIRE(zsl_weak.expired());
+            REQUIRE(CAM_SUCCEEDED(pcs_hdr.Stop()));
+            std::filesystem::remove_all(tmp_hdr_dir, ec);
+        }
     }
 
     std::cout << "[test_camera_core] ALL TESTS PASSED!\n";

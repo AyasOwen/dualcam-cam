@@ -5,12 +5,13 @@
 namespace cam::core {
 
 // Moderate low-RT priority hierarchy for Jetson Orin Nano camera pipeline:
-//   CAM0/1_KMD (10) > CHI_ResultPipe (8) > CHI_ReqSubmit (7) > DRQ_Worker (6)
+//   CAM0/1_KMD (10) > EglStrmComm (9) > CHI_ResultPipe (8) > CHI_ReqSubmit (7) > DRQ_Worker (6)
 //   > CHI_PrevRender (4) >> SCHED_OTHER stress (0) > CHI_PhotoWorker (nice +5)
 // Hard ceiling kMaxModerateRtFifoPrio = 10 keeps all camera threads strictly below
 // kernel IRQ/migration/ksoftirqd/watchdog threads (never starving the kernel).
 inline constexpr int kMaxModerateRtFifoPrio = 10;
 inline constexpr int kKmdCaptureFifoPrio = 10;
+inline constexpr int kEglStreamCommFifoPrio = 9;
 inline constexpr int kResultDispatchFifoPrio = 8;
 inline constexpr int kReqSubmitFifoPrio = 7;
 inline constexpr int kDrqWorkerFifoPrio = 6;
@@ -60,8 +61,12 @@ bool DemoteCurrentThreadPriority(const char* thread_name,
                                  int nice_val = 10,
                                  bool use_batch_policy = true) noexcept;
 
+// Identify NVIDIA libargus internal EGLStream IPC relay threads ("EglStrmComm*").
+bool IsEglStreamCommThreadName(const char* comm) noexcept;
+
 // Sweep /proc/self/task and pin every non-KMD thread (skipping CAM0_Wide_KMD and CAM1_Tele_KMD,
-// preserving CHI_PhotoWorker isolation on {4, 5}) to non-sensor cores {0, 1, 4, 5}.
+// preserving CHI_PhotoWorker isolation on {4, 5}) to non-sensor cores {0, 1, 4, 5}, while
+// elevating EglStrmComm* IPC threads to moderate RT FIFO (9) / nice -15 fallback.
 size_t EnforceProcessNonKmdAffinity() noexcept;
 
 // Opportunistically boost all threads of a co-operating camera daemon (e.g. "nvargus-daemon")

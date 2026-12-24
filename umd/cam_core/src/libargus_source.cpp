@@ -126,6 +126,12 @@ struct LibArgusSource::Impl {
     // Zero-copy Pitch-Linear NvBufSurface hardware ring pool (shared via ref-counted FrameBuffer::native_owner)
     std::vector<std::shared_ptr<NvBufSlot>> ring_pool;
     size_t ring_cursor{0};
+    // Session-persistent 3-slot StillStream DMA-BUF ring (guarded by still_mtx): eliminates
+    // per-AEB createNvBuffer/NvBufSurfaceMap/UnMap/Destroy mmap_lock & nvmap-bz/kcompactd0 churn!
+    static constexpr size_t kStillRingSize = 3;
+    std::vector<std::shared_ptr<NvBufSlot>> still_ring_pool;
+    uint32_t still_ring_w{0};
+    uint32_t still_ring_h{0};
     uint64_t seq{0};
     std::atomic<bool> is_open{false};
     uint64_t acquire_err_count{0};
@@ -140,6 +146,9 @@ struct LibArgusSource::Impl {
     void ReleaseBuffers() {
         std::vector<std::shared_ptr<NvBufSlot>>().swap(ring_pool);
         ring_cursor = 0;
+        std::vector<std::shared_ptr<NvBufSlot>>().swap(still_ring_pool);
+        still_ring_w = 0;
+        still_ring_h = 0;
     }
 
     void CloseAll() {
@@ -1276,6 +1285,9 @@ void LibArgusSource::SetLazyStillStream(bool enable) {
     if (!prev && enable && impl_->still_output_stream) {
         auto* iStillEgl = Argus::interface_cast<Argus::IEGLOutputStream>(impl_->still_output_stream);
         if (iStillEgl) iStillEgl->disconnect();
+        std::vector<std::shared_ptr<NvBufSlot>>().swap(impl_->still_ring_pool);
+        impl_->still_ring_w = 0;
+        impl_->still_ring_h = 0;
         impl_->still_frame_consumer.reset();
         impl_->still_output_stream.reset();
         (void)::malloc_trim(0);
@@ -1804,6 +1816,8 @@ CamResult LibArgusSource::CaptureAebBurst(const std::vector<float>& ev_offsets,
         UMD_LOG(UMD_LOG_MEM,
                 "LibArgus sensor-id=%d created session-persistent StillStream (%ux%u) for AEB bursts",
                 sensor_id_log, sw, sh);
+        // Pin & RT-protect any newly spawned EglStrmComm* thread for the StillStream
+        (void)core::EnforceProcessNonKmdAffinity();
     }
 
     // 1b. Construct bracketed manual-exposure requests targeting BOTH session-persistent
@@ -1914,6 +1928,12 @@ CamResult LibArgusSource::CaptureAebBurst(const std::vector<float>& ev_offsets,
     const uint64_t per_frame_ns =
         static_cast<uint64_t>(std::max<uint32_t>(300U, timeout_ms / static_cast<uint32_t>(ev_offsets.size()))) * 1000000ULL;
 
+    if (impl_->still_ring_w != sw || impl_->still_ring_h != sh) {
+        std::vector<std::shared_ptr<NvBufSlot>>().swap(impl_->still_ring_pool);
+        impl_->still_ring_w = sw;
+        impl_->still_ring_h = sh;
+    }
+
     for (size_t i = 0; i < ev_offsets.size(); ++i) {
         Argus::Status ast = Argus::STATUS_OK;
         Argus::UniqueObj<EGLStream::Frame> frame(iStillConsumer->acquireFrame(per_frame_ns, &ast));
@@ -1944,23 +1964,41 @@ CamResult LibArgusSource::CaptureAebBurst(const std::vector<float>& ev_offsets,
         auto* iNativeBuf = Argus::interface_cast<EGLStream::NV::IImageNativeBuffer>(iFrame->getImage());
         if (!iNativeBuf) continue;
 
-        auto slot = std::make_shared<NvBufSlot>();
-        slot->dmabuf_fd = iNativeBuf->createNvBuffer(
-            Argus::Size2D<uint32_t>(sw, sh), NVBUF_COLOR_FORMAT_NV12, NVBUF_LAYOUT_PITCH);
-        if (slot->dmabuf_fd == -1) continue;
-        if (NvBufSurfaceFromFd(slot->dmabuf_fd, reinterpret_cast<void**>(&slot->surf)) != 0 || !slot->surf) {
-            continue;
+        // Reuse session-persistent mapped NvBufSlot via copyToNvBuffer (0 mmap/munmap, 0 nvmap churn!)
+        std::shared_ptr<NvBufSlot> slot;
+        bool fresh_slot = false;
+        for (const auto& candidate : impl_->still_ring_pool) {
+            if (candidate && candidate.use_count() == 1) {
+                slot = candidate;
+                break;
+            }
         }
-        if (NvBufSurfaceMap(slot->surf, 0, -1, NVBUF_MAP_READ) != 0) continue;
-        slot->mapped = true;
+        if (slot) {
+            if (iNativeBuf->copyToNvBuffer(slot->dmabuf_fd) != Argus::STATUS_OK) {
+                continue;
+            }
+        } else {
+            slot = std::make_shared<NvBufSlot>();
+            slot->dmabuf_fd = iNativeBuf->createNvBuffer(
+                Argus::Size2D<uint32_t>(sw, sh), NVBUF_COLOR_FORMAT_NV12, NVBUF_LAYOUT_PITCH);
+            if (slot->dmabuf_fd == -1) continue;
+            if (NvBufSurfaceFromFd(slot->dmabuf_fd, reinterpret_cast<void**>(&slot->surf)) != 0 || !slot->surf) {
+                continue;
+            }
+            if (NvBufSurfaceMap(slot->surf, 0, -1, NVBUF_MAP_READ) != 0) continue;
+            slot->mapped = true;
+            const auto& p = slot->surf->surfaceList[0];
+            slot->y_ptr = static_cast<const uint8_t*>(p.mappedAddr.addr[0]);
+            slot->uv_ptr = static_cast<const uint8_t*>(p.mappedAddr.addr[1]);
+            slot->y_pitch = p.planeParams.pitch[0];
+            slot->uv_pitch = p.planeParams.pitch[1];
+            if (!slot->y_ptr || !slot->uv_ptr) continue;
+            fresh_slot = true;
+        }
         if (NvBufSurfaceSyncForCpu(slot->surf, 0, -1) != 0) continue;
-
-        const auto& p = slot->surf->surfaceList[0];
-        slot->y_ptr = static_cast<const uint8_t*>(p.mappedAddr.addr[0]);
-        slot->uv_ptr = static_cast<const uint8_t*>(p.mappedAddr.addr[1]);
-        slot->y_pitch = p.planeParams.pitch[0];
-        slot->uv_pitch = p.planeParams.pitch[1];
-        if (!slot->y_ptr || !slot->uv_ptr) continue;
+        if (fresh_slot && impl_->still_ring_pool.size() < Impl::kStillRingSize) {
+            impl_->still_ring_pool.push_back(slot);
+        }
 
         domain::FrameBuffer fb{};
         fb.camera_id = impl_->profile.id;
