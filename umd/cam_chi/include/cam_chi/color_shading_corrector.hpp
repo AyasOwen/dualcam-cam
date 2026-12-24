@@ -90,14 +90,21 @@ public:
     // Fast bilinear gain lookup at normalized sensor coordinate (nx, ny) in [0, 1]
     void LookupGains(float nx, float ny, float& out_gain_r, float& out_gain_b) const;
 
+    // High-ISO / extreme digital-gain LSC chroma rolloff: at normal ISP gains (<=4x) returns 1.0
+    // (full flat-field inverse LSC); smoothly tapers to 0.40 at >=128x where Tegra ISP's built-in
+    // high-ISO chroma suppression attenuates raw lens CRA and full static gainR would turn corners green.
+    static float ComputeIspLscStrength(float isp_digital_gain) noexcept;
+
     // Zero-lock sparse YUV sample correction using a frame-acquired LutData (~1us over 24x14 grid)
     static void CorrectYuvSampleFast(const LutData& lut, float nx, float ny,
-                                     int& yv, int& cbv, int& crv) noexcept;
+                                     int& yv, int& cbv, int& crv,
+                                     float lsc_strength = 1.0f) noexcept;
 
     // Apply inverse LSC in-place on a BGR output canvas covering normalized ROI [u0..u0+uw, v0..v0+vh]
     CamResult ApplyBgr(uint8_t* bgr, int width, int height, int stride,
                        float u0 = 0.0f, float v0 = 0.0f,
-                       float uw = 1.0f, float vh = 1.0f) const;
+                       float uw = 1.0f, float vh = 1.0f,
+                       float lsc_strength = 1.0f) const;
 
     // Apply inverse LSC in-place on planar NV12/NV21 buffers (operates on 2x2 UV block grid = 1/4 pixels;
     // ideal for 1280x720 YUV-domain SAT Cross-Fade without extra BGR conversion).
@@ -107,7 +114,8 @@ public:
                                      bool is_nv21 = false,
                                      float u0 = 0.0f, float v0 = 0.0f,
                                      float uw = 1.0f, float vh = 1.0f,
-                                     bool apply_chroma_smooth = false) const;
+                                     bool apply_chroma_smooth = false,
+                                     float lsc_strength = 1.0f) const;
 
     // Produce an inverse-LSC corrected native NV12 copy (for /capture-yuv & video without mutating ring buffer;
     // preserves dst.data capacity across calls for zero per-frame heap churn!)
@@ -133,6 +141,7 @@ private:
         float uw{0.0f};
         float vh{0.0f};
         uint64_t lut_ver{0};
+        uint16_t strength_q8{256U};
         std::vector<uint16_t> gr_q8;
         std::vector<uint16_t> gb_q8;
     };

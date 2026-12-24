@@ -87,7 +87,7 @@ private:
     };
 
     void WorkerLoop();
-    domain::PhotoCaptureStatus ExecuteJob(const CaptureJob& job);
+    domain::PhotoCaptureStatus ExecuteJob(CaptureJob&& job);
     static uint64_t SteadyNowUs();
     static std::string NowTimestamp();
 
@@ -106,6 +106,10 @@ private:
     bool job_in_progress_{false};
     CaptureJob pending_job_{};
     domain::PhotoCaptureStatus last_status_{};
+
+    // Worker-owned reusable encode scratch buffers (eliminates per-ZSL 2.8MB+1MB mmap/munmap lock contention)
+    cv::Mat work_bgr_;
+    std::vector<uint8_t> work_jpg_;
 
     std::thread worker_thread_;
 };

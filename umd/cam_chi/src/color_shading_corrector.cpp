@@ -105,7 +105,26 @@ inline void BilinearLookupQ8(const uint16_t* grid, int gw, int gh,
     out_q8 = static_cast<uint32_t>(top + (((bot - top) * ty_q8) >> 8));
 }
 
+inline uint16_t StrengthToQ8(float lsc_strength) noexcept {
+    const float s = ClampF(lsc_strength, 0.0f, 1.0f);
+    return static_cast<uint16_t>(std::max(0, std::min(256, static_cast<int>(std::lround(s * 256.0f)))));
+}
+
+inline uint32_t BlendGainQ8(uint32_t gain_q8, uint16_t strength_q8) noexcept {
+    if (strength_q8 >= 256U) return gain_q8;
+    const int blended = 256 + (((static_cast<int>(gain_q8) - 256) * static_cast<int>(strength_q8)) >> 8);
+    return static_cast<uint32_t>(std::max(1, std::min(1024, blended)));
+}
+
 }  // namespace
+
+float ColorShadingCorrector::ComputeIspLscStrength(float isp_digital_gain) noexcept {
+    if (!std::isfinite(isp_digital_gain) || isp_digital_gain <= 4.0f) {
+        return 1.0f;
+    }
+    const float t = ClampF((std::log2(isp_digital_gain) - 2.0f) / 5.0f, 0.0f, 1.0f);
+    return 1.0f - 0.60f * t;
+}
 
 ColorShadingCorrector::ColorShadingCorrector(std::string lut_path)
     : lut_path_(std::move(lut_path)) {}
@@ -763,10 +782,14 @@ void ColorShadingCorrector::LookupGains(float nx, float ny,
 }
 
 void ColorShadingCorrector::CorrectYuvSampleFast(const LutData& lut, float nx, float ny,
-                                                 int& yv, int& cbv, int& crv) noexcept {
+                                                 int& yv, int& cbv, int& crv,
+                                                 float lsc_strength) noexcept {
     uint32_t gr_q8 = 256U, gb_q8 = 256U;
     BilinearLookupQ8(lut.gain_r_q8, kGridW, kGridH, nx, ny, gr_q8);
     BilinearLookupQ8(lut.gain_b_q8, kGridW, kGridH, nx, ny, gb_q8);
+    const uint16_t str_q8 = StrengthToQ8(lsc_strength);
+    gr_q8 = BlendGainQ8(gr_q8, str_q8);
+    gb_q8 = BlendGainQ8(gb_q8, str_q8);
 
     // Pure fixed-point Q8 BT.601 studio-range (16..235) — exact match to ApplyNv12ToCopy & OpenCV
     const int c_y = std::max(0, yv - 16);
@@ -816,7 +839,8 @@ void ColorShadingCorrector::CorrectYuvSampleFast(const LutData& lut, float nx, f
 }
 
 CamResult ColorShadingCorrector::ApplyBgr(uint8_t* bgr, int width, int height, int stride,
-                                          float u0, float v0, float uw, float vh) const {
+                                          float u0, float v0, float uw, float vh,
+                                          float lsc_strength) const {
     auto snap = AcquireActiveLut();
     if (!snap) {
         return CAM_RESULT_SCENE_NOT_MATCHED;
@@ -827,6 +851,7 @@ CamResult ColorShadingCorrector::ApplyBgr(uint8_t* bgr, int width, int height, i
 
     CAM_TRACE_SCOPE(TRACE_MASK_LSC, "LSC::ApplyBgr");
     const uint64_t t0 = SteadyNowUs();
+    const uint16_t str_q8 = StrengthToQ8(lsc_strength);
 
     // Keep 2D expanded gain cache for static full-FOV or <=640x360 canvases (where cache hit
     // rate is ~100%); for larger zoomed ROIs (e.g. 1280x720 smooth zoom where u0/v0/uw/vh change
@@ -836,6 +861,7 @@ CamResult ColorShadingCorrector::ApplyBgr(uint8_t* bgr, int width, int height, i
          std::fabs(uw - 1.0f) <= 1e-5f && std::fabs(vh - 1.0f) <= 1e-5f);
     const int64_t total_pixels = static_cast<int64_t>(width) * static_cast<int64_t>(height);
     const bool use_2d_cache =
+        (str_q8 >= 256U) &&
         (total_pixels <= kMaxCachedGainPixels) &&
         (is_full_fov || total_pixels <= (640LL * 360LL));
     std::shared_ptr<const ExpandedGainMap> gain_map;
@@ -845,7 +871,7 @@ CamResult ColorShadingCorrector::ApplyBgr(uint8_t* bgr, int width, int height, i
             std::lock_guard<std::mutex> glock(gain_cache_mtx_);
             const auto& cur = expanded_gain_cache_;
             if (cur && cur->width == width && cur->height == height &&
-                cur->lut_ver == snap->version &&
+                cur->lut_ver == snap->version && cur->strength_q8 == str_q8 &&
                 std::fabs(cur->u0 - u0) <= 1e-5f && std::fabs(cur->v0 - v0) <= 1e-5f &&
                 std::fabs(cur->uw - uw) <= 1e-5f && std::fabs(cur->vh - vh) <= 1e-5f) {
                 gain_map = cur;
@@ -867,6 +893,7 @@ CamResult ColorShadingCorrector::ApplyBgr(uint8_t* bgr, int width, int height, i
             built->uw = uw;
             built->vh = vh;
             built->lut_ver = snap->version;
+            built->strength_q8 = str_q8;
             const size_t total_px = static_cast<size_t>(width) * static_cast<size_t>(height);
             built->gr_q8.resize(total_px);
             built->gb_q8.resize(total_px);
@@ -1005,6 +1032,16 @@ CamResult ColorShadingCorrector::ApplyBgr(uint8_t* bgr, int width, int height, i
     auto expand_grid_row = [&](int gy, uint16_t* dst_r, uint16_t* dst_b) {
         const uint16_t* gr_src = snap->gain_r_q8 + gy * kGridW;
         const uint16_t* gb_src = snap->gain_b_q8 + gy * kGridW;
+        uint16_t gr_eff[kGridW];
+        uint16_t gb_eff[kGridW];
+        if (str_q8 < 256U) {
+            for (int gx = 0; gx < kGridW; ++gx) {
+                gr_eff[gx] = static_cast<uint16_t>(BlendGainQ8(gr_src[gx], str_q8));
+                gb_eff[gx] = static_cast<uint16_t>(BlendGainQ8(gb_src[gx], str_q8));
+            }
+            gr_src = gr_eff;
+            gb_src = gb_eff;
+        }
         for (int x = 0; x < width; ++x) {
             const int i0 = fb_x0_p[x];
             const int i1 = fb_x1_p[x];
@@ -1273,7 +1310,8 @@ CamResult ColorShadingCorrector::ApplyNv12PlanesInPlace(uint8_t* y_data, int y_s
                                                         bool is_nv21,
                                                         float u0, float v0,
                                                         float uw, float vh,
-                                                        bool apply_chroma_smooth) const {
+                                                        bool apply_chroma_smooth,
+                                                        float lsc_strength) const {
     auto snap = AcquireActiveLut();
     if (!snap) {
         return CAM_RESULT_SCENE_NOT_MATCHED;
@@ -1286,6 +1324,7 @@ CamResult ColorShadingCorrector::ApplyNv12PlanesInPlace(uint8_t* y_data, int y_s
 
     CAM_TRACE_SCOPE(TRACE_MASK_LSC, "LSC::ApplyNv12InPlace");
     const uint64_t t0 = SteadyNowUs();
+    const uint16_t str_q8 = StrengthToQ8(lsc_strength);
     const int hw = width / 2;
     const int hh = height / 2;
 
@@ -1341,6 +1380,16 @@ CamResult ColorShadingCorrector::ApplyNv12PlanesInPlace(uint8_t* y_data, int y_s
     auto expand_grid_row = [&](int gy, uint16_t* dst_r, uint16_t* dst_b) {
         const uint16_t* gr_src = snap->gain_r_q8 + gy * kGridW;
         const uint16_t* gb_src = snap->gain_b_q8 + gy * kGridW;
+        uint16_t gr_eff[kGridW];
+        uint16_t gb_eff[kGridW];
+        if (str_q8 < 256U) {
+            for (int gx = 0; gx < kGridW; ++gx) {
+                gr_eff[gx] = static_cast<uint16_t>(BlendGainQ8(gr_src[gx], str_q8));
+                gb_eff[gx] = static_cast<uint16_t>(BlendGainQ8(gb_src[gx], str_q8));
+            }
+            gr_src = gr_eff;
+            gb_src = gb_eff;
+        }
         for (int hx = 0; hx < hw; ++hx) {
             const int i0 = x0_arr[hx];
             const int i1 = x1_arr[hx];
@@ -1740,7 +1789,8 @@ CamResult ColorShadingCorrector::ApplyNv12ToCopy(const domain::FrameBuffer& src,
                         static_cast<size_t>(w));
         }
     }
-    return ApplyNv12PlanesInPlace(dst_y, w, dst_uv, w, w, h, false, 0.0f, 0.0f, 1.0f, 1.0f, true);
+    const float lsc_strength = ComputeIspLscStrength(src.meta.isp_digital_gain);
+    return ApplyNv12PlanesInPlace(dst_y, w, dst_uv, w, w, h, false, 0.0f, 0.0f, 1.0f, 1.0f, true, lsc_strength);
 }
 
 void ColorShadingCorrector::BuildShadowToeLut(uint8_t out_lut[256], float eff_strength) noexcept {

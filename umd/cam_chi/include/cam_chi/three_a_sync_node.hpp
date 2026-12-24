@@ -182,6 +182,7 @@ private:
     bool wb_trim_learned_{false};
     float max_slew_ev_per_step_{0.20f};
     bool last_slew_clamped_{false};
+    int last_y_delta_sign_{0};
     uint64_t last_feedback_ts_us_{0};
     bool aeb_suspended_{false};
     uint64_t aeb_resume_ts_us_{0};

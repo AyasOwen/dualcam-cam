@@ -49,7 +49,8 @@ struct CenterYuvStats {
 // central low-CRA core [25%..75%] so post-ISP LSC center gain (>1.0) never biases 3A-Sync WB trim.
 CenterYuvStats SampleCenterYuv(const domain::FrameBuffer& fb,
                                const ColorShadingCorrector::LutData* lsc_lut = nullptr,
-                               bool apply_chroma_lsc = true) {
+                               bool apply_chroma_lsc = true,
+                               float lsc_strength = 1.0f) {
     CenterYuvStats out{};
     if (!fb.HasValidPixels() || !detail::IsSupportedColorFormat(fb.format)) {
         return out;
@@ -92,13 +93,13 @@ CenterYuvStats SampleCenterYuv(const domain::FrameBuffer& fb,
             const float nx = static_cast<float>(x) * inv_w;
             if (use_lsc) {
                 if (apply_chroma_lsc) {
-                    ColorShadingCorrector::CorrectYuvSampleFast(*lsc_lut, nx, ny, yv, cbv, crv);
+                    ColorShadingCorrector::CorrectYuvSampleFast(*lsc_lut, nx, ny, yv, cbv, crv, lsc_strength);
                 } else {
                     // Always evaluate true post-LSC rendered luminance (including LSC R/B gain & dehaze
                     // luma attenuation matching ApplyNv12ToCopy) while keeping Cb/Cr raw inside the
                     // central low-CRA core [25%..75%] so LSC center gain never skews 3A-Sync WB trim.
                     int lsc_y = yv, lsc_cb = cbv, lsc_cr = crv;
-                    ColorShadingCorrector::CorrectYuvSampleFast(*lsc_lut, nx, ny, lsc_y, lsc_cb, lsc_cr);
+                    ColorShadingCorrector::CorrectYuvSampleFast(*lsc_lut, nx, ny, lsc_y, lsc_cb, lsc_cr, lsc_strength);
                     yv = lsc_y;
                 }
             }
@@ -159,7 +160,8 @@ bool SampleAlignedOverlapYuv(const domain::FrameBuffer& wide,
                              CenterYuvStats& out_w,
                              CenterYuvStats& out_t,
                              const ColorShadingCorrector::LutData* tele_lsc_lut = nullptr,
-                             bool apply_chroma_lsc = true) {
+                             bool apply_chroma_lsc = true,
+                             float lsc_strength = 1.0f) {
     out_w = CenterYuvStats{};
     out_t = CenterYuvStats{};
     if (!al.valid || !wide.HasValidPixels() || !tele.HasValidPixels() ||
@@ -227,10 +229,10 @@ bool SampleAlignedOverlapYuv(const domain::FrameBuffer& wide,
             int tyv_c = tyv;
             if (use_lsc) {
                 if (apply_chroma_lsc) {
-                    ColorShadingCorrector::CorrectYuvSampleFast(*tele_lsc_lut, nxt, nyt, tyv_c, tcb, tcr);
+                    ColorShadingCorrector::CorrectYuvSampleFast(*tele_lsc_lut, nxt, nyt, tyv_c, tcb, tcr, lsc_strength);
                 } else {
                     int lsc_y = tyv, lsc_cb = tcb, lsc_cr = tcr;
-                    ColorShadingCorrector::CorrectYuvSampleFast(*tele_lsc_lut, nxt, nyt, lsc_y, lsc_cb, lsc_cr);
+                    ColorShadingCorrector::CorrectYuvSampleFast(*tele_lsc_lut, nxt, nyt, lsc_y, lsc_cb, lsc_cr, lsc_strength);
                     tyv_c = lsc_y;
                 }
             }
@@ -1002,15 +1004,16 @@ CamResult ThreeASyncController::ComputeMasterDecision(const domain::SyncedDualFr
     //    NEVER pre-apply tele_lsc chroma gains before computing cb_delta/cr_delta: post-ISP LSC
     //    center gains (>1.0) would trick the closed loop into driving wb_trim_r_/b_ down to ~0.80
     //    and turning Tele green/cyan!
+    const float tele_lsc_strength = ColorShadingCorrector::ComputeIspLscStrength(tm.isp_digital_gain);
     CenterYuvStats wy{};
     CenterYuvStats ty{};
     const bool aligned_overlap =
         (alignment != nullptr) &&
         SampleAlignedOverlapYuv(frame.wide, frame.tele, *alignment, wy, ty, lsc_lut.get(),
-                                /*apply_chroma_lsc=*/false);
+                                /*apply_chroma_lsc=*/false, tele_lsc_strength);
     if (!aligned_overlap) {
         wy = SampleCenterYuv(frame.wide, nullptr, /*apply_chroma_lsc=*/false);
-        ty = SampleCenterYuv(frame.tele, lsc_lut.get(), /*apply_chroma_lsc=*/false);
+        ty = SampleCenterYuv(frame.tele, lsc_lut.get(), /*apply_chroma_lsc=*/false, tele_lsc_strength);
     }
     const bool yuv_valid = wy.valid && ty.valid;
     const float luma_deadband = aligned_overlap ? kAlignedLumaDeadband : kLumaDeadband;
@@ -1232,33 +1235,48 @@ CamResult ThreeASyncController::ComputeMasterDecision(const domain::SyncedDualFr
     // 3. Sensor-Agnostic Closed-Loop Y/Cb/Cr Adaptation (runs only after previous I2C settled
     //    AND paused while slew-rate damping is catching up so transient lag never corrupts sens_ratio!)
     bool trim_adjusted = false;
+    bool sens_adjusted = false;
     const bool freeze_sens = last_slew_clamped_;
     stats_.sens_ratio_frozen = freeze_sens;
+    // At extreme dark-room ISP digital gain (>8x), allow 120ms (~7 frames) for Tegra ISP gain settle
+    // so closed-loop sens_ratio_ never double-steps into oscillation (+6 -> -8 -> +7Y ringing!).
+    const uint64_t eff_settle_us =
+        (hw_locked_ && last_applied_.isp_digital_gain > 8.0f) ? 120000ULL : kFeedbackSettleUs;
     const bool feedback_settled =
-        (last_feedback_ts_us_ == 0 || (now_us - last_feedback_ts_us_) >= kFeedbackSettleUs);
+        (last_feedback_ts_us_ == 0 || (now_us - last_feedback_ts_us_) >= eff_settle_us);
     if (hw_locked_ && yuv_valid && feedback_settled) {
         // 3a. Luma ratio feedback -> adapts sensitivity ratio between Master & Slave
         //     Uses black-subtracted BT.601 studio-range luma (Y-16) for accurate physical EV ratio.
         if (!freeze_sens && wy.mean_y > 15.0f && ty.mean_y > 15.0f && std::fabs(y_delta) > luma_deadband) {
+            const int cur_sign = (y_delta > 0.0f) ? 1 : -1;
+            const bool oscillating = (last_y_delta_sign_ != 0 && cur_sign != last_y_delta_sign_);
             const float wy_lin = std::max(8.0f, wy.mean_y - 16.0f);
             const float ty_lin = std::max(8.0f, ty.mean_y - 16.0f);
-            const float ratio_meas = ClampVal(wy_lin / ty_lin, 0.75f, 1.35f);
-            const float gamma_ratio = ClampVal(std::pow(ratio_meas, 1.6f), 0.68f, 1.55f);
-            const float gain_k = (std::fabs(y_delta) > 5.0f) ? 0.55f : 0.40f;
+            const float ratio_meas = ClampVal(wy_lin / ty_lin, 0.78f, 1.28f);
+            const float gamma_ratio = ClampVal(std::pow(ratio_meas, 1.45f), 0.72f, 1.45f);
+            float gain_k = (std::fabs(y_delta) > 5.0f) ? 0.42f : 0.32f;
+            if (oscillating) {
+                gain_k *= 0.50f;
+            }
             const float next_sens = ClampVal(sens_ratio_ * (1.0f + gain_k * (gamma_ratio - 1.0f)), 0.25f, 4.0f);
             if (std::fabs(next_sens - sens_ratio_) > 0.004f) {
                 sens_ratio_ = next_sens;
                 sens_ratio_learned_ = true;
+                last_y_delta_sign_ = cur_sign;
                 trim_adjusted = true;
+                sens_adjusted = true;
             }
+        } else if (std::fabs(y_delta) <= luma_deadband) {
+            last_y_delta_sign_ = 0;
         }
         // 3b. Neutral-pixel chromaticity feedback -> adapts R/B WB trim across lenses/sensors.
-        //     Range [0.45, 1.35] accommodates Tele 3.6mm's significantly lower native R/B gains
-        //     without clamping while staying bounded against runaway. When unaligned with LSC active,
-        //     uses a slightly wider deadband (2.0) on central low-CRA core pixels so severe color
-        //     cast still converges without chasing minor unaligned FOV differences.
-        if (mode == domain::ThreeASyncMode::MASTER_SLAVE_ALL && last_applied_.manual_awb) {
-            const float chroma_db = (lsc_lut && !aligned_overlap) ? 2.0f : kChromaDeadband;
+        //     Hold mild wb_trim tweaks steady during large luma transients (|y_delta|>5.0) so unsettled
+        //     ISP gain swings never pull wb_trim_r off neutral, while still letting severe chroma casts
+        //     (|cb| or |cr| > 8.0) converge immediately!
+        const bool severe_chroma_cast = (std::fabs(cb_delta) > 8.0f || std::fabs(cr_delta) > 8.0f);
+        if (mode == domain::ThreeASyncMode::MASTER_SLAVE_ALL && last_applied_.manual_awb &&
+            (severe_chroma_cast || std::fabs(y_delta) <= 5.0f)) {
+            const float chroma_db = (lsc_lut && !aligned_overlap) ? 1.5f : kChromaDeadband;
             bool wb_trim_changed = false;
             if (std::fabs(cb_delta) > chroma_db) {
                 const bool large_cb = (std::fabs(cb_delta) > 8.0f);
@@ -1372,7 +1390,7 @@ CamResult ThreeASyncController::ComputeMasterDecision(const domain::SyncedDualFr
     const bool at_analog_ceiling =
         (tgt_exp >= (cap.max_exp_ns * 98ULL) / 100ULL) &&
         (tgt_gain >= cap.max_gain * 0.98f);
-    if (at_analog_ceiling && (!hw_locked_ || feedback_settled) &&
+    if (at_analog_ceiling && !sens_adjusted && (!hw_locked_ || feedback_settled) &&
         yuv_valid && wy.mean_y > 15.0f && ty.mean_y > 15.0f &&
         y_delta < -luma_deadband && cap.max_isp_gain > cap.min_isp_gain + 0.01f) {
         const float cur_isp = std::max(tm.isp_digital_gain,

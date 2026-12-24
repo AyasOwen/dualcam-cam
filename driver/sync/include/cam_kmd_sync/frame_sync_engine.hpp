@@ -131,6 +131,10 @@ private:
     std::atomic<bool> tele_warmed_{false};
     std::atomic<bool> wide_warmup_timed_out_{false};
     std::atomic<bool> tele_warmup_timed_out_{false};
+    std::atomic<uint64_t> wide_rx_frames_{0};
+    std::atomic<uint64_t> tele_rx_frames_{0};
+    std::atomic<bool> wide_io_failed_{false};
+    std::atomic<bool> tele_io_failed_{false};
     std::atomic<uint32_t> warmup_timeout_override_ms_{0};
     std::atomic<bool> cancel_warmup_{false};
     std::atomic<bool> power_transition_active_{false};

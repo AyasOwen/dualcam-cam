@@ -998,8 +998,10 @@ CamResult DualCameraService::TriggerSnapshot(SnapshotReport& out_report) {
 
     ports::IFrameComposer::BgrTileHook tele_lsc_hook = nullptr;
     if (tele_lsc_ && tele_lsc_->IsActive()) {
-        tele_lsc_hook = [lsc = tele_lsc_.get()](uint8_t* bgr, int w, int h, int stride) {
-            (void)lsc->ApplyBgr(bgr, w, h, stride);
+        const float tele_lsc_strength =
+            ColorShadingCorrector::ComputeIspLscStrength(snap->tele.meta.isp_digital_gain);
+        tele_lsc_hook = [lsc = tele_lsc_.get(), tele_lsc_strength](uint8_t* bgr, int w, int h, int stride) {
+            (void)lsc->ApplyBgr(bgr, w, h, stride, 0.0f, 0.0f, 1.0f, 1.0f, tele_lsc_strength);
         };
     }
 
@@ -3086,8 +3088,10 @@ CamResult DualCameraService::GetLatestJpeg(domain::PreviewMode mode,
 
     ports::IFrameComposer::BgrTileHook tele_lsc_hook = nullptr;
     if (tele_lsc_active) {
-        tele_lsc_hook = [lsc = tele_lsc_.get()](uint8_t* bgr, int w, int h, int stride) {
-            (void)lsc->ApplyBgr(bgr, w, h, stride);
+        const float tele_lsc_strength =
+            ColorShadingCorrector::ComputeIspLscStrength(frame->tele.meta.isp_digital_gain);
+        tele_lsc_hook = [lsc = tele_lsc_.get(), tele_lsc_strength](uint8_t* bgr, int w, int h, int stride) {
+            (void)lsc->ApplyBgr(bgr, w, h, stride, 0.0f, 0.0f, 1.0f, 1.0f, tele_lsc_strength);
         };
     }
 

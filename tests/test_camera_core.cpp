@@ -2781,12 +2781,12 @@ int main() {
     // 34. Adaptive NvBuf Ring Capacity & Multi-Format BufferQ / ByteBufferPool Strategy
     {
         using Fmt = cam::domain::PixelFormat;
-        // <=2.1MP YUV420 preserves exact kNvBufRingSize=6 (zero regression for 720p/1640x1232/1080p)
-        REQUIRE(cam::adapters::outbound::LibArgusSource::ComputeAdaptiveRingCapacity(1280, 720, Fmt::NV12) == 6U);
-        REQUIRE(cam::adapters::outbound::LibArgusSource::ComputeAdaptiveRingCapacity(1280, 720, Fmt::NV21) == 6U);
-        REQUIRE(cam::adapters::outbound::LibArgusSource::ComputeAdaptiveRingCapacity(1280, 720, Fmt::I420) == 6U);
-        REQUIRE(cam::adapters::outbound::LibArgusSource::ComputeAdaptiveRingCapacity(1640, 1232, Fmt::NV12) == 6U);
-        REQUIRE(cam::adapters::outbound::LibArgusSource::ComputeAdaptiveRingCapacity(1920, 1080, Fmt::NV12) == 6U);
+        // <=2.1MP YUV420 preserves exact kNvBufRingSize=8 (zero ZSL/Preview/Video overflow stalls)
+        REQUIRE(cam::adapters::outbound::LibArgusSource::ComputeAdaptiveRingCapacity(1280, 720, Fmt::NV12) == 8U);
+        REQUIRE(cam::adapters::outbound::LibArgusSource::ComputeAdaptiveRingCapacity(1280, 720, Fmt::NV21) == 8U);
+        REQUIRE(cam::adapters::outbound::LibArgusSource::ComputeAdaptiveRingCapacity(1280, 720, Fmt::I420) == 8U);
+        REQUIRE(cam::adapters::outbound::LibArgusSource::ComputeAdaptiveRingCapacity(1640, 1232, Fmt::NV12) == 8U);
+        REQUIRE(cam::adapters::outbound::LibArgusSource::ComputeAdaptiveRingCapacity(1920, 1080, Fmt::NV12) == 8U);
         // >2.1MP YUV420 (8MP 3280x2464 ~12.1MB/frame) caps ring to 3 slots (<=38MB budget/cam)
         REQUIRE(cam::adapters::outbound::LibArgusSource::ComputeAdaptiveRingCapacity(3280, 2464, Fmt::NV12) == 3U);
         // 4Bpp (BGRX/RGBA) & 3Bpp (BGR) adaptively scale into [3..4] slots
@@ -3023,7 +3023,7 @@ int main() {
         const auto st_after = svc_fmt.GetFormatStatus();
         REQUIRE(st_after.wide_active.width == 1640 && st_after.wide_active.height == 1232);
         REQUIRE(st_after.wide_active.fps == 30 && st_after.wide_active.pixel_format == cam::domain::PixelFormat::NV21);
-        REQUIRE(st_after.wide_ring_capacity == 6U);
+        REQUIRE(st_after.wide_ring_capacity == 8U);
         const auto streams_after = svc_fmt.GetStreamStatuses();
         REQUIRE(!streams_after.empty() && streams_after[0].format == cam::domain::PixelFormat::NV21);
 
@@ -3059,7 +3059,7 @@ int main() {
         REQUIRE(json_body.find("\"width\":1280") != std::string::npos);
         REQUIRE(json_body.find("\"height\":720") != std::string::npos);
         REQUIRE(json_body.find("\"fps\":60") != std::string::npos);
-        REQUIRE(svc_fmt.GetFormatStatus().wide_ring_capacity == 6U);
+        REQUIRE(svc_fmt.GetFormatStatus().wide_ring_capacity == 8U);
 
         // Invalid query params return 400 and leave active format intact
         cam::adapters::inbound::HttpMjpegServer::HandleFormatRequest(
@@ -3092,7 +3092,7 @@ int main() {
             REQUIRE(CAM_SUCCEEDED(svc_fmt.ReconfigureFormat(
                 1280, 720, 60, cam::domain::PixelFormat::NV12, &out_st, &out_detail)));
             REQUIRE(out_st.wide_active.pixel_format == cam::domain::PixelFormat::NV12);
-            REQUIRE(out_st.wide_ring_capacity == 6U);
+            REQUIRE(out_st.wide_ring_capacity == 8U);
         }
 
         // Hardware Open() failure during switch MUST roll back cleanly to previous format!
@@ -6243,6 +6243,226 @@ int main() {
             REQUIRE(CAM_SUCCEEDED(svc_s4.Stop()));
             std::error_code ec;
             std::filesystem::remove_all("/tmp/cam_test_item10_s4", ec);
+        }
+    }
+
+    // 57. Item 10 QA Regression Fixes:
+    //     57a: WIDE warm-up 0-frame auto-reopen recovery + fail-closed SINGLE_WIDE refusing to kill healthy TELE
+    //     57b: PhotoCaptureService ZSL early DMA-BUF shared_ptr release before JPEG encode/save
+    //     57c: High-ISP-gain Tele LSC rolloff + 3A-Sync ceiling double-step & transient wb_trim guard
+    {
+        // 57a. Wedged 0-frame WIDE recovery & fail-closed SINGLE_WIDE guard
+        {
+            class FlakyWideSource final : public cam::ports::ICameraSource {
+            public:
+                FlakyWideSource(cam::domain::CameraId cid, int fail_opens)
+                    : cid_(cid), fail_opens_(fail_opens) {}
+                bool SupportsZeroCopy() const override { return true; }
+                CamResult Open(const cam::domain::CameraProfile& p) override {
+                    prof_ = p;
+                    open_calls_.fetch_add(1, std::memory_order_relaxed);
+                    open_.store(true, std::memory_order_relaxed);
+                    return CAM_RESULT_SUCCESS;
+                }
+                CamResult Close() override {
+                    open_.store(false, std::memory_order_relaxed);
+                    return CAM_RESULT_SUCCESS;
+                }
+                bool IsOpen() const override { return open_.load(std::memory_order_relaxed); }
+                cam::domain::CameraProfile GetActiveProfile() const override { return prof_; }
+                CamResult ReadFrame(cam::domain::FrameBuffer& out) override {
+                    if (!open_.load(std::memory_order_relaxed)) return CAM_RESULT_E_NOT_READY;
+                    std::this_thread::sleep_for(std::chrono::milliseconds(4));
+                    if (fail_opens_ < 0 || open_calls_.load(std::memory_order_relaxed) <= fail_opens_) {
+                        return CAM_RESULT_E_TIMEOUT;
+                    }
+                    const auto now_us = static_cast<uint64_t>(
+                        std::chrono::duration_cast<std::chrono::microseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch())
+                            .count());
+                    out.valid = true;
+                    out.camera_id = cid_;
+                    out.format = cam::domain::PixelFormat::NV12;
+                    out.width = 64;
+                    out.height = 36;
+                    out.stride = 64;
+                    out.uv_stride = 64;
+                    out.seq = ++seq_;
+                    out.sof_ts_us = now_us;
+                    out.eof_ts_us = now_us + 200ULL;
+                    out.meta.exposure_ns = 10000000ULL;
+                    out.meta.analog_gain = 4.0f;
+                    out.meta.frame_duration_ns = 16666667ULL;
+                    out.data.assign(64U * 36U * 3U / 2U, 128U);
+                    return CAM_RESULT_SUCCESS;
+                }
+                std::atomic<int> open_calls_{0};
+            private:
+                cam::domain::CameraId cid_;
+                int fail_opens_{0};
+                cam::domain::CameraProfile prof_{};
+                std::atomic<bool> open_{false};
+                uint64_t seq_{0};
+            };
+
+            cam::domain::CameraProfile wp{cam::domain::CameraId::WIDE, 0, 64, 36, 60, "WIDE"};
+            cam::domain::CameraProfile tp{cam::domain::CameraId::TELE, 1, 64, 36, 60, "TELE"};
+
+            // (i) 1st Open() wedges with 0 frames -> StartSensorThread auto-reopens (2nd Open() succeeds!)
+            {
+                auto w_recover = std::make_shared<FlakyWideSource>(cam::domain::CameraId::WIDE, 1);
+                auto t_ok = std::make_shared<FlakyWideSource>(cam::domain::CameraId::TELE, 0);
+                cam::kmd_sync::FrameSyncEngine eng(w_recover, t_ok);
+                eng.SetWarmupTimeoutMs(90U);
+                REQUIRE(CAM_SUCCEEDED(eng.Configure(wp, tp)));
+                REQUIRE(CAM_SUCCEEDED(eng.SetPowerMode(cam::domain::SensorPowerMode::SINGLE_TELE)));
+                REQUIRE(CAM_SUCCEEDED(eng.Start()));
+                std::shared_ptr<cam::domain::SyncedDualFrame> f0;
+                REQUIRE(CAM_SUCCEEDED(eng.PopReadySyncedFrame(250, f0)));
+                REQUIRE(f0 && f0->tele.valid);
+
+                // SINGLE_TELE -> DUAL_SYNC wakes WIDE: attempt 1 wedges (0 frames), reopen attempt 2 converges!
+                REQUIRE(CAM_SUCCEEDED(eng.SetPowerMode(cam::domain::SensorPowerMode::DUAL_SYNC)));
+                REQUIRE(w_recover->open_calls_.load() == 2);
+
+                // Subsequent DUAL_SYNC -> SINGLE_WIDE succeeds cleanly with live WIDE frames!
+                REQUIRE(CAM_SUCCEEDED(eng.SetPowerMode(cam::domain::SensorPowerMode::SINGLE_WIDE)));
+                REQUIRE(eng.GetPowerMode() == cam::domain::SensorPowerMode::SINGLE_WIDE);
+                std::shared_ptr<cam::domain::SyncedDualFrame> fw;
+                bool got_wide = false;
+                for (int i = 0; i < 15; ++i) {
+                    if (CAM_SUCCEEDED(eng.PopReadySyncedFrame(80, fw)) && fw && fw->wide.valid && !fw->tele.valid) {
+                        got_wide = true;
+                        break;
+                    }
+                }
+                REQUIRE(got_wide);
+                REQUIRE(CAM_SUCCEEDED(eng.Stop()));
+            }
+
+            // (ii) Permanently 0-frame WIDE on SINGLE_TELE -> DUAL_SYNC -> SINGLE_WIDE MUST refuse
+            //      to power off healthy TELE (graceful fallback returns DEGRADED and TELE keeps streaming!)
+            {
+                auto w_dead = std::make_shared<FlakyWideSource>(cam::domain::CameraId::WIDE, -1);
+                auto t_ok = std::make_shared<FlakyWideSource>(cam::domain::CameraId::TELE, 0);
+                cam::kmd_sync::FrameSyncEngine eng(w_dead, t_ok);
+                eng.SetWarmupTimeoutMs(50U);
+                REQUIRE(CAM_SUCCEEDED(eng.Configure(wp, tp)));
+                REQUIRE(CAM_SUCCEEDED(eng.SetPowerMode(cam::domain::SensorPowerMode::SINGLE_TELE)));
+                REQUIRE(CAM_SUCCEEDED(eng.Start()));
+                std::shared_ptr<cam::domain::SyncedDualFrame> f0;
+                REQUIRE(CAM_SUCCEEDED(eng.PopReadySyncedFrame(250, f0)));
+                REQUIRE(f0 && f0->tele.valid);
+
+                REQUIRE(CAM_SUCCEEDED(eng.SetPowerMode(cam::domain::SensorPowerMode::DUAL_SYNC)));
+                CamResult sw_res = eng.SetPowerMode(cam::domain::SensorPowerMode::SINGLE_WIDE);
+                REQUIRE(CAM_IS_DEGRADED(sw_res));
+                REQUIRE(eng.GetPowerMode() == cam::domain::SensorPowerMode::SINGLE_TELE);
+                REQUIRE(t_ok->IsOpen());
+                std::shared_ptr<cam::domain::SyncedDualFrame> ft;
+                bool tele_alive = false;
+                for (int i = 0; i < 15; ++i) {
+                    if (CAM_SUCCEEDED(eng.PopReadySyncedFrame(80, ft)) && ft && ft->tele.valid) {
+                        tele_alive = true;
+                        break;
+                    }
+                }
+                REQUIRE(tele_alive);
+                REQUIRE(CAM_SUCCEEDED(eng.Stop()));
+            }
+        }
+
+        // 57b. PhotoCaptureService ZSL releases SyncedDualFrame ring refs cleanly (no lingering refcount!)
+        {
+            const std::string tmp_zsl_dir = "/tmp/cam_test_item10_zsl_release";
+            std::error_code ec;
+            std::filesystem::remove_all(tmp_zsl_dir, ec);
+            cam::application::PhotoCaptureService pcs(tmp_zsl_dir);
+            REQUIRE(CAM_SUCCEEDED(pcs.Start()));
+
+            auto make_sync_nv12 = [](uint64_t seq, uint8_t yv) {
+                auto sf = std::make_shared<cam::domain::SyncedDualFrame>();
+                sf->wide.valid = true;
+                sf->wide.camera_id = cam::domain::CameraId::WIDE;
+                sf->wide.format = cam::domain::PixelFormat::NV12;
+                sf->wide.width = 160;
+                sf->wide.height = 90;
+                sf->wide.stride = 160;
+                sf->wide.uv_stride = 160;
+                sf->wide.seq = seq;
+                sf->wide.data.assign(160U * 90U * 3U / 2U, yv);
+                std::memset(sf->wide.data.data() + 160U * 90U, 128, 160U * 90U / 2U);
+                return sf;
+            };
+
+            auto f1 = make_sync_nv12(1, 110);
+            auto f2 = make_sync_nv12(2, 130);
+            pcs.PushZslFrame(f1);
+            pcs.PushZslFrame(f2);
+            std::weak_ptr<cam::domain::SyncedDualFrame> w1 = f1;
+            std::weak_ptr<cam::domain::SyncedDualFrame> w2 = f2;
+            // Clear ring right after capture triggers: ExecuteJob must not retain zsl_snapshot!
+            cam::domain::PhotoCaptureStatus pst{};
+            CamResult cr = pcs.TriggerCapture(
+                cam::domain::PhotoMode::ZSL, false, cam::domain::SceneDecision::NORMAL, {},
+                nullptr, nullptr, true, pst, cam::domain::CameraId::WIDE, nullptr);
+            REQUIRE(CAM_SUCCEEDED(cr));
+            REQUIRE(pst.executed_mode == "ZSL");
+            REQUIRE(!pst.jpeg_path.empty() && std::filesystem::exists(pst.jpeg_path));
+            pcs.ClearZsl();
+            f1.reset();
+            f2.reset();
+            REQUIRE(w1.expired());
+            REQUIRE(w2.expired());
+            REQUIRE(CAM_SUCCEEDED(pcs.Stop()));
+            std::filesystem::remove_all(tmp_zsl_dir, ec);
+        }
+
+        // 57c. High-ISP-gain Tele LSC rolloff & 3A-Sync high-ISP ceiling double-step guard
+        {
+            REQUIRE(std::fabs(cam::application::ColorShadingCorrector::ComputeIspLscStrength(1.0f) - 1.0f) < 1e-4f);
+            REQUIRE(std::fabs(cam::application::ColorShadingCorrector::ComputeIspLscStrength(4.0f) - 1.0f) < 1e-4f);
+            const float s32 = cam::application::ColorShadingCorrector::ComputeIspLscStrength(32.0f);
+            const float s140 = cam::application::ColorShadingCorrector::ComputeIspLscStrength(140.0f);
+            REQUIRE(s32 > 0.55f && s32 < 0.75f);
+            REQUIRE(std::fabs(s140 - 0.40f) < 0.02f);
+
+            cam::application::ColorShadingCorrector lsc("config/lenses/cam1_lsc_3.6mm.txt");
+            if (!lsc.IsCalibrated()) (void)lsc.LoadFromFile("config/lenses/cam1_lsc_3.6mm.txt");
+            if (!lsc.IsCalibrated()) (void)lsc.LoadFromFile("/home/aa/Camera/config/lenses/cam1_lsc_3.6mm.txt");
+            REQUIRE(lsc.IsActive());
+
+            // Construct weak-CRA neutral NV12 frame (representing dark-room isp=140x where Tegra ISP
+            // chroma suppression leaves flat neutral R/G~1.00): high-ISP rolloff must keep 15..85%
+            // post-LSC R/G much closer to 1.00 (delta <= 0.04) than unattenuated isp=1.0x!
+            const int W = 320, H = 180;
+            auto make_flat_nv12 = [&](float isp_gain) {
+                cam::domain::FrameBuffer fb{};
+                fb.valid = true;
+                fb.format = cam::domain::PixelFormat::NV12;
+                fb.width = W;
+                fb.height = H;
+                fb.stride = W;
+                fb.uv_stride = W;
+                fb.meta.isp_digital_gain = isp_gain;
+                fb.data.assign(static_cast<size_t>(W) * H * 3U / 2U, 128U);
+                return fb;
+            };
+            auto roi15_rg = [&](const cam::domain::FrameBuffer& fb) {
+                cv::Mat nv12(H * 3 / 2, W, CV_8UC1, const_cast<uint8_t*>(fb.data.data()));
+                cv::Mat bgr;
+                cv::cvtColor(nv12, bgr, cv::COLOR_YUV2BGR_NV12);
+                cv::Mat roi = bgr(cv::Rect(W * 15 / 100, H * 15 / 100, W * 70 / 100, H * 70 / 100));
+                const cv::Scalar m = cv::mean(roi);
+                return m[2] / std::max(1.0, m[1]);
+            };
+            cam::domain::FrameBuffer low_isp_out{}, high_isp_out{};
+            REQUIRE(CAM_SUCCEEDED(lsc.ApplyNv12ToCopy(make_flat_nv12(1.5f), low_isp_out)));
+            REQUIRE(CAM_SUCCEEDED(lsc.ApplyNv12ToCopy(make_flat_nv12(140.0f), high_isp_out)));
+            const double rg_low = roi15_rg(low_isp_out);
+            const double rg_high = roi15_rg(high_isp_out);
+            REQUIRE(std::fabs(rg_high - 1.0) < 0.045);
+            REQUIRE(std::fabs(rg_high - 1.0) < std::fabs(rg_low - 1.0));
         }
     }
 

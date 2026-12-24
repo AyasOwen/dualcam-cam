@@ -72,7 +72,7 @@ struct NvBufSlot {
 };
 
 struct LibArgusSource::Impl {
-    static constexpr size_t kNvBufRingSize = 6;  // 6-slot zero-copy ring (2 ZSL + 2 VideoQ + 1 VideoWriter + 1 in-flight = 0 overflow!)
+    static constexpr size_t kNvBufRingSize = 8;  // 8-slot zero-copy ring (2 ZSL + 2 PreviewQ + 1 Render + 2 VideoQ/Writer + 1 in-flight = 0 overflow!)
 
     domain::CameraProfile profile{};
     domain::PixelFormat output_format{domain::PixelFormat::NV12};
@@ -127,7 +127,8 @@ struct LibArgusSource::Impl {
     std::vector<std::shared_ptr<NvBufSlot>> ring_pool;
     size_t ring_cursor{0};
     uint64_t seq{0};
-    bool is_open{false};
+    std::atomic<bool> is_open{false};
+    uint64_t acquire_err_count{0};
 
     // Per-stage microsecond accumulators for UMD_LOG_PERF breakdown
     uint64_t perf_frames{0};
@@ -262,7 +263,8 @@ size_t LibArgusSource::ComputeAdaptiveRingCapacity(int width, int height,
     const uint64_t pixels = static_cast<uint64_t>(width) * static_cast<uint64_t>(height);
     const bool is_4bpp = (fmt == domain::PixelFormat::BGRX || fmt == domain::PixelFormat::RGBA);
     const bool is_3bpp = (fmt == domain::PixelFormat::BGR);
-    // Keep exact kNvBufRingSize=6 for <=2.1MP YUV420 (720p, 1640x1232, 1080p) -> 0% regression!
+    // Keep exact kNvBufRingSize=8 for <=2.1MP YUV420 (720p, 1640x1232, 1080p) to absorb concurrent
+    // LocalPreview + ZSL + VideoRecorder consumers with 0 NvBufSlot overflow stalls!
     if (pixels <= 2100000ULL && !is_4bpp && !is_3bpp) {
         return Impl::kNvBufRingSize;
     }
@@ -945,17 +947,25 @@ CamResult LibArgusSource::Open(const domain::CameraProfile& profile) {
 
     auto* iEglOut = Argus::interface_cast<Argus::IEGLOutputStream>(impl_->output_stream);
     if (iEglOut) {
-        (void)iEglOut->waitUntilConnected(3000000000ULL);
+        const Argus::Status conn_st = iEglOut->waitUntilConnected(3000000000ULL);
+        if (conn_st != Argus::STATUS_OK) {
+            UMD_LOG_ERR(UMD_LOG_STREAM, CAM_RESULT_E_IO,
+                        "IEGLOutputStream::waitUntilConnected failed for sensor-id=%d (status=%d)",
+                        profile.sensor_id, static_cast<int>(conn_st));
+            impl_->CloseAll();
+            return CAM_RESULT_E_IO;
+        }
     }
 
     impl_->last_frame_eof_us = 0ULL;
-    impl_->is_open = true;
+    impl_->acquire_err_count = 0ULL;
+    impl_->is_open.store(true, std::memory_order_release);
     (void)core::EnforceProcessNonKmdAffinity();
     return CAM_RESULT_SUCCESS;
 }
 
 CamResult LibArgusSource::ReadFrame(domain::FrameBuffer& out_frame) {
-    if (!impl_->is_open || !impl_->frame_consumer) {
+    if (!impl_->is_open.load(std::memory_order_acquire) || !impl_->frame_consumer) {
         return CAM_RESULT_E_NOT_READY;
     }
 
@@ -966,8 +976,20 @@ CamResult LibArgusSource::ReadFrame(domain::FrameBuffer& out_frame) {
     Argus::UniqueObj<EGLStream::Frame> frame(
         iConsumer->acquireFrame(200000000ULL, &argus_status));  // 200ms timeout
     if (!frame || argus_status != Argus::STATUS_OK) {
-        return CAM_RESULT_E_TIMEOUT;
+        const bool disconnected =
+            (argus_status == Argus::STATUS_DISCONNECTED ||
+             argus_status == Argus::STATUS_CANCELLED ||
+             argus_status == Argus::STATUS_END_OF_STREAM);
+        const uint64_t err_n = ++impl_->acquire_err_count;
+        if (disconnected || err_n == 1ULL || (err_n % 10ULL) == 0ULL) {
+            UMD_LOG_WARN(UMD_LOG_STREAM,
+                         "LibArgus acquireFrame failed: sensor_id=%d status=%d disconnected=%d (count=%llu)",
+                         impl_->profile.sensor_id, static_cast<int>(argus_status),
+                         disconnected ? 1 : 0, static_cast<unsigned long long>(err_n));
+        }
+        return disconnected ? CAM_RESULT_E_IO : CAM_RESULT_E_TIMEOUT;
     }
+    impl_->acquire_err_count = 0ULL;
 
     const uint64_t eof_us = SteadyNowUs();
     if (impl_->last_frame_eof_us > 0 && eof_us >= impl_->last_frame_eof_us) {

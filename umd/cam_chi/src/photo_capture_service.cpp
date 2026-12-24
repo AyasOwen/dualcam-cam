@@ -74,6 +74,8 @@ CamResult PhotoCaptureService::Stop() {
     if (worker_thread_.joinable()) {
         worker_thread_.join();
     }
+    work_bgr_.release();
+    std::vector<uint8_t>().swap(work_jpg_);
     {
         std::lock_guard<std::mutex> lock(zsl_mtx_);
         zsl_ring_.clear();
@@ -464,7 +466,7 @@ void PhotoCaptureService::WorkerLoop() {
             job_in_progress_ = true;
         }
 
-        domain::PhotoCaptureStatus result = ExecuteJob(job);
+        domain::PhotoCaptureStatus result = ExecuteJob(std::move(job));
         // Gently reclaim temporary Mertens HDR / AEB scratch buffers (2MB pad) ONLY after HDR/AEB
         // captures; skipping ZSL avoids frequent mmap_lock contention stalling CAM0_Wide_KMD!
         const bool is_hdr_capture =
@@ -485,7 +487,7 @@ void PhotoCaptureService::WorkerLoop() {
     }
 }
 
-domain::PhotoCaptureStatus PhotoCaptureService::ExecuteJob(const CaptureJob& job) {
+domain::PhotoCaptureStatus PhotoCaptureService::ExecuteJob(CaptureJob&& job) {
     CAM_TRACE_SCOPE(TRACE_MASK_CAPTURE, "Photo::ExecuteJob");
     const uint64_t t0 = SteadyNowUs();
 
@@ -504,15 +506,18 @@ domain::PhotoCaptureStatus PhotoCaptureService::ExecuteJob(const CaptureJob& job
     std::filesystem::create_directories(dir, ec);
     const std::string ts = NowTimestamp();
 
-    cv::Mat final_bgr;
-    const domain::FrameBuffer* nv12_to_save = nullptr;
+    cv::Mat& final_bgr = work_bgr_;
     std::shared_ptr<domain::SyncedDualFrame> zsl_best;
     double zsl_sharp = 0.0;
     (void)SelectBestZslFrame(job.zsl_snapshot, zsl_best, &zsl_sharp);
+    // Immediately drop all non-selected ZSL DMA-BUF ring references (<1ms hold) so the 60fps
+    // LibArgus NvBufSlot ring never overflows during JPEG encode or disk I/O!
+    job.zsl_snapshot.clear();
 
     std::vector<domain::FrameBuffer> aeb_frames;
     bool hdr_used = false;
     bool hdr_degraded = false;
+    float tele_isp_gain = 1.0f;
 
     if (want_hdr && job.primary_source && job.primary_source->SupportsStillStream()) {
         CAM_TRACE_SCOPE(TRACE_MASK_CAPTURE, "Photo::AebMertens");
@@ -554,15 +559,24 @@ domain::PhotoCaptureStatus PhotoCaptureService::ExecuteJob(const CaptureJob& job
             st.aeb_frames_used = static_cast<int>(bgr_list.size());
             st.executed_mode = hdr_degraded ? "HDR_AEB_DEGRADED" : "HDR_AEB";
             st.status = hdr_degraded ? CAM_RESULT_E_DEGRADED : CAM_RESULT_SUCCESS;
-            if (!aeb_frames.empty()) {
-                // Frame at index 2 (last) is the 0.0EV baseline frame
-                nv12_to_save = &aeb_frames.back();
-            }
             st.detail = hdr_degraded ? "AEB supplemented with ZSL frame" : "3-frame AEB Mertens HDR";
+            if (!aeb_frames.empty()) {
+                tele_isp_gain = aeb_frames.back().meta.isp_digital_gain;
+                if (job.save_nv12 && aeb_frames.back().HasValidPixels()) {
+                    st.nv12_path = dir + "/photo_" + ts + "_hdr_" + std::to_string(job.capture_id) +
+                                   detail::PixelFormatFileExt(aeb_frames.back().format);
+                    (void)adapters::outbound::YuvFileStorage::SaveFrameNv12(aeb_frames.back(), st.nv12_path);
+                }
+            }
+            // Release all ZSL & AEB source frames before JPEG encode / disk I/O
+            zsl_best.reset();
+            aeb_frames.clear();
+            bgr_list.clear();
         } else {
             UMD_LOG(UMD_LOG_CAPTURE, "AEB burst unavailable (%s), degrading cleanly to ZSL",
                     CamResultToStr(aeb_res));
             hdr_degraded = true;
+            aeb_frames.clear();
         }
     }
 
@@ -581,26 +595,37 @@ domain::PhotoCaptureStatus PhotoCaptureService::ExecuteJob(const CaptureJob& job
             prefer_tele ? zsl_best->tele
                         : (zsl_best->wide.HasValidPixels() ? zsl_best->wide : zsl_best->tele);
         if (!Nv12ToBgrZeroCopy(primary, final_bgr)) {
+            zsl_best.reset();
             st.status = CAM_RESULT_E_FAILED;
             st.executed_mode = "FAILED";
             st.detail = "NV12->BGR conversion failed";
             st.total_ms = static_cast<double>(SteadyNowUs() - t0) / 1000.0;
             return st;
         }
-        nv12_to_save = &primary;
+        tele_isp_gain = primary.meta.isp_digital_gain;
         st.selected_seq = primary.seq;
         st.sync_delta_us = zsl_best->phase_delta_us;
         st.sharpness_score = zsl_sharp;
         st.executed_mode = hdr_degraded ? "ZSL_FALLBACK" : "ZSL";
         st.status = hdr_degraded ? CAM_RESULT_E_DEGRADED : CAM_RESULT_SUCCESS;
         st.detail = hdr_degraded ? "HDR unavailable; captured best ZSL frame" : "Zero-copy ZSL best frame";
+        if (job.save_nv12 && primary.HasValidPixels()) {
+            st.nv12_path = dir + "/photo_" + ts + "_zsl_" + std::to_string(job.capture_id) +
+                           detail::PixelFormatFileExt(primary.format);
+            (void)adapters::outbound::YuvFileStorage::SaveFrameNv12(primary, st.nv12_path);
+        }
+        // Release the zero-copy DMA-BUF ring slot IMMEDIATELY after NV12->BGR copy (<2ms hold)
+        // so CAM0_Wide_KMD never stalls on NvBufSlot overflow during cv::imencode / disk I/O!
+        zsl_best.reset();
     }
 
     // Apply CAM1 Tele inverse LSC when capturing from Tele Main Camera
     if (job.primary_camera == domain::CameraId::TELE &&
         job.tele_lsc && job.tele_lsc->IsActive() && !final_bgr.empty()) {
+        const float lsc_strength = ColorShadingCorrector::ComputeIspLscStrength(tele_isp_gain);
         (void)job.tele_lsc->ApplyBgr(final_bgr.data, final_bgr.cols, final_bgr.rows,
-                                     static_cast<int>(final_bgr.step));
+                                     static_cast<int>(final_bgr.step),
+                                     0.0f, 0.0f, 1.0f, 1.0f, lsc_strength);
     }
 
     // Synergy with Sub-Plan B: high-quality ROI glare removal (Dichromatic + Telea inpaint)
@@ -615,18 +640,12 @@ domain::PhotoCaptureStatus PhotoCaptureService::ExecuteJob(const CaptureJob& job
 
     const std::string tag = hdr_used ? "hdr" : "zsl";
     st.jpeg_path = dir + "/photo_" + ts + "_" + tag + "_" + std::to_string(job.capture_id) + ".jpg";
-    std::vector<uint8_t> jpg_bytes;
+    work_jpg_.clear();
     const std::vector<int> params = {cv::IMWRITE_JPEG_QUALITY, 92};
-    if (!cv::imencode(".jpg", final_bgr, jpg_bytes, params) ||
-        CAM_FAILED(adapters::outbound::YuvFileStorage::SaveBytes(jpg_bytes, st.jpeg_path))) {
+    if (!cv::imencode(".jpg", final_bgr, work_jpg_, params) ||
+        CAM_FAILED(adapters::outbound::YuvFileStorage::SaveBytes(work_jpg_, st.jpeg_path))) {
         st.status = CAM_RESULT_E_IO;
         st.detail = "Failed to encode/save photo JPEG";
-    }
-
-    if (job.save_nv12 && nv12_to_save && nv12_to_save->HasValidPixels()) {
-        st.nv12_path = dir + "/photo_" + ts + "_" + tag + "_" + std::to_string(job.capture_id) +
-                       detail::PixelFormatFileExt(nv12_to_save->format);
-        (void)adapters::outbound::YuvFileStorage::SaveFrameNv12(*nv12_to_save, st.nv12_path);
     }
 
     st.total_ms = static_cast<double>(SteadyNowUs() - t0) / 1000.0;
