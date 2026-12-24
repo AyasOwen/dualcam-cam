@@ -32,6 +32,34 @@ CFG_FILE = os.path.join(ROOT_DIR, "config", "cam_override_settings.txt")
 UMD_LOG_DIR = os.path.join(ROOT_DIR, "logs", "umd")
 TRACE_DIR = os.path.join(ROOT_DIR, "logs", "trace")
 DIAG_SH = os.path.join(SCRIPT_DIR, "cam_diag.sh")
+FALLBACK_CAMERA_ROOT = "/home/aa/Camera"
+
+
+def find_tracebox(
+    repo_root: str = ROOT_DIR,
+    fallback_root: str = FALLBACK_CAMERA_ROOT,
+    search_path: bool = True,
+) -> str:
+    """Resolve Perfetto tracebox binary with automatic fallback:
+    1. <repo_root>/tools/tracebox
+    2. <fallback_root>/tools/tracebox (default /home/aa/Camera/tools/tracebox)
+    3. tracebox on PATH
+    """
+    candidates = []
+    if repo_root:
+        candidates.append(os.path.join(os.path.abspath(repo_root), "tools", "tracebox"))
+    if fallback_root:
+        fb_cand = os.path.join(os.path.abspath(fallback_root), "tools", "tracebox")
+        if fb_cand not in candidates:
+            candidates.append(fb_cand)
+    for cand in candidates:
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    if search_path:
+        which_bin = shutil.which("tracebox")
+        if which_bin and os.path.isfile(which_bin) and os.access(which_bin, os.X_OK):
+            return which_bin
+    return ""
 
 
 class CamHttpClient:
@@ -467,10 +495,23 @@ def capture_perfetto_summary(duration_sec: int = 4, trace_mask: str = "0x01D4") 
             "rc": -1,
             "note": "Kernel ftrace .pftrace requires root; run with sudo for full Perfetto capture",
         }
+    tracebox_bin = find_tracebox(ROOT_DIR)
+    if not tracebox_bin:
+        return {
+            "ok": False,
+            "rc": -1,
+            "error": (
+                f"tracebox not found in {os.path.join(ROOT_DIR, 'tools', 'tracebox')}, "
+                f"{os.path.join(FALLBACK_CAMERA_ROOT, 'tools', 'tracebox')}, or PATH"
+            ),
+        }
+    env = os.environ.copy()
+    env["CAM_TRACEBOX_BIN"] = tracebox_bin
     res = subprocess.run(
         ["bash", DIAG_SH, "systrace", str(duration_sec), trace_mask],
         capture_output=True,
         text=True,
+        env=env,
         timeout=duration_sec + 25,
     )
     trace_file = None

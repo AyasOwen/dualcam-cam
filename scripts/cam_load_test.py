@@ -646,6 +646,7 @@ def main():
         if not args.skip_perfetto:
             # Keep LocalPreview active during Perfetto capture so LocalPreview_Frame is verified under --strict
             cam_rt_guard.refresh()
+            report["tracebox_path"] = dbg.find_tracebox(dbg.ROOT_DIR)
             http.local_preview({"demand": "1"})
             try:
                 time.sleep(0.25)

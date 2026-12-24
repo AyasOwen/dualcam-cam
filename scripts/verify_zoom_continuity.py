@@ -8,13 +8,14 @@ Checks:
   4. Zero frame drops & RSS budget compliance
 """
 import argparse
+import os
 import sys
 import time
 import urllib.request
 import cv2
 import numpy as np
 
-sys.path.insert(0, "/home/aa/Camera/scripts")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from cam_debug_lib import CamHttpClient
 
 
