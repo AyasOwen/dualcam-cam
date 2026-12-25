@@ -23,6 +23,7 @@ sys.path.insert(0, SCRIPTS_DIR)
 
 import cam_color_snapshot_diff as color_diff  # noqa: E402
 import cam_debug_lib as dbg  # noqa: E402
+import cam_iq_video_analyzer as iq_analyzer  # noqa: E402
 import cam_qa_gate as qa_gate  # noqa: E402
 
 
@@ -158,6 +159,239 @@ class TestCamQaGateHelpers(unittest.TestCase):
         )
         names = [n for n, _ in cmds]
         self.assertEqual(names, ["load_5core", "zoom_continuity"])
+
+    def test_umd_lifecycle_timeline_filters_heartbeats_and_keeps_init_transitions_anomalies(self):
+        lines = [
+            "2026-12-25 10:00:00 [UMD][STATUS][INFO] DualCameraService started (1280x720@60fps)",
+            "2026-12-25 10:00:00 [UMD][STREAM][INFO] opening LibArgus session sensor-id=0",
+            "2026-12-25 10:00:01 [UMD][LSC][INFO] Loaded CAM1 inverse LSC LUT from config/lenses/cam1.lut",
+            "2026-12-25 10:00:01 [UMD][3A_SYNC][INFO] 3A Sync pre-seeded initial sens_ratio=1.45",
+        ]
+        # 80 identical steady-state HAL3 heartbeats + 40 per-frame verbose lines
+        for i in range(1, 81):
+            lines.append(
+                f"2026-12-25 10:00:02 [UMD][HAL3][INFO] req#{i * 60} mode=DUAL_SYNC dt=+0.12ms | scene=NORMAL | glare=OFF | pipe=1.10ms"
+            )
+            if i <= 40:
+                lines.append(f"2026-12-25 10:00:02 [UMD][LSC][VERBOSE] ApplyNv12Copy 1280x720 exec=420us")
+        # State machine transitions + mode change in HAL3 heartbeat + anomalies
+        lines.extend([
+            "2026-12-25 10:00:05 [UMD][3A_SYNC][INFO] 3A Sync mode changed: MASTER_SLAVE_ALL -> OFF (hw_supported=1)",
+            "2026-12-25 10:00:06 [UMD][HAL3][INFO] req#4860 mode=SINGLE_TELE dt=+0.00ms | scene=BACKLIGHT | glare=OFF | pipe=0.95ms",
+            "2026-12-25 10:00:06 [UMD][HAL3][INFO] req#4920 mode=SINGLE_TELE dt=+0.00ms | scene=BACKLIGHT | glare=OFF | pipe=0.98ms",
+            "2026-12-25 10:00:07 [UMD][STREAM][WARN] LibArgus frame gap >25ms: sensor_id=1 dt_ms=34.2",
+            "2026-12-25 10:00:08 [UMD][DRQ][ERR] DEADLINE_EXCEEDED req_id=-1 frame=-1 [DROP]",
+            "2026-12-25 10:00:09 [UMD][STATUS][INFO] DualCameraService stopped",
+        ])
+
+        tl = qa_gate.extract_umd_lifecycle_timeline(lines)
+        self.assertEqual(tl["total_input_lines"], len(lines))
+        # 79 duplicate DUAL_SYNC heartbeats + 40 VERBOSE + 1 duplicate SINGLE_TELE heartbeat = 120 filtered
+        self.assertGreaterEqual(tl["filtered_heartbeats"], 115)
+        self.assertEqual(tl["counts_by_category"]["anomaly"], 2)
+        self.assertGreaterEqual(tl["counts_by_category"]["init_info"], 3)
+        self.assertGreaterEqual(tl["counts_by_category"]["state_transition"], 4)
+        self.assertLess(len(tl["timeline_lines"]), 25)
+
+        joined = "\n".join(tl["timeline_lines"])
+        self.assertIn("opening LibArgus session", joined)
+        self.assertIn("Loaded CAM1 inverse LSC LUT", joined)
+        self.assertIn("3A Sync pre-seeded", joined)
+        self.assertIn("3A Sync mode changed", joined)
+        self.assertIn("mode=SINGLE_TELE", joined)
+        self.assertIn("DEADLINE_EXCEEDED", joined)
+        self.assertNotIn("ApplyNv12Copy", joined)
+
+    def test_handoff_blackboard_artifacts_and_summary_pointer(self):
+        self.assertEqual(qa_gate.DEFAULT_HANDOFF_DIR, "/tmp/cam_handoff")
+        real_sha = qa_gate.resolve_git_short_sha(REPO_ROOT)
+        self.assertNotEqual(real_sha, "nogit")
+        self.assertGreaterEqual(len(real_sha), 7)
+
+        with tempfile.TemporaryDirectory() as td:
+            handoff_dir = os.path.join(td, "cam_handoff")
+            report = {
+                "status": "PASS",
+                "worktree": td,
+                "fps": 60,
+                "budget_mb": 250.0,
+                "config_restored_clean": True,
+                "umd_log_file": os.path.join(td, "cam_umd_test.log"),
+                "steps": {
+                    "native_iq": {"passed": True, "duration_s": 5.0, "summary_line": "PASS"},
+                },
+                "umd_log_scan": {
+                    "counts": {"err": 0, "warn": 0, "req_id_neg1": 0, "timeout_continue": 0, "deadline_exceeded": 0, "gap_gt_25ms": 0}
+                },
+                "failures": [],
+            }
+            sample_logs = [
+                "2026-12-25 10:00:00 [UMD][STREAM][INFO] opening LibArgus pipeline sensor-id=0",
+                "2026-12-25 10:00:00 [UMD][LSC][INFO] CAM1 Tele inverse LSC enabled (calibrated=1)",
+                "2026-12-25 10:00:01 [UMD][HAL3][INFO] req#60 mode=DUAL_SYNC | scene=NORMAL | glare=OFF",
+                "2026-12-25 10:00:02 [UMD][HAL3][INFO] req#120 mode=DUAL_SYNC | scene=NORMAL | glare=OFF",
+                "2026-12-25 10:00:03 [UMD][HAL3][INFO] req#180 mode=DUAL_SYNC | scene=NORMAL | glare=OFF",
+            ]
+            meta = qa_gate.write_handoff_artifacts(
+                report=report,
+                scanned_lines=sample_logs,
+                worktree=td,
+                handoff_dir=handoff_dir,
+                sha="abc1234",
+            )
+            expected_qa = os.path.join(handoff_dir, "qa_abc1234.json")
+            expected_tl = os.path.join(handoff_dir, "umd_timeline_abc1234.log")
+            self.assertEqual(meta["qa_json"], expected_qa)
+            self.assertEqual(meta["umd_timeline_log"], expected_tl)
+            self.assertTrue(os.path.isfile(expected_qa))
+            self.assertTrue(os.path.isfile(expected_tl))
+
+            with open(expected_qa, "r", encoding="utf-8") as f:
+                saved_qa = json.load(f)
+            self.assertEqual(saved_qa["git_sha"], "abc1234")
+            self.assertEqual(saved_qa["handoff"]["umd_timeline_log"], expected_tl)
+            self.assertEqual(saved_qa["umd_timeline_summary"]["filtered_heartbeats"], 2)
+
+            with open(expected_tl, "r", encoding="utf-8") as f:
+                tl_text = f.read()
+            self.assertIn("sha=abc1234", tl_text)
+            self.assertIn("opening LibArgus pipeline", tl_text)
+            self.assertIn("CAM1 Tele inverse LSC", tl_text)
+
+            summary_lines = qa_gate.format_summary_lines(report, os.path.join(td, "qa_gate.json"))
+            self.assertLessEqual(len(summary_lines), 10)
+            self.assertTrue(any("qa_abc1234.json" in ln and "umd_timeline_abc1234.log" in ln for ln in summary_lines))
+
+
+class TestUniversalZeroTokenIqAnalyzer(unittest.TestCase):
+    def test_single_image_clean_and_corner_shading_plus_seam_attribution(self):
+        w, h = 320, 180
+        with tempfile.TemporaryDirectory() as td:
+            clean_png = os.path.join(td, "clean.png")
+            cv2.imwrite(clean_png, np.full((h, w, 3), (130, 130, 130), dtype=np.uint8))
+
+            out_json = os.path.join(td, "clean.json")
+            out_txt = os.path.join(td, "clean.txt")
+            rc = iq_analyzer.main(["--input", clean_png, "--output-json", out_json, "--output-text", out_txt])
+            self.assertEqual(rc, 0)
+            with open(out_json, "r", encoding="utf-8") as f:
+                rep = json.load(f)
+            self.assertEqual(rep["mode"], "single_image")
+            self.assertEqual(rep["status"], "PASS")
+            self.assertEqual(rep["summary"]["seam_row"], -1)
+            self.assertEqual(rep["attributions"], [])
+            self.assertIn("center", rep["roi_stats"])
+            self.assertEqual(sorted(rep["roi_stats"]["corners"].keys()), ["bottom_left", "bottom_right", "top_left", "top_right"])
+            for key in ("rg", "bg", "lab_a", "lab_b", "mean_y", "p05_y", "p98_y"):
+                self.assertIn(key, rep["roi_stats"]["center"])
+                self.assertIn(key, rep["roi_stats"]["corners_mean"])
+            with open(out_txt, "r", encoding="utf-8") as f:
+                txt = f.read()
+            self.assertIn("ROI Center", txt)
+            self.assertIn("ROI Corners", txt)
+
+            # Synthetic defect image: smooth radial corner vignetting + LSC green cast (strongest at top_left)
+            # plus an abrupt horizontal tearing seam at row 89 -> 90.
+            yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+            nx = (xx - w * 0.5) / (w * 0.5)
+            ny = (yy - h * 0.5) / (h * 0.5)
+            r2 = np.clip(nx * nx + ny * ny, 0.0, 2.0) / 2.0  # 0 at center, 1 at corners
+            luma_scale = 1.0 - 0.55 * r2  # ~1.0 center, ~0.45 corners -> corner_vignetting
+            base = np.full((h, w, 3), 150.0, dtype=np.float32)
+            base[90:, :, :] = 205.0  # sharp horizontal seam at row 89 -> 90
+            # Radial green LSC tint (attenuate R & B more than G toward corners; extra tint in top_left)
+            tl_boost = np.clip(1.0 - (xx / (w * 0.6) + yy / (h * 0.6)) * 0.5, 0.0, 1.0) * r2
+            defect_f = np.empty_like(base)
+            defect_f[:, :, 0] = base[:, :, 0] * luma_scale * (1.0 - 0.30 * r2 - 0.20 * tl_boost)  # B
+            defect_f[:, :, 1] = base[:, :, 1] * luma_scale                                         # G
+            defect_f[:, :, 2] = base[:, :, 2] * luma_scale * (1.0 - 0.35 * r2 - 0.25 * tl_boost)  # R
+            defect_img = np.clip(defect_f, 0, 255).astype(np.uint8)
+
+            defect_png = os.path.join(td, "defect.png")
+            cv2.imwrite(defect_png, defect_img)
+            kf_dir = os.path.join(td, "kf")
+            defect_json = os.path.join(td, "defect.json")
+            rc2 = iq_analyzer.main([
+                "--input", defect_png,
+                "--output-json", defect_json,
+                "--keyframe-dir", kf_dir,
+                "--format", "json",
+            ])
+            self.assertEqual(rc2, 2)
+            with open(defect_json, "r", encoding="utf-8") as f:
+                rep2 = json.load(f)
+            self.assertEqual(rep2["mode"], "single_image")
+            self.assertEqual(rep2["status"], "FAIL")
+            self.assertEqual(rep2["summary"]["seam_row"], 89)
+            attr_types = {a["type"] for a in rep2["attributions"]}
+            self.assertIn("seam_tearing", attr_types)
+            self.assertIn("corner_color_shading", attr_types)
+            self.assertIn("corner_vignetting", attr_types)
+            self.assertEqual(rep2["roi_stats"]["center_vs_corners"]["worst_corner"], "top_left")
+            self.assertEqual(len(rep2["exported_keyframes"]), 1)
+            self.assertTrue(rep2["exported_keyframes"][0]["human_review_only"])
+            self.assertTrue(os.path.isfile(rep2["exported_keyframes"][0]["png_path"]))
+
+    def test_dual_image_ab_compare_mode_and_stream_roi_summary(self):
+        w, h = 320, 180
+        with tempfile.TemporaryDirectory() as td:
+            img_a = os.path.join(td, "wide_a.png")
+            img_b_ok = os.path.join(td, "tele_b_ok.png")
+            img_b_cast = os.path.join(td, "tele_b_cast.png")
+            cv2.imwrite(img_a, np.full((h, w, 3), (135, 135, 135), dtype=np.uint8))
+            cv2.imwrite(img_b_ok, np.full((h, w, 3), (134, 136, 135), dtype=np.uint8))
+            # Green-cyan cast candidate B
+            cv2.imwrite(img_b_cast, np.full((h, w, 3), (112, 148, 98), dtype=np.uint8))
+
+            rep_ok = iq_analyzer.analyze_ab_pair(img_a, img_b_ok, iq_analyzer.AnalyzerConfig())
+            self.assertEqual(rep_ok["mode"], "ab_compare")
+            self.assertEqual(rep_ok["status"], "PASS")
+            self.assertEqual(rep_ok["ab_diff"]["seam"]["b_seam_row"], -1)
+
+            out_json = os.path.join(td, "ab_cast.json")
+            out_txt = os.path.join(td, "ab_cast.txt")
+            rc = iq_analyzer.main([
+                "--compare-a", img_a,
+                "--compare-b", img_b_cast,
+                "--output-json", out_json,
+                "--output-text", out_txt,
+            ])
+            self.assertEqual(rc, 2)
+            with open(out_json, "r", encoding="utf-8") as f:
+                rep_cast = json.load(f)
+            self.assertEqual(rep_cast["mode"], "ab_compare")
+            self.assertEqual(rep_cast["status"], "FAIL")
+            self.assertLess(rep_cast["ab_diff"]["center_diff"]["d_rg"], -0.20)
+            self.assertIn("green", rep_cast["ab_diff"]["center_diff"]["cast_direction"])
+            self.assertIn("color_cast", {a["type"] for a in rep_cast["attributions"]})
+            with open(out_txt, "r", encoding="utf-8") as f:
+                txt = f.read()
+            self.assertIn("A->B Center", txt)
+            self.assertIn("Attribution[color_cast]", txt)
+
+            # NV12 sequence mode also emits roi_stats + seam_row + attributions
+            nv12_path = os.path.join(td, f"seq_{w}x{h}_60fps.nv12")
+            clean_nv12 = _make_nv12_from_bgr(w, h, (128, 128, 128)).tobytes()
+            torn_bgr = np.full((h, w, 3), (85, 85, 85), dtype=np.uint8)
+            torn_bgr[90:, :] = (165, 165, 165)
+            i420 = cv2.cvtColor(torn_bgr, cv2.COLOR_BGR2YUV_I420).reshape(-1)
+            y_sz = w * h
+            uv_sz = y_sz // 4
+            u = i420[y_sz : y_sz + uv_sz].reshape(h // 2, w // 2)
+            v = i420[y_sz + uv_sz : y_sz + 2 * uv_sz].reshape(h // 2, w // 2)
+            uv = np.empty((h // 2, w), dtype=np.uint8)
+            uv[:, 0::2] = u
+            uv[:, 1::2] = v
+            torn_nv12 = np.concatenate([i420[:y_sz], uv.reshape(-1)]).tobytes()
+            with open(nv12_path, "wb") as f:
+                f.write(clean_nv12 + clean_nv12 + torn_nv12 + clean_nv12)
+
+            rep_seq = iq_analyzer.analyze_stream(nv12_path, iq_analyzer.AnalyzerConfig(width=w, height=h))
+            self.assertEqual(rep_seq["mode"], "video_stream")
+            self.assertEqual(rep_seq["status"], "FAIL")
+            self.assertEqual(rep_seq["summary"]["seam_row"], 89)
+            self.assertIn("center_vs_corners", rep_seq["roi_stats"])
+            self.assertIn("seam_tearing", {a["type"] for a in rep_seq["attributions"]})
 
 
 class TestColorSnapshotDiff(unittest.TestCase):

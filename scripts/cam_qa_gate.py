@@ -31,12 +31,44 @@ import urllib.request
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_WORKTREE = os.path.abspath(os.path.join(SCRIPT_DIR, ".."))
 FALLBACK_UMD_LOG_DIR = "/home/aa/Camera/logs/umd"
+DEFAULT_HANDOFF_DIR = "/tmp/cam_handoff"
 
 _REQ_ID_NEG1_RE = re.compile(r"\breq_?id\s*=\s*-1\b", re.IGNORECASE)
 _GAP_GT_25MS_RE = re.compile(r"(?:LibArgus frame gap >25ms|\bdt_ms\s*=\s*(?:2[5-9]|[3-9]\d|\d{3,}))", re.IGNORECASE)
 _SAVED_REPORT_RE = re.compile(r"^Saved:\s*(\S+\.json)\s*$", re.MULTILINE)
 _CFG_TRACE_RE = re.compile(r"^\s*traceMask\s*=\s*([^;#\s]+)", re.IGNORECASE | re.MULTILINE)
 _CFG_VERB_RE = re.compile(r"^\s*umdVerboseMask\s*=\s*([^;#\s]+)", re.IGNORECASE | re.MULTILINE)
+
+_HAL3_HB_RE = re.compile(
+    r"\[HAL3\].*\breq#\d+\b.*\bmode=([^\s|]+)(?:.*\bscene=([^\s|]+))?(?:.*\bglare=([^\s|]+))?",
+    re.IGNORECASE,
+)
+_PERFRAME_HB_RE = re.compile(
+    r"(?:\[VERB(?:OSE)?\]|\bApplyBgr\b|\bApplyNv12\w*\b|\bheartbeat\b|"
+    r"\[(?:PERF|BUFQ|SYNC|DRQ)\].*(?:\bfps=|\bexec=|\bphase_delta=|\breq#\d+))",
+    re.IGNORECASE,
+)
+_ANOMALY_EXTRA_RE = re.compile(
+    r"(?:\bSTALL\b|\bunsignaled_deps\b|frame=-1\s*\[DROP\]|\bCAM_RESULT_E_[A-Z0-9_]+)",
+    re.IGNORECASE,
+)
+_STATE_TRANSITION_RE = re.compile(
+    r"(?:->|\bmode changed\b|\btransition\b|\bswitch(?:ed|ing)?\b|"
+    r"\b(?:SINGLE_WIDE|SINGLE_TELE|DUAL_SYNC)\b|\bwarm-?up\b|\bwarmed up\b|"
+    r"\bstandby\b|\bwake\b|\bunlocked\b|\breleased\b|\bhandoff\b|"
+    r"\b(?:STARTED|STOPPED|DEGRADED)\b|\bdegrading\b|\bfallback\b|"
+    r"\breset\b|\breload(?:ed)?\b|\bstopped\b)",
+    re.IGNORECASE,
+)
+_INIT_INFO_RE = re.compile(
+    r"(?:\[(?:STATUS|CONFIG|STREAM|LSC|3A_SYNC|AE|PIPELINE|SCENE|GLARE|ZOOM|CAPTURE|POWER)\].*"
+    r"(?:\bopen(?:ed|ing)?\b|\bstart(?:ed|ing)?\b|\binit(?:ialized)?\b|\breconfigured\b|"
+    r"\bloaded\b|\bcalibrated\b|\bpre-seeded\b|\benabled=|\bLUT\b|\bpipeline\b|"
+    r"\bDualCameraService\b|\bFrameSync\w*\b|\bLibArgus\b|\bStillStream\b|\bsession\b|"
+    r"\b3A Sync\b|\bLSC\b|\bSceneAnalyzer\b|\bdefault\b|\bconfig\b|\bformat\b|\bmode set\b))",
+    re.IGNORECASE,
+)
+_NORM_NUM_RE = re.compile(r"(?:\[B:\d+\]|\[T:\d+\]|\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}(?:\.\d+)?|\breq#?\d+|\b\d+(?:\.\d+)?)")
 
 
 def scan_umd_log_lines(lines: list) -> dict:
@@ -68,6 +100,210 @@ def scan_umd_log_lines(lines: list) -> dict:
         "counts": {k: len(v) for k, v in buckets.items()},
         "samples": {k: v[:5] for k, v in buckets.items() if v},
     }
+
+
+def resolve_git_short_sha(worktree: str) -> str:
+    """Resolve short git HEAD SHA for blackboard filenames (safe fallback 'nogit')."""
+    try:
+        res = subprocess.run(
+            ["git", "-C", worktree, "rev-parse", "--short", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if res.returncode == 0:
+            raw = res.stdout.strip()
+            safe = re.sub(r"[^0-9a-zA-Z_-]", "", raw)
+            if safe:
+                return safe
+    except Exception:
+        pass
+    return "nogit"
+
+
+def _is_anomaly_line(ln: str) -> bool:
+    return (
+        "[ERR]" in ln
+        or "[WARN]" in ln
+        or "TIMEOUT_CONTINUE" in ln
+        or "DEADLINE_EXCEEDED" in ln
+        or bool(_REQ_ID_NEG1_RE.search(ln))
+        or bool(_GAP_GT_25MS_RE.search(ln))
+        or bool(_ANOMALY_EXTRA_RE.search(ln))
+    )
+
+
+def extract_umd_lifecycle_timeline(lines: list, max_lines: int = 300) -> dict:
+    """Extract a compact UMD lifecycle timeline:
+      - Keeps initialization INFO (Open/Stream/3A/LSC/Config/Pipeline)
+      - Keeps state-machine transitions (mode/power/3A/scene/glare switches)
+      - Keeps all anomaly/error/warning/drop/stall lines
+      - Filters repetitive steady-state per-frame / periodic HAL3 heartbeats
+    """
+    counts = {
+        "init_info": 0,
+        "state_transition": 0,
+        "anomaly": 0,
+    }
+    filtered_heartbeats = 0
+    filtered_other = 0
+    last_hb_state = None
+
+    raw_events = []  # list of (line_no, category, text) or ("fold", count)
+    suppressed_hb_run = 0
+
+    def _flush_hb_fold():
+        nonlocal suppressed_hb_run
+        if suppressed_hb_run >= 3:
+            raw_events.append((0, "fold", f"# ... filtered {suppressed_hb_run} steady-state heartbeat line(s) ..."))
+        suppressed_hb_run = 0
+
+    for idx, raw_ln in enumerate(lines, start=1):
+        ln = raw_ln.rstrip("\r\n")
+        if not ln.strip():
+            continue
+
+        if _is_anomaly_line(ln):
+            _flush_hb_fold()
+            counts["anomaly"] += 1
+            raw_events.append((idx, "anomaly", ln))
+            continue
+
+        m_hb = _HAL3_HB_RE.search(ln)
+        if m_hb:
+            state_sig = (m_hb.group(1) or "", m_hb.group(2) or "", m_hb.group(3) or "")
+            if last_hb_state is None or state_sig != last_hb_state:
+                _flush_hb_fold()
+                last_hb_state = state_sig
+                counts["state_transition"] += 1
+                raw_events.append((idx, "state_transition", ln))
+            else:
+                filtered_heartbeats += 1
+                suppressed_hb_run += 1
+            continue
+
+        if _PERFRAME_HB_RE.search(ln) and not _STATE_TRANSITION_RE.search(ln) and not _INIT_INFO_RE.search(ln):
+            filtered_heartbeats += 1
+            suppressed_hb_run += 1
+            continue
+
+        if _STATE_TRANSITION_RE.search(ln):
+            _flush_hb_fold()
+            counts["state_transition"] += 1
+            raw_events.append((idx, "state_transition", ln))
+            continue
+
+        if _INIT_INFO_RE.search(ln):
+            _flush_hb_fold()
+            counts["init_info"] += 1
+            raw_events.append((idx, "init_info", ln))
+            continue
+
+        filtered_other += 1
+
+    _flush_hb_fold()
+
+    # Collapse long consecutive runs (>5) of identical-template events while preserving first 2 + last 1
+    collapsed = []
+    i = 0
+    while i < len(raw_events):
+        lno, cat, txt = raw_events[i]
+        if cat == "fold":
+            collapsed.append(txt)
+            i += 1
+            continue
+        sig = (cat, _NORM_NUM_RE.sub("#", txt))
+        j = i + 1
+        while j < len(raw_events):
+            lno_j, cat_j, txt_j = raw_events[j]
+            if cat_j == "fold" or (cat_j, _NORM_NUM_RE.sub("#", txt_j)) != sig:
+                break
+            j += 1
+        run_len = j - i
+        if run_len > 5:
+            for k in (i, i + 1):
+                kl, kc, kt = raw_events[k]
+                collapsed.append(f"L{kl:05d} [{kc.upper()}] {kt}")
+            collapsed.append(f"# ... repeated {run_len - 3} similar [{cat.upper()}] line(s) collapsed ...")
+            kl, kc, kt = raw_events[j - 1]
+            collapsed.append(f"L{kl:05d} [{kc.upper()}] {kt}")
+        else:
+            for k in range(i, j):
+                kl, kc, kt = raw_events[k]
+                collapsed.append(f"L{kl:05d} [{kc.upper()}] {kt}")
+        i = j
+
+    if max_lines > 0 and len(collapsed) > max_lines:
+        head_n = max(10, int(max_lines * 0.6))
+        tail_n = max(10, max_lines - head_n - 1)
+        omitted = len(collapsed) - head_n - tail_n
+        collapsed = (
+            collapsed[:head_n]
+            + [f"# ... truncated {omitted} middle timeline line(s) (head={head_n}, tail={tail_n}) ..."]
+            + collapsed[-tail_n:]
+        )
+
+    kept_events = counts["init_info"] + counts["state_transition"] + counts["anomaly"]
+    return {
+        "total_input_lines": len(lines),
+        "kept_lines": kept_events,
+        "emitted_lines": len(collapsed),
+        "filtered_heartbeats": filtered_heartbeats,
+        "filtered_other": filtered_other,
+        "counts_by_category": counts,
+        "timeline_lines": collapsed,
+    }
+
+
+def write_handoff_artifacts(
+    report: dict,
+    scanned_lines: list,
+    worktree: str,
+    handoff_dir: str = DEFAULT_HANDOFF_DIR,
+    sha: str = "",
+) -> dict:
+    """Write blackboard pointers under <handoff_dir>:
+      - qa_<sha>.json         : compact QA gate report
+      - umd_timeline_<sha>.log: filtered UMD lifecycle timeline (init INFO + transitions + anomalies)
+    """
+    short_sha = sha or resolve_git_short_sha(worktree)
+    os.makedirs(handoff_dir, exist_ok=True)
+
+    timeline = extract_umd_lifecycle_timeline(scanned_lines)
+    timeline_path = os.path.join(handoff_dir, f"umd_timeline_{short_sha}.log")
+    qa_json_path = os.path.join(handoff_dir, f"qa_{short_sha}.json")
+
+    header = [
+        "# UMD Lifecycle Timeline (Init INFO + State Transitions + Anomalies; steady-state heartbeats filtered)",
+        f"# sha={short_sha} worktree={worktree} src={report.get('umd_log_file', '')}",
+        (
+            f"# input_lines={timeline['total_input_lines']} kept={timeline['kept_lines']} "
+            f"filtered_heartbeats={timeline['filtered_heartbeats']} "
+            f"counts={json.dumps(timeline['counts_by_category'], sort_keys=True)}"
+        ),
+    ]
+    body = timeline["timeline_lines"] or ["# (no lifecycle or anomaly events captured in window)"]
+    with open(timeline_path, "w", encoding="utf-8") as f:
+        f.write("\n".join(header + body) + "\n")
+
+    handoff_meta = {
+        "sha": short_sha,
+        "qa_json": qa_json_path,
+        "umd_timeline_log": timeline_path,
+    }
+    report["git_sha"] = short_sha
+    report["handoff"] = handoff_meta
+    report["umd_timeline_summary"] = {
+        "total_input_lines": timeline["total_input_lines"],
+        "kept_lines": timeline["kept_lines"],
+        "filtered_heartbeats": timeline["filtered_heartbeats"],
+        "filtered_other": timeline["filtered_other"],
+        "counts_by_category": timeline["counts_by_category"],
+    }
+
+    with open(qa_json_path, "w", encoding="utf-8") as f:
+        json.dump(report, f, indent=2)
+    return handoff_meta
 
 
 def verify_override_config_clean(cfg_text: str) -> tuple:
@@ -228,6 +464,14 @@ def format_summary_lines(report: dict, report_path: str) -> list:
         f"DEADLINE={log_counts.get('deadline_exceeded', 0)} "
         f"GAP>25ms={log_counts.get('gap_gt_25ms', 0)}"
     )
+    handoff = report.get("handoff") or {}
+    if handoff.get("qa_json") or handoff.get("umd_timeline_log"):
+        tl = report.get("umd_timeline_summary") or {}
+        lines.append(
+            f"  Handoff: qa={handoff.get('qa_json', '')} | "
+            f"timeline={handoff.get('umd_timeline_log', '')} "
+            f"(kept={tl.get('kept_lines', 0)}/{tl.get('total_input_lines', 0)}, hb_filtered={tl.get('filtered_heartbeats', 0)})"
+        )
     failures = report.get("failures", [])
     if failures:
         lines.append("  Failures: " + "; ".join(failures[:3]))
@@ -366,6 +610,7 @@ def main(argv=None) -> int:
     ap.add_argument("--skip-zoom-continuity", action="store_true", help="Skip verify_zoom_continuity.py")
     ap.add_argument("--skip-perfetto", action="store_true", help="Pass --skip-perfetto to cam_load_test.py")
     ap.add_argument("--output", default="", help="Optional output JSON report path")
+    ap.add_argument("--handoff-dir", default=DEFAULT_HANDOFF_DIR, help="Blackboard handoff directory (default: /tmp/cam_handoff)")
     ap.add_argument("--keep-app", action="store_true", help="Do not stop camera_preview_app after gate completes")
     args = ap.parse_args(argv)
 
@@ -408,6 +653,7 @@ def main(argv=None) -> int:
 
     app_proc = None
     app_log_fh = None
+    scanned_lines = []
     umd_log_before = _latest_umd_log(worktree)
     umd_offset_before = os.path.getsize(umd_log_before) if (umd_log_before and os.path.exists(umd_log_before)) else 0
 
@@ -501,6 +747,13 @@ def main(argv=None) -> int:
         report["failures"].append(f"port :{args.port} not released")
 
     report["status"] = "PASS" if (not report["failures"] and bool(report["steps"])) else "FAIL"
+    if args.handoff_dir:
+        write_handoff_artifacts(
+            report=report,
+            scanned_lines=scanned_lines,
+            worktree=worktree,
+            handoff_dir=args.handoff_dir,
+        )
     os.makedirs(os.path.dirname(os.path.abspath(report_path)), exist_ok=True)
     with open(report_path, "w", encoding="utf-8") as f:
         json.dump(report, f, indent=2)
