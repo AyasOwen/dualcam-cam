@@ -10,8 +10,8 @@
 | :--- | :--- | :--- |
 | **实时帧率** | `60.0 fps` 稳态、`0/0/0` 丢帧 | `CHI::ProcessRequest < 0.1 ms`，`CamPipeline::Dispatch < 1 ms`，`55 ms` CRM 短路 |
 | **单摄内存（`SINGLE_WIDE`）** | `TotRSS < 180 MB` / `TotPSS < 160 MB` | `sudo` 双进程 `smaps_rollup` |
-| **双摄峰值（`DUAL_SYNC`）** | `TotRSS <= 205 MB` / `TotPSS <= 185 MB` | `AppRSS <= 48 MB` |
-| **CI 压测防泄漏门限** | `scripts/cam_load_test.py --budget-mb 250` | 10 阶段压测硬门限（全项 SLA PASS + Perfetto `--strict` `22 ms` 0 违规） |
+| **双摄峰值（历史静态目标，`DUAL_SYNC`）** | `TotRSS <= 205 MB` / `TotPSS <= 185 MB` | `AppRSS <= 48 MB`（历史静态目标，非现行压测硬门限） |
+| **CI 压测防泄漏门限（现行硬门限）** | `scripts/cam_load_test.py --budget-mb 250` | 10 阶段压测现行 `250 MB` 硬门限（含 `96616ca` 5 核峰值 `227.8 MB`；全项 SLA PASS + Perfetto `--strict` `22 ms` 0 违规） |
 
 ---
 

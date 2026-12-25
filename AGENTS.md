@@ -28,7 +28,7 @@ General engineering discipline (evidence boundaries, fail-closed, anti-slop, Sel
 
 ## 5. Orthogonal Logging & Perfetto Trace
 - Define all one-hot `kmdLogMask`/`umdLogMask`/`umdVerboseMask`/`traceMask` bits in `common/include/cam_logmask.h` (`/reload-config`); `UMD_LOG_ERR`/`UMD_LOG_WARN` are mask-independent + immediate flush; UMD logs emit `[B:<boottime_ms>] [T:<tid>]` + `<file>:<line>(<func>)`.
-- Single-Stream first when conclusive; for hard bugs (drops, `>22ms` stalls, `Runnable`/`D-state`, Core 2/3 preemption, power/3A/sync), run `scripts/cam_trace_analyzer.py --log auto` and `read_file` the referenced `file:line` C++ source.
+- Single-Stream first when conclusive; for hard bugs (drops, Perfetto `--strict` `>22ms` / UMD 日志告警 `>25ms` stalls, `Runnable`/`D-state`, Core 2/3 preemption, power/3A/sync), run `scripts/cam_trace_analyzer.py --log auto` and `read_file` the referenced `file:line` C++ source.
 - **NEVER enable all verbose/trace bits together**; restore `config/cam_override_settings.txt` afterward and prune old `logs/` & temp `captures/video/`.
 
 ## 6. Build, Verification & Git Discipline
