@@ -87,14 +87,34 @@ capture_trace() {
     fi
 }
 
+find_tracebox() {
+    if [[ -n "${CAM_TRACEBOX_BIN:-}" && -x "${CAM_TRACEBOX_BIN}" ]]; then
+        echo "${CAM_TRACEBOX_BIN}"
+        return 0
+    fi
+    if [[ -x "${ROOT_DIR}/tools/tracebox" ]]; then
+        echo "${ROOT_DIR}/tools/tracebox"
+        return 0
+    fi
+    if [[ -x "/home/aa/Camera/tools/tracebox" ]]; then
+        echo "/home/aa/Camera/tools/tracebox"
+        return 0
+    fi
+    if command -v tracebox >/dev/null 2>&1; then
+        command -v tracebox
+        return 0
+    fi
+    return 1
+}
+
 capture_systrace() {
     local duration="${1:-10}"
     local mask="${2:-0x3FFE}"
-    local tracebox="${ROOT_DIR}/tools/tracebox"
+    local tracebox=""
     local pbtx_tpl="${ROOT_DIR}/config/perfetto_camera.pbtx"
 
-    if [[ ! -x "${tracebox}" ]]; then
-        echo "[cam_diag][ERROR] Perfetto tracebox not found at ${tracebox}." >&2
+    if ! tracebox="$(find_tracebox)"; then
+        echo "[cam_diag][ERROR] Perfetto tracebox not found in ${ROOT_DIR}/tools/tracebox, /home/aa/Camera/tools/tracebox, or PATH." >&2
         echo "Run: ${ROOT_DIR}/scripts/setup_perfetto.sh" >&2
         return 1
     fi
