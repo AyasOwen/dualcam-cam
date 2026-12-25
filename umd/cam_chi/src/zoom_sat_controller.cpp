@@ -315,9 +315,18 @@ void Nv12TwoPlaneToBgrFast(const cv::Mat& y_plane, const cv::Mat& uv_plane, cv::
 #endif
 }
 
+inline cv::Mat MakeReusableU8Plane(std::vector<uint8_t>& buf, int h, int w) {
+    const size_t need = static_cast<size_t>(h) * static_cast<size_t>(w);
+    if (buf.size() < need) {
+        buf.resize(need);
+    }
+    return cv::Mat(h, w, CV_8UC1, buf.data());
+}
+
 // Ultra-fast 1-channel separable [1, 2, 1] / 4 blur (NEON vrhaddq_u8: ~0.18ms @ 1280x720,
 // ~5.5x faster than cv::GaussianBlur(3x3) with zero allocations when scratch is provided).
-void FastBlurY3x3(const cv::Mat& src, cv::Mat& dst, cv::Mat* tmp_buf = nullptr) {
+void FastBlurY3x3(const cv::Mat& src, cv::Mat& dst, cv::Mat* tmp_buf = nullptr,
+                  std::vector<uint8_t>* tmp_vec = nullptr) {
     if (src.empty() || src.type() != CV_8UC1 || src.cols < 4 || src.rows < 4) {
         if (&src != &dst) src.copyTo(dst);
         return;
@@ -325,8 +334,18 @@ void FastBlurY3x3(const cv::Mat& src, cv::Mat& dst, cv::Mat* tmp_buf = nullptr) 
     const int w = src.cols;
     const int h = src.rows;
     cv::Mat local_tmp;
-    cv::Mat& tmp = (tmp_buf && tmp_buf != &src && tmp_buf != &dst) ? *tmp_buf : local_tmp;
-    tmp.create(h, w, CV_8UC1);
+    cv::Mat* tmp_ptr = nullptr;
+    if (tmp_vec) {
+        local_tmp = MakeReusableU8Plane(*tmp_vec, h, w);
+        tmp_ptr = &local_tmp;
+    } else if (tmp_buf && tmp_buf != &src && tmp_buf != &dst) {
+        tmp_ptr = tmp_buf;
+        tmp_ptr->create(h, w, CV_8UC1);
+    } else {
+        local_tmp.create(h, w, CV_8UC1);
+        tmp_ptr = &local_tmp;
+    }
+    cv::Mat& tmp = *tmp_ptr;
 
     // Horizontal [1, 2, 1] / 4
     for (int y = 0; y < h; ++y) {
@@ -1277,7 +1296,9 @@ void Nv12ToBgrZeroCopy(const domain::FrameBuffer& fb, cv::Mat& out_bgr) {
 
 void ApplyNoiseGatedSharpen(cv::Mat& img, float digital_zoom, float min_start_zoom,
                             float max_amount, int coring_thresh,
-                            cv::Mat* scratch_blur);
+                            cv::Mat* scratch_blur,
+                            std::vector<uint8_t>* scratch_blur_buf = nullptr,
+                            std::vector<uint8_t>* scratch_blur_tmp_buf = nullptr);
 
 struct YuvZoomPostOp {
     bool sharpen{false};
@@ -1289,6 +1310,9 @@ struct YuvZoomPostOp {
     cv::Mat* scratch_y{nullptr};
     cv::Mat* scratch_uv{nullptr};
     cv::Mat* scratch_blur{nullptr};
+    std::vector<uint8_t>* scratch_roi_sharp_buf{nullptr};
+    std::vector<uint8_t>* scratch_blur_buf{nullptr};
+    std::vector<uint8_t>* scratch_blur_tmp_buf{nullptr};
 };
 
 // Direct NV12/NV21 crop + zoom into planar (out_y, out_uv) without YUV->BGR conversion.
@@ -1342,10 +1366,15 @@ bool CropZoomNv12ToPlanes(const domain::FrameBuffer& fb, float zoom, int out_w, 
         cv::Mat y_roi_sharp;
         if (post_op && post_op->sharpen && z >= post_op->sharpen_min_zoom &&
             post_op->blur_sigma < 0.20 && cw <= (out_w * 3) / 4) {
+            if (post_op->scratch_roi_sharp_buf) {
+                y_roi_sharp = MakeReusableU8Plane(*post_op->scratch_roi_sharp_buf, ch, cw);
+            }
             y_roi.copyTo(y_roi_sharp);
             ApplyNoiseGatedSharpen(y_roi_sharp, z, post_op->sharpen_min_zoom,
                                    post_op->sharpen_max_amt, post_op->sharpen_coring,
-                                   post_op->scratch_blur);
+                                   post_op->scratch_blur,
+                                   post_op->scratch_blur_buf,
+                                   post_op->scratch_blur_tmp_buf);
             y_src_for_resize = &y_roi_sharp;
             pre_upscale_sharpened = true;
         }
@@ -1360,12 +1389,14 @@ bool CropZoomNv12ToPlanes(const domain::FrameBuffer& fb, float zoom, int out_w, 
     }
     if (post_op) {
         if (post_op->blur_sigma >= 0.45) {
-            FastBlurY3x3(out_y, out_y, post_op->scratch_blur);
+            FastBlurY3x3(out_y, out_y, post_op->scratch_blur, post_op->scratch_blur_tmp_buf);
         }
         if (!pre_upscale_sharpened && post_op->sharpen && z >= post_op->sharpen_min_zoom) {
             ApplyNoiseGatedSharpen(out_y, z, post_op->sharpen_min_zoom,
                                    post_op->sharpen_max_amt, post_op->sharpen_coring,
-                                   post_op->scratch_blur);
+                                   post_op->scratch_blur,
+                                   post_op->scratch_blur_buf,
+                                   post_op->scratch_blur_tmp_buf);
         }
     }
     return true;
@@ -1462,7 +1493,9 @@ bool CropZoomNv12ToBgr(const domain::FrameBuffer& fb, float zoom, int out_w, int
 // sharpens ONLY true edges above noise floor (|orig-blur| > coring), preventing grain amplification!
 void ApplyNoiseGatedSharpen(cv::Mat& img, float digital_zoom, float min_start_zoom = 1.50f,
                             float max_amount = 0.22f, int coring_thresh = 7,
-                            cv::Mat* scratch_blur = nullptr) {
+                            cv::Mat* scratch_blur = nullptr,
+                            std::vector<uint8_t>* scratch_blur_buf,
+                            std::vector<uint8_t>* scratch_blur_tmp_buf) {
     if (digital_zoom < min_start_zoom || img.empty() ||
         (img.type() != CV_8UC3 && img.type() != CV_8UC1)) return;
     const float amt = max_amount * std::min(1.0f, (digital_zoom - min_start_zoom + 0.35f) / 1.8f);
@@ -1470,9 +1503,15 @@ void ApplyNoiseGatedSharpen(cv::Mat& img, float digital_zoom, float min_start_zo
     const int amt_q8 = static_cast<int>(std::lround(amt * 256.0f));
 
     cv::Mat local_blur;
-    cv::Mat& blur_im = scratch_blur ? *scratch_blur : local_blur;
+    cv::Mat* blur_ptr = &local_blur;
+    if (img.type() == CV_8UC1 && scratch_blur_buf) {
+        local_blur = MakeReusableU8Plane(*scratch_blur_buf, img.rows, img.cols);
+    } else if (scratch_blur) {
+        blur_ptr = scratch_blur;
+    }
+    cv::Mat& blur_im = *blur_ptr;
     if (img.type() == CV_8UC1) {
-        FastBlurY3x3(img, blur_im, nullptr);
+        FastBlurY3x3(img, blur_im, nullptr, scratch_blur_tmp_buf);
     } else {
         cv::GaussianBlur(img, blur_im, cv::Size(3, 3), 0.85);
     }
@@ -2120,7 +2159,9 @@ void InjectCenterFusionYHighPass(cv::Mat& wide_y,
                                  const cv::Mat& mask_s,
                                  float detail_gain,
                                  cv::Mat* scratch_tmp,
-                                 cv::Mat* scratch_lp) {
+                                 cv::Mat* scratch_lp,
+                                 std::vector<uint8_t>* scratch_tmp_buf = nullptr,
+                                 std::vector<uint8_t>* scratch_lp_buf = nullptr) {
     if (wide_y.empty() || tele_y_roi.empty() || mask_s.empty() ||
         roi.width <= 0 || roi.height <= 0 ||
         tele_y_roi.cols != roi.width || tele_y_roi.rows != roi.height) {
@@ -2161,9 +2202,15 @@ void InjectCenterFusionYHighPass(cv::Mat& wide_y,
 
     // 2x separable NEON [1,2,1]/4 blur on 1-ch Y (~0.28ms on cf_roi!)
     cv::Mat local_lp;
-    cv::Mat& tele_lp = scratch_lp ? *scratch_lp : local_lp;
-    FastBlurY3x3(tele_y_roi, tele_lp, scratch_tmp);
-    FastBlurY3x3(tele_lp, tele_lp, scratch_tmp);
+    cv::Mat* lp_ptr = &local_lp;
+    if (scratch_lp_buf) {
+        local_lp = MakeReusableU8Plane(*scratch_lp_buf, roi.height, roi.width);
+    } else if (scratch_lp) {
+        lp_ptr = scratch_lp;
+    }
+    cv::Mat& tele_lp = *lp_ptr;
+    FastBlurY3x3(tele_y_roi, tele_lp, scratch_tmp, scratch_tmp_buf);
+    FastBlurY3x3(tele_lp, tele_lp, scratch_tmp, scratch_tmp_buf);
 
     const int rw = roi.width;
     const int rh = roi.height;
@@ -3016,6 +3063,45 @@ float ZoomSatController::ClampZoom(float z) const noexcept {
     return z;
 }
 
+float ZoomSatController::ComputeSmoothZoomRatio(float start_z, float target_z, double t) noexcept {
+    const double tc = std::min(1.0, std::max(0.0, t));
+    // Smoothstep S-Curve: S(t) = 3t^2 - 2t^3 (zero velocity at start & end)
+    const double s = tc * tc * (3.0 - 2.0 * tc);
+    const double sz = static_cast<double>(start_z);
+    const double tz = static_cast<double>(target_z);
+    if (sz > 0.0 && tz > 0.0) {
+        // Geometric/logarithmic interpolation preserves constant perceptual FOV velocity across
+        // wide ranges (e.g. 8x -> 1x) instead of concentrating 2x area steps at the low-zoom tail.
+        return static_cast<float>(sz * std::exp(std::log(tz / sz) * s));
+    }
+    return static_cast<float>(sz + (tz - sz) * s);
+}
+
+size_t ZoomSatController::GetScratchCapacityBytes() const noexcept {
+    std::lock_guard<std::mutex> lock(tnr_mtx_);
+    auto mat_bytes = [](const cv::Mat& m) -> size_t {
+        return m.empty() ? 0U : (m.total() * m.elemSize());
+    };
+    return scratch_roi_sharp_buf_.capacity() +
+           scratch_blur_buf_.capacity() +
+           scratch_blur_tmp_buf_.capacity() +
+           scratch_tele_y_buf_.capacity() +
+           scratch_cf_half_buf_.capacity() +
+           scratch_cf_lp_buf_.capacity() +
+           mat_bytes(scratch_blur_) +
+           mat_bytes(scratch_y_up_) +
+           mat_bytes(scratch_uv_up_) +
+           mat_bytes(scratch_tele_y_) +
+           mat_bytes(scratch_tele_uv_) +
+           mat_bytes(scratch_wide_view_) +
+           mat_bytes(scratch_tele_bgr_) +
+           mat_bytes(scratch_tele_view_) +
+           mat_bytes(scratch_cf_half_) +
+           mat_bytes(scratch_cf_half_blur_) +
+           mat_bytes(scratch_cf_lp_) +
+           mat_bytes(tnr_prev_bgr_);
+}
+
 float ZoomSatController::GetZoomRatio() const noexcept {
     const float tgt = target_zoom_.load(std::memory_order_relaxed);
     const uint32_t dur_ms = smooth_ms_.load(std::memory_order_relaxed);
@@ -3034,11 +3120,10 @@ float ZoomSatController::GetZoomRatio() const noexcept {
     }
     const uint64_t now_us = SteadyNowUs();
     const double dur_us = static_cast<double>(dur_ms) * 1000.0;
-    const double t = std::min(1.0, std::max(0.0, static_cast<double>(now_us - start_us) / dur_us));
-    // Smoothstep S-Curve: S(t) = 3t^2 - 2t^3 (zero velocity at start & end)
-    const double s = t * t * (3.0 - 2.0 * t);
-    return ClampZoom(static_cast<float>(static_cast<double>(start_z) +
-                                        (static_cast<double>(tgt) - static_cast<double>(start_z)) * s));
+    const double t = (now_us >= start_us)
+                         ? std::min(1.0, static_cast<double>(now_us - start_us) / dur_us)
+                         : 0.0;
+    return ClampZoom(ComputeSmoothZoomRatio(start_z, tgt, t));
 }
 
 CamResult ZoomSatController::SetZoomRatio(float ratio) {
@@ -3720,6 +3805,9 @@ CamResult ZoomSatController::RenderZoomFrame(const domain::SyncedDualFrame& fram
         scratch_lock.lock();
     }
     cv::Mat* p_blur = scratch_lock.owns_lock() ? &scratch_blur_ : nullptr;
+    std::vector<uint8_t>* p_roi_sharp_buf = scratch_lock.owns_lock() ? &scratch_roi_sharp_buf_ : nullptr;
+    std::vector<uint8_t>* p_blur_buf = scratch_lock.owns_lock() ? &scratch_blur_buf_ : nullptr;
+    std::vector<uint8_t>* p_blur_tmp_buf = scratch_lock.owns_lock() ? &scratch_blur_tmp_buf_ : nullptr;
 
     const bool high_res_yuv_ok =
         (out_width > 640) && !run_cpu_spatial_dn &&
@@ -3746,6 +3834,9 @@ CamResult ZoomSatController::RenderZoomFrame(const domain::SyncedDualFrame& fram
         w_post.scratch_y = scratch_lock.owns_lock() ? &scratch_y_up_ : nullptr;
         w_post.scratch_uv = scratch_lock.owns_lock() ? &scratch_uv_up_ : nullptr;
         w_post.scratch_blur = p_blur;
+        w_post.scratch_roi_sharp_buf = p_roi_sharp_buf;
+        w_post.scratch_blur_buf = p_blur_buf;
+        w_post.scratch_blur_tmp_buf = p_blur_tmp_buf;
 
         const float cf_start = std::max(1.25f, s * 0.65f);
         const bool want_cf =
@@ -3831,7 +3922,10 @@ CamResult ZoomSatController::RenderZoomFrame(const domain::SyncedDualFrame& fram
                             M_full.at<double>(1, 1) * static_cast<double>(cf_roi.y);
 
                         cv::Mat local_tele_y, local_tele_uv;
-                        cv::Mat& tele_y = scratch_lock.owns_lock() ? scratch_tele_y_ : local_tele_y;
+                        if (scratch_lock.owns_lock()) {
+                            local_tele_y = MakeReusableU8Plane(scratch_tele_y_buf_, cf_roi.height, cf_roi.width);
+                        }
+                        cv::Mat& tele_y = local_tele_y;
                         cv::Mat& tele_uv = scratch_lock.owns_lock() ? scratch_tele_uv_ : local_tele_uv;
                         // Warp Y-plane ONLY (skips UV warp, full-res NV12->BGR, and full-res LSC!)
                         (void)FastWarpAffineNv12Planes(frame.tele, M_roi, cf_roi.size(),
@@ -3929,7 +4023,9 @@ CamResult ZoomSatController::RenderZoomFrame(const domain::SyncedDualFrame& fram
                         InjectCenterFusionYHighPass(
                             wide_y, tele_y, cf_roi, mask_s, detail_gain,
                             scratch_lock.owns_lock() ? &scratch_cf_half_ : nullptr,
-                            scratch_lock.owns_lock() ? &scratch_cf_lp_ : nullptr);
+                            scratch_lock.owns_lock() ? &scratch_cf_lp_ : nullptr,
+                            scratch_lock.owns_lock() ? &scratch_cf_half_buf_ : nullptr,
+                            scratch_lock.owns_lock() ? &scratch_cf_lp_buf_ : nullptr);
                         cf_weight_applied = peak_w;
                     }
                 }
@@ -4164,6 +4260,9 @@ CamResult ZoomSatController::RenderZoomFrame(const domain::SyncedDualFrame& fram
         t_post.scratch_y = scratch_lock.owns_lock() ? &scratch_y_up_ : nullptr;
         t_post.scratch_uv = scratch_lock.owns_lock() ? &scratch_uv_up_ : nullptr;
         t_post.scratch_blur = p_blur;
+        t_post.scratch_roi_sharp_buf = p_roi_sharp_buf;
+        t_post.scratch_blur_buf = p_blur_buf;
+        t_post.scratch_blur_tmp_buf = p_blur_tmp_buf;
 
         const bool do_cm_tele =
             color_match_.load(std::memory_order_relaxed) && (msrc == domain::MainCameraSource::AUTO_SAT);
@@ -4332,9 +4431,12 @@ CamResult ZoomSatController::RenderZoomFrame(const domain::SyncedDualFrame& fram
             if (!scratch_tele_view_.empty()) scratch_tele_view_.release();
         }
         cv::Mat local_wy, local_wuv, local_ty, local_tuv;
+        if (scratch_lock.owns_lock()) {
+            local_ty = MakeReusableU8Plane(scratch_tele_y_buf_, out_height, out_width);
+        }
         cv::Mat& wide_y = scratch_lock.owns_lock() ? scratch_y_up_ : local_wy;
         cv::Mat& wide_uv = scratch_lock.owns_lock() ? scratch_uv_up_ : local_wuv;
-        cv::Mat& tele_y = scratch_lock.owns_lock() ? scratch_tele_y_ : local_ty;
+        cv::Mat& tele_y = local_ty;
         cv::Mat& tele_uv = scratch_lock.owns_lock() ? scratch_tele_uv_ : local_tuv;
         const bool w_nv21 = (frame.wide.format == domain::PixelFormat::NV21);
         const bool t_nv21 = (frame.tele.format == domain::PixelFormat::NV21);
@@ -4346,6 +4448,9 @@ CamResult ZoomSatController::RenderZoomFrame(const domain::SyncedDualFrame& fram
         xf_w_post.sharpen_coring = 9;
         xf_w_post.prefer_linear = true;
         xf_w_post.scratch_blur = p_blur;
+        xf_w_post.scratch_roi_sharp_buf = p_roi_sharp_buf;
+        xf_w_post.scratch_blur_buf = p_blur_buf;
+        xf_w_post.scratch_blur_tmp_buf = p_blur_tmp_buf;
         (void)CropZoomNv12ToPlanes(frame.wide, z, out_width, out_height, wide_y, wide_uv,
                                    static_cast<float>(pan_wx), static_cast<float>(pan_wy),
                                    &xf_w_post, true, true);
@@ -4394,7 +4499,7 @@ CamResult ZoomSatController::RenderZoomFrame(const domain::SyncedDualFrame& fram
             (void)FastWarpAffineNv12Planes(frame.tele, M_full, cv::Size(out_width, out_height),
                                            tele_y, tele_uv, true);
             if (alpha < 0.65f) {
-                FastBlurY3x3(tele_y, tele_y, p_blur);
+                FastBlurY3x3(tele_y, tele_y, p_blur, p_blur_tmp_buf);
             }
             ComputeMappedTeleLscUvBounds(M_full, cv::Size(out_width, out_height),
                                          frame.tele.width, frame.tele.height,
@@ -4425,6 +4530,9 @@ CamResult ZoomSatController::RenderZoomFrame(const domain::SyncedDualFrame& fram
                 if (sig >= 0.45) xf_t_post.blur_sigma = sig;
             }
             xf_t_post.scratch_blur = p_blur;
+            xf_t_post.scratch_roi_sharp_buf = p_roi_sharp_buf;
+            xf_t_post.scratch_blur_buf = p_blur_buf;
+            xf_t_post.scratch_blur_tmp_buf = p_blur_tmp_buf;
             (void)CropZoomNv12ToPlanes(frame.tele, tele_z, out_width, out_height, tele_y, tele_uv,
                                        0.0f, 0.0f, &xf_t_post,
                                        tele_lsc && tele_lsc->IsActive(),
@@ -4736,6 +4844,9 @@ CamResult ZoomSatController::RenderZoomFrame(const domain::SyncedDualFrame& fram
             xf_t_post.scratch_y = scratch_lock.owns_lock() ? &scratch_y_up_ : nullptr;
             xf_t_post.scratch_uv = scratch_lock.owns_lock() ? &scratch_uv_up_ : nullptr;
             xf_t_post.scratch_blur = p_blur;
+            xf_t_post.scratch_roi_sharp_buf = p_roi_sharp_buf;
+            xf_t_post.scratch_blur_buf = p_blur_buf;
+            xf_t_post.scratch_blur_tmp_buf = p_blur_tmp_buf;
             tele_clarity_blurred = CropZoomNv12ToBgr(
                 frame.tele, tele_z, out_width, out_height, tele_view,
                 0.0f, 0.0f, false, 1.40f, 0.45f, 0.50f, &xf_t_post);
@@ -4931,9 +5042,10 @@ CamResult ZoomSatController::RenderZoomFrame(const domain::SyncedDualFrame& fram
         tnr_prev_cam_ = 2;
         tnr_prev_z_ = z;
         tnr_prev_seq_ = active_seq;
-    } else {
+    } else if (!IsZoomActivelyChanging()) {
+        // Reclaim memory cleanly once idle at 1.0x (skip munmap/re-mmap churn mid-rapid-drag!)
         if (!tnr_prev_bgr_.empty()) {
-            tnr_prev_bgr_.release();  // Reclaim memory immediately when back at 1.0x!
+            tnr_prev_bgr_.release();
         }
         if (!scratch_blur_.empty()) {
             scratch_blur_.release();
@@ -4962,6 +5074,17 @@ CamResult ZoomSatController::RenderZoomFrame(const domain::SyncedDualFrame& fram
         if (!scratch_cf_lp_.empty()) {
             scratch_cf_lp_.release();
         }
+        std::vector<uint8_t>().swap(scratch_roi_sharp_buf_);
+        std::vector<uint8_t>().swap(scratch_blur_buf_);
+        std::vector<uint8_t>().swap(scratch_blur_tmp_buf_);
+        std::vector<uint8_t>().swap(scratch_tele_y_buf_);
+        std::vector<uint8_t>().swap(scratch_cf_half_buf_);
+        std::vector<uint8_t>().swap(scratch_cf_lp_buf_);
+    } else {
+        // Brief 1.0x bounce during active drag: invalidate TNR history without munmapping scratch
+        tnr_prev_cam_ = active_cam_id;
+        tnr_prev_z_ = z;
+        tnr_prev_seq_ = active_seq;
     }
     scratch_lock.unlock();
 

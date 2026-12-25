@@ -88,25 +88,42 @@ class ArgusNiceGuard:
         except OSError:
             return [pid]
 
-    def __enter__(self):
-        if not hasattr(os, "geteuid") or os.geteuid() != 0:
-            self.reason = "non-root"
-            return self
-        pid = dbg._find_pid(self.process_name, exact=True)
-        if pid <= 0:
+    def _apply_for_pid(self) -> int:
+        if self.pid <= 0:
+            self.pid = dbg._find_pid(self.process_name, exact=True)
+        if self.pid <= 0:
             self.reason = "process-not-found"
-            return self
-        self.pid = pid
-        for tid in self._collect_tids(pid):
+            return 0
+        added = 0
+        for tid in self._collect_tids(self.pid):
+            if tid in self._orig_nice:
+                continue
             try:
                 cur_nice = os.getpriority(os.PRIO_PROCESS, tid)
                 if cur_nice > self.target_nice:
                     os.setpriority(os.PRIO_PROCESS, tid, self.target_nice)
                     self._orig_nice[tid] = cur_nice
+                    added += 1
             except OSError:
                 continue
-        self.applied = len(self._orig_nice) > 0
-        self.reason = "applied" if self.applied else "already-protected"
+        if len(self._orig_nice) > 0:
+            self.applied = True
+            self.reason = "applied"
+        elif not self.reason:
+            self.reason = "already-protected"
+        return added
+
+    def refresh(self) -> int:
+        """Re-scan nvargus-daemon threads (e.g. after TELE power-on spawns new ISP/capture threads)."""
+        if not hasattr(os, "geteuid") or os.geteuid() != 0:
+            return 0
+        return self._apply_for_pid()
+
+    def __enter__(self):
+        if not hasattr(os, "geteuid") or os.geteuid() != 0:
+            self.reason = "non-root"
+            return self
+        self._apply_for_pid()
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb):
@@ -513,10 +530,17 @@ def main():
                 sweep_pts.append(max_z)
             zoom_lats = []
             modes_seen = []
+            s3_guards_refreshed = False
             for r in sweep_pts:
                 zres, lat_ms = http.zoom({"ratio": f"{r:.2f}"})
                 zoom_lats.append(round(lat_ms, 2))
-                modes_seen.append(zres.get("powerMode"))
+                pm = zres.get("powerMode")
+                modes_seen.append(pm)
+                if not s3_guards_refreshed and pm in ("WARMUP_TELE", "DUAL_SYNC"):
+                    argus_guard.refresh()
+                    cam_rt_guard.refresh()
+                    if pm == "DUAL_SYNC":
+                        s3_guards_refreshed = True
                 time.sleep(0.35)
             # Rapid drag back to 1x and up to maxZoom and back to 1x
             for r in (1.0, max_z, 1.0):
@@ -540,6 +564,7 @@ def main():
             mc_a, _ = http.main_cam("auto")
             http.zoom({"ratio": "1.0", "power_save": "0"})
             m_dual, _ = http.mode("dual")
+            argus_guard.refresh()
             cam_rt_guard.refresh()
             time.sleep(0.6)
             report["feature_checks"]["main_cam_pin"] = (

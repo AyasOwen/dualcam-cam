@@ -6617,6 +6617,80 @@ int main() {
             REQUIRE(CAM_SUCCEEDED(pcs_hdr.Stop()));
             std::filesystem::remove_all(tmp_hdr_dir, ec);
         }
+
+        // 59. Cold-start acquireFrame timeout & warmup ring prealloc + log-space S-curve zoom
+        //     + zero-mmap-churn variable-size SAT scratch buffers
+        {
+            // 59a. LibArgusSource first-frame cold-start timeout (500ms) vs steady-state (200ms)
+            //      and warmup ring pre-population policy (prevents post-warmup DUAL_SYNC mmap_lock stalls)
+            REQUIRE(cam::adapters::outbound::LibArgusSource::ComputeAcquireTimeoutNs(0ULL) == 500000000ULL);
+            REQUIRE(cam::adapters::outbound::LibArgusSource::ComputeAcquireTimeoutNs(1ULL) == 200000000ULL);
+            REQUIRE(cam::adapters::outbound::LibArgusSource::ComputeAcquireTimeoutNs(100ULL) == 200000000ULL);
+            REQUIRE(cam::adapters::outbound::LibArgusSource::ShouldPreallocateRingSlot(0U, 8U));
+            REQUIRE(cam::adapters::outbound::LibArgusSource::ShouldPreallocateRingSlot(1U, 8U));
+            REQUIRE(cam::adapters::outbound::LibArgusSource::ShouldPreallocateRingSlot(7U, 8U));
+            REQUIRE(!cam::adapters::outbound::LibArgusSource::ShouldPreallocateRingSlot(8U, 8U));
+            REQUIRE(!cam::adapters::outbound::LibArgusSource::ShouldPreallocateRingSlot(8U, 0U));
+
+            // 59b. Logarithmic S-curve zoom interpolation: symmetric perceptual velocity across 8x->1x
+            //      (eliminates linear 2.04x-area whip-snap at the 2.2x->1.0x tail!)
+            const float z_start = cam::application::ZoomSatController::ComputeSmoothZoomRatio(8.0f, 1.0f, 0.0);
+            const float z_mid = cam::application::ZoomSatController::ComputeSmoothZoomRatio(8.0f, 1.0f, 0.5);
+            const float z_end = cam::application::ZoomSatController::ComputeSmoothZoomRatio(8.0f, 1.0f, 1.0);
+            REQUIRE(std::fabs(z_start - 8.0f) < 1e-4f);
+            REQUIRE(std::fabs(z_mid - std::sqrt(8.0f)) < 0.02f);  // Geometric midpoint ~2.828x (not linear 4.5x!)
+            REQUIRE(std::fabs(z_end - 1.0f) < 1e-4f);
+            const float z_t74 = cam::application::ZoomSatController::ComputeSmoothZoomRatio(8.0f, 1.0f, 0.74);
+            const float z_t83 = cam::application::ZoomSatController::ComputeSmoothZoomRatio(8.0f, 1.0f, 0.83);
+            const float z_t93 = cam::application::ZoomSatController::ComputeSmoothZoomRatio(8.0f, 1.0f, 0.93);
+            REQUIRE((z_t74 / z_t83) < 1.25f);
+            REQUIRE((z_t83 / z_t93) < 1.20f);
+
+            // 59c. SAT 1280x720 NV12 variable-size zoom sweep reuses grow-only scratch buffers with
+            //      zero shrink/re-mmap churn while active, and reclaims cleanly when idle at 1.0x
+            cam::application::ZoomSatController sat_s3;
+            sat_s3.SetSmoothDurationMs(0U);
+            sat_s3.SetMaxZoom(8.0f);
+            sat_s3.SetCooldownMs(2500U);
+
+            const int W = 1280, H = 720;
+            cam::domain::SyncedDualFrame sf{};
+            sf.wide.valid = true;
+            sf.wide.camera_id = cam::domain::CameraId::WIDE;
+            sf.wide.format = cam::domain::PixelFormat::NV12;
+            sf.wide.width = W;
+            sf.wide.height = H;
+            sf.wide.stride = W;
+            sf.wide.uv_stride = W;
+            sf.wide.seq = 1;
+            sf.wide.data.assign(static_cast<size_t>(W) * H * 3U / 2U, 120U);
+            std::memset(sf.wide.data.data() + static_cast<size_t>(W) * H, 128, static_cast<size_t>(W) * H / 2U);
+            sf.tele = sf.wide;
+            sf.tele.camera_id = cam::domain::CameraId::TELE;
+            sf.tele.seq = 1;
+
+            cv::Mat out_bgr(H, W, CV_8UC3);
+            const float sweep[] = {1.50f, 1.75f, 2.05f, 2.30f, 2.65f, 3.20f, 4.00f, 1.00f};
+            size_t cap_after_first = 0U;
+            for (size_t i = 0; i < sizeof(sweep) / sizeof(sweep[0]); ++i) {
+                sf.wide.seq = i + 1;
+                sf.tele.seq = i + 1;
+                REQUIRE(CAM_SUCCEEDED(sat_s3.SetZoomRatio(sweep[i])));
+                REQUIRE(CAM_SUCCEEDED(sat_s3.RenderZoomFrame(sf, W, H, out_bgr)));
+                REQUIRE(out_bgr.cols == W && out_bgr.rows == H);
+                if (i == 0U) {
+                    cap_after_first = sat_s3.GetScratchCapacityBytes();
+                    REQUIRE(cap_after_first >= static_cast<size_t>(W) * H);
+                }
+            }
+            // During active rapid drag back to 1.0x, scratch stays warm (zero munmap/re-mmap storm!)
+            REQUIRE(sat_s3.GetScratchCapacityBytes() >= cap_after_first);
+            // Once zoom cooldown completes (idle at 1.0x), scratch buffers are cleanly reclaimed to 0
+            sat_s3.SetCooldownMs(0U);
+            sf.wide.seq = 100;
+            REQUIRE(CAM_SUCCEEDED(sat_s3.RenderZoomFrame(sf, W, H, out_bgr)));
+            REQUIRE(sat_s3.GetScratchCapacityBytes() == 0U);
+        }
     }
 
     std::cout << "[test_camera_core] ALL TESTS PASSED!\n";

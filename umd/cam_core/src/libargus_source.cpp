@@ -179,7 +179,6 @@ struct LibArgusSource::Impl {
         output_stream.reset();
         capture_session.reset();
         active_sensor_mode = nullptr;
-        (void)::malloc_trim(0);
     }
 };
 
@@ -345,6 +344,14 @@ bool LibArgusSource::CheckFrameIntervalGapMs(uint64_t prev_eof_us,
     const uint64_t dt_us = cur_eof_us - prev_eof_us;
     out_dt_ms = static_cast<double>(dt_us) / 1000.0;
     return dt_us > threshold_us;
+}
+
+uint64_t LibArgusSource::ComputeAcquireTimeoutNs(uint64_t seq) noexcept {
+    return (seq == 0ULL) ? 500000000ULL : 200000000ULL;
+}
+
+bool LibArgusSource::ShouldPreallocateRingSlot(size_t current_ring_size, size_t ring_capacity) noexcept {
+    return (ring_capacity > 0U) && (current_ring_size < ring_capacity);
 }
 
 bool LibArgusSource::ShouldDisable50HzAntibandingForAutoAe(uint64_t frame_dur_ns) noexcept {
@@ -970,6 +977,7 @@ CamResult LibArgusSource::Open(const domain::CameraProfile& profile) {
     impl_->acquire_err_count = 0ULL;
     impl_->is_open.store(true, std::memory_order_release);
     (void)core::EnforceProcessNonKmdAffinity();
+    (void)core::BoostProcessNiceByName("nvargus-daemon", -10);
     return CAM_RESULT_SUCCESS;
 }
 
@@ -982,8 +990,9 @@ CamResult LibArgusSource::ReadFrame(domain::FrameBuffer& out_frame) {
     if (!iConsumer) return CAM_RESULT_E_NOT_READY;
 
     Argus::Status argus_status = Argus::STATUS_OK;
+    const uint64_t acquire_timeout_ns = ComputeAcquireTimeoutNs(impl_->seq);
     Argus::UniqueObj<EGLStream::Frame> frame(
-        iConsumer->acquireFrame(200000000ULL, &argus_status));  // 200ms timeout
+        iConsumer->acquireFrame(acquire_timeout_ns, &argus_status));
     if (!frame || argus_status != Argus::STATUS_OK) {
         const bool disconnected =
             (argus_status == Argus::STATUS_DISCONNECTED ||
@@ -1140,23 +1149,25 @@ CamResult LibArgusSource::ReadFrame(domain::FrameBuffer& out_frame) {
 
     {
         CAM_TRACE_SCOPE(TRACE_MASK_FRAME_PIPE, "Argus::VicDetileToRing");
-        // Find a free slot in the existing ring (use_count == 1 means no downstream consumer holds it)
-        const size_t n_slots = impl_->ring_pool.size();
-        for (size_t i = 0; i < n_slots; ++i) {
-            const size_t idx = (impl_->ring_cursor + i) % n_slots;
-            if (impl_->ring_pool[idx].use_count() == 1) {
-                chosen = impl_->ring_pool[idx];
-                impl_->ring_cursor = (idx + 1) % n_slots;
-                break;
+        if (ShouldPreallocateRingSlot(impl_->ring_pool.size(), impl_->active_ring_capacity)) {
+            // Pre-populate all ring slots across the first active_ring_capacity frames (warm-up)
+            // so entering DUAL_SYNC never triggers lazy NvBufSurfaceMap mm->mmap_lock stalls!
+            chosen = create_slot();
+            if (!chosen) return CAM_RESULT_E_IO;
+            impl_->ring_pool.push_back(chosen);
+            fresh_created = true;
+        } else {
+            // Find a free slot in the existing ring (use_count == 1 means no downstream consumer holds it)
+            const size_t n_slots = impl_->ring_pool.size();
+            for (size_t i = 0; i < n_slots; ++i) {
+                const size_t idx = (impl_->ring_cursor + i) % n_slots;
+                if (impl_->ring_pool[idx].use_count() == 1) {
+                    chosen = impl_->ring_pool[idx];
+                    impl_->ring_cursor = (idx + 1) % n_slots;
+                    break;
+                }
             }
-        }
-        if (!chosen) {
-            if (impl_->ring_pool.size() < impl_->active_ring_capacity) {
-                chosen = create_slot();
-                if (!chosen) return CAM_RESULT_E_IO;
-                impl_->ring_pool.push_back(chosen);
-                fresh_created = true;
-            } else {
+            if (!chosen) {
                 // Downstream consumers hold all ring slots: allocate temporary overflow slot safely
                 chosen = create_slot();
                 if (!chosen) return CAM_RESULT_E_IO;

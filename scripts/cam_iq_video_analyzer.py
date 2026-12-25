@@ -83,6 +83,14 @@ class AnalyzerConfig:
     luma_scene_change_edge_tail_dy_max: float = 3.0
     luma_scene_change_edge_tail_mae_min: float = 3.5
     luma_scene_change_edge_tail_signed_med_max: float = 5.0
+    # Rapid zoom-out FOV sweep across bimodal scenes (e.g. dark center expanding into bright room
+    # wall: 0.65 <= NCC < 0.72, aligned_mae >= 28.0): endpoints p05/p98 stay below jump thresholds
+    # and median pixel shift stays bounded (<=12.0 and <=50% of |dY|), whereas real AE & zoom+AE
+    # flashes push |dP05|/|dP98| >= 18 and |smed| >= 18.
+    luma_scene_change_strong_fov_ncc_max: float = 0.72
+    luma_scene_change_strong_fov_mae_min: float = 28.0
+    luma_scene_change_strong_fov_signed_med_max: float = 12.0
+    luma_scene_change_strong_fov_signed_med_dy_ratio: float = 0.50
     # 4. Seam / tearing row-wise discontinuity thresholds
     seam_diff_thresh: float = 14.0
     seam_ratio_thresh: float = 3.5
@@ -704,8 +712,17 @@ def analyze_stream(
                     and aligned_mae >= cfg.luma_scene_change_edge_tail_mae_min
                     and abs(signed_med) <= cfg.luma_scene_change_edge_tail_signed_med_max
                 )
+                strong_fov_sweep = (
+                    ncc < cfg.luma_scene_change_strong_fov_ncc_max
+                    and aligned_mae >= cfg.luma_scene_change_strong_fov_mae_min
+                    and abs(d_p05) < cfg.p05_jump_thresh
+                    and abs(d_p98) < cfg.p98_jump_thresh
+                    and abs(signed_med) <= cfg.luma_scene_change_strong_fov_signed_med_max
+                    and abs(signed_med)
+                    <= cfg.luma_scene_change_strong_fov_signed_med_dy_ratio * max(1.0, abs(d_y))
+                )
                 is_scene_fov_change = valid_scene_bounds and (
-                    large_fov_cut or localized_zoom_sweep or edge_tail_zoom_shift
+                    large_fov_cut or localized_zoom_sweep or edge_tail_zoom_shift or strong_fov_sweep
                 )
             if is_scene_fov_change:
                 luma_scene_change_suppressed += 1

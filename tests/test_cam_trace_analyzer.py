@@ -412,6 +412,38 @@ class TestCamTraceAnalyzerStrict(unittest.TestCase):
              mock.patch.object(dbg, "_read_proc_cmdline", side_effect=lambda p: fake_cmdlines.get(p, [])):
             self.assertEqual(dbg._find_pid("camera_preview_app", exact=True), 61616)
 
+    def test_argus_nice_guard_refresh_protects_newly_spawned_threads(self):
+        from unittest import mock
+
+        cur_nice = {201: 0, 202: -10, 203: 0}
+        active_tids = [201, 202]
+
+        def fake_getprio(_which, tid):
+            return cur_nice[tid]
+
+        def fake_setprio(_which, tid, prio):
+            cur_nice[tid] = prio
+
+        with mock.patch.object(os, "geteuid", return_value=0), \
+             mock.patch.object(dbg, "_find_pid", return_value=800), \
+             mock.patch.object(load_test.ArgusNiceGuard, "_collect_tids",
+                               side_effect=lambda _pid: list(active_tids)), \
+             mock.patch.object(os, "getpriority", side_effect=fake_getprio), \
+             mock.patch.object(os, "setpriority", side_effect=fake_setprio):
+            g = load_test.ArgusNiceGuard(target_nice=-5)
+            with g:
+                self.assertEqual(cur_nice[201], -5)
+                self.assertEqual(cur_nice[202], -10)  # already better than -5, untouched
+                # Simulate TELE power-on spawning new nvargus-daemon thread at nice 0
+                active_tids.append(203)
+                added = g.refresh()
+                self.assertEqual(added, 1)
+                self.assertEqual(cur_nice[203], -5)
+            self.assertTrue(g.restored)
+            self.assertEqual(cur_nice[201], 0)
+            self.assertEqual(cur_nice[202], -10)
+            self.assertEqual(cur_nice[203], 0)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

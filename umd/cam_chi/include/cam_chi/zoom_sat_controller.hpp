@@ -34,6 +34,13 @@ public:
     float GetZoomRatio() const noexcept;
     float GetTargetZoomRatio() const noexcept { return target_zoom_.load(std::memory_order_relaxed); }
 
+    // Logarithmic/geometric Smoothstep S-curve interpolation (constant perceptual FOV velocity;
+    // eliminates linear 8x->1x low-zoom tail whip-snap).
+    static float ComputeSmoothZoomRatio(float start_z, float target_z, double t) noexcept;
+
+    // Total reserved capacity of reusable SAT scratch buffers (unit-testable zero-churn & cooldown audit)
+    size_t GetScratchCapacityBytes() const noexcept;
+
     CamResult SetSmoothDurationMs(uint32_t smooth_ms);
     uint32_t GetSmoothDurationMs() const noexcept { return smooth_ms_.load(std::memory_order_relaxed); }
 
@@ -221,6 +228,13 @@ private:
     mutable cv::Mat scratch_cf_half_;
     mutable cv::Mat scratch_cf_half_blur_;
     mutable cv::Mat scratch_cf_lp_;
+    // Grow-only variable-size 1-ch scratch slabs (zero mmap/munmap churn as zoom crop dims vary per frame!)
+    mutable std::vector<uint8_t> scratch_roi_sharp_buf_;
+    mutable std::vector<uint8_t> scratch_blur_buf_;
+    mutable std::vector<uint8_t> scratch_blur_tmp_buf_;
+    mutable std::vector<uint8_t> scratch_tele_y_buf_;
+    mutable std::vector<uint8_t> scratch_cf_half_buf_;
+    mutable std::vector<uint8_t> scratch_cf_lp_buf_;
     mutable float tnr_prev_z_{1.0f};
     mutable int tnr_prev_cam_{-1};
     mutable uint64_t tnr_prev_seq_{0};

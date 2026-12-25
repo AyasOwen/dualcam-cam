@@ -51,6 +51,14 @@ public:
                                         double& out_dt_ms,
                                         uint64_t threshold_us = 25000ULL) noexcept;
 
+    // Cold-start first-frame acquireFrame timeout (500ms covers IMX219+Argus VI/ISP bring-up
+    // ~210-250ms without spurious STATUS_TIMEOUT=6 WARNs) vs 200ms steady-state timeout.
+    static uint64_t ComputeAcquireTimeoutNs(uint64_t seq) noexcept;
+
+    // Pre-populate zero-copy NvBufSurface ring slots across warm-up frames 1..ring_capacity so
+    // entering DUAL_SYNC never triggers lazy createNvBuffer/NvBufSurfaceMap mm->mmap_lock stalls.
+    static bool ShouldPreallocateRingSlot(size_t current_ring_size, size_t ring_capacity) noexcept;
+
     // Auto-AE 50Hz antibanding policy: at >50fps (frame_dur < 20ms, e.g. 60fps 16.67ms),
     // 50Hz antibanding locks exposure ceiling at 10.00ms, throwing away ~62% photon headroom
     // and causing optically darker Tele sensors to underexpose by 30-41 Y in 3A-Sync OFF.

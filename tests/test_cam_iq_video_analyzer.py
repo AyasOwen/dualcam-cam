@@ -496,6 +496,61 @@ class TestCamIqVideoAnalyzer(unittest.TestCase):
             rep_static = iq.analyze_stream(p_static, iq.AnalyzerConfig(width=w, height=h))
             self.assertGreaterEqual(rep_static["summary"]["counts_by_type"]["luma_jump"], 1, rep_static)
 
+    def test_rapid_zoom_out_strong_fov_sweep_suppressed_while_zoom_plus_ae_still_caught(self):
+        """Rapid SAT zoom-out across a dark-center / bright-wall room (0.65<=ncc<0.72, mae>=28,
+        dY>=+18, |dP05|<15, |dP98|<18, 9<|smed|<=12, |smed|<=0.5*|dY|, mirroring S3 F#158) must be
+        suppressed as a FOV sweep, while the same zoom-out + real AE +20 flash MUST still fail."""
+        w, h = 320, 180
+        yy, xx = np.mgrid[0:h, 0:w]
+        # Bright upper white wall + dark center foreground object (mirrors office F#158 geometry)
+        scene_y = np.full((h, w), 210.0, dtype=np.float32)
+        scene_y += 6.0 * np.sin(xx * 0.11) + 5.0 * np.cos(yy * 0.13)
+        desk = yy >= int(h * 0.56)
+        scene_y[desk] = 105.0 + 18.0 * np.sin(xx[desk] * 0.19)
+        dark_center = (xx >= int(w * 0.18)) & (xx <= int(w * 0.62)) & (yy >= int(h * 0.34))
+        scene_y[dark_center] = 44.0 + 10.0 * np.sin(xx[dark_center] * 0.25 + yy[dark_center] * 0.20)
+        base = np.clip(scene_y, 20, 240).astype(np.uint8)
+        uv = np.full((h // 2, w // 2, 2), 128, dtype=np.uint8)
+
+        # Construct a zoom-out pair whose metrics explicitly land in the S3 F#158 borderline regime:
+        # 0.65 <= ncc < 0.72, mae >= 28, |dY| >= 18, |dP05| < 15, |dP98| < 18, 9.0 < |smed| <= 12.0
+        cw, ch = int(round(w / 1.72)), int(round(h / 1.72))
+        x0, y0 = (w - cw) // 2, (h - ch) // 2
+        prev_zoom = cv2.resize(base[y0 : y0 + ch, x0 : x0 + cw], (w, h), interpolation=cv2.INTER_LINEAR)
+        # Mildly darken midtones of zoomed-in frame (keeping p05/p98 inside bounds) to reproduce smed~+11
+        cur_full = base.copy()
+        prev_adj = np.clip(prev_zoom.astype(np.float32) - 9.0, 20, 240).astype(np.uint8)
+        t0, t1 = iq._compute_luma_thumb(prev_adj), iq._compute_luma_thumb(cur_full)
+        ncc, mae, _, _, _, smed = iq._compute_scene_change_metrics(t0, t1)
+        dy = float(cur_full[::2, ::2].mean() - prev_adj[::2, ::2].mean())
+        dp05 = float(np.percentile(cur_full[::2, ::2], 5) - np.percentile(prev_adj[::2, ::2], 5))
+        dp98 = float(np.percentile(cur_full[::2, ::2], 98) - np.percentile(prev_adj[::2, ::2], 98))
+        self.assertGreaterEqual(ncc, 0.65)
+        self.assertLess(ncc, 0.72)
+        self.assertGreaterEqual(mae, 28.0)
+        self.assertGreaterEqual(abs(dy), 18.0)
+        self.assertLess(abs(dp05), 15.0)
+        self.assertLess(abs(dp98), 18.0)
+        self.assertGreater(abs(smed), 9.0)
+        self.assertLessEqual(abs(smed), 12.0)
+
+        def to_nv12(ym: np.ndarray) -> bytes:
+            return ym.tobytes() + uv.tobytes()
+
+        with tempfile.TemporaryDirectory() as td:
+            p_sweep = os.path.join(td, f"strong_fov_sweep_{w}x{h}_60fps.nv12")
+            write_nv12_stream(p_sweep, [to_nv12(prev_adj), to_nv12(prev_adj), to_nv12(cur_full), to_nv12(cur_full)])
+            rep_sweep = iq.analyze_stream(p_sweep, iq.AnalyzerConfig(width=w, height=h))
+            self.assertEqual(rep_sweep["summary"]["counts_by_type"]["luma_jump"], 0, rep_sweep)
+            self.assertGreaterEqual(rep_sweep["summary"].get("luma_scene_change_suppressed", 0), 1)
+
+            # Same zoom-out + real AE brightness flash (+20 Y) MUST STILL FAIL luma_jump!
+            cur_flash = np.clip(cur_full.astype(np.float32) + 20.0, 0, 255).astype(np.uint8)
+            p_flash = os.path.join(td, f"strong_fov_ae_flash_{w}x{h}_60fps.nv12")
+            write_nv12_stream(p_flash, [to_nv12(prev_adj), to_nv12(prev_adj), to_nv12(cur_flash), to_nv12(cur_flash)])
+            rep_flash = iq.analyze_stream(p_flash, iq.AnalyzerConfig(width=w, height=h))
+            self.assertGreaterEqual(rep_flash["summary"]["counts_by_type"]["luma_jump"], 1, rep_flash)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
