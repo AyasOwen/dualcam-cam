@@ -147,6 +147,11 @@ public:
     // Reset learned Tele->Wide tone bridge, shadow p05 gamma & TNR history (called on 3A-Sync mode toggle)
     void ResetToneMatch() noexcept;
     void GetToneMatchState(float out_gain[3], float& out_p05_gamma) const noexcept;
+    bool IsPureTeleLatched() const noexcept {
+        return pure_tele_latched_.load(std::memory_order_relaxed);
+    }
+    static constexpr float kEnterPureTeleLinAlpha = 1.00f;
+    static constexpr float kExitPureTeleLinAlpha = 0.90f;
     CamResult LoadStereoCalibration(const std::string& path) {
         return aligner_.LoadStereoCalibration(path);
     }
@@ -198,6 +203,16 @@ private:
                               float& out_start,
                               float& out_end,
                               float& out_scale) const;
+    bool IsSpatialAlignZoomActive() const noexcept;
+    bool ResolveRenderAlpha(float z,
+                            float h_start,
+                            float h_end,
+                            bool has_wide,
+                            bool has_tele,
+                            domain::MainCameraSource msrc,
+                            bool update_hysteresis,
+                            float& out_alpha,
+                            float* out_lin_alpha = nullptr) const noexcept;
 
     OnlineSpatialAligner aligner_;
     std::atomic<float> target_zoom_{1.0f};
@@ -252,6 +267,7 @@ private:
     std::atomic<uint32_t> cooldown_ms_{2500};
     std::atomic<uint64_t> last_zoom_change_us_{0};
     std::atomic<domain::MainCameraSource> main_source_{domain::MainCameraSource::AUTO_SAT};
+    mutable std::atomic<bool> pure_tele_latched_{false};
     mutable std::atomic<float> last_ghost_ratio_{0.0f};
     mutable std::mutex state_mtx_;
     std::string lens_profile_;

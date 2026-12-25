@@ -2931,7 +2931,8 @@ void ComputeAntiGhostAlphaSmall(const QuarterResPair& qr,
         for (int x = 0; x < sw; ++x) {
             const float dx = (static_cast<float>(x) - cx) * inv_cx;
             const float r = std::min(1.25f, std::sqrt(dx * dx + dy * dy));
-            const float a_rad = std::min(1.0f, std::max(0.0f, global_alpha + 0.22f * (0.55f - r)));
+            const float rad_env = 4.0f * global_alpha * (1.0f - global_alpha);
+            const float a_rad = std::min(1.0f, std::max(0.0f, global_alpha + 0.22f * rad_env * (0.55f - r)));
 
             const float d = d_row[x];
             const float gt = std::min(1.0f, std::max(0.0f, (d - 0.10f) / 0.20f));
@@ -3053,7 +3054,8 @@ CamResult BlendTransitionAntiGhostImpl(const cv::Mat& wide_view,
         for (int x = 0; x < sw; ++x) {
             const float dx = (static_cast<float>(x) - cx) * inv_cx;
             const float r = std::min(1.25f, std::sqrt(dx * dx + dy * dy));
-            const float a_rad = std::min(1.0f, std::max(0.0f, global_alpha + 0.22f * (0.55f - r)));
+            const float rad_env = 4.0f * global_alpha * (1.0f - global_alpha);
+            const float a_rad = std::min(1.0f, std::max(0.0f, global_alpha + 0.22f * rad_env * (0.55f - r)));
 
             const float d = d_row[x];
             const float gt = std::min(1.0f, std::max(0.0f, (d - 0.10f) / 0.20f));
@@ -3513,6 +3515,7 @@ CamResult ZoomSatController::SetPowerSaveEnabled(bool enable) {
 CamResult ZoomSatController::SetMainCameraSource(domain::MainCameraSource src) {
     const auto prev = main_source_.exchange(src, std::memory_order_relaxed);
     if (prev != src) {
+        pure_tele_latched_.store(src == domain::MainCameraSource::FORCE_TELE, std::memory_order_relaxed);
         UMD_LOG(UMD_LOG_ZOOM, "Main Camera source changed: %s -> %s",
                 domain::MainCameraSourceToStr(prev), domain::MainCameraSourceToStr(src));
     }
@@ -3535,6 +3538,7 @@ void ZoomSatController::SetDefaultOpticalScale(float scale) {
 
 void ZoomSatController::ResetAlignment() {
     aligner_.Reset();
+    pure_tele_latched_.store(false, std::memory_order_relaxed);
     UMD_LOG(UMD_LOG_ZOOM, "SAT Online Alignment reset requested");
 }
 
@@ -3679,10 +3683,104 @@ domain::SensorPowerMode ZoomSatController::ComputeDesiredPowerMode(
     return current_mode;
 }
 
+bool ZoomSatController::IsSpatialAlignZoomActive() const noexcept {
+    const float tgt = target_zoom_.load(std::memory_order_relaxed);
+    const float cur = GetZoomRatio();
+    if (std::fabs(cur - tgt) > 0.005f) {
+        return true;
+    }
+    const uint64_t last_us = last_zoom_change_us_.load(std::memory_order_relaxed);
+    if (last_us > 0ULL) {
+        const uint64_t now_us = SteadyNowUs();
+        if (now_us >= last_us && (now_us - last_us) < 1500000ULL) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool ZoomSatController::ResolveRenderAlpha(float z,
+                                           float h_start,
+                                           float h_end,
+                                           bool has_wide,
+                                           bool has_tele,
+                                           domain::MainCameraSource msrc,
+                                           bool update_hysteresis,
+                                           float& out_alpha,
+                                           float* out_lin_alpha) const noexcept {
+    if (!has_wide) {
+        if (update_hysteresis) {
+            pure_tele_latched_.store(true, std::memory_order_relaxed);
+        }
+        out_alpha = 1.0f;
+        if (out_lin_alpha) *out_lin_alpha = 1.0f;
+        return true;
+    }
+    if (!has_tele) {
+        if (update_hysteresis) {
+            pure_tele_latched_.store(false, std::memory_order_relaxed);
+        }
+        out_alpha = 0.0f;
+        if (out_lin_alpha) *out_lin_alpha = 0.0f;
+        return false;
+    }
+    if (msrc == domain::MainCameraSource::FORCE_WIDE) {
+        if (update_hysteresis) {
+            pure_tele_latched_.store(false, std::memory_order_relaxed);
+        }
+        out_alpha = 0.0f;
+        if (out_lin_alpha) *out_lin_alpha = 0.0f;
+        return false;
+    }
+    if (msrc == domain::MainCameraSource::FORCE_TELE) {
+        if (update_hysteresis) {
+            pure_tele_latched_.store(true, std::memory_order_relaxed);
+        }
+        out_alpha = 1.0f;
+        if (out_lin_alpha) *out_lin_alpha = 1.0f;
+        return true;
+    }
+
+    const float span = std::max(0.01f, h_end - h_start);
+    const float lin_a = (z - h_start) / span;
+    if (lin_a <= 0.0f) {
+        if (update_hysteresis) {
+            pure_tele_latched_.store(false, std::memory_order_relaxed);
+        }
+        out_alpha = 0.0f;
+        if (out_lin_alpha) *out_lin_alpha = 0.0f;
+        return false;
+    }
+
+    bool latched = pure_tele_latched_.load(std::memory_order_relaxed);
+    if (latched) {
+        if (lin_a <= kExitPureTeleLinAlpha) {
+            latched = false;
+        }
+    } else {
+        if (lin_a >= kEnterPureTeleLinAlpha) {
+            latched = true;
+        }
+    }
+    if (update_hysteresis) {
+        pure_tele_latched_.store(latched, std::memory_order_relaxed);
+    }
+
+    if (latched) {
+        out_alpha = 1.0f;
+        if (out_lin_alpha) *out_lin_alpha = 1.0f;
+        return true;
+    }
+
+    const float clamped_lin = std::max(0.0f, std::min(1.0f, lin_a));
+    const float smooth_a = clamped_lin * clamped_lin * (3.0f - 2.0f * clamped_lin);
+    out_alpha = std::min(0.998f, smooth_a);
+    if (out_lin_alpha) *out_lin_alpha = std::min(0.998f, clamped_lin);
+    return false;
+}
+
 bool ZoomSatController::NeedsSpatialAlignNow() const noexcept {
-    const bool zoom_active =
-        (target_zoom_.load(std::memory_order_relaxed) > 1.05f) || (GetZoomRatio() > 1.05f);
-    return aligner_.ShouldRunNow(zoom_active);
+    return aligner_.ShouldRunNow(IsSpatialAlignZoomActive());
 }
 
 CamResult ZoomSatController::OnSyncedFrame(const domain::SyncedDualFrame& frame,
@@ -3691,9 +3789,8 @@ CamResult ZoomSatController::OnSyncedFrame(const domain::SyncedDualFrame& frame,
     if (!frame.wide.HasValidPixels() || !frame.tele.HasValidPixels()) {
         return CAM_RESULT_SUCCESS;
     }
-    const bool zoom_active =
-        (target_zoom_.load(std::memory_order_relaxed) > 1.05f) || (GetZoomRatio() > 1.05f);
-    CamResult r = aligner_.Update(frame.wide, frame.tele, force_align, zoom_active, on_frames_consumed);
+    CamResult r = aligner_.Update(
+        frame.wide, frame.tele, force_align, IsSpatialAlignZoomActive(), on_frames_consumed);
     const auto al = aligner_.GetAlignment();
     if (al.valid && al.scale >= 1.15f && al.scale <= 9.5f) {
         std::lock_guard<std::mutex> lock(state_mtx_);
@@ -3741,22 +3838,8 @@ CamResult ZoomSatController::RenderZoomFrame(const domain::SyncedDualFrame& fram
 
     const auto msrc = main_source_.load(std::memory_order_relaxed);
     float alpha = 0.0f;
-    if (!has_wide) {
-        alpha = 1.0f;
-    } else if (!has_tele) {
-        alpha = 0.0f;
-    } else if (msrc == domain::MainCameraSource::FORCE_WIDE) {
-        alpha = 0.0f;
-    } else if (msrc == domain::MainCameraSource::FORCE_TELE) {
-        alpha = 1.0f;
-    } else if (z <= h_start) {
-        alpha = 0.0f;
-    } else if (z >= h_end) {
-        alpha = 1.0f;
-    } else {
-        const float lin_a = (z - h_start) / std::max(0.01f, h_end - h_start);
-        alpha = lin_a * lin_a * (3.0f - 2.0f * lin_a);  // Smoothstep S-curve transition
-    }
+    const bool use_pure_tele =
+        ResolveRenderAlpha(z, h_start, h_end, has_wide, has_tele, msrc, true, alpha);
 
     out_bgr.create(out_height, out_width, CV_8UC3);
     cv::Mat& canvas = out_bgr;
@@ -4267,7 +4350,7 @@ CamResult ZoomSatController::RenderZoomFrame(const domain::SyncedDualFrame& fram
                 }
             }
         }
-    } else if (alpha >= 0.999f) {
+    } else if (use_pure_tele) {
         if (scratch_lock.owns_lock()) {
             if (!scratch_wide_view_.empty()) scratch_wide_view_.release();
             if (!scratch_tele_bgr_.empty()) scratch_tele_bgr_.release();
@@ -4301,7 +4384,9 @@ CamResult ZoomSatController::RenderZoomFrame(const domain::SyncedDualFrame& fram
             const uint64_t now_us = SteadyNowUs();
             if (tele_tone_ts_us_ > 0ULL && now_us >= tele_tone_ts_us_) {
                 const double dt_s = static_cast<double>(now_us - tele_tone_ts_us_) * 1e-6;
-                const float decay = static_cast<float>(0.35 + 0.65 * std::exp(-dt_s / 0.60));
+                // Smoothly decay any residual Tele gain bridge all the way to 1.0 (native Tele)
+                // so Cross-Fade (gt -> 1.0 at alpha -> 1.0) and PURE_TELE are strictly C0-continuous.
+                const float decay = static_cast<float>(std::exp(-dt_s / 0.60));
                 for (int c = 0; c < 3; ++c) {
                     g_eff[c] = 1.0f + (tele_tone_gain_[c] - 1.0f) * decay;
                     if (std::fabs(g_eff[c] - 1.0f) >= 0.012f) apply_gain_bridge = true;
@@ -4610,15 +4695,6 @@ CamResult ZoomSatController::RenderZoomFrame(const domain::SyncedDualFrame& fram
         bool has_p05 = false;
 
         if (do_cm && qr.valid) {
-            if (qr.mw[0] > 15.0 && qr.mw[1] > 15.0 && qr.mw[2] > 15.0 &&
-                qr.mt[0] > 15.0 && qr.mt[1] > 15.0 && qr.mt[2] > 15.0) {
-                std::lock_guard<std::mutex> tlock(tone_mtx_);
-                for (int c = 0; c < 3; ++c) {
-                    const float raw_g = static_cast<float>(std::max(0.80, std::min(1.25, qr.mw[c] / qr.mt[c])));
-                    tele_tone_gain_[c] = 0.70f * tele_tone_gain_[c] + 0.30f * raw_g;
-                }
-                tele_tone_ts_us_ = SteadyNowUs();
-            }
             uint8_t tone_w[3][256];
             uint8_t tone_t[3][256];
             const double da = static_cast<double>(std::max(0.0f, std::min(1.0f, alpha)));
@@ -4638,6 +4714,16 @@ CamResult ZoomSatController::RenderZoomFrame(const domain::SyncedDualFrame& fram
                     tone_w[c][v] = static_cast<uint8_t>(std::max(0, std::min(255, ow)));
                     tone_t[c][v] = static_cast<uint8_t>(std::max(0, std::min(255, ot)));
                 }
+            }
+            if (qr.mw[0] > 15.0 && qr.mw[1] > 15.0 && qr.mw[2] > 15.0 &&
+                qr.mt[0] > 15.0 && qr.mt[1] > 15.0 && qr.mt[2] > 15.0) {
+                // Track the actually rendered Tele tone gain gt[c] (converges to 1.0 as alpha -> 1.0)
+                // instead of raw mw/mt so entering PURE_TELE has zero brightness step.
+                std::lock_guard<std::mutex> tlock(tone_mtx_);
+                for (int c = 0; c < 3; ++c) {
+                    tele_tone_gain_[c] = static_cast<float>(std::max(0.80, std::min(1.25, gt[c])));
+                }
+                tele_tone_ts_us_ = SteadyNowUs();
             }
             if (apply_tw) {
                 for (int c = 0; c < 3; ++c) qr.mw[c] = std::min(255.0, qr.mw[c] * gw[c]);
@@ -4933,16 +5019,6 @@ CamResult ZoomSatController::RenderZoomFrame(const domain::SyncedDualFrame& fram
 
         // Lens-agnostic real-time bi-directional color/luma alignment across handoff zone
         if (do_cm && qr.valid) {
-            if (qr.mw[0] > 15.0 && qr.mw[1] > 15.0 && qr.mw[2] > 15.0 &&
-                qr.mt[0] > 15.0 && qr.mt[1] > 15.0 && qr.mt[2] > 15.0) {
-                std::lock_guard<std::mutex> tlock(tone_mtx_);
-                for (int c = 0; c < 3; ++c) {
-                    const float raw_g = static_cast<float>(std::max(0.80, std::min(1.25, qr.mw[c] / qr.mt[c])));
-                    tele_tone_gain_[c] = 0.70f * tele_tone_gain_[c] + 0.30f * raw_g;
-                }
-                tele_tone_ts_us_ = SteadyNowUs();
-            }
-
             // Compute bi-directional MatchTransitionTone LUTs and compose into final_w_lut/final_t_lut
             uint8_t tone_w[3][256];
             uint8_t tone_t[3][256];
@@ -4966,6 +5042,16 @@ CamResult ZoomSatController::RenderZoomFrame(const domain::SyncedDualFrame& fram
                     tone_w[c][v] = static_cast<uint8_t>(std::max(0, std::min(255, ow)));
                     tone_t[c][v] = static_cast<uint8_t>(std::max(0, std::min(255, ot)));
                 }
+            }
+            if (qr.mw[0] > 15.0 && qr.mw[1] > 15.0 && qr.mw[2] > 15.0 &&
+                qr.mt[0] > 15.0 && qr.mt[1] > 15.0 && qr.mt[2] > 15.0) {
+                // Track the actually rendered Tele tone gain gt[c] (converges to 1.0 as alpha -> 1.0)
+                // instead of raw mw/mt so entering PURE_TELE has zero brightness step.
+                std::lock_guard<std::mutex> tlock(tone_mtx_);
+                for (int c = 0; c < 3; ++c) {
+                    tele_tone_gain_[c] = static_cast<float>(std::max(0.80, std::min(1.25, gt[c])));
+                }
+                tele_tone_ts_us_ = SteadyNowUs();
             }
             if (apply_tw) {
                 for (int c = 0; c < 3; ++c) {
@@ -5048,7 +5134,7 @@ CamResult ZoomSatController::RenderZoomFrame(const domain::SyncedDualFrame& fram
 
     // Motion-Adaptive Temporal Noise Reduction on zoomed canvas (z >= 1.35x, <0.35ms, <0.7MB):
     // Kills static pixel shimmer/dancing while snapping moving/panning/zooming pixels to 100% cur.
-    const int active_cam_id = (alpha <= 0.001f) ? 0 : ((alpha >= 0.999f) ? 1 : 2);
+    const int active_cam_id = (alpha <= 0.001f) ? 0 : (use_pure_tele ? 1 : 2);
     const uint64_t active_seq = (active_cam_id == 1) ? frame.tele.seq : frame.wide.seq;
     if (!scratch_lock.owns_lock()) {
         scratch_lock.lock();
@@ -5128,16 +5214,7 @@ void ZoomSatController::DrawZoomHud(cv::Mat& canvas,
     const auto msrc = main_source_.load(std::memory_order_relaxed);
     float alpha = blend_alpha;
     if (alpha < 0.0f) {
-        if (!has_wide) alpha = 1.0f;
-        else if (!has_tele) alpha = 0.0f;
-        else if (msrc == domain::MainCameraSource::FORCE_WIDE) alpha = 0.0f;
-        else if (msrc == domain::MainCameraSource::FORCE_TELE) alpha = 1.0f;
-        else if (z <= h_start) alpha = 0.0f;
-        else if (z >= h_end) alpha = 1.0f;
-        else {
-            const float lin_a = (z - h_start) / std::max(0.01f, h_end - h_start);
-            alpha = lin_a * lin_a * (3.0f - 2.0f * lin_a);
-        }
+        (void)ResolveRenderAlpha(z, h_start, h_end, has_wide, has_tele, msrc, false, alpha);
     }
 
     cv::rectangle(canvas, cv::Point(0, 0), cv::Point(canvas.cols, 32),
@@ -5206,22 +5283,19 @@ domain::ZoomSatStats ZoomSatController::GetStats(domain::SensorPowerMode current
     ComputeHandoffParams(st.alignment, h_start, h_end, s);
     st.handoff_zoom = s;
 
-    if (current_power_mode == domain::SensorPowerMode::SINGLE_WIDE ||
-        st.main_source == domain::MainCameraSource::FORCE_WIDE) {
-        st.blend_alpha = 0.0f;
+    const bool stats_has_wide = (current_power_mode != domain::SensorPowerMode::SINGLE_TELE);
+    const bool stats_has_tele = (current_power_mode != domain::SensorPowerMode::SINGLE_WIDE);
+    float smooth_a = 0.0f;
+    float lin_a = 0.0f;
+    const bool use_pure_tele = ResolveRenderAlpha(
+        st.zoom_ratio, h_start, h_end, stats_has_wide, stats_has_tele, st.main_source, false,
+        smooth_a, &lin_a);
+    st.blend_alpha = use_pure_tele ? 1.0f : lin_a;
+    if (st.blend_alpha <= 0.001f) {
         st.active_camera = domain::CameraId::WIDE;
-    } else if (current_power_mode == domain::SensorPowerMode::SINGLE_TELE ||
-               st.main_source == domain::MainCameraSource::FORCE_TELE) {
-        st.blend_alpha = 1.0f;
-        st.active_camera = domain::CameraId::TELE;
-    } else if (st.zoom_ratio <= h_start) {
-        st.blend_alpha = 0.0f;
-        st.active_camera = domain::CameraId::WIDE;
-    } else if (st.zoom_ratio >= h_end) {
-        st.blend_alpha = 1.0f;
+    } else if (use_pure_tele) {
         st.active_camera = domain::CameraId::TELE;
     } else {
-        st.blend_alpha = (st.zoom_ratio - h_start) / std::max(0.01f, h_end - h_start);
         st.active_camera = (st.blend_alpha >= 0.5f) ? domain::CameraId::TELE : domain::CameraId::WIDE;
     }
     return st;

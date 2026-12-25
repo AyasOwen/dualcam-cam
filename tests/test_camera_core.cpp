@@ -7021,6 +7021,224 @@ int main() {
         }
     }
 
+    // 62. Item 13: 2.80x Stationary Stability (OnlineSpatialAligner LOCKED deadband,
+    //     FUSION <-> PURE_TELE hysteresis, radial endpoint taper, & tele_tone_gain_ continuity)
+    {
+        // 62a. OnlineSpatialAligner LOCKED stationary deadband & 2-frame drift confirmation
+        {
+            const int W = 1280, H = 720;
+            cv::Mat wy(H, W, CV_8UC1, cv::Scalar(48));
+            uint32_t seed = 20261225U;
+            auto rng = [&]() -> uint32_t {
+                seed = seed * 1664525U + 1013904223U;
+                return seed;
+            };
+            for (int i = 0; i < 120; ++i) {
+                const int x = 220 + static_cast<int>(rng() % (W - 440));
+                const int y = 110 + static_cast<int>(rng() % (H - 220));
+                const int rw = 16 + static_cast<int>(rng() % 44);
+                const int rh = 14 + static_cast<int>(rng() % 36);
+                const int lum = 110 + static_cast<int>(rng() % 130);
+                if (i % 3 == 0) {
+                    cv::rectangle(wy, cv::Point(x, y), cv::Point(x + rw, y + rh), cv::Scalar(lum), -1);
+                    cv::line(wy, cv::Point(x, y), cv::Point(x + rw, y + rh), cv::Scalar(24), 2);
+                } else if (i % 3 == 1) {
+                    cv::circle(wy, cv::Point(x, y), 8 + (rw % 18), cv::Scalar(lum), -1);
+                    cv::rectangle(wy, cv::Point(x - 5, y - 5), cv::Point(x + 9, y + 4), cv::Scalar(32), -1);
+                } else {
+                    char txt[8];
+                    std::snprintf(txt, sizeof(txt), "S%02d", i);
+                    cv::putText(wy, txt, cv::Point(x, y), cv::FONT_HERSHEY_SIMPLEX,
+                                0.55 + (rw % 4) * 0.12, cv::Scalar(lum), 2);
+                }
+            }
+            cv::Mat uv_mid(H / 2, W, CV_8UC1, cv::Scalar(128));
+            auto make_tele_fb = [&](float scale, float rot_deg, float shift_x, float shift_y, uint64_t seq) {
+                cv::Mat M = cv::getRotationMatrix2D(cv::Point2f(W * 0.5f, H * 0.5f), -rot_deg, scale);
+                M.at<double>(0, 2) += shift_x;
+                M.at<double>(1, 2) += shift_y;
+                cv::Mat ty;
+                cv::warpAffine(wy, ty, M, cv::Size(W, H), cv::INTER_LINEAR);
+                cam::domain::FrameBuffer fb{};
+                fb.valid = true;
+                fb.camera_id = cam::domain::CameraId::TELE;
+                fb.format = cam::domain::PixelFormat::NV12;
+                fb.width = W;
+                fb.height = H;
+                fb.stride = W;
+                fb.uv_stride = W;
+                fb.seq = seq;
+                fb.data.resize(static_cast<size_t>(W) * H * 3U / 2U);
+                std::memcpy(fb.data.data(), ty.data, static_cast<size_t>(W) * H);
+                std::memcpy(fb.data.data() + static_cast<size_t>(W) * H, uv_mid.data,
+                            static_cast<size_t>(W) * (H / 2));
+                return fb;
+            };
+            cam::domain::FrameBuffer wide_fb{};
+            wide_fb.valid = true;
+            wide_fb.camera_id = cam::domain::CameraId::WIDE;
+            wide_fb.format = cam::domain::PixelFormat::NV12;
+            wide_fb.width = W;
+            wide_fb.height = H;
+            wide_fb.stride = W;
+            wide_fb.uv_stride = W;
+            wide_fb.seq = 1;
+            wide_fb.data.resize(static_cast<size_t>(W) * H * 3U / 2U);
+            std::memcpy(wide_fb.data.data(), wy.data, static_cast<size_t>(W) * H);
+            std::memcpy(wide_fb.data.data() + static_cast<size_t>(W) * H, uv_mid.data,
+                        static_cast<size_t>(W) * (H / 2));
+
+            cam::application::OnlineSpatialAligner al_db;
+            al_db.SetExpectedScale(2.41f);
+            auto tele_base = make_tele_fb(2.41f, -0.40f, 74.0f, -33.0f, 1);
+            REQUIRE(CAM_SUCCEEDED(al_db.Update(wide_fb, tele_base, true)));
+            const auto base_st = al_db.GetAlignment();
+            REQUIRE(base_st.valid && base_st.locked);
+            REQUIRE(std::fabs(base_st.scale - 2.41f) < 0.08f);
+
+            // Micro-jitter inside LOCKED deadband (<=6px, <=2.0% scale, <=0.75deg) MUST hold bit-exact
+            const float jit_s[4] = {2.418f, 2.405f, 2.415f, 2.407f};
+            const float jit_r[4] = {-0.25f, -0.55f, -0.30f, -0.50f};
+            const float jit_x[4] = {75.5f, 72.8f, 75.0f, 73.1f};
+            const float jit_y[4] = {-32.0f, -34.2f, -32.4f, -33.8f};
+            for (int i = 0; i < 4; ++i) {
+                auto tele_j = make_tele_fb(jit_s[i], jit_r[i], jit_x[i], jit_y[i], static_cast<uint64_t>(2 + i));
+                REQUIRE(CAM_SUCCEEDED(al_db.Update(wide_fb, tele_j, true)));
+                const auto cur = al_db.GetAlignment();
+                REQUIRE(cur.scale == base_st.scale);
+                REQUIRE(cur.dx == base_st.dx);
+                REQUIRE(cur.dy == base_st.dy);
+                REQUIRE(cur.rot_deg == base_st.rot_deg);
+                for (int k = 0; k < 6; ++k) {
+                    REQUIRE(cur.affine_w2t[k] == base_st.affine_w2t[k]);
+                }
+                REQUIRE(cur.recal_count == 0U);
+            }
+
+            // Single-frame moderate outlier (+14px) followed by stationary frame MUST be rejected
+            auto tele_out = make_tele_fb(2.41f, -0.40f, 88.0f, -33.0f, 10);
+            REQUIRE(CAM_SUCCEEDED(al_db.Update(wide_fb, tele_out, true)));
+            REQUIRE(al_db.GetAlignment().dx == base_st.dx);
+            REQUIRE(CAM_SUCCEEDED(al_db.Update(wide_fb, tele_base, true)));
+            REQUIRE(al_db.GetAlignment().dx == base_st.dx);
+
+            // Persistent moderate drift (+14px across 2 consistent frames) MUST track via EMA
+            REQUIRE(CAM_SUCCEEDED(al_db.Update(wide_fb, tele_out, true)));
+            REQUIRE(al_db.GetAlignment().dx == base_st.dx);  // Frame 1 confirms pending
+            REQUIRE(CAM_SUCCEEDED(al_db.Update(wide_fb, tele_out, true)));
+            const auto drifted = al_db.GetAlignment();
+            REQUIRE(drifted.dx > base_st.dx + 1.5f);
+            REQUIRE(drifted.recal_count == 0U);
+            REQUIRE(drifted.locked);
+        }
+
+        // 62b & 62c. FUSION <-> PURE_TELE hysteresis, corner taper, & tele_tone_gain_ boundary continuity
+        {
+            auto make_flat_nv12 = [](cam::domain::CameraId cid, int W, int H, uint8_t y_val, uint64_t seq) {
+                cam::domain::FrameBuffer fb{};
+                fb.valid = true;
+                fb.camera_id = cid;
+                fb.format = cam::domain::PixelFormat::NV12;
+                fb.width = W;
+                fb.height = H;
+                fb.stride = W;
+                fb.uv_stride = W;
+                fb.seq = seq;
+                fb.data.resize(static_cast<size_t>(W) * H * 3U / 2U, 128U);
+                std::memset(fb.data.data(), y_val, static_cast<size_t>(W) * H);
+                return fb;
+            };
+            auto mean_bgr_y = [](const cv::Mat& bgr) -> double {
+                const cv::Scalar m = cv::mean(bgr);
+                return 0.114 * m[0] + 0.587 * m[1] + 0.299 * m[2];
+            };
+
+            // Verify corner radial feather tapers cleanly to 100% Tele as global_alpha -> 1.0
+            {
+                cv::Mat w_c(180, 320, CV_8UC3, cv::Scalar(200, 200, 200));
+                cv::Mat t_c(180, 320, CV_8UC3, cv::Scalar(100, 100, 100));
+                cv::Mat out_c;
+                REQUIRE(CAM_SUCCEEDED(cam::application::ZoomSatController::BlendTransitionAntiGhost(
+                    w_c, t_c, cv::Mat(), 0.995f, out_c)));
+                const cv::Vec3b corner = out_c.at<cv::Vec3b>(2, 2);
+                REQUIRE(std::abs(static_cast<int>(corner[0]) - 100) <= 3);
+            }
+
+            // Test BOTH high-res 1280x720 YUV path AND 640x360 BGR path for hysteresis + tone continuity
+            const int test_dims[2][2] = {{1280, 720}, {640, 360}};
+            for (int di = 0; di < 2; ++di) {
+                const int out_w = test_dims[di][0];
+                const int out_h = test_dims[di][1];
+
+                cam::application::ZoomSatController sat;
+                sat.SetSmoothDurationMs(0U);
+                sat.SetDefaultOpticalScale(2.41f);  // h_start=2.4582, h_end=2.8082 (repro 2.80x boundary!)
+                sat.SetZoomTnrEnabled(false);
+                sat.SetShadowToeParams(false, 0.0f, 0.0f);
+
+                cam::domain::SyncedDualFrame df{};
+                // Wide Y=135 vs Tele Y=112 (~1.20x gap, reproducing the ~1.16x flash trigger!)
+                df.wide = make_flat_nv12(cam::domain::CameraId::WIDE, 1280, 720, 135, 1);
+                df.tele = make_flat_nv12(cam::domain::CameraId::TELE, 1280, 720, 112, 1);
+
+                cv::Mat frame_out;
+                // 1) Approach right below h_end (z=2.805 -> lin_a=0.991): MUST stay in FUSION (no early snap!)
+                REQUIRE(CAM_SUCCEEDED(sat.SetZoomRatio(2.805f)));
+                REQUIRE(CAM_SUCCEEDED(sat.RenderZoomFrame(df, out_w, out_h, frame_out)));
+                REQUIRE(!sat.IsPureTeleLatched());
+                REQUIRE(sat.GetStats(cam::domain::SensorPowerMode::DUAL_SYNC).blend_alpha < 0.999f);
+                const double y_fusion_pre = mean_bgr_y(frame_out);
+
+                // Near alpha->1.0, recorded tele_tone_gain_ MUST track rendered gt (~1.0), NOT raw Wide/Tele (~1.20)!
+                float tg[3]{1.0f, 1.0f, 1.0f};
+                float pg = 1.0f;
+                sat.GetToneMatchState(tg, pg);
+                for (int c = 0; c < 3; ++c) {
+                    REQUIRE(std::fabs(tg[c] - 1.0f) < 0.03f);
+                }
+
+                // 2) Cross above h_end (z=2.820 -> lin_a>=1.00): enters PURE_TELE with ZERO brightness flash!
+                ++df.wide.seq;
+                ++df.tele.seq;
+                REQUIRE(CAM_SUCCEEDED(sat.SetZoomRatio(2.820f)));
+                REQUIRE(CAM_SUCCEEDED(sat.RenderZoomFrame(df, out_w, out_h, frame_out)));
+                REQUIRE(sat.IsPureTeleLatched());
+                REQUIRE(sat.GetStats(cam::domain::SensorPowerMode::DUAL_SYNC).blend_alpha >= 0.999f);
+                const double y_pure_tele = mean_bgr_y(frame_out);
+                REQUIRE(std::fabs(y_pure_tele - y_fusion_pre) <= 3.0);
+
+                // 3) Step back to 2.800x & 2.785x (lin_a=0.977, 0.934 > 0.90): MUST remain latched in PURE_TELE!
+                for (float z_hold : {2.800f, 2.785f}) {
+                    ++df.wide.seq;
+                    ++df.tele.seq;
+                    REQUIRE(CAM_SUCCEEDED(sat.SetZoomRatio(z_hold)));
+                    REQUIRE(CAM_SUCCEEDED(sat.RenderZoomFrame(df, out_w, out_h, frame_out)));
+                    REQUIRE(sat.IsPureTeleLatched());
+                    REQUIRE(sat.GetStats(cam::domain::SensorPowerMode::DUAL_SYNC).blend_alpha >= 0.999f);
+                    REQUIRE(std::fabs(mean_bgr_y(frame_out) - y_pure_tele) <= 2.0);
+                }
+
+                // 4) Drop below exit threshold (z=2.760 -> lin_a=0.862 <= 0.90): exits to FUSION smoothly!
+                ++df.wide.seq;
+                ++df.tele.seq;
+                REQUIRE(CAM_SUCCEEDED(sat.SetZoomRatio(2.760f)));
+                REQUIRE(CAM_SUCCEEDED(sat.RenderZoomFrame(df, out_w, out_h, frame_out)));
+                REQUIRE(!sat.IsPureTeleLatched());
+                REQUIRE(sat.GetStats(cam::domain::SensorPowerMode::DUAL_SYNC).blend_alpha < 0.999f);
+                const double y_fusion_return = mean_bgr_y(frame_out);
+                REQUIRE(std::fabs(y_fusion_return - y_pure_tele) <= 3.5);
+
+                // 5) Step back up to 2.800x (lin_a=0.977 < 1.00): MUST stay in FUSION (hysteresis anti-ping-pong!)
+                ++df.wide.seq;
+                ++df.tele.seq;
+                REQUIRE(CAM_SUCCEEDED(sat.SetZoomRatio(2.800f)));
+                REQUIRE(CAM_SUCCEEDED(sat.RenderZoomFrame(df, out_w, out_h, frame_out)));
+                REQUIRE(!sat.IsPureTeleLatched());
+                REQUIRE(std::fabs(mean_bgr_y(frame_out) - y_pure_tele) <= 3.0);
+            }
+        }
+    }
+
     std::cout << "[test_camera_core] ALL TESTS PASSED!\n";
     return 0;
 }
