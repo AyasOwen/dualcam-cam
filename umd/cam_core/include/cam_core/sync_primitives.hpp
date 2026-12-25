@@ -9,8 +9,10 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
+#include "cam_core/thread_affinity.hpp"
 #include "cam_logger.hpp"
 #include "cam_result.h"
 
@@ -271,11 +273,16 @@ public:
         }
     }
 
+    ~ByteBufferPool() {
+        Clear();
+    }
+
     void Prewarm(size_t count, size_t bytes) {
         std::lock_guard<std::mutex> lock(mtx_);
         used_ = true;
         while (pool_.size() < count && pool_.size() < max_buffers_) {
             std::vector<uint8_t> buf(bytes, 0);  // Touch pages once to eliminate runtime faults
+            PinBufferLocked(buf);
             pool_.push_back(std::move(buf));
         }
     }
@@ -292,11 +299,15 @@ public:
             } else {
                 ++misses_;
             }
+            if (buf.capacity() < min_bytes) {
+                UnpinBufferLocked(buf);
+                buf.reserve(min_bytes);
+                buf.resize(min_bytes);
+                PinBufferLocked(buf);
+            } else {
+                buf.resize(min_bytes);
+            }
         }
-        if (buf.capacity() < min_bytes) {
-            buf.reserve(min_bytes);
-        }
-        buf.resize(min_bytes);
         return buf;
     }
 
@@ -304,18 +315,23 @@ public:
         if (buf.capacity() == 0) return;
         std::lock_guard<std::mutex> lock(mtx_);
         // Only pool buffers when this pool is actively used via Prewarm()/Acquire() and has room.
-        // Otherwise free heap capacity immediately so zero-copy sources (e.g. LibArgus BGR) never
-        // retain ~2.76MB/frame inside an unused pool or pooled FrameBuffer object!
+        // Otherwise unlock and free heap capacity immediately so zero-copy sources never retain
+        // ~2.76MB/frame inside an unused pool!
         if (used_ && pool_.size() < max_buffers_) {
             pool_.push_back(std::move(buf));
             ++returns_;
             return;
         }
+        UnpinBufferLocked(buf);
         std::vector<uint8_t>().swap(buf);
     }
 
     void Clear() {
         std::lock_guard<std::mutex> lock(mtx_);
+        for (const auto& reg : locked_regions_) {
+            UnpinWorkingSetPages(reg.first, reg.second);
+        }
+        locked_regions_.clear();
         std::vector<std::vector<uint8_t>>().swap(pool_);
         used_ = false;
     }
@@ -326,9 +342,36 @@ public:
     }
 
 private:
+    void PinBufferLocked(std::vector<uint8_t>& buf) noexcept {
+        if (buf.empty()) return;
+        void* ptr = buf.data();
+        for (const auto& reg : locked_regions_) {
+            if (reg.first == ptr) return;
+        }
+        size_t locked = 0U;
+        if (PinWorkingSetPages(ptr, buf.capacity(), &locked) == MemoryPinResult::kMlockApplied &&
+            locked > 0U) {
+            locked_regions_.emplace_back(ptr, locked);
+        }
+    }
+
+    void UnpinBufferLocked(const std::vector<uint8_t>& buf) noexcept {
+        if (buf.capacity() == 0U || locked_regions_.empty()) return;
+        void* ptr = const_cast<uint8_t*>(buf.data());
+        for (size_t i = 0; i < locked_regions_.size(); ++i) {
+            if (locked_regions_[i].first == ptr) {
+                UnpinWorkingSetPages(locked_regions_[i].first, locked_regions_[i].second);
+                locked_regions_[i] = locked_regions_.back();
+                locked_regions_.pop_back();
+                return;
+            }
+        }
+    }
+
     size_t max_buffers_;
     mutable std::mutex mtx_;
     std::vector<std::vector<uint8_t>> pool_;
+    std::vector<std::pair<void*, size_t>> locked_regions_;
     bool used_{false};
     uint64_t hits_{0};
     uint64_t misses_{0};

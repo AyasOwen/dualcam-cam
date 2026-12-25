@@ -5,6 +5,7 @@
 #include <sched.h>
 #include <unistd.h>
 
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -12,6 +13,17 @@
 #include "cam_logger.hpp"
 
 namespace cam::kmd_sync {
+
+namespace {
+uint64_t ComputeWarmupStallThresholdUs(uint32_t override_ms) noexcept {
+    if (override_ms > 0U) {
+        return std::max<uint64_t>(15000ULL, static_cast<uint64_t>(override_ms) * 400ULL);
+    }
+    // Production (60fps, 200ms acquireFrame timeout for seq>=1): requires >=2 consecutive
+    // timeouts AND >=380ms (>=400ms wall silence, ~24 missed frames) before reopening.
+    return 380000ULL;
+}
+}  // namespace
 
 FrameSyncEngine::FrameSyncEngine(
     std::shared_ptr<ports::ICameraSource> wide_source,
@@ -187,47 +199,68 @@ void FrameSyncEngine::StartSensorThread(bool is_wide, bool wait_warmup) {
     auto& running = is_wide ? wide_running_ : tele_running_;
     auto& warmed = is_wide ? wide_warmed_ : tele_warmed_;
     auto& warmup_timed_out = is_wide ? wide_warmup_timed_out_ : tele_warmup_timed_out_;
+    auto& warmup_stalled = is_wide ? wide_warmup_stalled_ : tele_warmup_stalled_;
+    auto& rx_frames = is_wide ? wide_rx_frames_ : tele_rx_frames_;
+    auto& last_rx_us = is_wide ? wide_last_rx_us_ : tele_last_rx_us_;
+    auto& consec_timeouts = is_wide ? wide_consec_timeouts_ : tele_consec_timeouts_;
+    auto& io_failed = is_wide ? wide_io_failed_ : tele_io_failed_;
     auto& th = is_wide ? wide_thread_ : tele_thread_;
     auto& src = is_wide ? wide_source_ : tele_source_;
     auto& prof = is_wide ? wide_profile_ : tele_profile_;
 
     if (running.load()) return;
 
-    {
-        std::lock_guard<std::mutex> lock(sync_mtx_);
-        if (is_wide) {
-            wide_q_.clear();
-            last_wide_eof_us_ = 0ULL;
-        } else {
-            tele_q_.clear();
-            last_tele_eof_us_ = 0ULL;
+    const int max_attempts = wait_warmup ? 2 : 1;
+    for (int attempt = 0; attempt < max_attempts; ++attempt) {
+        {
+            std::lock_guard<std::mutex> lock(sync_mtx_);
+            if (is_wide) {
+                wide_q_.clear();
+                last_wide_eof_us_ = 0ULL;
+            } else {
+                tele_q_.clear();
+                last_tele_eof_us_ = 0ULL;
+            }
+            sub_period_jitter_streak_ = 0U;
+            mild_jitter_streak_ = 0U;
         }
-        transient_jitter_streak_ = 0U;
-    }
 
-    warmup_timed_out.store(false, std::memory_order_relaxed);
-    CamResult open_res = src->Open(prof);
-    if (CAM_FAILED(open_res)) {
-        UMD_LOG_ERR(UMD_LOG_POWER, open_res, "failed to power on %s (sensor-id=%d)",
-                    is_wide ? "WIDE" : "TELE", prof.sensor_id);
-        return;
-    }
-    const auto active_prof = src->GetActiveProfile();
-    const int eff_fps = (active_prof.fps > 0) ? active_prof.fps : prof.fps;
-    if (eff_fps > 0) {
-        effective_period_us_.store(1000000ULL / static_cast<uint64_t>(eff_fps),
-                                   std::memory_order_relaxed);
-    }
-    UMD_LOG(UMD_LOG_POWER, "sensor %s POWER ON (%dx%d@%dfps eff=%dfps fmt=%s, warmup_gate=%d)",
-            is_wide ? "WIDE" : "TELE", prof.width, prof.height, prof.fps, eff_fps,
-            domain::PixelFormatToStr(active_prof.width > 0 ? active_prof.pixel_format : prof.pixel_format),
-            wait_warmup ? 1 : 0);
+        warmup_timed_out.store(false, std::memory_order_relaxed);
+        warmup_stalled.store(false, std::memory_order_relaxed);
+        rx_frames.store(0ULL, std::memory_order_relaxed);
+        last_rx_us.store(0ULL, std::memory_order_relaxed);
+        consec_timeouts.store(0U, std::memory_order_relaxed);
+        io_failed.store(false, std::memory_order_relaxed);
+        CamResult open_res = src->Open(prof);
+        if (CAM_FAILED(open_res)) {
+            UMD_LOG_ERR(UMD_LOG_POWER, open_res, "failed to power on %s (sensor-id=%d, attempt=%d/%d)",
+                        is_wide ? "WIDE" : "TELE", prof.sensor_id, attempt + 1, max_attempts);
+            if (attempt + 1 < max_attempts && !cancel_warmup_.load(std::memory_order_relaxed)) {
+                const uint32_t ov = warmup_timeout_override_ms_.load(std::memory_order_relaxed);
+                std::this_thread::sleep_for(std::chrono::milliseconds(ov > 0U ? 5U : 80U));
+                continue;
+            }
+            return;
+        }
+        const auto active_prof = src->GetActiveProfile();
+        const int eff_fps = (active_prof.fps > 0) ? active_prof.fps : prof.fps;
+        if (eff_fps > 0) {
+            effective_period_us_.store(1000000ULL / static_cast<uint64_t>(eff_fps),
+                                       std::memory_order_relaxed);
+        }
+        UMD_LOG(UMD_LOG_POWER, "sensor %s POWER ON (%dx%d@%dfps eff=%dfps fmt=%s, warmup_gate=%d)",
+                is_wide ? "WIDE" : "TELE", prof.width, prof.height, prof.fps, eff_fps,
+                domain::PixelFormatToStr(active_prof.width > 0 ? active_prof.pixel_format : prof.pixel_format),
+                wait_warmup ? 1 : 0);
 
-    warmed.store(!wait_warmup, std::memory_order_relaxed);
-    running.store(true);
-    th = std::thread(&FrameSyncEngine::ProducerLoop, this, is_wide);
+        warmed.store(!wait_warmup, std::memory_order_relaxed);
+        running.store(true);
+        th = std::thread(&FrameSyncEngine::ProducerLoop, this, is_wide);
 
-    if (wait_warmup) {
+        if (!wait_warmup) {
+            return;
+        }
+
         // Wait for newly woken sensor to flush cold dark boot frames & settle AE in background
         // BEFORE exposing it to DUAL_SYNC preview (eliminates single->dual flicker!)
         std::unique_lock<std::mutex> wl(warmup_mtx_);
@@ -237,24 +270,72 @@ void FrameSyncEngine::StartSensorThread(bool is_wide, bool wait_warmup) {
             (override_ms > 0U)
                 ? override_ms
                 : std::max<uint32_t>(1300U, static_cast<uint32_t>((period_us * 60ULL) / 1000ULL));
-        const bool ok = warmup_cv_.wait_for(
+        const bool can_reopen = (attempt + 1 < max_attempts);
+        const bool woke = warmup_cv_.wait_for(
             wl, std::chrono::milliseconds(warmup_timeout_ms),
             [&]() {
                 return warmed.load(std::memory_order_relaxed) ||
+                       io_failed.load(std::memory_order_relaxed) ||
+                       (can_reopen && warmup_stalled.load(std::memory_order_relaxed)) ||
                        cancel_warmup_.load(std::memory_order_relaxed) ||
                        !running.load();
             });
         const bool canceled = cancel_warmup_.load(std::memory_order_relaxed);
-        if (!ok && !canceled && running.load()) {
-            // Arm single-cam passthrough fallback so active primary (e.g. WIDE) keeps 60fps
-            // flowing with ZERO DEADLINE_EXCEEDED drops until this sensor's first frame arrives!
+        const bool converged = woke && warmed.load(std::memory_order_relaxed);
+        const bool stream_io_err = io_failed.load(std::memory_order_relaxed);
+        const uint64_t got_frames = rx_frames.load(std::memory_order_relaxed);
+        const uint64_t last_rx = last_rx_us.load(std::memory_order_relaxed);
+        const uint32_t timeouts = consec_timeouts.load(std::memory_order_relaxed);
+        const bool stalled_flag = warmup_stalled.load(std::memory_order_relaxed);
+        wl.unlock();
+
+        if (converged || canceled) {
+            UMD_LOG(UMD_LOG_POWER, "sensor %s warm-up %s",
+                    is_wide ? "WIDE" : "TELE",
+                    canceled ? "CANCELED" : "CONVERGED");
+            return;
+        }
+
+        // Bounded 1-shot CaptureSession reopen when nvargus-daemon wedges a newly woken stream
+        // with 0 frames, mid-warmup stall (e.g. rx_frames=2 then STATUS_TIMEOUT), or stream IO error.
+        const uint64_t now_us = SteadyNowUs();
+        const uint64_t stall_threshold_us = ComputeWarmupStallThresholdUs(override_ms);
+        const bool stalled_mid_warmup =
+            stalled_flag ||
+            (got_frames > 0ULL && timeouts >= 2U &&
+             (last_rx == 0ULL || (now_us >= last_rx && (now_us - last_rx) >= stall_threshold_us)));
+        if (can_reopen && running.load() &&
+            (got_frames == 0ULL || stream_io_err || stalled_mid_warmup)) {
+            UMD_LOG_WARN(UMD_LOG_POWER,
+                         "sensor %s warm-up %s with %llu frames (attempt %d/%d) -> reopening CaptureSession",
+                         is_wide ? "WIDE" : "TELE",
+                         stream_io_err ? "STREAM_IO_ERROR"
+                                       : (stalled_mid_warmup ? "MID_WARMUP_STALL" : "TIMEOUT"),
+                         static_cast<unsigned long long>(got_frames),
+                         attempt + 1, max_attempts);
+            StopSensorThread(is_wide);
+            if (!cancel_warmup_.load(std::memory_order_relaxed)) {
+                std::unique_lock<std::mutex> rl(warmup_mtx_);
+                warmup_cv_.wait_for(
+                    rl, std::chrono::milliseconds(override_ms > 0U ? 5U : 80U),
+                    [&]() { return cancel_warmup_.load(std::memory_order_relaxed); });
+            }
+            if (cancel_warmup_.load(std::memory_order_relaxed)) {
+                UMD_LOG(UMD_LOG_POWER, "sensor %s warm-up CANCELED", is_wide ? "WIDE" : "TELE");
+                return;
+            }
+            continue;
+        }
+
+        if (running.load()) {
+            // Arm single-cam passthrough fallback so active primary keeps 60fps flowing
+            // with ZERO DEADLINE_EXCEEDED drops until this sensor's first frame arrives!
             warmup_timed_out.store(true, std::memory_order_relaxed);
         }
-        UMD_LOG(UMD_LOG_POWER, "sensor %s warm-up %s",
+        UMD_LOG(UMD_LOG_POWER, "sensor %s warm-up TIMEOUT_CONTINUE (rx_frames=%llu)",
                 is_wide ? "WIDE" : "TELE",
-                canceled
-                    ? "CANCELED"
-                    : (ok ? "CONVERGED" : "TIMEOUT_CONTINUE"));
+                static_cast<unsigned long long>(got_frames));
+        return;
     }
 }
 
@@ -262,6 +343,11 @@ void FrameSyncEngine::StopSensorThread(bool is_wide) {
     auto& running = is_wide ? wide_running_ : tele_running_;
     auto& warmed = is_wide ? wide_warmed_ : tele_warmed_;
     auto& warmup_timed_out = is_wide ? wide_warmup_timed_out_ : tele_warmup_timed_out_;
+    auto& warmup_stalled = is_wide ? wide_warmup_stalled_ : tele_warmup_stalled_;
+    auto& rx_frames = is_wide ? wide_rx_frames_ : tele_rx_frames_;
+    auto& last_rx_us = is_wide ? wide_last_rx_us_ : tele_last_rx_us_;
+    auto& consec_timeouts = is_wide ? wide_consec_timeouts_ : tele_consec_timeouts_;
+    auto& io_failed = is_wide ? wide_io_failed_ : tele_io_failed_;
     auto& th = is_wide ? wide_thread_ : tele_thread_;
     auto& src = is_wide ? wide_source_ : tele_source_;
 
@@ -274,6 +360,11 @@ void FrameSyncEngine::StopSensorThread(bool is_wide) {
     }
     warmed.store(false, std::memory_order_relaxed);
     warmup_timed_out.store(false, std::memory_order_relaxed);
+    warmup_stalled.store(false, std::memory_order_relaxed);
+    rx_frames.store(0ULL, std::memory_order_relaxed);
+    last_rx_us.store(0ULL, std::memory_order_relaxed);
+    consec_timeouts.store(0U, std::memory_order_relaxed);
+    io_failed.store(false, std::memory_order_relaxed);
     (void)src->Close();
     {
         std::lock_guard<std::mutex> lock(sync_mtx_);
@@ -317,7 +408,16 @@ CamResult FrameSyncEngine::SetPowerMode(domain::SensorPowerMode mode) {
     std::lock_guard<std::mutex> lock(lifecycle_mtx_);
     cancel_warmup_.store(false, std::memory_order_relaxed);
     const auto prev = power_mode_.load();
-    if (prev == mode && started_.load()) {
+    const bool wide_wedged_now =
+        wide_running_.load() && wide_warmup_timed_out_.load(std::memory_order_relaxed) &&
+        !wide_warmed_.load(std::memory_order_relaxed);
+    const bool tele_wedged_now =
+        tele_running_.load() && tele_warmup_timed_out_.load(std::memory_order_relaxed) &&
+        !tele_warmed_.load(std::memory_order_relaxed);
+    const bool need_wedge_recovery =
+        (mode != domain::SensorPowerMode::SINGLE_TELE && wide_wedged_now) ||
+        (mode != domain::SensorPowerMode::SINGLE_WIDE && tele_wedged_now);
+    if (prev == mode && started_.load() && !need_wedge_recovery) {
         return CAM_RESULT_SUCCESS;
     }
     UMD_LOG(UMD_LOG_POWER, "power mode transition: %s -> %s",
@@ -347,6 +447,22 @@ CamResult FrameSyncEngine::SetPowerMode(domain::SensorPowerMode mode) {
 
     bool need_wide = (mode != domain::SensorPowerMode::SINGLE_TELE);
     bool need_tele = (mode != domain::SensorPowerMode::SINGLE_WIDE);
+    // Tear down any previously warm-up-wedged (unconverged) target sensor so StartSensorThread
+    // performs a fresh CaptureSession Open + warm-up instead of trusting a zombie thread!
+    if (need_wide && wide_wedged_now) {
+        UMD_LOG_WARN(UMD_LOG_POWER,
+                     "sensor WIDE is warm-up wedged (rx=%llu) on %s -> %s; forcing clean reopen",
+                     static_cast<unsigned long long>(wide_rx_frames_.load(std::memory_order_relaxed)),
+                     domain::SensorPowerModeToStr(prev), domain::SensorPowerModeToStr(mode));
+        StopSensorThread(true);
+    }
+    if (need_tele && tele_wedged_now) {
+        UMD_LOG_WARN(UMD_LOG_POWER,
+                     "sensor TELE is warm-up wedged (rx=%llu) on %s -> %s; forcing clean reopen",
+                     static_cast<unsigned long long>(tele_rx_frames_.load(std::memory_order_relaxed)),
+                     domain::SensorPowerModeToStr(prev), domain::SensorPowerModeToStr(mode));
+        StopSensorThread(false);
+    }
     const bool waking_wide = need_wide && !wide_running_.load();
     const bool waking_tele = need_tele && !tele_running_.load();
     // Gate warm-up when waking a cold sensor on hardware supporting real AE/exposure metadata
@@ -374,21 +490,36 @@ CamResult FrameSyncEngine::SetPowerMode(domain::SensorPowerMode mode) {
     }
 
     // Graceful single-sensor fault tolerance: NEVER power off the only healthy active sensor
-    // when the target sensor failed to power on (e.g., loose CSI cable or missing secondary sensor)!
+    // when the target sensor failed to power on OR timed out in warm-up without converging!
+    const bool wide_healthy =
+        wide_running_.load() &&
+        !(wide_warmup_timed_out_.load(std::memory_order_relaxed) &&
+          !wide_warmed_.load(std::memory_order_relaxed));
+    const bool tele_healthy =
+        tele_running_.load() &&
+        !(tele_warmup_timed_out_.load(std::memory_order_relaxed) &&
+          !tele_warmed_.load(std::memory_order_relaxed));
+
     domain::SensorPowerMode effective_mode = mode;
     bool degraded_fallback = false;
     if (effective_mode == domain::SensorPowerMode::SINGLE_TELE &&
-        !tele_running_.load() && wide_running_.load()) {
-        UMD_LOG(UMD_LOG_POWER,
-                "TELE unavailable on SINGLE_TELE request; keeping WIDE active (graceful fallback)");
+        !tele_healthy && wide_healthy) {
+        UMD_LOG_WARN(UMD_LOG_POWER,
+                     "TELE unavailable/0-frame on SINGLE_TELE request (running=%d timedOut=%d rx=%llu); keeping WIDE active (graceful fallback)",
+                     tele_running_.load() ? 1 : 0,
+                     tele_warmup_timed_out_.load(std::memory_order_relaxed) ? 1 : 0,
+                     static_cast<unsigned long long>(tele_rx_frames_.load(std::memory_order_relaxed)));
         effective_mode = domain::SensorPowerMode::SINGLE_WIDE;
         need_wide = true;
         need_tele = false;
         degraded_fallback = true;
     } else if (effective_mode == domain::SensorPowerMode::SINGLE_WIDE &&
-               !wide_running_.load() && tele_running_.load()) {
-        UMD_LOG(UMD_LOG_POWER,
-                "WIDE unavailable on SINGLE_WIDE request; keeping TELE active (graceful fallback)");
+               !wide_healthy && tele_healthy) {
+        UMD_LOG_WARN(UMD_LOG_POWER,
+                     "WIDE unavailable/0-frame on SINGLE_WIDE request (running=%d timedOut=%d rx=%llu); keeping TELE active (graceful fallback)",
+                     wide_running_.load() ? 1 : 0,
+                     wide_warmup_timed_out_.load(std::memory_order_relaxed) ? 1 : 0,
+                     static_cast<unsigned long long>(wide_rx_frames_.load(std::memory_order_relaxed)));
         effective_mode = domain::SensorPowerMode::SINGLE_TELE;
         need_tele = true;
         need_wide = false;
@@ -519,22 +650,69 @@ void FrameSyncEngine::ProducerLoop(bool is_wide) {
 
     auto& running = is_wide ? wide_running_ : tele_running_;
     auto& warmed = is_wide ? wide_warmed_ : tele_warmed_;
+    auto& warmup_timed_out = is_wide ? wide_warmup_timed_out_ : tele_warmup_timed_out_;
+    auto& warmup_stalled = is_wide ? wide_warmup_stalled_ : tele_warmup_stalled_;
+    auto& rx_frames = is_wide ? wide_rx_frames_ : tele_rx_frames_;
+    auto& last_rx_us = is_wide ? wide_last_rx_us_ : tele_last_rx_us_;
+    auto& consec_timeouts = is_wide ? wide_consec_timeouts_ : tele_consec_timeouts_;
+    auto& io_failed = is_wide ? wide_io_failed_ : tele_io_failed_;
     auto& src = is_wide ? wide_source_ : tele_source_;
 
-    uint64_t frames = 0;
+    uint64_t log_frames = 0;
     uint64_t boot_frames = 0;
     uint64_t prev_exp_ns = 0;
     float prev_gain = 0.0f;
     int stable_ae_streak = 0;
     uint64_t win_start = SteadyNowUs();
+    constexpr size_t kFpsRingCap = 64U;
+    std::array<uint64_t, kFpsRingCap> ts_ring{};
+    size_t ts_head = 0U;
+    size_t ts_count = 0U;
+    uint64_t last_fps_publish_us = 0ULL;
 
     const bool use_cpu_pool = !(src && src->SupportsZeroCopy());
     while (running.load(std::memory_order_relaxed)) {
         auto fb = AcquirePooledFrameBuffer(use_cpu_pool);
         CamResult res = src->ReadFrame(*fb);
         if (CAM_FAILED(res)) {
+            if (res == CAM_RESULT_E_IO) {
+                {
+                    std::lock_guard<std::mutex> wl(warmup_mtx_);
+                    io_failed.store(true, std::memory_order_relaxed);
+                }
+                warmup_cv_.notify_all();
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            } else if (res == CAM_RESULT_E_TIMEOUT && !warmed.load(std::memory_order_relaxed)) {
+                const uint32_t n_to = consec_timeouts.fetch_add(1U, std::memory_order_relaxed) + 1U;
+                const uint64_t got = rx_frames.load(std::memory_order_relaxed);
+                const uint64_t last_rx = last_rx_us.load(std::memory_order_relaxed);
+                const uint64_t now = SteadyNowUs();
+                const uint32_t ov = warmup_timeout_override_ms_.load(std::memory_order_relaxed);
+                const uint64_t stall_us = ComputeWarmupStallThresholdUs(ov);
+                if (got > 0ULL && n_to >= 2U && last_rx > 0ULL &&
+                    now >= last_rx && (now - last_rx) >= stall_us) {
+                    bool notify = false;
+                    {
+                        std::lock_guard<std::mutex> wl(warmup_mtx_);
+                        if (!warmup_stalled.exchange(true, std::memory_order_relaxed)) {
+                            notify = true;
+                        }
+                    }
+                    if (notify) {
+                        warmup_cv_.notify_all();
+                    }
+                    // Yield briefly so StartSensorThread can tear down this stalled attempt
+                    // before entering another blocking 200ms acquireFrame() call.
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                }
+            }
             continue;
         }
+        rx_frames.fetch_add(1ULL, std::memory_order_relaxed);
+        last_rx_us.store(SteadyNowUs(), std::memory_order_relaxed);
+        consec_timeouts.store(0U, std::memory_order_relaxed);
+        warmup_stalled.store(false, std::memory_order_relaxed);
+        io_failed.store(false, std::memory_order_relaxed);
 
         // Background warm-up gate: discard cold dark boot frames until sensor AE stabilizes
         if (!warmed.load(std::memory_order_relaxed)) {
@@ -563,7 +741,17 @@ void FrameSyncEngine::ProducerLoop(bool is_wide) {
                         is_wide ? "WIDE" : "TELE",
                         static_cast<unsigned long long>(boot_frames),
                         static_cast<double>(cur_exp) / 1e6, cur_gain, stable_ae_streak);
-                warmed.store(true, std::memory_order_relaxed);
+                // Reset FPS window on warm-up exit so discarded boot frames never pollute FPS denominator!
+                win_start = SteadyNowUs();
+                log_frames = 0ULL;
+                ts_head = 0U;
+                ts_count = 0U;
+                last_fps_publish_us = 0ULL;
+                {
+                    std::lock_guard<std::mutex> wl(warmup_mtx_);
+                    warmed.store(true, std::memory_order_relaxed);
+                    warmup_timed_out.store(false, std::memory_order_relaxed);
+                }
                 warmup_cv_.notify_all();
             }
             continue;  // Do NOT push cold unconverged boot frames to FrameSync/Preview!
@@ -577,22 +765,77 @@ void FrameSyncEngine::ProducerLoop(bool is_wide) {
             OnSensorFrame(is_wide, std::move(fb));
         }
 
-        ++frames;
+        ++log_frames;
         const uint64_t now = SteadyNowUs();
+        ts_ring[ts_head] = now;
+        ts_head = (ts_head + 1U) % kFpsRingCap;
+        if (ts_count < kFpsRingCap) ++ts_count;
+        if (ts_count >= 3U && (last_fps_publish_us == 0ULL || (now - last_fps_publish_us) >= 50000ULL)) {
+            const double sliding_fps =
+                ComputeSlidingProducerFps(ts_ring.data(), kFpsRingCap, ts_head, ts_count, now);
+            if (sliding_fps > 0.0) {
+                std::lock_guard<std::mutex> lock(sync_mtx_);
+                if (is_wide) stats_.wide_fps = sliding_fps;
+                else stats_.tele_fps = sliding_fps;
+                last_fps_publish_us = now;
+            }
+        }
         const double sec = static_cast<double>(now - win_start) / 1e6;
         if (sec >= 1.0) {
-            const double fps = static_cast<double>(frames) / sec;
-            {
-                std::lock_guard<std::mutex> lock(sync_mtx_);
-                if (is_wide) stats_.wide_fps = fps;
-                else stats_.tele_fps = fps;
-            }
+            const double fps = static_cast<double>(log_frames) / sec;
             UMD_LOG(UMD_LOG_PERF, "%s producer FPS=%.1f",
                     is_wide ? "WIDE" : "TELE", fps);
-            frames = 0;
+            log_frames = 0;
             win_start = now;
         }
     }
+}
+
+double FrameSyncEngine::ComputeSlidingProducerFps(const uint64_t* ring,
+                                                  size_t cap,
+                                                  size_t head,
+                                                  size_t count,
+                                                  uint64_t now_us) noexcept {
+    if (!ring || cap < 2U || count < 2U) {
+        return 0.0;
+    }
+    const size_t eff_count = std::min(count, cap);
+    const size_t newest_idx = (head + cap - 1U) % cap;
+    const uint64_t newest_ts = ring[newest_idx];
+    if (now_us > newest_ts && (now_us - newest_ts) > 2000000ULL) {
+        return 0.0;
+    }
+
+    size_t best_intervals = 0U;
+    uint64_t best_span = 0ULL;
+    for (size_t k = 1U; k < eff_count; ++k) {
+        const size_t idx = (newest_idx + cap - k) % cap;
+        const uint64_t ts = ring[idx];
+        if (ts > newest_ts) {
+            break;
+        }
+        const uint64_t span = newest_ts - ts;
+        if (span > 650000ULL && best_intervals >= 2U) {
+            break;
+        }
+        best_intervals = k;
+        best_span = span;
+        if (span >= 480000ULL) {
+            break;
+        }
+    }
+    if (best_intervals < 2U) {
+        return 0.0;
+    }
+
+    uint64_t eff_span = best_span;
+    if (now_us > newest_ts && (now_us - newest_ts) > 250000ULL) {
+        eff_span = best_span + (now_us - newest_ts);
+    }
+    if (eff_span < 80000ULL) {
+        return 0.0;
+    }
+    return static_cast<double>(best_intervals) * 1e6 / static_cast<double>(eff_span);
 }
 
 void FrameSyncEngine::OnSensorFrame(bool is_wide, std::shared_ptr<domain::FrameBuffer> frame) {
@@ -799,12 +1042,13 @@ void FrameSyncEngine::EvaluateSyncInstant() {
                 const bool sub_period_jitter =
                     !in_grace && stats_.sync_locked && !has_better_candidate &&
                     (older_q.size() == 1U) && (abs_delta_us <= sub_period_cap_us) &&
-                    (transient_jitter_streak_ < 2U);
+                    (sub_period_jitter_streak_ < 2U);
                 const bool mild_single_shot_jitter =
                     !in_grace && stats_.sync_locked && !has_better_candidate &&
                     (older_q.size() == 1U) && (newer_q.size() == 1U) &&
+                    (abs_delta_us > sub_period_cap_us) &&
                     (abs_delta_us <= mild_jitter_cap_us) &&
-                    (transient_jitter_streak_ == 0U) &&
+                    (mild_jitter_streak_ == 0U) &&
                     (std::llabs(stats_.last_phase_delta_us) <= eff_window_us);
 
                 if (within_abs || sub_period_jitter || mild_single_shot_jitter) {
@@ -819,14 +1063,20 @@ void FrameSyncEngine::EvaluateSyncInstant() {
                     // Keep PLL anchor pinned to clean steady-state phase during transient jitter spikes
                     if (within_abs) {
                         stats_.last_phase_delta_us = delta_us;
-                        transient_jitter_streak_ = 0U;
+                        sub_period_jitter_streak_ = 0U;
+                        mild_jitter_streak_ = 0U;
                     } else {
-                        ++transient_jitter_streak_;
+                        if (sub_period_jitter) {
+                            ++sub_period_jitter_streak_;
+                        } else {
+                            ++mild_jitter_streak_;
+                        }
                         UMD_LOG(UMD_LOG_SYNC,
-                                "transient jitter absorb (sof_delta=%+.2fms, prev_dt=%+.2fms, streak=%u, cap=%.2fms)",
+                                "transient jitter absorb (sof_delta=%+.2fms, prev_dt=%+.2fms, sub=%u mild=%u, cap=%.2fms)",
                                 static_cast<double>(delta_us) / 1000.0,
                                 static_cast<double>(stats_.last_phase_delta_us) / 1000.0,
-                                transient_jitter_streak_,
+                                sub_period_jitter_streak_,
+                                mild_jitter_streak_,
                                 static_cast<double>(mild_jitter_cap_us) / 1000.0);
                     }
                     stats_.sync_locked = true;
@@ -840,7 +1090,8 @@ void FrameSyncEngine::EvaluateSyncInstant() {
                     // phase-lock window this is expected 1-frame phase alignment, not a consumer drop!
                     const uint64_t seq = wide_q_.front()->seq;
                     wide_q_.pop_front();
-                    transient_jitter_streak_ = 0U;
+                    sub_period_jitter_streak_ = 0U;
+                    mild_jitter_streak_ = 0U;
                     if (!in_grace) ++stats_.wide_queue_drops;
                     UMD_LOG(UMD_LOG_SYNC,
                             "%s WIDE #%llu (sof_delta=+%.2fms > %.2fms, prev_dt=%+.2fms, q=%zu/%zu)",
@@ -854,7 +1105,8 @@ void FrameSyncEngine::EvaluateSyncInstant() {
                     // Stale TELE frame -> discard & realign on next
                     const uint64_t seq = tele_q_.front()->seq;
                     tele_q_.pop_front();
-                    transient_jitter_streak_ = 0U;
+                    sub_period_jitter_streak_ = 0U;
+                    mild_jitter_streak_ = 0U;
                     if (!in_grace) ++stats_.tele_queue_drops;
                     UMD_LOG(UMD_LOG_SYNC,
                             "%s TELE #%llu (sof_delta=%.2fms < -%.2fms, prev_dt=%+.2fms, q=%zu/%zu)",

@@ -57,13 +57,15 @@ def load_native_nv12(nv12_path: str):
 
 
 def evaluate_native_pair(port: int, label: str, save_qa_path: str = "", cleanup_files: list = None):
-    rep = http_get_json(port, "/capture-yuv")
+    rep = http_get_json(port, "/capture-yuv", timeout=10.0)
     if rep.get("result") != "SUCCESS":
         raise RuntimeError(f"/capture-yuv failed: {rep}")
 
-    w_nv12 = rep["wideNv12"]
-    t_nv12 = rep["teleNv12"]
-    d_jpg = rep["dualJpg"]
+    w_nv12 = rep.get("wideNv12", "")
+    t_nv12 = rep.get("teleNv12", "")
+    d_jpg = rep.get("dualJpg", "")
+    if not w_nv12 or not t_nv12:
+        raise RuntimeError(f"[{label}] /capture-yuv returned incomplete dual paths: {rep}")
     if cleanup_files is not None:
         cleanup_files.extend([w_nv12, w_nv12 + ".meta.txt", t_nv12, t_nv12 + ".meta.txt", d_jpg])
 

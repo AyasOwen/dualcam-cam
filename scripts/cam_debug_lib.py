@@ -225,12 +225,67 @@ class OverrideConfigGuard:
                 pass
 
 
+def _read_proc_cmdline(pid: int) -> list:
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            raw = f.read()
+        if not raw:
+            return []
+        return [part.decode("utf-8", errors="replace") for part in raw.split(b"\x00") if part]
+    except OSError:
+        return []
+
+
 def _find_pid(pattern: str, exact: bool = False) -> int:
-    cmd = ["pgrep", "-x", pattern] if exact else ["pgrep", "-f", pattern]
-    res = subprocess.run(cmd, capture_output=True, text=True)
-    if res.returncode != 0 or not res.stdout.strip():
+    self_pid = os.getpid()
+    parent_pid = os.getppid() if hasattr(os, "getppid") else 0
+
+    def _pgrep_pids(cmd: list) -> list:
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        if res.returncode != 0 or not res.stdout.strip():
+            return []
+        out = []
+        for line in res.stdout.strip().splitlines():
+            s = line.strip()
+            if s.isdigit():
+                pid = int(s)
+                if pid != self_pid:
+                    out.append(pid)
+        return out
+
+    if exact:
+        if len(pattern) <= 15:
+            pids = _pgrep_pids(["pgrep", "-x", pattern])
+            return pids[0] if pids else 0
+        # Linux /proc/<pid>/comm truncates process names to 15 chars (TASK_COMM_LEN - 1):
+        # match truncated comm first and validate argv[0] basename against full pattern, then
+        # fall back to pgrep -f with strict argv[0] basename validation (never matching scripts).
+        comm_prefix = pattern[:15]
+        for pid in _pgrep_pids(["pgrep", "-x", comm_prefix]):
+            cmdline = _read_proc_cmdline(pid)
+            if cmdline and os.path.basename(cmdline[0]) == pattern:
+                return pid
+        for pid in _pgrep_pids(["pgrep", "-f", pattern]):
+            if pid == parent_pid:
+                continue
+            cmdline = _read_proc_cmdline(pid)
+            if cmdline and os.path.basename(cmdline[0]) == pattern:
+                return pid
         return 0
-    return int(res.stdout.strip().splitlines()[0])
+
+    pids = _pgrep_pids(["pgrep", "-f", pattern])
+    if not pids:
+        return 0
+    for pid in pids:
+        if pid == parent_pid:
+            continue
+        cmdline = _read_proc_cmdline(pid)
+        if cmdline and pattern in cmdline[0]:
+            return pid
+    for pid in pids:
+        if pid != parent_pid:
+            return pid
+    return 0
 
 
 def _read_proc_cpu_ticks(pid: int) -> int:
@@ -421,6 +476,13 @@ class UmdLogWindow:
     def drops(self) -> list:
         return [ln for ln in self.lines if "frame=-1 [DROP]" in ln]
 
+    def req_id_neg1(self) -> list:
+        pat = re.compile(r"\breq_?id\s*=\s*-1\b", re.IGNORECASE)
+        return [ln for ln in self.lines if pat.search(ln)]
+
+    def libargus_frame_gaps(self) -> list:
+        return [ln for ln in self.lines if "LibArgus frame gap >25ms" in ln]
+
 
 def capture_perfetto_summary(duration_sec: int = 4, trace_mask: str = "0x01D4") -> dict:
     """Run cam_diag.sh systrace and parse FPS & slice stats via test_trace_perf.py."""
@@ -453,17 +515,36 @@ def capture_perfetto_summary(duration_sec: int = 4, trace_mask: str = "0x01D4") 
         timeout=duration_sec + 25,
     )
     trace_file = None
+    trace_pat = re.compile(r"(/\S+/logs/trace/\S+\.(?:pftrace|json))")
     for line in (res.stdout + "\n" + res.stderr).splitlines():
-        m = re.search(r"(/home/aa/Camera/logs/trace/\S+\.(?:pftrace|json))", line)
+        m = trace_pat.search(line)
         if m:
             trace_file = m.group(1)
-    if not trace_file or not os.path.exists(trace_file):
-        return {"ok": False, "error": "trace file not produced", "rc": res.returncode}
+    if res.returncode != 0:
+        return {
+            "ok": False,
+            "rc": res.returncode,
+            "trace_file": trace_file or "",
+            "error": f"cam_diag.sh systrace exited with rc={res.returncode}",
+            "stderr": (res.stderr or "")[-400:],
+        }
+    if not trace_file or not os.path.exists(trace_file) or os.path.getsize(trace_file) == 0:
+        return {
+            "ok": False,
+            "rc": res.returncode,
+            "trace_file": trace_file or "",
+            "error": "trace file not produced or empty",
+        }
+    if not trace_file.endswith(".pftrace"):
+        return {
+            "ok": False,
+            "rc": res.returncode,
+            "trace_file": trace_file,
+            "format": "json",
+            "error": "expected binary .pftrace trace, got non-pftrace fallback",
+        }
 
-    if trace_file.endswith(".pftrace"):
-        raw_counters, raw_slices = ttp.parse_pftrace_atrace(trace_file)
-    else:
-        raw_counters, raw_slices = ttp.parse_json_atrace(trace_file)
+    raw_counters, raw_slices = ttp.parse_pftrace_atrace(trace_file)
 
     counters = {}
     for ts_us, name, val in raw_counters:
@@ -477,7 +558,13 @@ def capture_perfetto_summary(duration_sec: int = 4, trace_mask: str = "0x01D4") 
             sname, t0 = open_s[tid].pop()
             slices.setdefault(sname, []).append(ts_us - t0)
     fps_summary = {}
-    for name in ("CAM0_Wide_Frame", "CAM1_Tele_Frame", "MasterCam_Frame", "UMD_FrameOut"):
+    for name in (
+        "CAM0_Wide_Frame",
+        "CAM1_Tele_Frame",
+        "MasterCam_Frame",
+        "UMD_FrameOut",
+        "LocalPreview_Frame",
+    ):
         pts = counters.get(name, [])
         # Count rising needle pulses (val > 0)
         pulses = [ts for ts, val in pts if val > 0]
@@ -501,8 +588,9 @@ def capture_perfetto_summary(duration_sec: int = 4, trace_mask: str = "0x01D4") 
 
     return {
         "ok": True,
+        "rc": res.returncode,
         "trace_file": trace_file,
-        "format": "pftrace" if trace_file.endswith(".pftrace") else "json",
+        "format": "pftrace",
         "fps": fps_summary,
         "slices": slice_summary,
     }

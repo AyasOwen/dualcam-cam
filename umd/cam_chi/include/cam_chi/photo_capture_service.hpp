@@ -59,6 +59,17 @@ public:
     // Fast half-res weight-map + full-res detail-preserving Mertens exposure fusion (unit-testable)
     static CamResult FuseMertensFast(const std::vector<cv::Mat>& bgr_list, cv::Mat& out_bgr);
 
+    // Reusable single-slab workspace for zero-mmap steady-state Mertens HDR fusion
+    struct MertensScratch {
+        std::vector<uint8_t> slab;
+        void Release() {
+            std::vector<uint8_t>().swap(slab);
+        }
+    };
+    static CamResult FuseMertensFastWithScratch(const std::vector<cv::Mat>& bgr_list,
+                                                cv::Mat& out_bgr,
+                                                MertensScratch& scratch);
+
     CamResult TriggerCapture(domain::PhotoMode requested_mode,
                              bool save_nv12,
                              domain::SceneDecision scene_decision,
@@ -87,7 +98,7 @@ private:
     };
 
     void WorkerLoop();
-    domain::PhotoCaptureStatus ExecuteJob(const CaptureJob& job);
+    domain::PhotoCaptureStatus ExecuteJob(CaptureJob&& job);
     static uint64_t SteadyNowUs();
     static std::string NowTimestamp();
 
@@ -106,6 +117,12 @@ private:
     bool job_in_progress_{false};
     CaptureJob pending_job_{};
     domain::PhotoCaptureStatus last_status_{};
+
+    // Worker-owned reusable encode & HDR scratch buffers (eliminates per-photo mmap/munmap lock contention)
+    cv::Mat work_bgr_;
+    std::vector<uint8_t> work_jpg_;
+    std::vector<cv::Mat> work_aeb_bgr_;
+    MertensScratch work_mertens_;
 
     std::thread worker_thread_;
 };

@@ -51,6 +51,14 @@ public:
                                         double& out_dt_ms,
                                         uint64_t threshold_us = 25000ULL) noexcept;
 
+    // Cold-start first-frame acquireFrame timeout (500ms covers IMX219+Argus VI/ISP bring-up
+    // ~210-250ms without spurious STATUS_TIMEOUT=6 WARNs) vs 200ms steady-state timeout.
+    static uint64_t ComputeAcquireTimeoutNs(uint64_t seq) noexcept;
+
+    // Pre-populate zero-copy NvBufSurface ring slots across warm-up frames 1..ring_capacity so
+    // entering DUAL_SYNC never triggers lazy createNvBuffer/NvBufSurfaceMap mm->mmap_lock stalls.
+    static bool ShouldPreallocateRingSlot(size_t current_ring_size, size_t ring_capacity) noexcept;
+
     // Auto-AE 50Hz antibanding policy: at >50fps (frame_dur < 20ms, e.g. 60fps 16.67ms),
     // 50Hz antibanding locks exposure ceiling at 10.00ms, throwing away ~62% photon headroom
     // and causing optically darker Tele sensors to underexpose by 30-41 Y in 3A-Sync OFF.
@@ -75,6 +83,24 @@ public:
                                             uint64_t& out_exp_ns,
                                             float& out_gain,
                                             float& out_isp_gain) noexcept;
+
+    // Safe AEB bracket exposure/gain allocation: reserves a 1.5ms VTS safety margin below
+    // frame_dur_ns so +EV brackets never stretch 60fps frame duration, preferring analog gain
+    // headroom before extending exposure or ISP digital gain (preserving 50Hz antibanding grid).
+    static void ComputeAebBracketExposure(uint64_t base_exp_ns,
+                                          float base_gain,
+                                          float base_isp_gain,
+                                          float ev_offset,
+                                          uint64_t min_exp_ns,
+                                          uint64_t max_exp_ns,
+                                          uint64_t frame_dur_ns,
+                                          float min_gain,
+                                          float max_gain,
+                                          float min_isp_gain,
+                                          float max_isp_gain,
+                                          uint64_t& out_exp_ns,
+                                          float& out_gain,
+                                          float& out_isp_gain) noexcept;
 
     LibArgusSource();
     ~LibArgusSource() override;

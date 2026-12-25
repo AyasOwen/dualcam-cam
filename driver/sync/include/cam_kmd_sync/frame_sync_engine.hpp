@@ -86,6 +86,14 @@ public:
         return effective_period_us_.load(std::memory_order_relaxed);
     }
 
+    // Zero-heap sliding ~500ms producer FPS estimator (unit-testable; avoids 1s tumbling lag
+    // and warm-up denominator pollution across mode switches).
+    static double ComputeSlidingProducerFps(const uint64_t* ring,
+                                            size_t cap,
+                                            size_t head,
+                                            size_t count,
+                                            uint64_t now_us) noexcept;
+
 private:
     using FramePtr = std::shared_ptr<domain::FrameBuffer>;
 
@@ -123,6 +131,16 @@ private:
     std::atomic<bool> tele_warmed_{false};
     std::atomic<bool> wide_warmup_timed_out_{false};
     std::atomic<bool> tele_warmup_timed_out_{false};
+    std::atomic<bool> wide_warmup_stalled_{false};
+    std::atomic<bool> tele_warmup_stalled_{false};
+    std::atomic<uint64_t> wide_rx_frames_{0};
+    std::atomic<uint64_t> tele_rx_frames_{0};
+    std::atomic<uint64_t> wide_last_rx_us_{0};
+    std::atomic<uint64_t> tele_last_rx_us_{0};
+    std::atomic<uint32_t> wide_consec_timeouts_{0};
+    std::atomic<uint32_t> tele_consec_timeouts_{0};
+    std::atomic<bool> wide_io_failed_{false};
+    std::atomic<bool> tele_io_failed_{false};
     std::atomic<uint32_t> warmup_timeout_override_ms_{0};
     std::atomic<bool> cancel_warmup_{false};
     std::atomic<bool> power_transition_active_{false};
@@ -137,7 +155,8 @@ private:
     domain::SyncStats stats_{};
     uint64_t last_wide_eof_us_{0};
     uint64_t last_tele_eof_us_{0};
-    uint32_t transient_jitter_streak_{0};
+    uint32_t sub_period_jitter_streak_{0};
+    uint32_t mild_jitter_streak_{0};
     FrameDropDiag last_drop_diag_{};
     std::shared_ptr<core::ByteBufferPool> buf_pool_;
 

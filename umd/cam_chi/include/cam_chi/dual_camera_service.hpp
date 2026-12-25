@@ -1,7 +1,10 @@
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <condition_variable>
+#include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <deque>
 #include <functional>
@@ -9,6 +12,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "cam_chi/chi_nodes.hpp"
@@ -24,6 +28,7 @@
 #include "cam_core/pipeline.hpp"
 #include "cam_core/ports/camera_ports.hpp"
 #include "cam_core/sync_primitives.hpp"
+#include "cam_core/thread_affinity.hpp"
 #include "cam_kmd_sync/frame_sync_engine.hpp"
 
 namespace cam::application {
@@ -62,6 +67,274 @@ struct LocalPreviewFrame {
     bool has_tele{false};
     bool center_fusion{false};
     std::vector<uint8_t> bgr_data;
+};
+
+/**
+ * @brief Bounded lock-free double-buffer/short-queue frame handoff (Vyukov MPMC ring).
+ *
+ * Decouples DRQ_Worker (SCHED_FIFO=6) from CHI_PrevRender (SCHED_FIFO=4) with zero mutex
+ * contention, zero spinlocks (no RT priority inversion), and zero heap allocation so a single
+ * micro-jitter frame on PreviewRenderLoop never overwrites and swallows the next incoming frame.
+ */
+template <typename T, size_t kCapacity = 2>
+class PreviewFrameHandoffQueue {
+    static_assert((kCapacity >= 2U) && ((kCapacity & (kCapacity - 1U)) == 0U),
+                  "kCapacity must be a power of two >= 2");
+
+public:
+    PreviewFrameHandoffQueue() noexcept {
+        for (size_t i = 0; i < kCapacity; ++i) {
+            cells_[i].seq.store(i, std::memory_order_relaxed);
+        }
+    }
+
+    static constexpr size_t Capacity() noexcept { return kCapacity; }
+
+    bool TryPush(T& item) noexcept {
+        Cell* cell = nullptr;
+        size_t pos = enqueue_pos_.load(std::memory_order_relaxed);
+        for (;;) {
+            cell = &cells_[pos & kMask];
+            const size_t seq = cell->seq.load(std::memory_order_acquire);
+            const intptr_t diff = static_cast<intptr_t>(seq) - static_cast<intptr_t>(pos);
+            if (diff == 0) {
+                if (enqueue_pos_.compare_exchange_weak(
+                        pos, pos + 1U, std::memory_order_relaxed, std::memory_order_relaxed)) {
+                    break;
+                }
+            } else if (diff < 0) {
+                return false;
+            } else {
+                pos = enqueue_pos_.load(std::memory_order_relaxed);
+            }
+        }
+        cell->data = std::move(item);
+        cell->seq.store(pos + 1U, std::memory_order_release);
+        return true;
+    }
+
+    bool TryPop(T& out) noexcept {
+        Cell* cell = nullptr;
+        size_t pos = dequeue_pos_.load(std::memory_order_relaxed);
+        for (;;) {
+            cell = &cells_[pos & kMask];
+            const size_t seq = cell->seq.load(std::memory_order_acquire);
+            const intptr_t diff = static_cast<intptr_t>(seq) - static_cast<intptr_t>(pos + 1U);
+            if (diff == 0) {
+                if (dequeue_pos_.compare_exchange_weak(
+                        pos, pos + 1U, std::memory_order_relaxed, std::memory_order_relaxed)) {
+                    break;
+                }
+            } else if (diff < 0) {
+                return false;
+            } else {
+                pos = dequeue_pos_.load(std::memory_order_relaxed);
+            }
+        }
+        out = std::move(cell->data);
+        cell->data = T{};  // Release ownership immediately so DMA-BUF slots are never pinned
+        cell->seq.store(pos + kCapacity, std::memory_order_release);
+        return true;
+    }
+
+    // Non-blocking push: if full, evicts oldest queued frame lock-free so preview stays fresh.
+    // Returns true if an older queued frame had to be evicted.
+    bool PushDropOldest(T item) noexcept {
+        if (TryPush(item)) {
+            return false;
+        }
+        bool dropped = false;
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            T stale{};
+            if (TryPop(stale)) {
+                dropped = true;
+                dropped_count_.fetch_add(1U, std::memory_order_relaxed);
+            }
+            if (TryPush(item)) {
+                return dropped;
+            }
+        }
+        dropped_count_.fetch_add(1U, std::memory_order_relaxed);
+        return true;
+    }
+
+    bool HasReady() const noexcept {
+        const size_t pos = dequeue_pos_.load(std::memory_order_acquire);
+        const size_t seq = cells_[pos & kMask].seq.load(std::memory_order_acquire);
+        return (static_cast<intptr_t>(seq) - static_cast<intptr_t>(pos + 1U)) == 0;
+    }
+
+    void Clear() noexcept {
+        T tmp{};
+        while (TryPop(tmp)) {
+            tmp = T{};
+        }
+    }
+
+    uint64_t DroppedCount() const noexcept {
+        return dropped_count_.load(std::memory_order_relaxed);
+    }
+
+private:
+    static constexpr size_t kMask = kCapacity - 1U;
+    struct Cell {
+        std::atomic<size_t> seq{0};
+        T data{};
+    };
+
+    std::array<Cell, kCapacity> cells_{};
+    alignas(64) std::atomic<size_t> enqueue_pos_{0};
+    alignas(64) std::atomic<size_t> dequeue_pos_{0};
+    std::atomic<uint64_t> dropped_count_{0};
+};
+
+// Recyclable pre-faulted, moderately mlock-ed pool for 1280x720 LocalPreviewFrame buffers.
+// Custom shared_ptr deleter returns frames directly to the pool when all readers finish so
+// steady-state 60fps LocalPreview + NV12 recording performs zero 2.76MB alloc/free per frame.
+class PreviewFrameBufferPool : public std::enable_shared_from_this<PreviewFrameBufferPool> {
+public:
+    explicit PreviewFrameBufferPool(size_t max_buffers = 4U) noexcept
+        : max_buffers_(max_buffers > 0U ? max_buffers : 2U) {}
+
+    ~PreviewFrameBufferPool() {
+        Shutdown();
+    }
+
+    std::shared_ptr<LocalPreviewFrame> Acquire() {
+        LocalPreviewFrame* raw = nullptr;
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            if (!free_list_.empty()) {
+                raw = free_list_.back().release();
+                free_list_.pop_back();
+                ++hits_;
+            } else {
+                ++misses_;
+            }
+        }
+        if (!raw) {
+            raw = new LocalPreviewFrame();
+        }
+        std::weak_ptr<PreviewFrameBufferPool> weak_self = weak_from_this();
+        return std::shared_ptr<LocalPreviewFrame>(raw, [weak_self](LocalPreviewFrame* p) {
+            if (!p) return;
+            if (auto self = weak_self.lock()) {
+                self->RecycleOrDestroy(p);
+                return;
+            }
+            delete p;
+        });
+    }
+
+    void PrepareBuffer(LocalPreviewFrame& pf, size_t bytes) noexcept {
+        if (bytes == 0U) {
+            pf.bgr_data.clear();
+            return;
+        }
+        if (pf.bgr_data.capacity() < bytes) {
+            UnpinAddress(pf.bgr_data.data());
+            pf.bgr_data.reserve(bytes);
+            pf.bgr_data.resize(bytes);
+            PinAddress(pf.bgr_data.data(), pf.bgr_data.capacity());
+        } else {
+            pf.bgr_data.resize(bytes);
+            EnsurePinned(pf.bgr_data.data(), pf.bgr_data.capacity());
+        }
+    }
+
+    void ReleaseIdleBuffers() noexcept {
+        std::vector<std::unique_ptr<LocalPreviewFrame>> to_free;
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            to_free.swap(free_list_);
+            for (const auto& up : to_free) {
+                if (up && up->bgr_data.capacity() > 0U) {
+                    UnpinAddressLocked(up->bgr_data.data());
+                }
+            }
+        }
+        to_free.clear();
+    }
+
+    void Shutdown() noexcept {
+        std::vector<std::unique_ptr<LocalPreviewFrame>> to_free;
+        {
+            std::lock_guard<std::mutex> lk(mtx_);
+            accepting_ = false;
+            to_free.swap(free_list_);
+            for (const auto& reg : locked_regions_) {
+                core::UnpinWorkingSetPages(reg.first, reg.second);
+            }
+            locked_regions_.clear();
+        }
+        to_free.clear();
+    }
+
+    uint64_t Hits() const noexcept {
+        std::lock_guard<std::mutex> lk(mtx_);
+        return hits_;
+    }
+
+    uint64_t Misses() const noexcept {
+        std::lock_guard<std::mutex> lk(mtx_);
+        return misses_;
+    }
+
+private:
+    void RecycleOrDestroy(LocalPreviewFrame* p) noexcept {
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (accepting_ && free_list_.size() < max_buffers_) {
+            free_list_.emplace_back(p);
+            return;
+        }
+        if (p->bgr_data.capacity() > 0U) {
+            UnpinAddressLocked(p->bgr_data.data());
+        }
+        delete p;
+    }
+
+    void EnsurePinned(void* addr, size_t cap) noexcept {
+        if (!addr || cap == 0U) return;
+        std::lock_guard<std::mutex> lk(mtx_);
+        for (const auto& reg : locked_regions_) {
+            if (reg.first == addr) return;
+        }
+        size_t locked = 0U;
+        if (core::PinWorkingSetPages(addr, cap, &locked) == core::MemoryPinResult::kMlockApplied &&
+            locked > 0U) {
+            locked_regions_.emplace_back(addr, locked);
+        }
+    }
+
+    void PinAddress(void* addr, size_t cap) noexcept {
+        EnsurePinned(addr, cap);
+    }
+
+    void UnpinAddress(void* addr) noexcept {
+        if (!addr) return;
+        std::lock_guard<std::mutex> lk(mtx_);
+        UnpinAddressLocked(addr);
+    }
+
+    void UnpinAddressLocked(void* addr) noexcept {
+        if (!addr) return;
+        for (size_t i = 0; i < locked_regions_.size(); ++i) {
+            if (locked_regions_[i].first == addr) {
+                core::UnpinWorkingSetPages(locked_regions_[i].first, locked_regions_[i].second);
+                locked_regions_[i] = locked_regions_.back();
+                locked_regions_.pop_back();
+                return;
+            }
+        }
+    }
+
+    size_t max_buffers_;
+    mutable std::mutex mtx_;
+    bool accepting_{true};
+    std::vector<std::unique_ptr<LocalPreviewFrame>> free_list_;
+    std::vector<std::pair<void*, size_t>> locked_regions_;
+    uint64_t hits_{0};
+    uint64_t misses_{0};
 };
 
 struct LocalPreviewStats {
@@ -236,6 +509,9 @@ public:
                                                bool zoom_changing = false) noexcept;
 
 private:
+    CamResult ExecutePowerModeLocked(domain::SensorPowerMode mode);
+    std::shared_ptr<core::CamFence> RequestPowerModeAsyncImpl(domain::SensorPowerMode mode,
+                                                              bool from_sat);
     void SubmitFeederLoop();
     void ResultDispatchLoop();
     void PowerTransitionLoop();
@@ -249,6 +525,7 @@ private:
                                            float cur_zoom,
                                            uint64_t glare_sig,
                                            std::shared_ptr<const LocalPreviewFrame>* out_frame = nullptr) const;
+    double ComputeSlidingLocalPreviewFpsLocked(uint64_t now_us) const noexcept;
     uint64_t ComputeGlareSignature(const domain::SyncedDualFrame& frame, bool streaming) const noexcept;
     CamResult ApplyMasterExposureComp(float ev);
     void HandleSceneActionHooks(const SceneEvalAction& action);
@@ -340,31 +617,38 @@ private:
 
     // Local 1280x720 full-resolution preview renderer & lossless NV12 recording
     std::atomic<bool> local_preview_demand_{false};
-    std::atomic<uint64_t> latest_frame_gen_{0};
     std::atomic<uint64_t> preview_wake_gen_{0};
+    PreviewFrameHandoffQueue<std::shared_ptr<domain::SyncedDualFrame>, 2> preview_handoff_q_;
+    std::atomic<bool> preview_render_sleeping_{false};
     mutable std::mutex preview_render_cv_mtx_;
     mutable std::condition_variable preview_render_cv_;
     std::thread preview_render_thread_;
     mutable std::mutex preview_render_exec_mtx_;
-    mutable cv::Mat preview_render_canvas_;
 
     mutable std::mutex preview_frame_mtx_;
     mutable std::shared_ptr<const LocalPreviewFrame> latest_preview_frame_;
-    mutable std::vector<std::shared_ptr<LocalPreviewFrame>> preview_frame_pool_;
+    std::shared_ptr<PreviewFrameBufferPool> preview_frame_pool_;
     mutable uint64_t preview_glare_sig_{0};
     mutable std::atomic<uint64_t> local_preview_rendered_frames_{0};
     mutable std::atomic<uint64_t> local_preview_last_render_us_{0};
     mutable std::atomic<uint64_t> local_preview_total_render_us_{0};
     mutable std::atomic<uint64_t> local_preview_max_render_us_{0};
-    mutable uint64_t local_preview_fps_win_start_us_{0};
-    mutable uint64_t local_preview_fps_win_frames_{0};
+    static constexpr size_t kLocalPreviewFpsRingCap = 64U;
+    mutable std::array<uint64_t, kLocalPreviewFpsRingCap> local_preview_ts_ring_{};
+    mutable size_t local_preview_ts_head_{0};
+    mutable size_t local_preview_ts_count_{0};
     mutable double local_preview_fps_{0.0};
 
     std::atomic<bool> local_preview_rec_active_{false};
-    core::BufferQueue<std::shared_ptr<const LocalPreviewFrame>> preview_rec_queue_{4, "PrevRecBufQ"};
+    // Bounded depth=2 ensures preview_frame_pool_(4) never misses during 60fps recording
+    // (1 latest_preview_frame_ + <=2 queued + 1 active render = 4 slots).
+    core::BufferQueue<std::shared_ptr<const LocalPreviewFrame>> preview_rec_queue_{2, "PrevRecBufQ"};
     std::thread preview_rec_thread_;
     mutable std::mutex preview_rec_mtx_;
     std::FILE* preview_rec_fp_{nullptr};
+    std::vector<char> preview_rec_io_buf_;
+    cv::Mat preview_rec_i420_;
+    std::vector<uint8_t> preview_rec_uv_buf_;
     std::string preview_rec_path_;
     uint64_t preview_rec_frames_{0};
     int preview_rec_w_{0};
@@ -380,9 +664,14 @@ private:
     std::thread result_thread_;
 
     // Async Sensor Power-Transition Worker + StandbyReady_Fence (off HTTP & DRQ critical paths)
+    // Lock order: power_exec_mtx_ -> power_mtx_ (never inverted).
+    mutable std::mutex power_exec_mtx_;
     mutable std::mutex power_mtx_;
     std::condition_variable power_cv_;
+    std::atomic<uint64_t> power_epoch_{0};
     bool has_pending_power_req_{false};
+    bool pending_power_from_sat_{false};
+    uint64_t pending_power_epoch_{0};
     domain::SensorPowerMode pending_power_target_{domain::SensorPowerMode::SINGLE_WIDE};
     std::shared_ptr<core::CamFence> pending_standby_fence_;
     std::atomic<int> dual_lease_count_{0};

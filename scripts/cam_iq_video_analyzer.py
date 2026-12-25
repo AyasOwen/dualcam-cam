@@ -55,7 +55,7 @@ class AnalyzerConfig:
     chroma_pulse_thresh: float = 8.0
     # 2. Color cast vs Wide reference thresholds
     cast_rg_thresh: float = 0.10
-    cast_bg_thresh: float = 0.10
+    cast_bg_thresh: float = 0.12
     cast_ab_thresh: float = 9.0
     # 3. Exposure / luma jump thresholds
     luma_jump_thresh: float = 12.0
@@ -65,6 +65,33 @@ class AnalyzerConfig:
     luma_scene_change_ncc_max: float = 0.65
     luma_scene_change_mae_min: float = 16.0
     luma_scene_change_min_std: float = 6.0
+    # Smooth zoom ramp across high-contrast textured foreground/background (NCC~0.66..0.985):
+    # Pure zoom shifts textured edges symmetrically (|signed median(cur - prev)| ~ 0..2 even when
+    # unsigned raw_med is 11..17 on detailed rooms), whereas pure AE flashes have NCC >= 0.997,
+    # aligned_mae <= 5.2, aligned_p95 <= 11, and zoom+AE flashes shift the majority of pixels
+    # monotonically (|signed_med| >= 10 when |dY|>=12, >= 18 when |dY|<12). For quantile-tail-only
+    # triggers (|dY| < luma_jump_thresh, e.g. bright wall entering p98 during foreground zoom sweep),
+    # allow up to luma_scene_change_tail_signed_med_max (11.0).
+    luma_scene_change_localized_ncc_max: float = 0.985
+    luma_scene_change_localized_mae_min: float = 7.0
+    luma_scene_change_localized_p95_min: float = 28.0
+    luma_scene_change_localized_raw_med_max: float = 10.0
+    luma_scene_change_localized_signed_med_max: float = 9.0
+    luma_scene_change_tail_signed_med_max: float = 11.0
+    # Pure quantile-tail (p98/p05) edge-highlight zoom shift: when a ~2% bright edge spot enters or
+    # exits the cropped FOV during zoom, mean_y stays rock-steady (|dY|<=3.0) while NCC drops below
+    # 0.985 with moderate geometric MAE (>=3.5) and small |signed_med| (<=5.0).
+    luma_scene_change_edge_tail_dy_max: float = 3.0
+    luma_scene_change_edge_tail_mae_min: float = 3.5
+    luma_scene_change_edge_tail_signed_med_max: float = 5.0
+    # Rapid zoom-out FOV sweep across bimodal scenes (e.g. dark center expanding into bright room
+    # wall: 0.65 <= NCC < 0.72, aligned_mae >= 28.0): endpoints p05/p98 stay below jump thresholds
+    # and median pixel shift stays bounded (<=12.0 and <=50% of |dY|), whereas real AE & zoom+AE
+    # flashes push |dP05|/|dP98| >= 18 and |smed| >= 18.
+    luma_scene_change_strong_fov_ncc_max: float = 0.72
+    luma_scene_change_strong_fov_mae_min: float = 28.0
+    luma_scene_change_strong_fov_signed_med_max: float = 12.0
+    luma_scene_change_strong_fov_signed_med_dy_ratio: float = 0.50
     # 4. Seam / tearing row-wise discontinuity thresholds
     seam_diff_thresh: float = 14.0
     seam_ratio_thresh: float = 3.5
@@ -603,8 +630,10 @@ def _compute_luma_thumb(y: np.ndarray) -> np.ndarray:
     return cv2.resize(y, (80, 45), interpolation=cv2.INTER_AREA).astype(np.float32)
 
 
-def _compute_scene_change_metrics(prev_thumb: np.ndarray, cur_thumb: np.ndarray) -> Tuple[float, float, float]:
-    """Return (ncc, exposure_aligned_mae, min_std) to separate global AE jumps from FOV/zoom content shifts."""
+def _compute_scene_change_metrics(
+    prev_thumb: np.ndarray, cur_thumb: np.ndarray
+) -> Tuple[float, float, float, float, float, float]:
+    """Return (ncc, aligned_mae, min_std, aligned_p95, raw_med, signed_med) to separate AE jumps from FOV/zoom shifts."""
     p_mean = float(prev_thumb.mean())
     c_mean = float(cur_thumb.mean())
     p0 = prev_thumb - p_mean
@@ -616,18 +645,29 @@ def _compute_scene_change_metrics(prev_thumb: np.ndarray, cur_thumb: np.ndarray)
         ncc = 1.0
     else:
         ncc = float((p0 * c0).mean() / (p_std * c_std))
-    mae_shift = float(np.abs(c0 - p0).mean())
+    diff_shift = np.abs(c0 - p0)
+    mae_shift = float(diff_shift.mean())
     # Evaluate gain-matched MAE in the higher-luma frame's scale so shrinking a bright
     # frame down to a dark frame's mean never artificially compresses structural differences.
+    best_diff = diff_shift
+    aligned_mae = mae_shift
     if c_mean >= p_mean and p_mean >= 4.0:
-        mae_gain = float(np.abs(np.clip(prev_thumb * (c_mean / p_mean), 0.0, 255.0) - cur_thumb).mean())
-        aligned_mae = min(mae_shift, mae_gain)
+        diff_gain = np.abs(np.clip(prev_thumb * (c_mean / p_mean), 0.0, 255.0) - cur_thumb)
+        mae_gain = float(diff_gain.mean())
+        if mae_gain < aligned_mae:
+            aligned_mae = mae_gain
+            best_diff = diff_gain
     elif p_mean > c_mean and c_mean >= 4.0:
-        mae_gain = float(np.abs(np.clip(cur_thumb * (p_mean / c_mean), 0.0, 255.0) - prev_thumb).mean())
-        aligned_mae = min(mae_shift, mae_gain)
-    else:
-        aligned_mae = mae_shift
-    return ncc, aligned_mae, min_std
+        diff_gain = np.abs(np.clip(cur_thumb * (p_mean / c_mean), 0.0, 255.0) - prev_thumb)
+        mae_gain = float(diff_gain.mean())
+        if mae_gain < aligned_mae:
+            aligned_mae = mae_gain
+            best_diff = diff_gain
+    aligned_p95 = float(np.percentile(best_diff, 95))
+    signed_diff = cur_thumb - prev_thumb
+    raw_med = float(np.median(np.abs(signed_diff)))
+    signed_med = float(np.median(signed_diff))
+    return ncc, aligned_mae, min_std, aligned_p95, raw_med, signed_med
 
 
 def detect_seam_tearing(y: np.ndarray, cb: np.ndarray, cr: np.ndarray, cfg: AnalyzerConfig) -> Dict[str, float]:
@@ -741,6 +781,12 @@ def _annotate_keyframe(bgr: np.ndarray, rec: dict) -> np.ndarray:
     )
     if "d_rg" in m:
         banner += f" dRG={m['d_rg']:+.3f} dBG={m['d_bg']:+.3f} dAB={m['delta_ab']:.1f}"
+    if "luma_jump" in rec["types"] and "scene_ncc" in m:
+        banner += (
+            f" dP05={m['d_p05']:+.0f} dP98={m['d_p98']:+.0f}"
+            f" ncc={m['scene_ncc']:.2f} mae={m['scene_aligned_mae']:.1f}"
+            f" smed={m['scene_signed_med']:+.1f}"
+        )
     cv2.rectangle(out, (0, 0), (w, 28), (18, 18, 18), -1)
     cv2.putText(out, banner[:140], (8, 19), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (0, 230, 255), 1, cv2.LINE_AA)
     if "seam_tearing" in rec["types"]:
@@ -921,15 +967,52 @@ def analyze_stream(
         ):
             is_scene_fov_change = False
             if prev_y_thumb is not None:
-                ncc, aligned_mae, min_std = _compute_scene_change_metrics(prev_y_thumb, y_thumb)
+                ncc, aligned_mae, min_std, aligned_p95, raw_med, signed_med = _compute_scene_change_metrics(
+                    prev_y_thumb, y_thumb
+                )
                 metrics["scene_ncc"] = round(ncc, 3)
                 metrics["scene_aligned_mae"] = round(aligned_mae, 2)
-                is_scene_fov_change = (
+                metrics["scene_aligned_p95"] = round(aligned_p95, 2)
+                metrics["scene_raw_med"] = round(raw_med, 2)
+                metrics["scene_signed_med"] = round(signed_med, 2)
+                valid_scene_bounds = (
                     min_std >= cfg.luma_scene_change_min_std
                     and 12.0 <= st["mean_y"] <= 245.0
                     and 12.0 <= prev_stats["mean_y"] <= 245.0
-                    and ncc < cfg.luma_scene_change_ncc_max
+                )
+                large_fov_cut = (
+                    ncc < cfg.luma_scene_change_ncc_max
                     and aligned_mae >= cfg.luma_scene_change_mae_min
+                )
+                tail_only_jump = (abs(d_y) < cfg.luma_jump_thresh)
+                signed_med_cap = (
+                    cfg.luma_scene_change_tail_signed_med_max
+                    if tail_only_jump
+                    else cfg.luma_scene_change_localized_signed_med_max
+                )
+                localized_zoom_sweep = (
+                    ncc < cfg.luma_scene_change_localized_ncc_max
+                    and aligned_mae >= cfg.luma_scene_change_localized_mae_min
+                    and aligned_p95 >= cfg.luma_scene_change_localized_p95_min
+                    and abs(signed_med) <= signed_med_cap
+                )
+                edge_tail_zoom_shift = (
+                    abs(d_y) <= cfg.luma_scene_change_edge_tail_dy_max
+                    and ncc < cfg.luma_scene_change_localized_ncc_max
+                    and aligned_mae >= cfg.luma_scene_change_edge_tail_mae_min
+                    and abs(signed_med) <= cfg.luma_scene_change_edge_tail_signed_med_max
+                )
+                strong_fov_sweep = (
+                    ncc < cfg.luma_scene_change_strong_fov_ncc_max
+                    and aligned_mae >= cfg.luma_scene_change_strong_fov_mae_min
+                    and abs(d_p05) < cfg.p05_jump_thresh
+                    and abs(d_p98) < cfg.p98_jump_thresh
+                    and abs(signed_med) <= cfg.luma_scene_change_strong_fov_signed_med_max
+                    and abs(signed_med)
+                    <= cfg.luma_scene_change_strong_fov_signed_med_dy_ratio * max(1.0, abs(d_y))
+                )
+                is_scene_fov_change = valid_scene_bounds and (
+                    large_fov_cut or localized_zoom_sweep or edge_tail_zoom_shift or strong_fov_sweep
                 )
             if is_scene_fov_change:
                 luma_scene_change_suppressed += 1

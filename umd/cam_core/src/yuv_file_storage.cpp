@@ -1,5 +1,7 @@
 #include "cam_core/adapters/yuv_file_storage.hpp"
 
+#include <fcntl.h>
+
 #include <chrono>
 #include <ctime>
 #include <filesystem>
@@ -185,6 +187,17 @@ CamResult YuvFileStorage::SaveBytes(const std::vector<uint8_t>& bytes,
     return written == bytes.size() ? CAM_RESULT_SUCCESS : CAM_RESULT_E_IO;
 }
 
+void YuvFileStorage::DropPageCache(std::FILE* fp) noexcept {
+    if (!fp) return;
+    (void)std::fflush(fp);
+#if defined(__linux__)
+    const int fd = ::fileno(fp);
+    if (fd >= 0) {
+        (void)::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+    }
+#endif
+}
+
 Nv12VideoRecorder::~Nv12VideoRecorder() {
     (void)Stop();
 }
@@ -214,9 +227,12 @@ CamResult Nv12VideoRecorder::Start(const std::string& output_dir,
         if (tele_fp_) { std::fclose(tele_fp_); tele_fp_ = nullptr; }
         return CAM_RESULT_E_IO;
     }
-    // 512KB stdio buffers slash write() syscalls by >100x during 60fps dual NV12 recording
-    (void)std::setvbuf(wide_fp_, nullptr, _IOFBF, 512U * 1024U);
-    (void)std::setvbuf(tele_fp_, nullptr, _IOFBF, 512U * 1024U);
+    // Reuse pre-allocated 512KB stdio buffers across recordings (eliminates runtime mmap/munmap!)
+    constexpr size_t kIoBufBytes = 512U * 1024U;
+    if (wide_io_buf_.size() != kIoBufBytes) wide_io_buf_.resize(kIoBufBytes);
+    if (tele_io_buf_.size() != kIoBufBytes) tele_io_buf_.resize(kIoBufBytes);
+    (void)std::setvbuf(wide_fp_, wide_io_buf_.data(), _IOFBF, wide_io_buf_.size());
+    (void)std::setvbuf(tele_fp_, tele_io_buf_.data(), _IOFBF, tele_io_buf_.size());
     frames_ = 0;
     UMD_LOG(UMD_LOG_PIPELINE, "Nv12VideoRecorder STARTED: %s_{cam0_wide,cam1_tele}.nv12",
             prefix_.c_str());
@@ -224,14 +240,19 @@ CamResult Nv12VideoRecorder::Start(const std::string& output_dir,
 }
 
 CamResult Nv12VideoRecorder::WriteDualFrame(const domain::SyncedDualFrame& frame) {
+    return WriteFrames(frame.wide, frame.tele);
+}
+
+CamResult Nv12VideoRecorder::WriteFrames(const domain::FrameBuffer& wide,
+                                         const domain::FrameBuffer& tele) {
     std::lock_guard<std::mutex> lock(mtx_);
     if (!wide_fp_ && !tele_fp_) return CAM_RESULT_E_NOT_READY;
 
-    if (wide_fp_ && frame.wide.HasValidPixels()) {
-        (void)WriteFramePixels(wide_fp_, frame.wide);
+    if (wide_fp_ && wide.HasValidPixels()) {
+        (void)WriteFramePixels(wide_fp_, wide);
     }
-    if (tele_fp_ && frame.tele.HasValidPixels()) {
-        (void)WriteFramePixels(tele_fp_, frame.tele);
+    if (tele_fp_ && tele.HasValidPixels()) {
+        (void)WriteFramePixels(tele_fp_, tele);
     }
     ++frames_;
     return CAM_RESULT_SUCCESS;
@@ -241,8 +262,16 @@ CamResult Nv12VideoRecorder::Stop() {
     std::lock_guard<std::mutex> lock(mtx_);
     if (!wide_fp_ && !tele_fp_) return CAM_RESULT_SUCCESS;
 
-    if (wide_fp_) { std::fclose(wide_fp_); wide_fp_ = nullptr; }
-    if (tele_fp_) { std::fclose(tele_fp_); tele_fp_ = nullptr; }
+    if (wide_fp_) {
+        YuvFileStorage::DropPageCache(wide_fp_);
+        std::fclose(wide_fp_);
+        wide_fp_ = nullptr;
+    }
+    if (tele_fp_) {
+        YuvFileStorage::DropPageCache(tele_fp_);
+        std::fclose(tele_fp_);
+        tele_fp_ = nullptr;
+    }
     UMD_LOG(UMD_LOG_PIPELINE, "Nv12VideoRecorder STOPPED: %s (frames=%llu)",
             prefix_.c_str(), static_cast<unsigned long long>(frames_));
     return CAM_RESULT_SUCCESS;
