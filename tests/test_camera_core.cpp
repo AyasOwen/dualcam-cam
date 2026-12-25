@@ -1,5 +1,6 @@
 #include <pthread.h>
 #include <sched.h>
+#include <sys/mman.h>
 #include <sys/resource.h>
 #include <unistd.h>
 
@@ -6690,6 +6691,108 @@ int main() {
             sf.wide.seq = 100;
             REQUIRE(CAM_SUCCEEDED(sat_s3.RenderZoomFrame(sf, W, H, out_bgr)));
             REQUIRE(sat_s3.GetScratchCapacityBytes() == 0U);
+        }
+
+        // 60. Read-only PROT_READ zero-copy NV12 DMA-BUF regression test:
+        //     Simulates real NvBufSurfaceMap(..., NVBUF_MAP_READ) pages across 1.00x->1.50x
+        //     smooth ramp, 1.50x->1.00x->1.50x active rapid drag, and FORCE_TELE 1.00x->1.50x.
+        //     Ensures persistent scratch slabs NEVER alias read-only FrameBuffer Y/UV pointers
+        //     (which previously triggered SIGSEGV in FastResizeU8Linear on frame #2 of load_3core!).
+        {
+            const int W = 1280, H = 720;
+            const size_t y_bytes = static_cast<size_t>(W) * static_cast<size_t>(H);
+            const size_t uv_bytes = y_bytes / 2U;
+            const size_t total_bytes = y_bytes + uv_bytes;
+            const long ps = ::sysconf(_SC_PAGESIZE);
+            const size_t pg = (ps > 0) ? static_cast<size_t>(ps) : 4096U;
+            const size_t map_bytes = (total_bytes + pg - 1U) & ~(pg - 1U);
+
+            auto make_ro_nv12_frame = [&](cam::domain::CameraId cid, uint8_t y_fill) {
+                void* mem = ::mmap(nullptr, map_bytes, PROT_READ | PROT_WRITE,
+                                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                REQUIRE(mem != MAP_FAILED);
+                auto* bytes = static_cast<uint8_t*>(mem);
+                std::memset(bytes, y_fill, y_bytes);
+                std::memset(bytes + y_bytes, 128, uv_bytes);
+                REQUIRE(::mprotect(mem, map_bytes, PROT_READ) == 0);
+                auto owner = std::shared_ptr<void>(mem, [map_bytes](void* p) {
+                    if (p && p != MAP_FAILED) {
+                        (void)::munmap(p, map_bytes);
+                    }
+                });
+                cam::domain::FrameBuffer fb{};
+                fb.valid = true;
+                fb.camera_id = cid;
+                fb.format = cam::domain::PixelFormat::NV12;
+                fb.width = W;
+                fb.height = H;
+                fb.stride = W;
+                fb.uv_stride = W;
+                fb.ext_y_ptr = bytes;
+                fb.ext_uv_ptr = bytes + y_bytes;
+                fb.native_owner = std::move(owner);
+                return fb;
+            };
+
+            cam::domain::SyncedDualFrame ro_sf{};
+            ro_sf.wide = make_ro_nv12_frame(cam::domain::CameraId::WIDE, 110U);
+            ro_sf.tele = make_ro_nv12_frame(cam::domain::CameraId::TELE, 140U);
+            ro_sf.wide.seq = 1;
+            ro_sf.tele.seq = 1;
+
+            cam::application::ZoomSatController sat_ro;
+            sat_ro.SetMaxZoom(8.0f);
+            sat_ro.SetCooldownMs(2500U);
+            sat_ro.SetSmoothDurationMs(180U);
+            sat_ro.SetShadowToeParams(false, 0.0f, 0.0f);
+
+            cv::Mat out_bgr(H, W, CV_8UC3);
+
+            // 60a. Exact load_3core S3 trigger: SetZoomRatio(1.0 -> 1.5, smooth=180ms) so
+            //      frame #1 renders at cw==1280,ch==720 while IsZoomActivelyChanging()==true,
+            //      followed immediately by frame #2+ at z > 1.05x!
+            REQUIRE(CAM_SUCCEEDED(sat_ro.SetZoomRatio(1.50f)));
+            REQUIRE(CAM_SUCCEEDED(sat_ro.RenderZoomFrame(ro_sf, W, H, out_bgr)));
+            sat_ro.SetSmoothDurationMs(0U);
+            ro_sf.wide.seq = 2;
+            REQUIRE(CAM_SUCCEEDED(sat_ro.SetZoomRatio(1.06f)));
+            REQUIRE(CAM_SUCCEEDED(sat_ro.RenderZoomFrame(ro_sf, W, H, out_bgr)));
+            ro_sf.wide.seq = 3;
+            REQUIRE(CAM_SUCCEEDED(sat_ro.SetZoomRatio(1.50f)));
+            REQUIRE(CAM_SUCCEEDED(sat_ro.RenderZoomFrame(ro_sf, W, H, out_bgr)));
+            const size_t cap_zoomed = sat_ro.GetScratchCapacityBytes();
+            REQUIRE(cap_zoomed >= total_bytes);
+
+            // 60b. Active rapid drag 1.50x -> 1.00x -> 1.50x must keep scratch warm (no munmap
+            //      and no PROT_READ aliasing!)
+            ro_sf.wide.seq = 4;
+            REQUIRE(CAM_SUCCEEDED(sat_ro.SetZoomRatio(1.00f)));
+            REQUIRE(CAM_SUCCEEDED(sat_ro.RenderZoomFrame(ro_sf, W, H, out_bgr)));
+            REQUIRE(sat_ro.GetScratchCapacityBytes() >= cap_zoomed);
+            ro_sf.wide.seq = 5;
+            REQUIRE(CAM_SUCCEEDED(sat_ro.SetZoomRatio(1.50f)));
+            REQUIRE(CAM_SUCCEEDED(sat_ro.RenderZoomFrame(ro_sf, W, H, out_bgr)));
+
+            // 60c. Pure Tele (FORCE_TELE) 1.00x -> 1.50x with LSC OFF on PROT_READ Tele buffer
+            REQUIRE(CAM_SUCCEEDED(sat_ro.SetMainCameraSource(cam::domain::MainCameraSource::FORCE_TELE)));
+            ro_sf.tele.seq = 2;
+            REQUIRE(CAM_SUCCEEDED(sat_ro.SetZoomRatio(1.00f)));
+            REQUIRE(CAM_SUCCEEDED(sat_ro.RenderZoomFrame(ro_sf, W, H, out_bgr)));
+            ro_sf.tele.seq = 3;
+            REQUIRE(CAM_SUCCEEDED(sat_ro.SetZoomRatio(1.50f)));
+            REQUIRE(CAM_SUCCEEDED(sat_ro.RenderZoomFrame(ro_sf, W, H, out_bgr)));
+
+            // 60d. Cross-fade (!al.valid) on PROT_READ Wide & Tele followed by Pure Wide idle reclaim
+            REQUIRE(CAM_SUCCEEDED(sat_ro.SetMainCameraSource(cam::domain::MainCameraSource::AUTO_SAT)));
+            ro_sf.wide.seq = 6;
+            ro_sf.tele.seq = 4;
+            REQUIRE(CAM_SUCCEEDED(sat_ro.SetZoomRatio(2.65f)));
+            REQUIRE(CAM_SUCCEEDED(sat_ro.RenderZoomFrame(ro_sf, W, H, out_bgr)));
+            ro_sf.wide.seq = 7;
+            sat_ro.SetCooldownMs(0U);
+            REQUIRE(CAM_SUCCEEDED(sat_ro.SetZoomRatio(1.00f)));
+            REQUIRE(CAM_SUCCEEDED(sat_ro.RenderZoomFrame(ro_sf, W, H, out_bgr)));
+            REQUIRE(sat_ro.GetScratchCapacityBytes() == 0U);
         }
     }
 

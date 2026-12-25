@@ -218,17 +218,17 @@ private:
     mutable std::mutex tnr_mtx_;
     mutable cv::Mat tnr_prev_bgr_;
     mutable cv::Mat scratch_blur_;
-    mutable cv::Mat scratch_y_up_;
-    mutable cv::Mat scratch_uv_up_;
-    mutable cv::Mat scratch_tele_y_;
-    mutable cv::Mat scratch_tele_uv_;
     mutable cv::Mat scratch_wide_view_;
     mutable cv::Mat scratch_tele_bgr_;
     mutable cv::Mat scratch_tele_view_;
     mutable cv::Mat scratch_cf_half_;
     mutable cv::Mat scratch_cf_half_blur_;
     mutable cv::Mat scratch_cf_lp_;
-    // Grow-only variable-size 1-ch scratch slabs (zero mmap/munmap churn as zoom crop dims vary per frame!)
+    // Grow-only variable-size Y/UV & 1-ch scratch slabs (zero mmap/munmap churn as zoom crop dims
+    // vary per frame; backing vectors are NEVER overwritten by non-owning PROT_READ DMA-BUF views!)
+    mutable std::vector<uint8_t> scratch_y_up_buf_;
+    mutable std::vector<uint8_t> scratch_uv_up_buf_;
+    mutable std::vector<uint8_t> scratch_tele_uv_buf_;
     mutable std::vector<uint8_t> scratch_roi_sharp_buf_;
     mutable std::vector<uint8_t> scratch_blur_buf_;
     mutable std::vector<uint8_t> scratch_blur_tmp_buf_;
