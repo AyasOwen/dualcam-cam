@@ -26,6 +26,10 @@ constexpr uint64_t kBackoffMaxIntervalUs = 2500000ULL;  // 0.4 Hz deep backoff w
 constexpr int kMinInliers = 10;
 constexpr float kMinInlierRatio = 0.28f;
 constexpr int kDisplaceConfirmFrames = 3;            // 3 consistent displaced frames reject parallax ping-pong
+constexpr float kLockedDeadbandPosPx = 6.0f;         // Stationary Tele-px deadband (rejects 256x144 ORB jitter)
+constexpr float kLockedDeadbandScaleRel = 0.020f;    // 2.0% relative scale deadband (vs 12% bump threshold)
+constexpr float kLockedDeadbandRotDeg = 0.75f;       // 0.75 deg roll deadband (vs 3.5 deg bump threshold)
+constexpr int kDriftConfirmFrames = 2;               // 2 consistent out-of-deadband frames before gentle EMA
 
 uint64_t SteadyNowUs() {
     return static_cast<uint64_t>(
@@ -48,11 +52,15 @@ struct OnlineSpatialAligner::Impl {
     std::atomic<uint64_t> next_run_zoom_us{0};
     int miss_streak{0};
     int displace_streak{0};
+    int drift_streak{0};
     int locked_crop_tier{-1};  // -1=search (0:22%, 1:38%, 2:75%), >=0 remembers locked tier
     float expected_scale{2.45f};
     float pending_dx{0.0f};
     float pending_dy{0.0f};
     float pending_scale{2.45f};
+    float pending_drift_dx{0.0f};
+    float pending_drift_dy{0.0f};
+    float pending_drift_scale{2.45f};
     domain::StereoCalibration stereo_calib{};
     cv::Mat wide_K_mat, wide_D_mat, tele_K_mat, tele_D_mat;
 
@@ -146,12 +154,14 @@ void OnlineSpatialAligner::SetExpectedScale(float scale) {
     const bool big_shift = (std::fabs(clamped - impl_->expected_scale) > 0.35f);
     impl_->expected_scale = clamped;
     impl_->pending_scale = clamped;
+    impl_->pending_drift_scale = clamped;
     if (big_shift) {
         impl_->state = domain::SpatialAlignment{};
         impl_->state.scale = clamped;
         impl_->last_run_ts_us = 0;
         impl_->miss_streak = 0;
         impl_->displace_streak = 0;
+        impl_->drift_streak = 0;
         impl_->locked_crop_tier = -1;
         impl_->RefreshNextRunLocked(0ULL);
     }
@@ -163,6 +173,7 @@ void OnlineSpatialAligner::Reset() {
     impl_->last_run_ts_us = 0;
     impl_->miss_streak = 0;
     impl_->displace_streak = 0;
+    impl_->drift_streak = 0;
     impl_->locked_crop_tier = -1;
     impl_->RefreshNextRunLocked(0ULL);
 }
@@ -490,6 +501,7 @@ CamResult OnlineSpatialAligner::Update(const domain::FrameBuffer& wide,
         const bool displaced = (pos_jump > 25.0f || scale_jump > 0.12f || rot_jump > 3.5f);
 
         if (displaced) {
+            impl_->drift_streak = 0;
             const bool consistent_with_pending =
                 (impl_->displace_streak > 0) &&
                 (std::hypot(dx - impl_->pending_dx, dy - impl_->pending_dy) < 22.0f) &&
@@ -519,19 +531,48 @@ CamResult OnlineSpatialAligner::Update(const domain::FrameBuffer& wide,
             }
         } else {
             impl_->displace_streak = 0;
-            // Smooth EMA update for jitter-free continuous zoom
-            constexpr float kAlpha = 0.20f;
-            for (int i = 0; i < 6; ++i) {
-                impl_->state.affine_w2t[i] =
-                    (1.0f - kAlpha) * impl_->state.affine_w2t[i] + kAlpha * raw_m[i];
+            const bool within_deadband =
+                impl_->state.locked &&
+                (pos_jump <= kLockedDeadbandPosPx) &&
+                (scale_jump <= kLockedDeadbandScaleRel) &&
+                (rot_jump <= kLockedDeadbandRotDeg);
+            if (within_deadband) {
+                // Stationary LOCKED deadband: hold affine_w2t / scale / dx / dy / rot_deg bit-exact
+                // so 256x144 ORB noise never induces radial edge breathing or boundary ping-pong.
+                impl_->drift_streak = 0;
+            } else {
+                const bool consistent_drift =
+                    (impl_->drift_streak > 0) &&
+                    (std::hypot(dx - impl_->pending_drift_dx, dy - impl_->pending_drift_dy) <=
+                     kLockedDeadbandPosPx) &&
+                    (std::fabs(scale - impl_->pending_drift_scale) /
+                         std::max(0.1f, impl_->pending_drift_scale) <=
+                     kLockedDeadbandScaleRel);
+                if (consistent_drift) {
+                    ++impl_->drift_streak;
+                } else {
+                    impl_->drift_streak = 1;
+                }
+                impl_->pending_drift_dx = dx;
+                impl_->pending_drift_dy = dy;
+                impl_->pending_drift_scale = scale;
+
+                if (!impl_->state.locked || impl_->drift_streak >= kDriftConfirmFrames) {
+                    // Smooth EMA update once genuine drift beyond the deadband is confirmed
+                    constexpr float kAlpha = 0.20f;
+                    for (int i = 0; i < 6; ++i) {
+                        impl_->state.affine_w2t[i] =
+                            (1.0f - kAlpha) * impl_->state.affine_w2t[i] + kAlpha * raw_m[i];
+                    }
+                    const float sa = impl_->state.affine_w2t[0];
+                    const float sb = impl_->state.affine_w2t[3];
+                    impl_->state.scale = std::hypot(sa, sb);
+                    impl_->state.rot_deg = static_cast<float>(
+                        std::atan2(sb, sa) * (180.0 / 3.14159265358979323846));
+                    impl_->state.dx = (1.0f - kAlpha) * impl_->state.dx + kAlpha * dx;
+                    impl_->state.dy = (1.0f - kAlpha) * impl_->state.dy + kAlpha * dy;
+                }
             }
-            const float sa = impl_->state.affine_w2t[0];
-            const float sb = impl_->state.affine_w2t[3];
-            impl_->state.scale = std::hypot(sa, sb);
-            impl_->state.rot_deg = static_cast<float>(
-                std::atan2(sb, sa) * (180.0 / 3.14159265358979323846));
-            impl_->state.dx = (1.0f - kAlpha) * impl_->state.dx + kAlpha * dx;
-            impl_->state.dy = (1.0f - kAlpha) * impl_->state.dy + kAlpha * dy;
         }
         impl_->state.locked = true;
     }
