@@ -6794,6 +6794,231 @@ int main() {
             REQUIRE(CAM_SUCCEEDED(sat_ro.RenderZoomFrame(ro_sf, W, H, out_bgr)));
             REQUIRE(sat_ro.GetScratchCapacityBytes() == 0U);
         }
+
+        // 61. Item 10 Final 5-core QA Fixes:
+        //     61a: Mid-warmup wedge (rx_frames=2 then STATUS_TIMEOUT) auto-reopens CaptureSession & converges
+        //     61b: Permanently mid-warmup-wedged TELE (rx_frames=2) treated as unhealthy/wedged by SetPowerMode
+        //     61c: S3 5-core sub-period->mild->sub-period transient SOF ramp (-13.68/-18.04/-14.74ms) -> 0 drops,
+        //          while 3x sub-period and sub-period + 2x mild still evict stale frames
+        {
+            // 61a & 61b helper: delivers `frames_before_wedge` frames on failing opens, then CAM_RESULT_E_TIMEOUT
+            class MidWarmupWedgeSource final : public cam::ports::ICameraSource {
+            public:
+                MidWarmupWedgeSource(cam::domain::CameraId cid, int wedge_opens, uint64_t frames_before_wedge)
+                    : cid_(cid), wedge_opens_(wedge_opens), frames_before_wedge_(frames_before_wedge) {}
+                bool SupportsZeroCopy() const override { return true; }
+                CamResult Open(const cam::domain::CameraProfile& p) override {
+                    prof_ = p;
+                    open_calls_.fetch_add(1, std::memory_order_relaxed);
+                    attempt_frames_.store(0ULL, std::memory_order_relaxed);
+                    open_.store(true, std::memory_order_relaxed);
+                    return CAM_RESULT_SUCCESS;
+                }
+                CamResult Close() override {
+                    open_.store(false, std::memory_order_relaxed);
+                    return CAM_RESULT_SUCCESS;
+                }
+                bool IsOpen() const override { return open_.load(std::memory_order_relaxed); }
+                cam::domain::CameraProfile GetActiveProfile() const override { return prof_; }
+                CamResult ReadFrame(cam::domain::FrameBuffer& out) override {
+                    if (!open_.load(std::memory_order_relaxed)) return CAM_RESULT_E_NOT_READY;
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                    const int cur_open = open_calls_.load(std::memory_order_relaxed);
+                    const bool is_wedged_open = (wedge_opens_ < 0) || (cur_open <= wedge_opens_);
+                    if (is_wedged_open &&
+                        attempt_frames_.load(std::memory_order_relaxed) >= frames_before_wedge_) {
+                        return CAM_RESULT_E_TIMEOUT;
+                    }
+                    attempt_frames_.fetch_add(1ULL, std::memory_order_relaxed);
+                    const auto now_us = static_cast<uint64_t>(
+                        std::chrono::duration_cast<std::chrono::microseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch())
+                            .count());
+                    out.valid = true;
+                    out.camera_id = cid_;
+                    out.format = cam::domain::PixelFormat::NV12;
+                    out.width = 64;
+                    out.height = 36;
+                    out.stride = 64;
+                    out.uv_stride = 64;
+                    out.seq = ++seq_;
+                    out.sof_ts_us = now_us;
+                    out.eof_ts_us = now_us + 200ULL;
+                    out.meta.exposure_ns = 16170000ULL;
+                    out.meta.analog_gain = 10.62f;
+                    out.meta.frame_duration_ns = 16666667ULL;
+                    out.data.assign(64U * 36U * 3U / 2U, 128U);
+                    return CAM_RESULT_SUCCESS;
+                }
+                std::atomic<int> open_calls_{0};
+            private:
+                cam::domain::CameraId cid_;
+                int wedge_opens_{0};
+                uint64_t frames_before_wedge_{0};
+                cam::domain::CameraProfile prof_{};
+                std::atomic<bool> open_{false};
+                std::atomic<uint64_t> attempt_frames_{0};
+                uint64_t seq_{0};
+            };
+
+            cam::domain::CameraProfile wp61{cam::domain::CameraId::WIDE, 0, 64, 36, 60, "WIDE"};
+            cam::domain::CameraProfile tp61{cam::domain::CameraId::TELE, 1, 64, 36, 60, "TELE"};
+
+            // 61a. Open #1 delivers rx_frames=2 then wedges (STATUS_TIMEOUT); Open #2 converges cleanly!
+            {
+                auto w_ok = std::make_shared<MidWarmupWedgeSource>(cam::domain::CameraId::WIDE, 0, 0);
+                auto t_wedge = std::make_shared<MidWarmupWedgeSource>(cam::domain::CameraId::TELE, 1, 2);
+                cam::kmd_sync::FrameSyncEngine eng(w_ok, t_wedge);
+                eng.SetWarmupTimeoutMs(120U);
+                REQUIRE(CAM_SUCCEEDED(eng.Configure(wp61, tp61)));
+                REQUIRE(CAM_SUCCEEDED(eng.SetPowerMode(cam::domain::SensorPowerMode::SINGLE_WIDE)));
+                REQUIRE(CAM_SUCCEEDED(eng.Start()));
+                std::shared_ptr<cam::domain::SyncedDualFrame> f0;
+                REQUIRE(CAM_SUCCEEDED(eng.PopReadySyncedFrame(250, f0)));
+                REQUIRE(f0 && f0->wide.valid);
+
+                REQUIRE(CAM_SUCCEEDED(eng.SetPowerMode(cam::domain::SensorPowerMode::DUAL_SYNC)));
+                REQUIRE(t_wedge->open_calls_.load() == 2);
+
+                bool got_paired = false;
+                for (int i = 0; i < 20; ++i) {
+                    std::shared_ptr<cam::domain::SyncedDualFrame> fp;
+                    if (CAM_SUCCEEDED(eng.PopReadySyncedFrame(80, fp)) && fp &&
+                        fp->wide.valid && fp->tele.valid && !fp->degraded) {
+                        got_paired = true;
+                        break;
+                    }
+                }
+                REQUIRE(got_paired);
+                REQUIRE(CAM_SUCCEEDED(eng.Stop()));
+            }
+
+            // 61b. Permanently mid-warmup-wedged TELE (rx_frames=2 on every open) MUST be treated as
+            //      unhealthy on SINGLE_TELE (refuse to kill healthy WIDE!) and wedged on retry DUAL_SYNC!
+            {
+                auto w_ok = std::make_shared<MidWarmupWedgeSource>(cam::domain::CameraId::WIDE, 0, 0);
+                auto t_dead = std::make_shared<MidWarmupWedgeSource>(cam::domain::CameraId::TELE, -1, 2);
+                cam::kmd_sync::FrameSyncEngine eng(w_ok, t_dead);
+                eng.SetWarmupTimeoutMs(70U);
+                REQUIRE(CAM_SUCCEEDED(eng.Configure(wp61, tp61)));
+                REQUIRE(CAM_SUCCEEDED(eng.SetPowerMode(cam::domain::SensorPowerMode::SINGLE_WIDE)));
+                REQUIRE(CAM_SUCCEEDED(eng.Start()));
+                std::shared_ptr<cam::domain::SyncedDualFrame> f0;
+                REQUIRE(CAM_SUCCEEDED(eng.PopReadySyncedFrame(250, f0)));
+                REQUIRE(f0 && f0->wide.valid);
+
+                REQUIRE(CAM_SUCCEEDED(eng.SetPowerMode(cam::domain::SensorPowerMode::DUAL_SYNC)));
+                REQUIRE(t_dead->open_calls_.load() == 2);
+
+                // Requesting SINGLE_TELE while TELE is mid-warmup-wedged (rx_frames=2, !warmed)
+                // must force a fresh reopen attempt AND still refuse to power off healthy WIDE!
+                CamResult st_res = eng.SetPowerMode(cam::domain::SensorPowerMode::SINGLE_TELE);
+                REQUIRE(CAM_IS_DEGRADED(st_res));
+                REQUIRE(t_dead->open_calls_.load() >= 3);
+                REQUIRE(eng.GetPowerMode() == cam::domain::SensorPowerMode::SINGLE_WIDE);
+                REQUIRE(w_ok->IsOpen());
+                REQUIRE(CAM_SUCCEEDED(eng.Stop()));
+            }
+
+            // 61c. Exact load_5core S3 transient SOF ramp (-3.55 -> -13.68 -> -18.04 -> -14.74 -> -3.47ms)
+            //      MUST yield 0 TELE drops and preserve clean lock, while 3x sub-period & sub+2x mild evict!
+            {
+                class SilentSyncSource61 final : public cam::ports::ICameraSource {
+                public:
+                    CamResult Open(const cam::domain::CameraProfile&) override { open_ = true; return CAM_RESULT_SUCCESS; }
+                    CamResult ReadFrame(cam::domain::FrameBuffer&) override {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                        return CAM_RESULT_E_TIMEOUT;
+                    }
+                    CamResult Close() override { open_ = false; return CAM_RESULT_SUCCESS; }
+                    bool IsOpen() const override { return open_; }
+                private:
+                    std::atomic<bool> open_{false};
+                };
+
+                auto make_fb61 = [](cam::domain::CameraId id, uint64_t seq, uint64_t sof_us) {
+                    auto fb = std::make_shared<cam::domain::FrameBuffer>();
+                    fb->valid = true;
+                    fb->camera_id = id;
+                    fb->seq = seq;
+                    fb->sof_ts_us = sof_us;
+                    fb->eof_ts_us = sof_us + 2000ULL;
+                    fb->meta.frame_duration_ns = 16666667ULL;
+                    return fb;
+                };
+
+                const uint64_t P = 16667ULL;
+                // (i) Exact S3 excursion: -3.55ms -> -13.68ms -> -18.04ms -> -14.74ms -> -3.47ms -> 0 drops!
+                {
+                    auto ws = std::make_shared<SilentSyncSource61>();
+                    auto ts = std::make_shared<SilentSyncSource61>();
+                    cam::kmd_sync::FrameSyncEngine jeng(ws, ts);
+                    REQUIRE(CAM_SUCCEEDED(jeng.Configure(wp61, tp61)));
+                    REQUIRE(CAM_SUCCEEDED(jeng.SetPowerMode(cam::domain::SensorPowerMode::DUAL_SYNC)));
+                    REQUIRE(CAM_SUCCEEDED(jeng.Start()));
+                    const uint64_t base = 80000000ULL;
+                    const int64_t deltas[5] = {-3550LL, -13680LL, -18040LL, -14740LL, -3470LL};
+                    for (int i = 0; i < 5; ++i) {
+                        const uint64_t w_sof = base + static_cast<uint64_t>(i) * P;
+                        const uint64_t t_sof = static_cast<uint64_t>(static_cast<int64_t>(w_sof) + deltas[i]);
+                        jeng.OnSensorFrame(false, make_fb61(cam::domain::CameraId::TELE, static_cast<uint64_t>(i + 1), t_sof));
+                        jeng.OnSensorFrame(true, make_fb61(cam::domain::CameraId::WIDE, static_cast<uint64_t>(i + 1), w_sof));
+                        std::shared_ptr<cam::domain::SyncedDualFrame> sf;
+                        REQUIRE(CAM_SUCCEEDED(jeng.PopReadySyncedFrame(100, sf)));
+                        REQUIRE(sf && !sf->degraded);
+                    }
+                    const auto st = jeng.GetStats();
+                    REQUIRE(CAM_SUCCEEDED(jeng.Stop()));
+                    REQUIRE(st.matched_pairs == 5U);
+                    REQUIRE(st.wide_queue_drops == 0U);
+                    REQUIRE(st.tele_queue_drops == 0U);
+                    REQUIRE(st.last_phase_delta_us == -3470LL);
+                }
+
+                // (ii) Boundary guards: 3x consecutive sub-period (-14.0ms) MUST evict on 3rd frame,
+                //      and sub-period (-13.68ms) + 2x mild (-18.04ms) MUST evict on 2nd mild frame!
+                {
+                    auto ws = std::make_shared<SilentSyncSource61>();
+                    auto ts = std::make_shared<SilentSyncSource61>();
+                    cam::kmd_sync::FrameSyncEngine beng(ws, ts);
+                    REQUIRE(CAM_SUCCEEDED(beng.Configure(wp61, tp61)));
+                    REQUIRE(CAM_SUCCEEDED(beng.SetPowerMode(cam::domain::SensorPowerMode::DUAL_SYNC)));
+                    REQUIRE(CAM_SUCCEEDED(beng.Start()));
+                    const uint64_t base = 90000000ULL;
+                    // Anchor at -3.55ms
+                    beng.OnSensorFrame(false, make_fb61(cam::domain::CameraId::TELE, 1, base - 3550ULL));
+                    beng.OnSensorFrame(true, make_fb61(cam::domain::CameraId::WIDE, 1, base));
+                    std::shared_ptr<cam::domain::SyncedDualFrame> sf;
+                    REQUIRE(CAM_SUCCEEDED(beng.PopReadySyncedFrame(100, sf)));
+                    // 3 consecutive sub-period frames (-14.0ms): 1st & 2nd absorbed, 3rd MUST evict TELE #4!
+                    for (int i = 1; i <= 2; ++i) {
+                        const uint64_t w_sof = base + static_cast<uint64_t>(i) * P;
+                        beng.OnSensorFrame(false, make_fb61(cam::domain::CameraId::TELE, static_cast<uint64_t>(i + 1), w_sof - 14000ULL));
+                        beng.OnSensorFrame(true, make_fb61(cam::domain::CameraId::WIDE, static_cast<uint64_t>(i + 1), w_sof));
+                        REQUIRE(CAM_SUCCEEDED(beng.PopReadySyncedFrame(100, sf)));
+                    }
+                    REQUIRE(beng.GetStats().tele_queue_drops == 0U);
+                    beng.OnSensorFrame(false, make_fb61(cam::domain::CameraId::TELE, 4, base + 3 * P - 14000ULL));
+                    beng.OnSensorFrame(true, make_fb61(cam::domain::CameraId::WIDE, 4, base + 3 * P));
+                    REQUIRE(beng.GetStats().tele_queue_drops == 1U);
+                    // Re-lock WIDE #4 with TELE #5 at +2.67ms
+                    beng.OnSensorFrame(false, make_fb61(cam::domain::CameraId::TELE, 5, base + 3 * P + 2670ULL));
+                    REQUIRE(CAM_SUCCEEDED(beng.PopReadySyncedFrame(100, sf)));
+                    // Now test sub-period (-13.68ms) + 2x mild (-18.04ms): 2nd mild MUST evict TELE #8!
+                    beng.OnSensorFrame(false, make_fb61(cam::domain::CameraId::TELE, 6, base + 4 * P - 13680ULL));
+                    beng.OnSensorFrame(true, make_fb61(cam::domain::CameraId::WIDE, 5, base + 4 * P));
+                    REQUIRE(CAM_SUCCEEDED(beng.PopReadySyncedFrame(100, sf)));
+                    beng.OnSensorFrame(false, make_fb61(cam::domain::CameraId::TELE, 7, base + 5 * P - 18040ULL));
+                    beng.OnSensorFrame(true, make_fb61(cam::domain::CameraId::WIDE, 6, base + 5 * P));
+                    REQUIRE(CAM_SUCCEEDED(beng.PopReadySyncedFrame(100, sf)));
+                    REQUIRE(beng.GetStats().tele_queue_drops == 1U);
+                    beng.OnSensorFrame(false, make_fb61(cam::domain::CameraId::TELE, 8, base + 6 * P - 18040ULL));
+                    beng.OnSensorFrame(true, make_fb61(cam::domain::CameraId::WIDE, 7, base + 6 * P));
+                    REQUIRE(beng.GetStats().tele_queue_drops == 2U);
+                    REQUIRE(CAM_SUCCEEDED(beng.Stop()));
+                }
+            }
+        }
     }
 
     std::cout << "[test_camera_core] ALL TESTS PASSED!\n";
