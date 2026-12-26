@@ -111,6 +111,18 @@ public:
                                          const domain::CameraProfile& req_profile,
                                          domain::PixelFormat req_fmt) noexcept;
 
+    // Prefer Tegra-wide VI5 HW TSC SOF timestamp (Argus::Ext::ISensorTimestampTsc, ns -> us)
+    // over legacy Linux-clock-converted getSensorTimestamp(), eliminating 5-10ms scheduling
+    // timestamp jitter under 5-core CPU contention while keeping both CSI sensors in one domain.
+    static uint64_t SelectPreferredSofTimestampUs(bool supports_tsc,
+                                                  uint64_t tsc_sof_ns,
+                                                  uint64_t legacy_sensor_ns,
+                                                  uint64_t fallback_eof_us,
+                                                  bool has_prev_tsc = false,
+                                                  uint64_t prev_tsc_sof_us = 0ULL,
+                                                  uint64_t frame_dur_ns = 16666667ULL,
+                                                  bool* out_used_tsc = nullptr) noexcept;
+
     LibArgusSource();
     ~LibArgusSource() override;
 

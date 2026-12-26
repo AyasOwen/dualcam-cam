@@ -16,6 +16,7 @@
 #include "cam_chi/color_shading_corrector.hpp"
 #include "cam_core/domain/camera_types.hpp"
 #include "cam_core/ports/camera_ports.hpp"
+#include "cam_core/thread_affinity.hpp"
 #include "cam_result.h"
 
 namespace cam::application {
@@ -49,6 +50,7 @@ public:
     // Reclaim idle HDR/encode scratch buffers when no capture job is active (0 S8 contention)
     void ReleaseIdleScratch() noexcept;
     size_t GetScratchCapacityBytes() const noexcept;
+    size_t GetResidentScratchBytes() const noexcept;
 
     // Pure algorithmic ZSL best-frame selector (exposed for unit testing)
     static CamResult SelectBestZslFrame(
@@ -62,11 +64,16 @@ public:
     // Fast half-res weight-map + full-res detail-preserving Mertens exposure fusion (unit-testable)
     static CamResult FuseMertensFast(const std::vector<cv::Mat>& bgr_list, cv::Mat& out_bgr);
 
-    // Reusable single-slab workspace for zero-mmap steady-state Mertens HDR fusion
+    // Reusable single-slab anonymous-mmap workspace for zero-heap-churn Mertens HDR fusion:
+    // DontNeed() returns 100% of physical RAM via madvise(MADV_DONTNEED) under mmap_read_lock
+    // immediately after fusion without unmapping the VA range or causing mmap_write_lock stalls.
     struct MertensScratch {
-        std::vector<uint8_t> slab;
-        void Release() {
-            std::vector<uint8_t>().swap(slab);
+        core::TransientPageSlab slab;
+        void DontNeed() noexcept {
+            (void)slab.DontNeed();
+        }
+        void Release() noexcept {
+            slab.Release();
         }
     };
     static CamResult FuseMertensFastWithScratch(const std::vector<cv::Mat>& bgr_list,
@@ -102,6 +109,7 @@ private:
 
     void WorkerLoop();
     domain::PhotoCaptureStatus ExecuteJob(CaptureJob&& job);
+    void ReclaimTransientPagesAfterJob() noexcept;
     static uint64_t SteadyNowUs();
     static std::string NowTimestamp();
 
@@ -121,10 +129,13 @@ private:
     CaptureJob pending_job_{};
     domain::PhotoCaptureStatus last_status_{};
 
-    // Worker-owned reusable encode & HDR scratch buffers (eliminates per-photo mmap/munmap lock contention)
-    cv::Mat work_bgr_;
+    // Worker-owned page-aligned anonymous-mmap scratch slabs:
+    // - Eliminate glibc heap/arena bloat (~30MB during HDR) & M_MMAP_THRESHOLD inflation.
+    // - Reclaim physical pages immediately via MADV_DONTNEED (mmap_read_lock only, 0 drop risk)
+    //   at the end of each stage/job, and unmap cleanly on idle/standby/stop.
+    core::TransientPageSlab work_bgr_slab_;
+    core::TransientPageSlab work_aeb_slab_;
     std::vector<uint8_t> work_jpg_;
-    std::vector<cv::Mat> work_aeb_bgr_;
     MertensScratch work_mertens_;
 
     std::thread worker_thread_;

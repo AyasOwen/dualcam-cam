@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <vector>
 
 #include "cam_logger.hpp"
 
@@ -430,6 +431,109 @@ void UnpinWorkingSetPages(void* addr, size_t locked_bytes) noexcept {
 
 size_t GetPinnedWorkingSetBytes() noexcept {
     return g_pinned_working_set_bytes.load(std::memory_order_acquire);
+}
+
+TransientPageSlab::TransientPageSlab(TransientPageSlab&& other) noexcept
+    : ptr_(other.ptr_),
+      size_(other.size_),
+      mapped_bytes_(other.mapped_bytes_),
+      resident_(other.resident_) {
+    other.ptr_ = nullptr;
+    other.size_ = 0U;
+    other.mapped_bytes_ = 0U;
+    other.resident_ = false;
+}
+
+TransientPageSlab& TransientPageSlab::operator=(TransientPageSlab&& other) noexcept {
+    if (this != &other) {
+        Release();
+        ptr_ = other.ptr_;
+        size_ = other.size_;
+        mapped_bytes_ = other.mapped_bytes_;
+        resident_ = other.resident_;
+        other.ptr_ = nullptr;
+        other.size_ = 0U;
+        other.mapped_bytes_ = 0U;
+        other.resident_ = false;
+    }
+    return *this;
+}
+
+bool TransientPageSlab::resize(size_t bytes) noexcept {
+    if (bytes == 0U) {
+        size_ = 0U;
+        return true;
+    }
+    if (ptr_ != nullptr && bytes <= mapped_bytes_) {
+        size_ = bytes;
+        resident_ = true;
+        return true;
+    }
+    const size_t pg = GetPageSizeBytes();
+    if (bytes > (static_cast<size_t>(-1) - pg)) {
+        return false;
+    }
+    const size_t aligned = (bytes + pg - 1U) & ~(pg - 1U);
+    void* mapped = ::mmap(nullptr, aligned, PROT_READ | PROT_WRITE,
+                          MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (mapped == MAP_FAILED || mapped == nullptr) {
+        return false;
+    }
+    Release();
+    ptr_ = static_cast<uint8_t*>(mapped);
+    mapped_bytes_ = aligned;
+    size_ = bytes;
+    resident_ = true;
+    return true;
+}
+
+bool TransientPageSlab::DontNeed() noexcept {
+    if (ptr_ == nullptr || mapped_bytes_ == 0U) {
+        resident_ = false;
+        return true;
+    }
+    const int rc = ::madvise(ptr_, mapped_bytes_, MADV_DONTNEED);
+    if (rc == 0) {
+        resident_ = false;
+        return true;
+    }
+    return false;
+}
+
+void TransientPageSlab::Release() noexcept {
+    if (ptr_ != nullptr && mapped_bytes_ > 0U) {
+        (void)::munmap(ptr_, mapped_bytes_);
+    }
+    ptr_ = nullptr;
+    size_ = 0U;
+    mapped_bytes_ = 0U;
+    resident_ = false;
+}
+
+size_t TransientPageSlab::CountResidentPages(const void* addr, size_t bytes) noexcept {
+    if (!addr || bytes == 0U) {
+        return 0U;
+    }
+    const size_t pg = GetPageSizeBytes();
+    const uintptr_t start = reinterpret_cast<uintptr_t>(addr) & ~(static_cast<uintptr_t>(pg) - 1U);
+    const uintptr_t end = (reinterpret_cast<uintptr_t>(addr) + bytes + pg - 1U) &
+                          ~(static_cast<uintptr_t>(pg) - 1U);
+    if (end <= start) {
+        return 0U;
+    }
+    const size_t len = static_cast<size_t>(end - start);
+    const size_t n_pages = len / pg;
+    std::vector<unsigned char> vec(n_pages, 0U);
+    if (::mincore(reinterpret_cast<void*>(start), len, vec.data()) != 0) {
+        return 0U;
+    }
+    size_t resident_cnt = 0U;
+    for (unsigned char b : vec) {
+        if ((b & 1U) != 0U) {
+            ++resident_cnt;
+        }
+    }
+    return resident_cnt;
 }
 
 }  // namespace cam::core

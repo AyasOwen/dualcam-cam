@@ -8308,6 +8308,151 @@ int main() {
             photo.ReleaseIdleScratch();
             REQUIRE(photo.GetScratchCapacityBytes() == 0U);
         }
+
+        // 63. Item 14 Fix 2: VI5 HW TSC SOF alignment + Compact MADV_DONTNEED HDR scratch
+        {
+            // 63a. LibArgusSource::SelectPreferredSofTimestampUs eliminates legacy SW timestamp jitter
+            bool used_tsc = false;
+            const uint64_t w_tsc_ns = 90000000000000ULL;           // 90,000,000 ms
+            const uint64_t t_tsc_ns = w_tsc_ns + 5890000ULL;       // exact +5.89ms hardware crystal phase
+            const uint64_t w_legacy_ns = 50000000000000ULL;        // different epoch (CLOCK_MONOTONIC)
+            const uint64_t t_legacy_jitter_ns = w_legacy_ns + 15950000ULL;  // +10.06ms scheduling jitter!
+
+            const uint64_t w_sof_us = cam::adapters::outbound::LibArgusSource::SelectPreferredSofTimestampUs(
+                true, w_tsc_ns, w_legacy_ns, 999999ULL, false, 0ULL, 16666667ULL, &used_tsc);
+            REQUIRE(used_tsc);
+            REQUIRE(w_sof_us == (w_tsc_ns / 1000ULL));
+
+            const uint64_t t_sof_us = cam::adapters::outbound::LibArgusSource::SelectPreferredSofTimestampUs(
+                true, t_tsc_ns, t_legacy_jitter_ns, 999999ULL, false, 0ULL, 16666667ULL, &used_tsc);
+            REQUIRE(used_tsc);
+            REQUIRE(t_sof_us == (t_tsc_ns / 1000ULL));
+            REQUIRE(static_cast<int64_t>(t_sof_us - w_sof_us) == 5890LL);  // stays +5.89ms (<< 12ms!)
+
+            // Single missing TSC frame mid-stream MUST extrapolate within TSC epoch (never mix monotonic!)
+            const uint64_t t_extrap_us = cam::adapters::outbound::LibArgusSource::SelectPreferredSofTimestampUs(
+                true, 0ULL, t_legacy_jitter_ns, 999999ULL, true, t_sof_us, 16666667ULL, &used_tsc);
+            REQUIRE(used_tsc);
+            REQUIRE(t_extrap_us == t_sof_us + 16666ULL);
+
+            // When TSC extension is unavailable, fall back cleanly to legacy sensor_ts -> eof_us
+            const uint64_t leg_us = cam::adapters::outbound::LibArgusSource::SelectPreferredSofTimestampUs(
+                false, w_tsc_ns, w_legacy_ns, 123456ULL, false, 0ULL, 16666667ULL, &used_tsc);
+            REQUIRE(!used_tsc);
+            REQUIRE(leg_us == (w_legacy_ns / 1000ULL));
+
+            const uint64_t fb_us = cam::adapters::outbound::LibArgusSource::SelectPreferredSofTimestampUs(
+                false, 0ULL, 0ULL, 123456ULL, false, 0ULL, 16666667ULL, &used_tsc);
+            REQUIRE(!used_tsc);
+            REQUIRE(fb_us == 123456ULL);
+
+            // 63b. TransientPageSlab kernel page-table eviction via mincore() + VA reuse
+            cam::core::TransientPageSlab slab;
+            constexpr size_t kSlabBytes = 2U * 1024U * 1024U;
+            REQUIRE(slab.resize(kSlabBytes));
+            REQUIRE(slab.data() != nullptr);
+            REQUIRE(slab.capacity() >= kSlabBytes);
+            REQUIRE(slab.resident_bytes() == slab.capacity());
+            std::memset(slab.data(), 0x5A, kSlabBytes);
+            const size_t pages_before = cam::core::TransientPageSlab::CountResidentPages(slab.data(), slab.capacity());
+            REQUIRE(pages_before > 0U);
+            const uint8_t* ptr_before = slab.data();
+            const size_t cap_before = slab.capacity();
+
+            REQUIRE(slab.DontNeed());
+            REQUIRE(slab.resident_bytes() == 0U);
+            REQUIRE(slab.data() == ptr_before);
+            REQUIRE(slab.capacity() == cap_before);
+            const size_t pages_after = cam::core::TransientPageSlab::CountResidentPages(slab.data(), slab.capacity());
+            REQUIRE(pages_after == 0U);
+
+            // Reuse warm VA mapping with 0 reallocs
+            REQUIRE(slab.resize(kSlabBytes));
+            REQUIRE(slab.data() == ptr_before);
+            REQUIRE(slab.capacity() == cap_before);
+            slab.Release();
+            REQUIRE(slab.capacity() == 0U && slab.empty());
+
+            // 63c. Compact MertensScratch slab (<= 14.5 MiB @ 1280x720x3) + immediate post-HDR reclaim
+            {
+                const int W = 1280, H = 720;
+                cv::Mat ev_neg(H, W, CV_8UC3, cv::Scalar(15, 15, 15));
+                cv::Mat ev_zero(H, W, CV_8UC3, cv::Scalar(70, 70, 70));
+                cv::Mat ev_pos(H, W, CV_8UC3, cv::Scalar(155, 155, 155));
+                cv::rectangle(ev_neg, cv::Rect(W / 2, 0, W / 2, H), cv::Scalar(140, 150, 160), cv::FILLED);
+                cv::rectangle(ev_zero, cv::Rect(W / 2, 0, W / 2, H), cv::Scalar(255, 255, 255), cv::FILLED);
+                cv::rectangle(ev_pos, cv::Rect(W / 2, 0, W / 2, H), cv::Scalar(255, 255, 255), cv::FILLED);
+                cam::application::PhotoCaptureService::MertensScratch ms;
+                cv::Mat out;
+                REQUIRE(CAM_SUCCEEDED(cam::application::PhotoCaptureService::FuseMertensFastWithScratch(
+                    {ev_neg, ev_pos, ev_zero}, out, ms)));
+                // Disjoint Stage 2/3 overlay keeps slab <= 14.5 MiB (down from ~17.2 MiB)
+                REQUIRE(ms.slab.capacity() <= (14U * 1024U * 1024U + 512U * 1024U));
+                const cv::Scalar lm = cv::mean(out(cv::Rect(80, 180, 200, 200)));
+                const cv::Scalar rm = cv::mean(out(cv::Rect(W / 2 + 80, 180, 200, 200)));
+                REQUIRE(lm[1] > 85.0);
+                REQUIRE(rm[1] < 225.0 && rm[1] > 100.0);
+                ms.DontNeed();
+                REQUIRE(ms.slab.resident_bytes() == 0U);
+                REQUIRE(cam::core::TransientPageSlab::CountResidentPages(ms.slab.data(), ms.slab.capacity()) == 0U);
+                ms.Release();
+                REQUIRE(ms.slab.capacity() == 0U);
+            }
+
+            // 63d. PhotoCaptureService 720p HDR capture drops resident scratch to 0B immediately after return
+            {
+                struct Mock720pAebSource final : public cam::ports::ICameraSource {
+                    CamResult Open(const cam::domain::CameraProfile&) override { return CAM_RESULT_SUCCESS; }
+                    CamResult ReadFrame(cam::domain::FrameBuffer&) override { return CAM_RESULT_E_TIMEOUT; }
+                    CamResult Close() override { return CAM_RESULT_SUCCESS; }
+                    bool IsOpen() const override { return true; }
+                    bool SupportsStillStream() const override { return true; }
+                    CamResult CaptureAebBurst(const std::vector<float>& evs,
+                                              std::vector<cam::domain::FrameBuffer>& out_frames,
+                                              uint32_t) override {
+                        out_frames.clear();
+                        const uint8_t yvals[3] = {40, 190, 110};
+                        for (size_t i = 0; i < evs.size(); ++i) {
+                            cam::domain::FrameBuffer fb{};
+                            fb.valid = true;
+                            fb.camera_id = cam::domain::CameraId::WIDE;
+                            fb.format = cam::domain::PixelFormat::NV12;
+                            fb.width = 1280;
+                            fb.height = 720;
+                            fb.stride = 1280;
+                            fb.uv_stride = 1280;
+                            fb.seq = i + 1;
+                            fb.data.assign(1280U * 720U * 3U / 2U, yvals[i % 3]);
+                            std::memset(fb.data.data() + 1280U * 720U, 128, 1280U * 720U / 2U);
+                            out_frames.push_back(std::move(fb));
+                        }
+                        return CAM_RESULT_SUCCESS;
+                    }
+                };
+
+                const std::string tmp_dir = "/tmp/cam_test_item14_fix2_hdr";
+                std::error_code ec;
+                std::filesystem::remove_all(tmp_dir, ec);
+                cam::application::PhotoCaptureService pcs(tmp_dir);
+                REQUIRE(CAM_SUCCEEDED(pcs.Start()));
+                auto src = std::make_shared<Mock720pAebSource>();
+                cam::domain::PhotoCaptureStatus st{};
+                REQUIRE(CAM_SUCCEEDED(pcs.TriggerCapture(
+                    cam::domain::PhotoMode::HDR, false, cam::domain::SceneDecision::BACKLIGHT, {},
+                    src, nullptr, true, st, cam::domain::CameraId::WIDE, nullptr)));
+                REQUIRE(st.executed_mode == "HDR_AEB");
+                REQUIRE(st.aeb_frames_used == 3);
+                REQUIRE(!st.jpeg_path.empty() && std::filesystem::exists(st.jpeg_path));
+                // VA mappings stay warm (>0) for zero-mmap reuse, while physical resident pages == 0 immediately!
+                REQUIRE(pcs.GetScratchCapacityBytes() > 0U);
+                REQUIRE(pcs.GetResidentScratchBytes() == 0U);
+                pcs.ReleaseIdleScratch();
+                REQUIRE(pcs.GetScratchCapacityBytes() == 0U);
+                REQUIRE(pcs.GetResidentScratchBytes() == 0U);
+                REQUIRE(CAM_SUCCEEDED(pcs.Stop()));
+                std::filesystem::remove_all(tmp_dir, ec);
+            }
+        }
     }
 
     std::cout << "[test_camera_core] ALL TESTS PASSED!\n";

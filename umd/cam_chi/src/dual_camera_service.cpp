@@ -1192,7 +1192,10 @@ CamResult DualCameraService::ExecutePowerModeLocked(domain::SensorPowerMode mode
             photo_capture_->ReleaseIdleScratch();
         }
         if (preview_frame_pool_ && !local_preview_rec_active_.load(std::memory_order_acquire)) {
-            preview_frame_pool_->TrimIdleBuffers(HasPreviewDemand() ? 2U : 0U);
+            const size_t keep_idle =
+                !HasPreviewDemand() ? 0U
+                                    : (preview_subscribers_.load(std::memory_order_acquire) > 0 ? 2U : 1U);
+            preview_frame_pool_->TrimIdleBuffers(keep_idle);
         }
         (void)::malloc_trim(0);
     }
@@ -2989,7 +2992,9 @@ CamResult DualCameraService::SetLocalPreviewRecording(bool enable, std::string* 
             preview_frame_pool_->ReleaseIdleBuffers();
         }
     } else if (preview_frame_pool_) {
-        preview_frame_pool_->TrimIdleBuffers(2U);
+        const size_t keep_idle =
+            (preview_subscribers_.load(std::memory_order_acquire) > 0) ? 2U : 1U;
+        preview_frame_pool_->TrimIdleBuffers(keep_idle);
     }
     if (!closed_path.empty() && rec_frames > 0) {
         std::ofstream meta(closed_path + ".meta.txt");

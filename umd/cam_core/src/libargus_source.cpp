@@ -3,6 +3,7 @@
 
 #include <Argus/Argus.h>
 #include <Argus/Ext/DeFog.h>
+#include <Argus/Ext/SensorTimestampTsc.h>
 #include <EGLStream/ArgusCaptureMetadata.h>
 #include <EGLStream/EGLStream.h>
 #include <EGLStream/NV/ImageNativeBuffer.h>
@@ -112,6 +113,9 @@ struct LibArgusSource::Impl {
     domain::SensorIspTuning isp_tuning{};
     bool has_isp_tuning{false};
     bool supports_hw_defog{false};
+    bool supports_hw_tsc{false};
+    bool has_tsc_sof{false};
+    uint64_t last_tsc_sof_us{0};
     bool has_native_optical_black{false};
     float native_optical_black[4]{0.0f, 0.0f, 0.0f, 0.0f};
     uint32_t raw_bit_depth{10};
@@ -287,6 +291,9 @@ struct LibArgusSource::Impl {
         is_open.store(false, std::memory_order_release);
         is_standby.store(false, std::memory_order_release);
         last_frame_eof_us = 0ULL;
+        supports_hw_tsc = false;
+        has_tsc_sof = false;
+        last_tsc_sof_us = 0ULL;
         if (capture_session) {
             auto* iSession = Argus::interface_cast<Argus::ICaptureSession>(capture_session);
             if (iSession) {
@@ -675,6 +682,33 @@ bool LibArgusSource::CanFastResumeFromStandby(bool is_standby,
            cached_profile.pixel_format == req_fmt;
 }
 
+uint64_t LibArgusSource::SelectPreferredSofTimestampUs(bool supports_tsc,
+                                                       uint64_t tsc_sof_ns,
+                                                       uint64_t legacy_sensor_ns,
+                                                       uint64_t fallback_eof_us,
+                                                       bool has_prev_tsc,
+                                                       uint64_t prev_tsc_sof_us,
+                                                       uint64_t frame_dur_ns,
+                                                       bool* out_used_tsc) noexcept {
+    if (supports_tsc && tsc_sof_ns > 0ULL) {
+        if (out_used_tsc) *out_used_tsc = true;
+        return tsc_sof_ns / 1000ULL;
+    }
+    // Never mix TSC and CLOCK_MONOTONIC epochs mid-stream if a single frame lacks a TSC reading:
+    // extrapolate one frame period inside the established TSC domain instead of injecting a
+    // multi-second epoch jump into FrameSyncEngine.
+    if (supports_tsc && has_prev_tsc && prev_tsc_sof_us > 0ULL) {
+        if (out_used_tsc) *out_used_tsc = true;
+        const uint64_t step_us = (frame_dur_ns >= 1000000ULL) ? (frame_dur_ns / 1000ULL) : 16667ULL;
+        return prev_tsc_sof_us + step_us;
+    }
+    if (out_used_tsc) *out_used_tsc = false;
+    if (legacy_sensor_ns > 0ULL) {
+        return legacy_sensor_ns / 1000ULL;
+    }
+    return fallback_eof_us;
+}
+
 CamResult LibArgusSource::SetOutputFormat(domain::PixelFormat fmt) {
     if (fmt != domain::PixelFormat::NV12 &&
         fmt != domain::PixelFormat::NV21 &&
@@ -789,6 +823,8 @@ CamResult LibArgusSource::Open(const domain::CameraProfile& profile) {
                     ComputeAdaptiveRingCapacity(profile.width, profile.height, req_fmt);
                 impl_->seq = 0;
                 impl_->last_frame_eof_us = 0ULL;
+                impl_->has_tsc_sof = false;
+                impl_->last_tsc_sof_us = 0ULL;
                 impl_->acquire_err_count = 0ULL;
                 if (iSrcSettings && impl_->frame_dur_ns > 0ULL) {
                     (void)iSrcSettings->setFrameDurationRange(
@@ -799,10 +835,11 @@ CamResult LibArgusSource::Open(const domain::CameraProfile& profile) {
                 if (iSession->repeat(impl_->request.get()) == Argus::STATUS_OK) {
                     impl_->is_standby.store(false, std::memory_order_release);
                     impl_->is_open.store(true, std::memory_order_release);
+                    (void)core::EnforceProcessNonKmdAffinity();
                     UMD_LOG(UMD_LOG_POWER,
-                            "LibArgus sensor-id=%d RESUME FROM STANDBY (fast repeat(), seeded=%d, ringCap=%zu)",
+                            "LibArgus sensor-id=%d RESUME FROM STANDBY (fast repeat(), seeded=%d, ringCap=%zu, tsc=%d)",
                             profile.sensor_id, impl_->has_initial_seed ? 1 : 0,
-                            impl_->active_ring_capacity);
+                            impl_->active_ring_capacity, impl_->supports_hw_tsc ? 1 : 0);
                     return CAM_RESULT_SUCCESS;
                 }
                 UMD_LOG_WARN(UMD_LOG_POWER,
@@ -1003,6 +1040,9 @@ CamResult LibArgusSource::Open(const domain::CameraProfile& profile) {
         impl_->isp_gain_range = iCamProps->getIspDigitalGainRange();
         impl_->raw_bit_depth = iMode->getInputBitDepth() > 0 ? iMode->getInputBitDepth() : 10U;
         impl_->supports_hw_defog = iProvider->supportsExtension(Argus::EXT_DE_FOG);
+        impl_->supports_hw_tsc = iProvider->supportsExtension(Argus::EXT_SENSOR_TIMESTAMP_TSC);
+        impl_->has_tsc_sof = false;
+        impl_->last_tsc_sof_us = 0ULL;
         {
             const auto ob = iSrcSettings->getOpticalBlack();
             impl_->native_optical_black[0] = ob.r();
@@ -1015,7 +1055,7 @@ CamResult LibArgusSource::Open(const domain::CameraProfile& profile) {
         }
         iSrcSettings->setFrameDurationRange(Argus::Range<uint64_t>(clamped_dur, clamped_dur));
         UMD_LOG(UMD_LOG_STREAM,
-                "LibArgus sensor-id=%d selected mode %ux%u (preview=%dx%d still=%ux%u fmt=%s RAW%u), frame_dur=%llu ns (%.2f fps), exp=[%llu..%llu]ns gain=[%.2f..%.2f] ispGain=[%.2f..%.2f] defog=%d nativeOB=(%.4f,%.4f,%.4f,%.4f valid=%d)",
+                "LibArgus sensor-id=%d selected mode %ux%u (preview=%dx%d still=%ux%u fmt=%s RAW%u), frame_dur=%llu ns (%.2f fps), exp=[%llu..%llu]ns gain=[%.2f..%.2f] ispGain=[%.2f..%.2f] defog=%d tsc=%d nativeOB=(%.4f,%.4f,%.4f,%.4f valid=%d)",
                 profile.sensor_id, iMode->getResolution().width(), iMode->getResolution().height(),
                 profile.width, profile.height, impl_->still_w, impl_->still_h,
                 domain::PixelFormatToStr(impl_->output_format),
@@ -1027,6 +1067,7 @@ CamResult LibArgusSource::Open(const domain::CameraProfile& profile) {
                 impl_->gain_range.min(), impl_->gain_range.max(),
                 impl_->isp_gain_range.min(), impl_->isp_gain_range.max(),
                 impl_->supports_hw_defog ? 1 : 0,
+                impl_->supports_hw_tsc ? 1 : 0,
                 static_cast<double>(impl_->native_optical_black[0]),
                 static_cast<double>(impl_->native_optical_black[1]),
                 static_cast<double>(impl_->native_optical_black[2]),
@@ -1154,11 +1195,24 @@ CamResult LibArgusSource::ReadFrame(domain::FrameBuffer& out_frame) {
         CAM_TRACE_SCOPE(TRACE_MASK_FRAME_PIPE, "Argus::ReadMetadata");
         auto* iArgusMeta = Argus::interface_cast<EGLStream::IArgusCaptureMetadata>(frame);
         if (iArgusMeta) {
-            auto* iMeta = Argus::interface_cast<Argus::ICaptureMetadata>(iArgusMeta->getMetadata());
+            Argus::CaptureMetadata* raw_meta = iArgusMeta->getMetadata();
+            auto* iMeta = Argus::interface_cast<Argus::ICaptureMetadata>(raw_meta);
             if (iMeta) {
+                uint64_t tsc_sof_ns = 0ULL;
+                if (impl_->supports_hw_tsc) {
+                    auto* iTsc = Argus::interface_cast<Argus::Ext::ISensorTimestampTsc>(raw_meta);
+                    if (iTsc) {
+                        tsc_sof_ns = iTsc->getSensorSofTimestampTsc();
+                    }
+                }
                 const uint64_t sensor_ts_ns = iMeta->getSensorTimestamp();
-                if (sensor_ts_ns > 0) {
-                    hw_sof_us = sensor_ts_ns / 1000ULL;
+                bool used_tsc = false;
+                hw_sof_us = SelectPreferredSofTimestampUs(
+                    impl_->supports_hw_tsc, tsc_sof_ns, sensor_ts_ns, eof_us,
+                    impl_->has_tsc_sof, impl_->last_tsc_sof_us, impl_->frame_dur_ns, &used_tsc);
+                if (used_tsc) {
+                    impl_->has_tsc_sof = true;
+                    impl_->last_tsc_sof_us = hw_sof_us;
                 }
                 meta.exposure_ns = iMeta->getSensorExposureTime();
                 meta.readout_time_ns = iMeta->getFrameReadoutTime();
@@ -1414,6 +1468,8 @@ CamResult LibArgusSource::EnterStandby() {
         }
         impl_->is_open.store(false, std::memory_order_release);
         impl_->last_frame_eof_us = 0ULL;
+        impl_->has_tsc_sof = false;
+        impl_->last_tsc_sof_us = 0ULL;
         impl_->acquire_err_count = 0ULL;
 
         auto* iSession = Argus::interface_cast<Argus::ICaptureSession>(impl_->capture_session);
@@ -2147,10 +2203,20 @@ CamResult LibArgusSource::CaptureAebBurst(const std::vector<float>& ev_offsets,
         uint64_t hw_sof_us = SteadyNowUs();
         auto* iArgusMeta = Argus::interface_cast<EGLStream::IArgusCaptureMetadata>(frame);
         if (iArgusMeta) {
-            auto* iMeta = Argus::interface_cast<Argus::ICaptureMetadata>(iArgusMeta->getMetadata());
+            Argus::CaptureMetadata* raw_meta = iArgusMeta->getMetadata();
+            auto* iMeta = Argus::interface_cast<Argus::ICaptureMetadata>(raw_meta);
             if (iMeta) {
+                uint64_t tsc_sof_ns = 0ULL;
+                if (impl_->supports_hw_tsc) {
+                    auto* iTsc = Argus::interface_cast<Argus::Ext::ISensorTimestampTsc>(raw_meta);
+                    if (iTsc) {
+                        tsc_sof_ns = iTsc->getSensorSofTimestampTsc();
+                    }
+                }
                 const uint64_t ts_ns = iMeta->getSensorTimestamp();
-                if (ts_ns > 0) hw_sof_us = ts_ns / 1000ULL;
+                hw_sof_us = SelectPreferredSofTimestampUs(
+                    impl_->supports_hw_tsc, tsc_sof_ns, ts_ns, hw_sof_us,
+                    false, 0ULL, frame_dur, nullptr);
                 meta.exposure_ns = iMeta->getSensorExposureTime();
                 meta.analog_gain = iMeta->getSensorAnalogGain();
                 meta.isp_digital_gain = iMeta->getIspDigitalGain();
