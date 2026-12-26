@@ -512,6 +512,7 @@ private:
     CamResult ExecutePowerModeLocked(domain::SensorPowerMode mode);
     std::shared_ptr<core::CamFence> RequestPowerModeAsyncImpl(domain::SensorPowerMode mode,
                                                               bool from_sat);
+    void InitNodeFactoryAndTopology();
     void SubmitFeederLoop();
     void ResultDispatchLoop();
     void PowerTransitionLoop();
@@ -549,6 +550,9 @@ private:
     size_t pipeline_depth_;
 
     core::DeferredRequestQueue drq_{"CamX_DRQ", 4, 1};
+    core::NodeFactory node_factory_;
+    core::PipelineTopology pipeline_topology_{"DualCam_CamX_Topology"};
+    bool topology_initialized_{false};
     core::PropertyBus sticky_props_;
     std::atomic<uint64_t> master_frame_seq_{1};
     core::CamPipeline pipeline_{"DualCamNv12Pipeline"};

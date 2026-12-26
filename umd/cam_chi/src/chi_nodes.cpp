@@ -6,7 +6,7 @@
 namespace cam::application {
 
 // ============================================================================
-// SceneAnalysisNode (CRITICAL, TFE-style Early Fence)
+// SceneAnalysisNode (Seq1: CRITICAL fast screen -> Seq2: NORMAL histogram/FSM)
 // ============================================================================
 SceneAnalysisNode::SceneAnalysisNode(SceneAnalyzer* analyzer,
                                      std::shared_ptr<domain::SyncedDualFrame> frame)
@@ -24,19 +24,30 @@ CamResult SceneAnalysisNode::Execute(core::NodeExecContext& ctx) {
         return CAM_RESULT_SCENE_NOT_MATCHED;
     }
 
-    SceneEvalAction action{};
-    CamResult r = analyzer_->Evaluate(primary, &action, false);
+    CamResult r = analyzer_->EvaluateFastScreen(primary, fast_state_, false);
     analyzer_->SnapshotFrameOverlay(
         frame_->glare_rois, frame_->light_rois,
         frame_->glare_overlay, frame_->scene_decision);
 
-    // TFE-style Early Fence: release StreamDispatchNode IMMEDIATELY once overlay is attached!
     if (ctx.req_props) {
         ctx.req_props->Publish(core::PropertyId::kPropSceneOverlay, true);
     }
     ctx.SignalEarlyFence(CAM_RESULT_SUCCESS);
+    return CAM_IS_SCENE_NOT_MATCHED(r) ? CAM_RESULT_SUCCESS : r;
+}
 
-    // Deferred tail: publish EV action for Slave3AIpcNode (off the preview critical path)
+CamResult SceneAnalysisNode::ExecuteSeq2(core::NodeExecContext& ctx) {
+    if (!analyzer_ || !frame_) {
+        return CAM_RESULT_SCENE_NOT_MATCHED;
+    }
+    const domain::FrameBuffer& primary =
+        frame_->wide.HasValidPixels() ? frame_->wide : frame_->tele;
+    if (!primary.HasValidPixels() || !detail::IsSupportedColorFormat(primary.format)) {
+        return CAM_RESULT_SCENE_NOT_MATCHED;
+    }
+
+    SceneEvalAction action{};
+    CamResult r = analyzer_->EvaluateDetailStats(primary, fast_state_, &action, false);
     if (ctx.req_props) {
         ctx.req_props->Publish(core::PropertyId::kPropSceneEvAction, action);
     }
@@ -44,7 +55,7 @@ CamResult SceneAnalysisNode::Execute(core::NodeExecContext& ctx) {
 }
 
 // ============================================================================
-// AeSyncNode (NORMAL, Dual-Cam only)
+// AeSyncNode (Seq1: NORMAL fast AE -> Seq2: LOW AWB/CCM coupling & damping)
 // ============================================================================
 AeSyncNode::AeSyncNode(ThreeASyncController* ctrl,
                        const ColorShadingCorrector* tele_lsc,
@@ -60,12 +71,26 @@ CamResult AeSyncNode::Execute(core::NodeExecContext& ctx) {
     const bool has_al =
         ctx.sticky_props && ctx.sticky_props->Get(core::PropertyId::kPropSpatialAlignment, al) && al.valid;
 
-    AeSyncProperty prop{};
-    CamResult r = ctrl_->ComputeMasterDecision(*frame_, prop.full_decision,
-                                               has_al ? &al : nullptr, tele_lsc_);
-    prop.valid = CAM_SUCCEEDED(r);
+    ae_prop_ = AeSyncProperty{};
+    CamResult r = ctrl_->ComputeMasterAeFast(*frame_, ae_prop_.full_decision, ae_stage_,
+                                             has_al ? &al : nullptr, tele_lsc_);
+    ae_prop_.valid = CAM_SUCCEEDED(r);
+    ae_prop_.awb_ccm_finalized = false;
     if (ctx.req_props) {
-        ctx.req_props->Publish(core::PropertyId::kPropAeDecision, prop);
+        ctx.req_props->Publish(core::PropertyId::kPropAeDecision, ae_prop_);
+    }
+    return r;
+}
+
+CamResult AeSyncNode::ExecuteSeq2(core::NodeExecContext& ctx) {
+    if (!ctrl_ || !ae_stage_.valid) {
+        return CAM_RESULT_SCENE_NOT_MATCHED;
+    }
+    CamResult r = ctrl_->ComputeMasterAwbCcmCoupling(ae_stage_, ae_prop_.full_decision);
+    ae_prop_.valid = CAM_SUCCEEDED(r);
+    ae_prop_.awb_ccm_finalized = true;
+    if (ctx.req_props) {
+        ctx.req_props->Publish(core::PropertyId::kPropAeDecision, ae_prop_);
     }
     return r;
 }
@@ -76,6 +101,7 @@ CamResult AeSyncNode::Execute(core::NodeExecContext& ctx) {
 AwbSyncNode::AwbSyncNode(ThreeASyncController* ctrl) : ctrl_(ctrl) {}
 
 CamResult AwbSyncNode::Execute(core::NodeExecContext& ctx) {
+    CAM_TRACE_SCOPE(TRACE_MASK_3A_DETAIL, "AwbSync::Apply");
     AwbSyncProperty awb{};
     if (!ctrl_ || ctrl_->GetMode() != domain::ThreeASyncMode::MASTER_SLAVE_ALL) {
         if (ctx.req_props) {
@@ -122,16 +148,19 @@ CamResult Slave3AIpcNode::Execute(core::NodeExecContext& ctx) {
     SceneEvalAction ev_action{};
     if (ctx.req_props && ctx.req_props->Get(core::PropertyId::kPropSceneEvAction, ev_action)) {
         if (ev_action.should_apply_ev && master_ev_fn_) {
+            CAM_TRACE_SCOPE(TRACE_MASK_3A_DETAIL, "Slave3AIpc::MasterEvIpc");
             (void)master_ev_fn_(ev_action.target_ev);
         }
         if (scene_action_fn_ &&
             (ev_action.decision == domain::SceneDecision::BACKLIGHT ||
              ev_action.decision == domain::SceneDecision::NIGHT)) {
+            CAM_TRACE_SCOPE(TRACE_MASK_3A_DETAIL, "Slave3AIpc::SceneActionHooks");
             scene_action_fn_(ev_action);
         }
     }
 
     if (post_ipc_fn_) {
+        CAM_TRACE_SCOPE(TRACE_MASK_3A_DETAIL, "Slave3AIpc::PostIpcCb");
         post_ipc_fn_();
     }
 
@@ -144,34 +173,65 @@ CamResult Slave3AIpcNode::Execute(core::NodeExecContext& ctx) {
         return CAM_RESULT_SCENE_NOT_MATCHED;
     }
     AwbSyncProperty awb{};
-    if (ctx.req_props->Get(core::PropertyId::kPropAwbDecision, awb) && awb.active) {
-        ae.full_decision.target_ctrl.manual_awb = awb.manual_awb;
-        ae.full_decision.target_ctrl.apply_ccm = awb.apply_ccm;
-        for (int i = 0; i < 4; ++i) ae.full_decision.target_ctrl.awb_gains[i] = awb.awb_gains[i];
-        for (int i = 0; i < 9; ++i) ae.full_decision.target_ctrl.ccm[i] = awb.ccm[i];
+    if (ctx.req_props->Get(core::PropertyId::kPropAwbDecision, awb)) {
+        if (!awb.active) {
+            ae.full_decision.target_ctrl.manual_awb = false;
+            ae.full_decision.target_ctrl.apply_ccm = false;
+        } else if (!ae.awb_ccm_finalized) {
+            ae.full_decision.target_ctrl.manual_awb = awb.manual_awb;
+            ae.full_decision.target_ctrl.apply_ccm = awb.apply_ccm;
+            for (int i = 0; i < 4; ++i) ae.full_decision.target_ctrl.awb_gains[i] = awb.awb_gains[i];
+            for (int i = 0; i < 9; ++i) ae.full_decision.target_ctrl.ccm[i] = awb.ccm[i];
+        }
     }
 
+    CAM_TRACE_SCOPE(TRACE_MASK_3A_DETAIL, "Slave3AIpc::ApplySlaveHw");
     CamResult r = ctrl_->ApplySlaveControl(ae.full_decision);
     return (r == CAM_RESULT_E_NOT_SUPPORTED) ? CAM_RESULT_SUCCESS : r;
 }
 
 // ============================================================================
-// ZoomSatAlignNode (BACKGROUND, Detached Side-Branch)
+// ZoomSatAlignNode (Seq1: NORMAL matrix ready + ROI copy -> Seq2: BACKGROUND ORB)
 // ============================================================================
 ZoomSatAlignNode::ZoomSatAlignNode(ZoomSatController* zoom_sat,
                                    std::shared_ptr<domain::SyncedDualFrame> frame)
     : zoom_sat_(zoom_sat), frame_(std::move(frame)) {}
 
 CamResult ZoomSatAlignNode::Execute(core::NodeExecContext& ctx) {
-    if (!zoom_sat_ || !frame_ || !frame_->wide.HasValidPixels() || !frame_->tele.HasValidPixels()) {
+    CAM_TRACE_SCOPE(TRACE_MASK_SAT_DETAIL, "SAT::LockMatrixReady");
+    if (!zoom_sat_) {
+        frame_.reset();
         return CAM_RESULT_SCENE_NOT_MATCHED;
     }
-    // Release SyncedDualFrame (and Wide/Tele NvBuf DMA-BUF ring slots!) immediately once
-    // OnlineSpatialAligner copies the tiny 36KB gray ROIs (<0.25ms), well before ORB runs.
+    // 1. Publish current locked spatial alignment & fusion parameters immediately in Seq1
+    const auto locked_al = zoom_sat_->GetAlignment();
+    if (locked_al.valid) {
+        if (ctx.req_props) {
+            ctx.req_props->Publish(core::PropertyId::kPropSpatialAlignment, locked_al);
+        }
+        if (ctx.sticky_props) {
+            ctx.sticky_props->Publish(core::PropertyId::kPropSpatialAlignment, locked_al);
+        }
+    }
+
+    if (!frame_ || !frame_->wide.HasValidPixels() || !frame_->tele.HasValidPixels()) {
+        frame_.reset();
+        return CAM_RESULT_SCENE_NOT_MATCHED;
+    }
+
+    // 2. Copy tiny 36KB gray ROIs (<0.25ms) and release SyncedDualFrame (Wide/Tele NvBuf DMA-BUF
+    //    ring slots) IMMEDIATELY before Seq2 enters the BACKGROUND queue!
     auto local_frame = std::move(frame_);
-    CamResult r = zoom_sat_->OnSyncedFrame(
-        *local_frame, false, [&local_frame]() { local_frame.reset(); });
+    CamResult r = zoom_sat_->PrepareSpatialAlignSeq1(*local_frame, align_job_, false);
     local_frame.reset();
+    return CAM_IS_DEGRADED(r) ? CAM_RESULT_SUCCESS : r;
+}
+
+CamResult ZoomSatAlignNode::ExecuteSeq2(core::NodeExecContext& ctx) {
+    if (!zoom_sat_ || !align_job_.ready) {
+        return CAM_RESULT_SCENE_NOT_MATCHED;
+    }
+    CamResult r = zoom_sat_->RunSpatialAlignSeq2(align_job_);
     if (ctx.sticky_props) {
         const auto al = zoom_sat_->GetAlignment();
         if (al.valid) {
@@ -179,6 +239,16 @@ CamResult ZoomSatAlignNode::Execute(core::NodeExecContext& ctx) {
         }
     }
     return CAM_IS_DEGRADED(r) ? CAM_RESULT_SUCCESS : r;
+}
+
+// ============================================================================
+// Hal3ResultJoinNode (NORMAL)
+// ============================================================================
+Hal3ResultJoinNode::Hal3ResultJoinNode(CamResult sync_status) : sync_status_(sync_status) {}
+
+CamResult Hal3ResultJoinNode::Execute(core::NodeExecContext& /*ctx*/) {
+    CAM_TRACE_SCOPE(TRACE_MASK_HAL3, "Hal3ResultJoin::Finalize");
+    return sync_status_;
 }
 
 // ============================================================================

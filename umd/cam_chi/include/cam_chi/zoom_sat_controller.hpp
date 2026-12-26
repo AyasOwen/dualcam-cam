@@ -168,6 +168,14 @@ public:
                             bool force_align = false,
                             const std::function<void()>& on_frames_consumed = nullptr);
 
+    // Multi-stage CamX DRQ split for ZoomSatAlignNode:
+    //   Seq1 (NORMAL)    : Lock current alignment/fusion matrix + copy 36KB gray ROI (<0.25ms)
+    //   Seq2 (BACKGROUND): Heavy ORB/KNN/RANSAC similarity fit + learned_scale_ update
+    CamResult PrepareSpatialAlignSeq1(const domain::SyncedDualFrame& frame,
+                                      OnlineSpatialAligner::PreparedAlignJob& out_job,
+                                      bool force_align = false);
+    CamResult RunSpatialAlignSeq2(const OnlineSpatialAligner::PreparedAlignJob& job);
+
     // Render continuous aligned Zoom frame (Wide -> aligned cross-fade -> Tele) into BGR canvas
     CamResult RenderZoomFrame(const domain::SyncedDualFrame& frame,
                               int out_width,

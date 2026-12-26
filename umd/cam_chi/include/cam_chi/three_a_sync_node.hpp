@@ -25,6 +25,33 @@ struct ThreeASyncDecision {
 };
 
 /**
+ * @brief Intermediate per-frame handoff state between AeSyncNode::Seq1 (fast AE decision)
+ * and AeSyncNode::Seq2 (AWB/CCM coupling & damping smoothing).
+ */
+struct ThreeAAeStageState {
+    bool valid{false};
+    bool early_done{false};
+    bool throttled{false};
+    bool yuv_valid{false};
+    bool aligned_overlap{false};
+    bool has_lsc_lut{false};
+    bool feedback_settled{false};
+    bool ae_trim_adjusted{false};
+    bool converged{false};
+    domain::ThreeASyncMode mode{domain::ThreeASyncMode::OFF};
+    domain::FrameMetadata wm{};
+    domain::FrameMetadata tm{};
+    domain::Sensor3ACapability cap{};
+    uint64_t now_us{0};
+    uint64_t tgt_exp{10000000ULL};
+    float tgt_gain{1.0f};
+    float tgt_isp{1.0f};
+    float y_delta{0.0f};
+    float cb_delta{0.0f};
+    float cr_delta{0.0f};
+};
+
+/**
  * @brief Dual-Cam Master-Slave 3A Synchronization Controller (CHI 3A Sync Node).
  *
  * Designed as two decoupled DRQ stages:
@@ -116,13 +143,24 @@ public:
     // Reset closed-loop WB trims back to 1.0 (e.g. immediately after CAM1 LSC calibration)
     void ResetWbTrims();
 
-    // Stage 1 (DRQ Node: 3ASyncMaster). Optional SpatialAlignment enables exact
-    // matched-object overlap sampling; optional ColorShadingCorrector applies inverse LSC
+    // Stage 1 (DRQ Node: AeSync::Seq1 + Seq2 unified helper). Optional SpatialAlignment enables
+    // exact matched-object overlap sampling; optional ColorShadingCorrector applies inverse LSC
     // to sparse Tele YUV samples (~1us) so 3A Sync AWB sees color-corrected Tele!
     CamResult ComputeMasterDecision(const domain::SyncedDualFrame& frame,
                                     ThreeASyncDecision& out_decision,
                                     const domain::SpatialAlignment* alignment = nullptr,
                                     const ColorShadingCorrector* tele_lsc = nullptr);
+
+    // Multi-stage CamX DRQ split for AeSyncNode:
+    //   Seq1 (NORMAL): Fast overlap YUV + AE exposure/gain/slew decision -> publishes kPropAeDecision
+    //   Seq2 (LOW)   : AWB/CCM closed-loop coupling, damping smoothing & final deadband commit
+    CamResult ComputeMasterAeFast(const domain::SyncedDualFrame& frame,
+                                  ThreeASyncDecision& out_decision,
+                                  ThreeAAeStageState& out_stage,
+                                  const domain::SpatialAlignment* alignment = nullptr,
+                                  const ColorShadingCorrector* tele_lsc = nullptr);
+    CamResult ComputeMasterAwbCcmCoupling(const ThreeAAeStageState& stage,
+                                          ThreeASyncDecision& inout_decision);
 
     // Stage 2 (DRQ Node: 3ASyncSlave)
     CamResult ApplySlaveControl(const ThreeASyncDecision& decision);

@@ -21,11 +21,39 @@ namespace cam::application {
  */
 class OnlineSpatialAligner {
 public:
+    struct PreparedAlignJob {
+        bool ready{false};
+        bool use_fast_track{false};
+        uint64_t now_us{0};
+        uint64_t start_us{0};
+        int wide_w{0};
+        int wide_h{0};
+        int tele_w{0};
+        int tele_h{0};
+        int crop_tier{0};
+        int roi_x{0};
+        int roi_y{0};
+        int roi_w{0};
+        int roi_h{0};
+        int work_w{256};
+        int work_h{144};
+    };
+
     OnlineSpatialAligner();
     ~OnlineSpatialAligner();
 
     // Lock-free fast check: true only when rate-limit interval has elapsed (avoids 60Hz DRQ churn)
     bool ShouldRunNow(bool zoom_active) const noexcept;
+
+    // Multi-stage CamX DRQ split for ZoomSatAlignNode:
+    //   Seq1 (NORMAL)    : Throttle check + 36KB gray ROI copy (<0.25ms) -> caller releases DMA-BUF!
+    //   Seq2 (BACKGROUND): Heavy ORB + KNN + Undistort/RANSAC + matrix commit (zero DMA-BUF held!)
+    CamResult PrepareGrayRois(const domain::FrameBuffer& wide,
+                              const domain::FrameBuffer& tele,
+                              PreparedAlignJob& out_job,
+                              bool force_now = false,
+                              bool zoom_active = false);
+    CamResult RunPreparedMatch(const PreparedAlignJob& job);
 
     // Run one alignment step on a synced Wide+Tele NV12 pair (adaptive rate-limit:
     // 0.5Hz when locked & zoom=1.0x, 2Hz when locked & zooming, ~6.7Hz when searching).

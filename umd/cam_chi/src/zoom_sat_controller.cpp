@@ -3799,6 +3799,30 @@ CamResult ZoomSatController::OnSyncedFrame(const domain::SyncedDualFrame& frame,
     return r;
 }
 
+CamResult ZoomSatController::PrepareSpatialAlignSeq1(const domain::SyncedDualFrame& frame,
+                                                     OnlineSpatialAligner::PreparedAlignJob& out_job,
+                                                     bool force_align) {
+    out_job = OnlineSpatialAligner::PreparedAlignJob{};
+    if (!frame.wide.HasValidPixels() || !frame.tele.HasValidPixels()) {
+        return CAM_RESULT_SCENE_NOT_MATCHED;
+    }
+    return aligner_.PrepareGrayRois(
+        frame.wide, frame.tele, out_job, force_align, IsSpatialAlignZoomActive());
+}
+
+CamResult ZoomSatController::RunSpatialAlignSeq2(const OnlineSpatialAligner::PreparedAlignJob& job) {
+    if (!job.ready) {
+        return CAM_RESULT_SCENE_NOT_MATCHED;
+    }
+    CamResult r = aligner_.RunPreparedMatch(job);
+    const auto al = aligner_.GetAlignment();
+    if (al.valid && al.scale >= 1.15f && al.scale <= 9.5f) {
+        std::lock_guard<std::mutex> lock(state_mtx_);
+        learned_scale_ = al.scale;
+    }
+    return r;
+}
+
 CamResult ZoomSatController::MatchTransitionTone(cv::Mat& wide_view,
                                                  cv::Mat& tele_view,
                                                  const cv::Mat& tele_valid_small,
