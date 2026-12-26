@@ -243,17 +243,28 @@ public:
     }
 
     void ReleaseIdleBuffers() noexcept {
+        TrimIdleBuffers(0U);
+    }
+
+    void TrimIdleBuffers(size_t max_keep) noexcept {
         std::vector<std::unique_ptr<LocalPreviewFrame>> to_free;
         {
             std::lock_guard<std::mutex> lk(mtx_);
-            to_free.swap(free_list_);
-            for (const auto& up : to_free) {
+            while (free_list_.size() > max_keep) {
+                auto up = std::move(free_list_.back());
+                free_list_.pop_back();
                 if (up && up->bgr_data.capacity() > 0U) {
                     UnpinAddressLocked(up->bgr_data.data());
                 }
+                to_free.push_back(std::move(up));
             }
         }
         to_free.clear();
+    }
+
+    size_t PooledCount() const noexcept {
+        std::lock_guard<std::mutex> lk(mtx_);
+        return free_list_.size();
     }
 
     void Shutdown() noexcept {

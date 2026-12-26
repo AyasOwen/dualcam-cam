@@ -46,6 +46,9 @@ public:
     // Called from PreviewStream consumer (<3us, pure shared_ptr push, zero pixel copy)
     void PushZslFrame(const std::shared_ptr<domain::SyncedDualFrame>& frame);
     void ClearZsl();
+    // Reclaim idle HDR/encode scratch buffers when no capture job is active (0 S8 contention)
+    void ReleaseIdleScratch() noexcept;
+    size_t GetScratchCapacityBytes() const noexcept;
 
     // Pure algorithmic ZSL best-frame selector (exposed for unit testing)
     static CamResult SelectBestZslFrame(

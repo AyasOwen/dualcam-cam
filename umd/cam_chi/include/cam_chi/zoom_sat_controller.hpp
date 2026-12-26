@@ -40,6 +40,27 @@ public:
 
     // Total reserved capacity of reusable SAT scratch buffers (unit-testable zero-churn & cooldown audit)
     size_t GetScratchCapacityBytes() const noexcept;
+    // Reclaim idle dual-cam/cross-fade scratch buffers on SINGLE_* standby cooldown (release_all=true at 1.0x)
+    void ReleaseTransientScratch(bool release_all) noexcept;
+
+    // Hot-standby zoom cooldown (5.5s, no 800ms extreme clamp; preserves SetCooldownMs(0) for tests)
+    static constexpr uint32_t kZoomHotStandbyCooldownMs = 5500U;
+    static constexpr uint32_t kForcedFusionFrames = 4U;
+    static uint32_t ComputeEffectiveCooldownMs(uint32_t configured_ms,
+                                               bool recent_zoom_trigger) noexcept;
+
+    // Configure minimum forced FUSION frames across SAT handoff (default 4 when smooth_ms > 0).
+    void SetMinFusionFrames(uint32_t frames) noexcept;
+    uint32_t GetMinFusionFrames() const noexcept;
+
+    struct TransitionStep {
+        bool forced_fusion{false};
+        float alpha{0.0f};
+        float render_zoom{1.0f};
+    };
+    // Idempotent per-frame (wide.seq, tele.seq) forced-fusion & boundary-hold stepper
+    // (invoked in StreamDispatchNode for Perfetto MasterCam_Source=1 and in RenderZoomFrame).
+    TransitionStep StepFrameTransition(const domain::SyncedDualFrame& frame) const noexcept;
 
     CamResult SetSmoothDurationMs(uint32_t smooth_ms);
     uint32_t GetSmoothDurationMs() const noexcept { return smooth_ms_.load(std::memory_order_relaxed); }
@@ -277,11 +298,30 @@ private:
     mutable float wide_ref_p05_{-1.0f};
     mutable uint64_t wide_ref_p05_ts_us_{0};
     std::atomic<bool> power_save_{true};
-    std::atomic<uint32_t> cooldown_ms_{2500};
+    std::atomic<uint32_t> cooldown_ms_{kZoomHotStandbyCooldownMs};
+    std::atomic<uint32_t> min_fusion_frames_{kForcedFusionFrames};
+    std::atomic<bool> min_fusion_explicit_{false};
     std::atomic<uint64_t> last_zoom_change_us_{0};
     std::atomic<domain::MainCameraSource> main_source_{domain::MainCameraSource::AUTO_SAT};
     mutable std::atomic<bool> pure_tele_latched_{false};
     mutable std::atomic<float> last_ghost_ratio_{0.0f};
+    struct ForcedFusionState {
+        bool has_prev{false};
+        int prev_dom_cam{0};       // 0=WIDE, 1=TELE
+        bool prev_in_fusion{false};
+        int natural_fusion_frames{0};
+        bool active{false};
+        int direction{0};          // +1 = WIDE->TELE, -1 = TELE->WIDE
+        int total_frames{4};
+        int step_index{0};
+        uint64_t last_w_seq{0};
+        uint64_t last_t_seq{0};
+        uint64_t waiting_partner_since_us{0};
+        float active_alpha{0.0f};
+        float active_zoom{1.0f};
+    };
+    mutable std::mutex fusion_mtx_;
+    mutable ForcedFusionState fusion_{};
     mutable std::mutex state_mtx_;
     std::string lens_profile_;
     float ramp_start_zoom_{1.0f};

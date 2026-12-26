@@ -275,6 +275,9 @@ CamResult StreamDispatchNode::Execute(core::NodeExecContext& ctx) {
 
     // Emit monotonic logical MasterCam_Frame (fixes physical seq scale drop on WIDE->TELE switch!)
     // alongside MasterCam_Source (0=WIDE, 1=FUSION, 2=TELE) & SlaveCam_Active (0=OFF, 1=WARMUP, 2=SYNCED)
+    if (zoom_sat_) {
+        (void)zoom_sat_->StepFrameTransition(*frame_);
+    }
     const auto zstats = zoom_sat_ ? zoom_sat_->GetStats(power_mode_) : domain::ZoomSatStats{};
     const bool has_w = frame_->wide.HasValidPixels();
     const bool has_t = frame_->tele.HasValidPixels();

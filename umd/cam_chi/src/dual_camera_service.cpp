@@ -1174,9 +1174,27 @@ CamResult DualCameraService::ExecutePowerModeLocked(domain::SensorPowerMode mode
     if (prev_mode == domain::SensorPowerMode::DUAL_SYNC &&
         (mode == domain::SensorPowerMode::SINGLE_WIDE ||
          mode == domain::SensorPowerMode::SINGLE_TELE)) {
-        std::lock_guard<std::mutex> lock(jpeg_cache_mtx_);
-        cached_jpeg_.clear();
-        cached_jpeg_.shrink_to_fit();
+        {
+            std::lock_guard<std::mutex> lock(jpeg_cache_mtx_);
+            cached_jpeg_.clear();
+            cached_jpeg_.shrink_to_fit();
+        }
+        if (zoom_sat_) {
+            const bool idle_1x =
+                (mode == domain::SensorPowerMode::SINGLE_WIDE &&
+                 zoom_sat_->GetTargetZoomRatio() <= 1.05f);
+            zoom_sat_->ReleaseTransientScratch(idle_1x);
+        }
+        if (tele_lsc_ && mode == domain::SensorPowerMode::SINGLE_WIDE) {
+            tele_lsc_->ReleaseExpandedCache();
+        }
+        if (photo_capture_) {
+            photo_capture_->ReleaseIdleScratch();
+        }
+        if (preview_frame_pool_ && !local_preview_rec_active_.load(std::memory_order_acquire)) {
+            preview_frame_pool_->TrimIdleBuffers(HasPreviewDemand() ? 2U : 0U);
+        }
+        (void)::malloc_trim(0);
     }
     degraded_.store(CAM_IS_DEGRADED(res), std::memory_order_relaxed);
     return res;
@@ -2953,6 +2971,25 @@ CamResult DualCameraService::SetLocalPreviewRecording(bool enable, std::string* 
         rec_frames = preview_rec_frames_;
         rec_w = preview_rec_w_;
         rec_h = preview_rec_h_;
+        // Reclaim ~2.4MB recording scratch buffers immediately when recording stops
+        std::vector<char>().swap(preview_rec_io_buf_);
+        preview_rec_i420_.release();
+        std::vector<uint8_t>().swap(preview_rec_uv_buf_);
+    }
+    if (!HasPreviewDemand()) {
+        preview_handoff_q_.Clear();
+        {
+            std::lock_guard<std::mutex> plock(preview_frame_mtx_);
+            latest_preview_frame_.reset();
+            local_preview_ts_head_ = 0U;
+            local_preview_ts_count_ = 0U;
+            local_preview_fps_ = 0.0;
+        }
+        if (preview_frame_pool_) {
+            preview_frame_pool_->ReleaseIdleBuffers();
+        }
+    } else if (preview_frame_pool_) {
+        preview_frame_pool_->TrimIdleBuffers(2U);
     }
     if (!closed_path.empty() && rec_frames > 0) {
         std::ofstream meta(closed_path + ".meta.txt");

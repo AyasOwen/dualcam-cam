@@ -108,6 +108,31 @@ void PhotoCaptureService::ClearZsl() {
     zsl_ring_.clear();
 }
 
+void PhotoCaptureService::ReleaseIdleScratch() noexcept {
+    std::lock_guard<std::mutex> lock(job_mtx_);
+    if (job_in_progress_ || has_pending_job_) {
+        return;
+    }
+    work_bgr_.release();
+    std::vector<uint8_t>().swap(work_jpg_);
+    std::vector<cv::Mat>().swap(work_aeb_bgr_);
+    work_mertens_.Release();
+}
+
+size_t PhotoCaptureService::GetScratchCapacityBytes() const noexcept {
+    std::lock_guard<std::mutex> lock(job_mtx_);
+    size_t bytes = work_jpg_.capacity() + work_mertens_.slab.capacity();
+    if (!work_bgr_.empty()) {
+        bytes += work_bgr_.total() * work_bgr_.elemSize();
+    }
+    for (const auto& m : work_aeb_bgr_) {
+        if (!m.empty()) {
+            bytes += m.total() * m.elemSize();
+        }
+    }
+    return bytes;
+}
+
 CamResult PhotoCaptureService::FuseMertensFast(const std::vector<cv::Mat>& bgr_list,
                                                cv::Mat& out_bgr) {
     MertensScratch local_scratch;
@@ -600,10 +625,19 @@ void PhotoCaptureService::WorkerLoop() {
         CaptureJob job{};
         {
             std::unique_lock<std::mutex> lock(job_mtx_);
-            job_cv_.wait(lock, [this]() {
+            const bool woke = job_cv_.wait_for(lock, std::chrono::milliseconds(3000), [this]() {
                 return has_pending_job_ || !running_.load(std::memory_order_relaxed);
             });
             if (!running_.load(std::memory_order_relaxed)) break;
+            if (!woke && !has_pending_job_ && !job_in_progress_) {
+                // Reclaim ~18MB HDR/encode scratch once idle >3s (zero back-to-back S8 contention!)
+                work_bgr_.release();
+                std::vector<uint8_t>().swap(work_jpg_);
+                std::vector<cv::Mat>().swap(work_aeb_bgr_);
+                work_mertens_.Release();
+                continue;
+            }
+            if (!has_pending_job_) continue;
             job = std::move(pending_job_);
             has_pending_job_ = false;
             job_in_progress_ = true;

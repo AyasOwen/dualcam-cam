@@ -129,6 +129,8 @@ public:
                                   const uint8_t lut[256]) noexcept;
 
     domain::LscStatus GetStatus() const;
+    void ReleaseExpandedCache() noexcept;
+    size_t GetExpandedCacheBytes() const noexcept;
     uint64_t GetGainCacheHits() const noexcept { return gain_cache_hits_.load(std::memory_order_relaxed); }
     uint64_t GetGainCacheMisses() const noexcept { return gain_cache_misses_.load(std::memory_order_relaxed); }
 

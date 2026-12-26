@@ -166,6 +166,10 @@ public:
     CamResult ApplySlaveControl(const ThreeASyncDecision& decision);
 
     domain::ThreeASyncStats GetStats() const;
+    bool IsHwLocked() const noexcept {
+        std::lock_guard<std::mutex> lock(mtx_);
+        return hw_locked_;
+    }
 
 private:
     static uint64_t SteadyNowUs();
@@ -183,6 +187,10 @@ private:
     mutable std::mutex mtx_;
     bool hw_locked_{false};
     bool master_seeded_locked_{false};
+    bool slave_seeded_pending_{false};
+    domain::Sensor3AControl pending_slave_seed_{};
+    domain::Sensor3AControl pending_master_seed_{};
+    uint64_t wake_fast_converge_until_us_{0};
     bool standalone_tele_relay_{false};
     float standalone_target_y_{122.0f};
     float standalone_base_awb_[4]{1.0f, 1.0f, 1.0f, 1.0f};
