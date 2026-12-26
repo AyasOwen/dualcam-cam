@@ -76,6 +76,160 @@ FRAME_TRACKS = [
     "LocalPreview_Frame",
 ]
 
+# CamX DRQ 3.0 multi-stage Seq span patterns (semicolon-delimited for Android atrace S|pid|name|cookie safety):
+#   DRQ::Exec[AeSync::Seq1;req=42;blocker=SyncFrame_Fence]
+#   DRQ::SchedDelay[AeSync::Seq2;req=42;blocker=AeSync::Seq1]
+#   DRQ::WaitDep[StreamDispatch::Seq1;req=42;blocker=SceneAnalysis::Seq1]
+# Plus backward-compatible legacy DRQ::Exec[Node] / DRQ_WaitDep::Node patterns.
+DRQ_SPAN_RE = re.compile(
+    r"^DRQ::(?P<phase>Exec|SchedDelay|WaitDep)\[(?P<body>[^\]]+)\]$"
+)
+DRQ_LEGACY_WAIT_RE = re.compile(r"^DRQ_WaitDep::(?P<node>.+)$")
+
+
+def parse_drq_span(name: str):
+    """Parse DRQ::(Exec|SchedDelay|WaitDep)[Node::Seq;req=...;blocker=...] metadata."""
+    m = DRQ_SPAN_RE.match(name)
+    if m:
+        phase = m.group("phase")
+        parts = re.split(r"[;|]", m.group("body"))
+        node_seq = parts[0].strip()
+        if "::" not in node_seq:
+            node_seq = f"{node_seq}::Seq1"
+        req_id = None
+        blocker = "NONE"
+        for p in parts[1:]:
+            if p.startswith("req="):
+                try:
+                    req_id = int(p[4:])
+                except ValueError:
+                    pass
+            elif p.startswith("blocker="):
+                blocker = p[8:].strip() or "NONE"
+        return {"phase": phase, "node_seq": node_seq, "req_id": req_id, "blocker": blocker}
+    m_leg = DRQ_LEGACY_WAIT_RE.match(name)
+    if m_leg:
+        node = m_leg.group("node").strip()
+        node_seq = node if "::" in node else f"{node}::Seq1"
+        return {"phase": "WaitDep", "node_seq": node_seq, "req_id": None, "blocker": "UNKNOWN"}
+    return None
+
+
+def analyze_drq_seq_slices(rel_slices: list) -> dict:
+    """Aggregate CamX DRQ Node::Seq Exec, SchedDelay, WaitDep blockers, and blocker chains."""
+    exec_durs = defaultdict(list)
+    exec_blockers = defaultdict(lambda: defaultdict(int))
+    sched_durs = defaultdict(list)
+    wait_durs = defaultdict(list)         # (node_seq, blocker) -> [ms]
+    node_wait_by_blocker = defaultdict(lambda: defaultdict(list))  # node_seq -> blocker -> [ms]
+
+    for _st, _en, d_us, _k, nm in rel_slices:
+        info = parse_drq_span(nm)
+        if not info:
+            continue
+        d_ms = d_us / 1000.0
+        phase = info["phase"]
+        ns = info["node_seq"]
+        blk = info["blocker"]
+        if phase == "Exec":
+            exec_durs[ns].append(d_ms)
+            if blk and blk != "NONE":
+                exec_blockers[ns][blk] += 1
+        elif phase == "SchedDelay":
+            sched_durs[ns].append(d_ms)
+        elif phase == "WaitDep":
+            wait_durs[(ns, blk)].append(d_ms)
+            node_wait_by_blocker[ns][blk].append(d_ms)
+
+    exec_top = []
+    for ns, durs in exec_durs.items():
+        top_blk = "NONE"
+        if exec_blockers[ns]:
+            top_blk = max(exec_blockers[ns].items(), key=lambda kv: kv[1])[0]
+        exec_top.append({
+            "node_seq": ns,
+            "count": len(durs),
+            "avg_ms": round(sum(durs) / len(durs), 3),
+            "p95_ms": round(percentile(durs, 0.95), 3),
+            "max_ms": round(max(durs), 3),
+            "total_ms": round(sum(durs), 3),
+            "top_blocker": top_blk,
+        })
+    exec_top.sort(key=lambda x: (-x["max_ms"], -x["total_ms"], x["node_seq"]))
+
+    sched_summary = []
+    for ns, durs in sched_durs.items():
+        sched_summary.append({
+            "node_seq": ns,
+            "count": len(durs),
+            "avg_ms": round(sum(durs) / len(durs), 3),
+            "p95_ms": round(percentile(durs, 0.95), 3),
+            "max_ms": round(max(durs), 3),
+        })
+    sched_summary.sort(key=lambda x: (-x["max_ms"], -x["avg_ms"], x["node_seq"]))
+
+    wait_summary = []
+    dominant_blocker = {}  # node_seq -> (blocker, max_ms)
+    for (ns, blk), durs in wait_durs.items():
+        mx = max(durs)
+        wait_summary.append({
+            "node_seq": ns,
+            "blocker": blk,
+            "count": len(durs),
+            "avg_ms": round(sum(durs) / len(durs), 3),
+            "p95_ms": round(percentile(durs, 0.95), 3),
+            "max_ms": round(mx, 3),
+            "total_ms": round(sum(durs), 3),
+        })
+        prev = dominant_blocker.get(ns)
+        if prev is None or mx > prev[1]:
+            dominant_blocker[ns] = (blk, mx)
+    wait_summary.sort(key=lambda x: (-x["max_ms"], -x["total_ms"], x["node_seq"]))
+
+    # Also fold Exec top_blocker as fallback edge when WaitDep was 0 (e.g. Seq2 <- Seq1)
+    for item in exec_top:
+        ns = item["node_seq"]
+        blk = item["top_blocker"]
+        if ns not in dominant_blocker and blk and blk != "NONE":
+            dominant_blocker[ns] = (blk, 0.0)
+
+    # Reconstruct multi-hop blocker chains (starting from highest-wait sinks)
+    blocker_chains = []
+    seen_chains = set()
+    for w in wait_summary[:10]:
+        start_ns = w["node_seq"]
+        chain = [start_ns]
+        visited = {start_ns}
+        cur = w["blocker"]
+        while cur and cur != "NONE" and cur != "UNKNOWN":
+            # Split compound initial blockers ("A+B") on first hop only
+            first_hop = cur.split("+", 1)[0]
+            chain.append(first_hop)
+            if first_hop in visited:
+                break
+            visited.add(first_hop)
+            nxt = dominant_blocker.get(first_hop)
+            cur = nxt[0] if nxt else ""
+        chain_str = " <- ".join(chain)
+        if chain_str in seen_chains:
+            continue
+        seen_chains.add(chain_str)
+        blocker_chains.append({
+            "node_seq": start_ns,
+            "blocker": w["blocker"],
+            "wait_max_ms": w["max_ms"],
+            "wait_avg_ms": w["avg_ms"],
+            "hops": len(chain) - 1,
+            "chain": chain_str,
+        })
+
+    return {
+        "exec_top": exec_top,
+        "sched_delay": sched_summary,
+        "wait_dep_blockers": wait_summary,
+        "blocker_chains": blocker_chains,
+    }
+
 # Linux task prev_state bitmask decoding
 def decode_prev_state(state: int) -> str:
     low = state & 0xFF
@@ -288,12 +442,13 @@ def parse_pftrace(path: str):
 
 
 def parse_json_trace(path: str):
-    """Parse fallback Chrome JSON trace (slices + counters only; no kernel sched_switch)."""
+    """Parse fallback Chrome JSON trace (X, B/E, b/e slices + C counters; no kernel sched_switch)."""
     with open(path, "r", encoding="utf-8", errors="ignore") as f:
         raw = json.load(f)
     events = raw.get("traceEvents", raw) if isinstance(raw, dict) else raw
     counters = []
     slices = []
+    slices_raw = []
     tid_names = {}
     for ev in events:
         if not isinstance(ev, dict):
@@ -317,11 +472,19 @@ def parse_json_trace(path: str):
         elif ph == "X":
             dur = float(ev.get("dur", 0.0))
             slices.append((ts, ts + dur, dur, tid, name))
+        elif ph == "B":
+            slices_raw.append((ts, tid, "B", name))
+        elif ph == "E":
+            slices_raw.append((ts, tid, "E", name))
+        elif ph == "b":
+            slices_raw.append((ts, str(ev.get("id", tid)), "S", name))
+        elif ph == "e":
+            slices_raw.append((ts, str(ev.get("id", tid)), "F", name))
     return {
         "format": "json",
         "counters": counters,
         "slices_precomputed": slices,
-        "slices_raw": [],
+        "slices_raw": slices_raw,
         "switches_by_cpu": {},
         "wakings_by_cpu": {},
         "tid_names": tid_names,
@@ -463,13 +626,14 @@ def load_correlated_logs(log_path: str,
 
 
 def build_slices(parsed: dict):
-    """Pair B/E and S/F events into (start_us, end_us, dur_us, key, name)."""
-    if "slices_precomputed" in parsed:
-        return parsed["slices_precomputed"]
-    slices_raw = sorted(parsed["slices_raw"], key=lambda x: x[0])
+    """Pair B/E and S/F events into (start_us, end_us, dur_us, key, name), plus precomputed X."""
+    out = list(parsed.get("slices_precomputed", []))
+    raw = parsed.get("slices_raw") or []
+    if not raw:
+        return out
+    slices_raw = sorted(raw, key=lambda x: x[0])
     stacks = defaultdict(list)
     async_open = {}
-    out = []
     for ts_us, key, ph, name in slices_raw:
         if ph == "B":
             stacks[key].append((ts_us, name))
@@ -827,11 +991,16 @@ def analyze_trace(path: str,
             in_power_transition(rel_us),
         ))
 
-    # Relative slices & per-slice summary
+    # Relative slices & per-slice summary (group DRQ::*[Node::Seq|req=...|blocker=...] cleanly)
     rel_slices = [(s - t0_us, e - t0_us, d, k, nm) for s, e, d, k, nm in slices]
     by_slice = defaultdict(list)
     for st, en, d_us, _, nm in rel_slices:
-        by_slice[nm].append(d_us / 1000.0)
+        drq_info = parse_drq_span(nm)
+        if drq_info:
+            agg_nm = f"DRQ::{drq_info['phase']}[{drq_info['node_seq']}]"
+        else:
+            agg_nm = nm
+        by_slice[agg_nm].append(d_us / 1000.0)
     slice_summary = []
     for nm, durs in by_slice.items():
         slice_summary.append({
@@ -843,6 +1012,7 @@ def analyze_trace(path: str,
             "total_ms": sum(durs),
         })
     slice_summary.sort(key=lambda x: -x["max_ms"])
+    drq_seq_summary = analyze_drq_seq_slices(rel_slices)
 
     # Kernel scheduling / thread-state analysis (.pftrace only)
     sched = analyze_sched(parsed, int(t0_us * 1000.0))
@@ -1007,6 +1177,7 @@ def analyze_trace(path: str,
         "frames": frame_reports,
         "strict": strict_summary,
         "top_slices": slice_summary[:15],
+        "drq_seq": drq_seq_summary,
         "cam_threads": cam_threads[:20],
         "affinity_violations": sched["affinity_violations"] if sched else [],
         "core_occupants": sched["core_occupants"] if sched else {},
@@ -1096,6 +1267,27 @@ def print_report(rep: dict):
     for s in rep["top_slices"][:12]:
         print(f"  {s['name'][:38]:38s} {s['count']:6d} {s['avg_ms']:7.3f}ms "
               f"{s['p95_ms']:7.3f}ms {s['max_ms']:8.3f}ms {s['total_ms']:8.1f}ms")
+
+    drq_seq = rep.get("drq_seq") or {}
+    if drq_seq.get("exec_top") or drq_seq.get("sched_delay") or drq_seq.get("wait_dep_blockers"):
+        print("\n2b. CamX DRQ Node::Seq Latency, SchedDelay & WaitDep Blocker Chains")
+        if drq_seq.get("exec_top"):
+            print(f"  {'Node::Seq (Exec)':28s} {'Cnt':>6s} {'Avg':>8s} {'P95':>8s} {'Max':>9s} {'TopBlocker'}")
+            print("  " + "-" * 84)
+            for item in drq_seq["exec_top"][:12]:
+                print(f"  {item['node_seq'][:28]:28s} {item['count']:6d} {item['avg_ms']:7.3f}ms "
+                      f"{item['p95_ms']:7.3f}ms {item['max_ms']:8.3f}ms  {item['top_blocker']}")
+        if drq_seq.get("sched_delay"):
+            print(f"  {'Node::Seq (SchedDelay)':28s} {'Cnt':>6s} {'Avg':>8s} {'P95':>8s} {'Max':>9s}")
+            print("  " + "-" * 64)
+            for item in drq_seq["sched_delay"][:10]:
+                print(f"  {item['node_seq'][:28]:28s} {item['count']:6d} {item['avg_ms']:7.3f}ms "
+                      f"{item['p95_ms']:7.3f}ms {item['max_ms']:8.3f}ms")
+        if drq_seq.get("blocker_chains"):
+            print("  WaitDep Blocker Chains (Sorted by Max Wait):")
+            for ch in drq_seq["blocker_chains"][:8]:
+                print(f"    - wait_max={ch['wait_max_ms']:6.3f}ms (avg={ch['wait_avg_ms']:6.3f}ms) | "
+                      f"{ch['chain']}")
 
     if rep["cam_threads"]:
         print("\n3. Kernel Thread-State & 6-Core Affinity Audit (Running / Runnable / D-State)")
