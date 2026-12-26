@@ -7500,7 +7500,7 @@ int main() {
             topo.AddNode({"StreamDispatch", {"SceneAnalysis::Seq1"}, {}, "", "StreamDispatch::Seq1", true, false, nullptr});
             topo.AddNode({"AeSync", {"SyncFrame_Fence"}, {}, "AeSync::Seq1", "AeSync::Seq2", false, false,
                           [](const cam::core::NodeBuildContext& bc) { return bc.dual_topology; }});
-            topo.AddNode({"AwbSync", {"AeSync::Seq1"}, {cam::core::PropertyId::kPropAeDecision}, "", "AwbSync::Seq1", true, false,
+            topo.AddNode({"AwbSync", {"AeSync::Seq2"}, {cam::core::PropertyId::kPropAeDecision}, "", "AwbSync::Seq1", true, false,
                           [](const cam::core::NodeBuildContext& bc) { return bc.dual_topology; }});
             topo.AddNode({"ZoomSatAlign", {"SyncFrame_Fence"}, {}, "ZoomSatAlign::Seq1", "ZoomSatAlign::Seq2", false, false,
                           [](const cam::core::NodeBuildContext& bc) { return bc.dual_topology && bc.run_zoom_align; }});
@@ -7575,6 +7575,15 @@ int main() {
             REQUIRE(has_stage("AwbSync"));
             REQUIRE(has_stage("Slave3AIpc"));
             REQUIRE(has_stage("Hal3ResultJoin"));
+
+            // Verify AwbSync received finalized AeSync::Seq2 decision (not pre-Seq2 stale gains)
+            cam::application::AeSyncProperty ae_out{};
+            cam::application::AwbSyncProperty awb_out{};
+            REQUIRE(req_props.Get(cam::core::PropertyId::kPropAeDecision, ae_out));
+            REQUIRE(ae_out.valid);
+            REQUIRE(ae_out.awb_ccm_finalized);
+            REQUIRE(req_props.Get(cam::core::PropertyId::kPropAwbDecision, awb_out));
+            REQUIRE(awb_out.active);
 
             // Verify SKELETON JSON trace has WaitDep/SchedDelay/Exec spans and NO heavy DRQ_Wait_ counters
             lm.SetTraceMask(TRACE_MASK_NONE);
@@ -7692,6 +7701,204 @@ int main() {
         lm.SetUmdMask(prev_umd_mask);
         lm.CloseFiles();
         std::filesystem::remove_all(tmp_log_dir, ec);
+    }
+
+    // 46. Item 15 S3 Luma-Jump & Seq1/Seq2 Sync Regressions:
+    //     46a: AwbSyncNode rejects unfinalized Seq1 kPropAeDecision and reads finalized Seq2 CCM/AWB
+    //     46b: Slave3AIpcNode::IsStateful() + apply_in_flight_ guard blocks concurrent 3A double-step
+    //     46c: ZoomSatController::StepSmoothedP05Gamma & deep-zoom (>=4.05x) p05_gamma hold
+    {
+        // 46a. AwbSyncNode fail-closed on awb_ccm_finalized == false, and consumes finalized Seq2
+        {
+            class Dummy3ASource final : public cam::ports::ICameraSource {
+            public:
+                CamResult Open(const cam::domain::CameraProfile&) override { open_ = true; return CAM_RESULT_SUCCESS; }
+                CamResult ReadFrame(cam::domain::FrameBuffer&) override { return CAM_RESULT_E_NOT_READY; }
+                CamResult Close() override { open_ = false; return CAM_RESULT_SUCCESS; }
+                bool IsOpen() const override { return open_; }
+                bool Supports3AControl() const override { return true; }
+                cam::domain::Sensor3ACapability Get3ACapability() const override {
+                    cam::domain::Sensor3ACapability c{};
+                    c.min_exp_ns = 100000ULL;
+                    c.max_exp_ns = 16000000ULL;
+                    c.min_gain = 1.0f;
+                    c.max_gain = 10.625f;
+                    c.min_isp_gain = 1.0f;
+                    c.max_isp_gain = 8.0f;
+                    c.supports_hw_ccm = true;
+                    return c;
+                }
+                CamResult Apply3AControl(const cam::domain::Sensor3AControl& ctrl) override {
+                    if (block_apply) {
+                        entered_apply.store(true, std::memory_order_release);
+                        while (block_apply.load(std::memory_order_acquire)) {
+                            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                        }
+                    }
+                    applied_count.fetch_add(1, std::memory_order_relaxed);
+                    last_ctrl = ctrl;
+                    return CAM_RESULT_SUCCESS;
+                }
+                std::atomic<bool> block_apply{false};
+                std::atomic<bool> entered_apply{false};
+                std::atomic<int> applied_count{0};
+                cam::domain::Sensor3AControl last_ctrl{};
+            private:
+                bool open_{true};
+            };
+
+            auto mock3a = std::make_shared<Dummy3ASource>();
+            cam::application::ThreeASyncController ctrl(mock3a, cam::domain::ThreeASyncMode::MASTER_SLAVE_ALL);
+            const float cal_ccm[9] = {1.15f, -0.10f, -0.05f, -0.05f, 1.10f, -0.05f, -0.02f, -0.08f, 1.10f};
+            ctrl.SetTeleCalibratedCcm(cal_ccm, true);
+
+            auto df = std::make_shared<cam::domain::SyncedDualFrame>();
+            auto make_fb = [](uint8_t yv, float r_gain, float b_gain) {
+                cam::domain::FrameBuffer fb{};
+                fb.valid = true;
+                fb.seq = 1;
+                fb.format = cam::domain::PixelFormat::NV12;
+                fb.width = 160;
+                fb.height = 90;
+                fb.stride = 160;
+                fb.uv_stride = 160;
+                fb.data.assign(160U * 90U * 3U / 2U, 128);
+                std::fill(fb.data.begin(), fb.data.begin() + 160U * 90U, yv);
+                fb.meta.exposure_ns = 10000000ULL;
+                fb.meta.analog_gain = 4.0f;
+                fb.meta.isp_digital_gain = 1.0f;
+                fb.meta.awb_valid = true;
+                fb.meta.awb_gains[0] = r_gain;
+                fb.meta.awb_gains[1] = 1.0f;
+                fb.meta.awb_gains[2] = 1.0f;
+                fb.meta.awb_gains[3] = b_gain;
+                fb.meta.ccm_valid = true;
+                fb.meta.ccm[0] = 1.0f; fb.meta.ccm[4] = 1.0f; fb.meta.ccm[8] = 1.0f;
+                return fb;
+            };
+            df->wide = make_fb(120, 1.70f, 1.50f);
+            df->tele = make_fb(115, 1.55f, 1.40f);
+
+            cam::core::PropertyBus bus;
+            cam::core::NodeExecContext nctx{};
+            nctx.request_id = 901;
+            nctx.req_props = &bus;
+
+            cam::application::AeSyncNode ae_node(&ctrl, nullptr, df);
+            cam::application::AwbSyncNode awb_node(&ctrl);
+            REQUIRE(CAM_SUCCEEDED(ae_node.Execute(nctx)));
+
+            // Before AeSync::Seq2 finishes, AwbSyncNode MUST fail-closed (active == false)
+            REQUIRE(CAM_SUCCEEDED(awb_node.Execute(nctx)));
+            cam::application::AwbSyncProperty pre_awb{};
+            REQUIRE(bus.Get(cam::core::PropertyId::kPropAwbDecision, pre_awb));
+            REQUIRE(!pre_awb.active);
+
+            // After AeSync::Seq2 finishes, AwbSyncNode MUST publish finalized calibrated CCM & AWB
+            REQUIRE(CAM_SUCCEEDED(ae_node.ExecuteSeq2(nctx)));
+            REQUIRE(CAM_SUCCEEDED(awb_node.Execute(nctx)));
+            cam::application::AwbSyncProperty post_awb{};
+            REQUIRE(bus.Get(cam::core::PropertyId::kPropAwbDecision, post_awb));
+            REQUIRE(post_awb.active);
+            REQUIRE(post_awb.manual_awb);
+            REQUIRE(post_awb.apply_ccm);
+            REQUIRE(std::fabs(post_awb.ccm[0] - cal_ccm[0]) < 1e-3f);
+
+            // 46b. Slave3AIpcNode::IsStateful() == true & apply_in_flight_ throttles overlapping req(N)
+            cam::application::Slave3AIpcNode ipc_node(&ctrl, nullptr, true, CAM_RESULT_SUCCESS);
+            REQUIRE(ipc_node.IsStateful());
+
+            cam::application::AeSyncProperty finalized_ae{};
+            REQUIRE(bus.Get(cam::core::PropertyId::kPropAeDecision, finalized_ae));
+            REQUIRE(finalized_ae.full_decision.should_apply_hw);
+
+            mock3a->block_apply.store(true, std::memory_order_release);
+            std::thread ipc_thr([&]() {
+                (void)ctrl.ApplySlaveControl(finalized_ae.full_decision);
+            });
+            while (!mock3a->entered_apply.load(std::memory_order_acquire)) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+
+            // While ApplySlaveControl(req N-1) is blocked in Argus IPC, req(N) MUST throttle cleanly
+            cam::application::ThreeASyncDecision d_overlap{};
+            cam::application::ThreeAAeStageState st_overlap{};
+            REQUIRE(CAM_SUCCEEDED(ctrl.ComputeMasterAeFast(*df, d_overlap, st_overlap)));
+            REQUIRE(st_overlap.throttled);
+            REQUIRE(CAM_SUCCEEDED(ctrl.ComputeMasterAwbCcmCoupling(st_overlap, d_overlap)));
+            REQUIRE(!d_overlap.should_apply_hw);
+
+            mock3a->block_apply.store(false, std::memory_order_release);
+            ipc_thr.join();
+            REQUIRE(mock3a->applied_count.load() == 1);
+        }
+
+        // 46c. ZoomSatController::StepSmoothedP05Gamma slew-rate clamp + deep-zoom 8.0x p05 hold
+        {
+            float g = 1.0f;
+            for (int step = 0; step < 12; ++step) {
+                const float next_g = cam::application::ZoomSatController::StepSmoothedP05Gamma(g, 2.40f, 0.14f);
+                REQUIRE(next_g - g <= 0.1401f);
+                REQUIRE(next_g >= g);
+                g = next_g;
+            }
+            REQUIRE(g > 2.25f);  // Converges smoothly within ~12 frames (200ms @ 60fps)
+
+            // Downward release from 2.40 -> 1.00 is equally slew-limited (zero 1-frame luma cliff)
+            const float g_down = cam::application::ZoomSatController::StepSmoothedP05Gamma(2.40f, 1.00f, 0.14f);
+            REQUIRE(std::fabs((2.40f - g_down) - 0.14f) < 1e-3f);
+
+            // RenderZoomFrame at 8.0x with a shadow-free bright center Tele sub-crop MUST hold
+            // converged tele_p05_gamma_ instead of spiking toward 2.40 against Wide's dark shadows!
+            cam::application::ZoomSatController zsat;
+            zsat.SetSmoothDurationMs(0U);
+            zsat.SetDefaultOpticalScale(2.45f);
+
+            auto make_split_nv12 = [](uint8_t outer_y, uint8_t center_y) {
+                cam::domain::FrameBuffer fb{};
+                fb.valid = true;
+                fb.seq = 1;
+                fb.format = cam::domain::PixelFormat::NV12;
+                fb.width = 320;
+                fb.height = 180;
+                fb.stride = 320;
+                fb.uv_stride = 320;
+                fb.data.assign(320U * 180U * 3U / 2U, 128);
+                std::fill(fb.data.begin(), fb.data.begin() + 320U * 180U, outer_y);
+                for (int y = 55; y < 125; ++y) {
+                    std::fill(fb.data.begin() + y * 320 + 100, fb.data.begin() + y * 320 + 220, center_y);
+                }
+                return fb;
+            };
+            cam::domain::SyncedDualFrame df8{};
+            // Wide has dark shadows (Y=32) in its center ROI; Tele's center 8x patch is midtone (Y=105)
+            df8.wide = make_split_nv12(32, 32);
+            df8.tele = make_split_nv12(32, 105);
+
+            // First establish converged gamma at 1.8x (Wide) -> 2.85x (Tele matched)
+            cv::Mat out_bgr;
+            zsat.SetZoomRatio(1.80f);
+            REQUIRE(CAM_SUCCEEDED(zsat.RenderZoomFrame(df8, 320, 180, out_bgr)));
+            zsat.SetZoomRatio(2.85f);
+            REQUIRE(CAM_SUCCEEDED(zsat.RenderZoomFrame(df8, 320, 180, out_bgr)));
+            float tg_before[3]{};
+            float pg_before = 1.0f;
+            zsat.GetToneMatchState(tg_before, pg_before);
+            REQUIRE(pg_before <= 1.20f);  // Slew-limited on first frame (cannot spike to 2.40!)
+
+            // Now jump to 8.0x (pure Tele tiny center crop with Y=105 vs Wide Y=32):
+            // tele_p05_gamma_ MUST stay held at pg_before (zero deep-zoom spike!)
+            zsat.SetZoomRatio(8.00f);
+            for (int k = 0; k < 5; ++k) {
+                ++df8.wide.seq;
+                ++df8.tele.seq;
+                REQUIRE(CAM_SUCCEEDED(zsat.RenderZoomFrame(df8, 320, 180, out_bgr)));
+            }
+            float tg_after[3]{};
+            float pg_after = 1.0f;
+            zsat.GetToneMatchState(tg_after, pg_after);
+            REQUIRE(std::fabs(pg_after - pg_before) < 1e-4f);
+        }
     }
 
     std::cout << "[test_camera_core] ALL TESTS PASSED!\n";

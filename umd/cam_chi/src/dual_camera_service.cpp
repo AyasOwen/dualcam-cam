@@ -44,7 +44,7 @@ DualCameraService::DualCameraService(
       frame_composer_(std::move(frame_composer)),
       capture_root_dir_(std::move(capture_root_dir)),
       pipeline_depth_(pipeline_depth > 0 ? pipeline_depth : kDefaultPipelineDepth),
-      preview_frame_pool_(std::make_shared<PreviewFrameBufferPool>(4U)) {
+      preview_frame_pool_(std::make_shared<PreviewFrameBufferPool>(5U)) {
     if (three_a_sync_) {
         three_a_sync_->SetMasterSource(wide_source_);
     }
@@ -580,7 +580,7 @@ void DualCameraService::InitNodeFactoryAndTopology() {
     });
     pipeline_topology_.AddNode(core::TopologyNodeSpec{
         "AwbSync",
-        {"AeSync::Seq1"},
+        {"AeSync::Seq2"},
         {core::PropertyId::kPropAeDecision},
         "",
         "AwbSync::Seq1",
@@ -2786,7 +2786,10 @@ void DualCameraService::PreviewRenderLoop() {
 
 void DualCameraService::PreviewRecWriterLoop() {
     (void)core::PinCurrentThreadToNonSensorCores("CHI_PrevRec");
-    (void)core::DemoteCurrentThreadPriority("CHI_PrevRec", 12, true);
+    // Stay strictly below SCHED_FIFO camera threads (4..10) & nvargus-daemon (nice -5),
+    // while avoiding SCHED_BATCH + nice +12 starvation under 3-core stress (which drops
+    // consecutive frames mid-zoom ramp and creates artificial multi-frame FOV jumps).
+    (void)core::DemoteCurrentThreadPriority("CHI_PrevRec", 1, false);
 
     while (local_preview_rec_active_.load(std::memory_order_relaxed)) {
         std::shared_ptr<const LocalPreviewFrame> pf;

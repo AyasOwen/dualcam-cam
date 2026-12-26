@@ -111,7 +111,8 @@ CamResult AwbSyncNode::Execute(core::NodeExecContext& ctx) {
     }
 
     AeSyncProperty ae{};
-    if (ctx.req_props && ctx.req_props->Get(core::PropertyId::kPropAeDecision, ae) && ae.valid) {
+    if (ctx.req_props && ctx.req_props->Get(core::PropertyId::kPropAeDecision, ae) &&
+        ae.valid && ae.awb_ccm_finalized) {
         awb.active = true;
         awb.manual_awb = ae.full_decision.target_ctrl.manual_awb;
         awb.apply_ccm = ae.full_decision.target_ctrl.apply_ccm;

@@ -226,6 +226,7 @@ private:
     uint64_t aeb_resume_ts_us_{0};
 
     domain::Sensor3AControl last_applied_{};
+    bool apply_in_flight_{false};
     uint64_t last_apply_ts_us_{0};
     uint64_t unconverged_frames_{0};
     uint64_t ctrl_seq_{0};

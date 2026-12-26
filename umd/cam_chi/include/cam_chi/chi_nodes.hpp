@@ -59,9 +59,10 @@ private:
 
 /**
  * @brief [NORMAL -> LOW, Multi-Stage Seq1/Seq2, Stateful, Dual-Cam only] AeSyncNode:
- *   - Seq1 (NORMAL): Fast overlap YUV + AE exposure/gain/slew decision -> publishes kPropAeDecision
- *     and signals AeSync::Seq1 so AwbSync runs in parallel.
- *   - Seq2 (LOW)   : AWB/CCM coupling, closed-loop chroma trim & damping smoothing.
+ *   - Seq1 (NORMAL): Fast overlap YUV + AE exposure/gain/slew decision -> publishes preliminary
+ *     kPropAeDecision (awb_ccm_finalized=false) and signals AeSync::Seq1.
+ *   - Seq2 (LOW)   : AWB/CCM coupling, closed-loop chroma trim & damping smoothing -> republishes
+ *     finalized kPropAeDecision (awb_ccm_finalized=true) and signals AeSync::Seq2 for AwbSync.
  */
 class AeSyncNode final : public core::ICamNode {
 public:
@@ -116,6 +117,7 @@ public:
                    SceneActionFn scene_action_fn = nullptr);
     const char* Name() const noexcept override { return "Slave3AIpc"; }
     core::NodePriority Priority() const noexcept override { return core::NodePriority::NORMAL; }
+    bool IsStateful() const noexcept override { return true; }
     CamResult Execute(core::NodeExecContext& ctx) override;
 
 private:

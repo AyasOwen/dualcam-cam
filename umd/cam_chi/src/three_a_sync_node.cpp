@@ -1126,6 +1126,7 @@ CamResult ThreeASyncController::ComputeMasterAeFast(const domain::SyncedDualFram
     }
 
     const bool throttled =
+        apply_in_flight_ ||
         (hw_locked_ && last_apply_ts_us_ > 0 && (now_us - last_apply_ts_us_) < kMinApplyIntervalUs);
     out_stage.throttled = throttled;
     if (throttled) {
@@ -1613,6 +1614,26 @@ CamResult ThreeASyncController::ApplySlaveControl(const ThreeASyncDecision& deci
         return CAM_RESULT_E_NOT_SUPPORTED;
     }
 
+    {
+        std::lock_guard<std::mutex> lock(mtx_);
+        apply_in_flight_ = true;
+    }
+    struct ScopedApplyGuard {
+        std::mutex& m;
+        bool& flag;
+        bool released{false};
+        void ReleaseLocked() noexcept {
+            flag = false;
+            released = true;
+        }
+        ~ScopedApplyGuard() {
+            if (!released) {
+                std::lock_guard<std::mutex> lock(m);
+                flag = false;
+            }
+        }
+    } apply_guard{mtx_, apply_in_flight_};
+
     const uint64_t t0 = SteadyNowUs();
     CamResult res = slave_source_->Apply3AControl(decision.target_ctrl);
     const uint64_t apply_us = SteadyNowUs() - t0;
@@ -1625,6 +1646,7 @@ CamResult ThreeASyncController::ApplySlaveControl(const ThreeASyncDecision& deci
         last_applied_ = decision.target_ctrl;
         const uint64_t applied_now_us = SteadyNowUs();
         last_apply_ts_us_ = applied_now_us;
+        apply_guard.ReleaseLocked();
         if (was_manual_awb && !now_manual_awb) {
             last_unlock_ts_us_ = applied_now_us;
         } else if (!was_manual_awb && now_manual_awb) {
