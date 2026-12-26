@@ -7901,6 +7901,415 @@ int main() {
         }
     }
 
+    // 62. Item 14: stopRepeat True Standby, Extreme Memory Slimming, Bidirectional Shadow 3A,
+    //     Short Zoom Hot-Standby Cooldown & Forced 4-Frame FUSION Transition
+    {
+        // 62a. LibArgusSource fast-resume eligibility + active ring capacity invariant (== 8 >= 6)
+        //      + FrameSyncEngine stopRepeat Standby enter/resume/0-slot release/hard-close recovery
+        {
+            cam::domain::CameraProfile p_base{};
+            p_base.id = cam::domain::CameraId::TELE;
+            p_base.sensor_id = 1;
+            p_base.width = 1280;
+            p_base.height = 720;
+            p_base.fps = 60;
+            p_base.pixel_format = cam::domain::PixelFormat::NV12;
+
+            REQUIRE(cam::adapters::outbound::LibArgusSource::ComputeAdaptiveRingCapacity(
+                        1280, 720, cam::domain::PixelFormat::NV12) == 8U);
+            REQUIRE(cam::adapters::outbound::LibArgusSource::CanFastResumeFromStandby(
+                true, false, true, p_base, p_base, cam::domain::PixelFormat::NV12));
+            REQUIRE(!cam::adapters::outbound::LibArgusSource::CanFastResumeFromStandby(
+                false, false, true, p_base, p_base, cam::domain::PixelFormat::NV12));
+            REQUIRE(!cam::adapters::outbound::LibArgusSource::CanFastResumeFromStandby(
+                true, true, true, p_base, p_base, cam::domain::PixelFormat::NV12));
+            cam::domain::CameraProfile p_diff = p_base;
+            p_diff.width = 1920;
+            REQUIRE(!cam::adapters::outbound::LibArgusSource::CanFastResumeFromStandby(
+                true, false, true, p_base, p_diff, cam::domain::PixelFormat::NV12));
+
+            // Compressed warm-up policy: warm standby resume < cold open
+            const auto wp_tele_sb = cam::kmd_sync::FrameSyncEngine::ComputeWarmupPolicy(false, true);
+            const auto wp_tele_cold = cam::kmd_sync::FrameSyncEngine::ComputeWarmupPolicy(false, false);
+            const auto wp_wide_sb = cam::kmd_sync::FrameSyncEngine::ComputeWarmupPolicy(true, true);
+            const auto wp_wide_cold = cam::kmd_sync::FrameSyncEngine::ComputeWarmupPolicy(true, false);
+            REQUIRE(wp_tele_sb.min_frames == 2ULL && wp_tele_sb.min_frames < wp_tele_cold.min_frames);
+            REQUIRE(wp_wide_sb.min_frames == 3ULL && wp_wide_sb.min_frames < wp_wide_cold.min_frames);
+            REQUIRE(wp_tele_cold.min_frames >= 4ULL);  // Preserves 2-frame mid-warmup wedge detection
+
+            class StandbyMockSource final : public cam::ports::ICameraSource,
+                                            public cam::core::IStandbyControl {
+            public:
+                explicit StandbyMockSource(cam::domain::CameraId cid) : cid_(cid) {}
+                bool SupportsZeroCopy() const override { return true; }
+                size_t GetActiveRingCapacity() const override { return 8U; }
+                size_t GetAllocatedRingSlots() const noexcept override {
+                    return alloc_slots_.load(std::memory_order_relaxed);
+                }
+                bool IsStandby() const noexcept override {
+                    return standby_.load(std::memory_order_acquire);
+                }
+                CamResult EnterStandby() override {
+                    open_.store(false, std::memory_order_release);
+                    standby_.store(true, std::memory_order_release);
+                    alloc_slots_.store(0U, std::memory_order_relaxed);  // 0 DMA-BUF slots in standby!
+                    ++standby_calls_;
+                    return CAM_RESULT_SUCCESS;
+                }
+                CamResult Open(const cam::domain::CameraProfile& p) override {
+                    prof_ = p;
+                    if (standby_.exchange(false, std::memory_order_acq_rel)) {
+                        ++fast_resumes_;
+                    } else {
+                        ++cold_opens_;
+                    }
+                    alloc_slots_.store(8U, std::memory_order_relaxed);
+                    seq_.store(0ULL, std::memory_order_relaxed);
+                    open_.store(true, std::memory_order_release);
+                    return CAM_RESULT_SUCCESS;
+                }
+                CamResult ReadFrame(cam::domain::FrameBuffer& out_frame) override {
+                    if (!open_.load(std::memory_order_acquire)) return CAM_RESULT_E_NOT_READY;
+                    std::this_thread::sleep_for(std::chrono::milliseconds(4));
+                    const uint64_t s = seq_.fetch_add(1ULL, std::memory_order_relaxed) + 1ULL;
+                    const uint64_t now_us = static_cast<uint64_t>(
+                        std::chrono::duration_cast<std::chrono::microseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch()).count());
+                    out_frame.camera_id = cid_;
+                    out_frame.format = cam::domain::PixelFormat::NV12;
+                    out_frame.width = 64;
+                    out_frame.height = 64;
+                    out_frame.stride = 64;
+                    out_frame.uv_stride = 64;
+                    out_frame.seq = s;
+                    out_frame.sof_ts_us = now_us;
+                    out_frame.eof_ts_us = now_us;
+                    out_frame.meta.exposure_ns = 10000000ULL;
+                    out_frame.meta.analog_gain = 4.0f;
+                    out_frame.meta.isp_digital_gain = 1.0f;
+                    out_frame.meta.frame_duration_ns = 16666667ULL;
+                    out_frame.data.assign(64U * 64U * 3U / 2U, 128U);
+                    out_frame.valid = true;
+                    return CAM_RESULT_SUCCESS;
+                }
+                CamResult Close() override {
+                    open_.store(false, std::memory_order_release);
+                    standby_.store(false, std::memory_order_release);
+                    alloc_slots_.store(0U, std::memory_order_relaxed);
+                    ++close_calls_;
+                    return CAM_RESULT_SUCCESS;
+                }
+                bool IsOpen() const override { return open_.load(std::memory_order_acquire); }
+
+                std::atomic<int> cold_opens_{0};
+                std::atomic<int> fast_resumes_{0};
+                std::atomic<int> standby_calls_{0};
+                std::atomic<int> close_calls_{0};
+
+            private:
+                cam::domain::CameraId cid_;
+                cam::domain::CameraProfile prof_{};
+                std::atomic<bool> open_{false};
+                std::atomic<bool> standby_{false};
+                std::atomic<size_t> alloc_slots_{0};
+                std::atomic<uint64_t> seq_{0};
+            };
+
+            auto w_sb = std::make_shared<StandbyMockSource>(cam::domain::CameraId::WIDE);
+            auto t_sb = std::make_shared<StandbyMockSource>(cam::domain::CameraId::TELE);
+            cam::kmd_sync::FrameSyncEngine eng_sb(w_sb, t_sb);
+            cam::domain::CameraProfile wp_sb = p_base;
+            wp_sb.id = cam::domain::CameraId::WIDE;
+            wp_sb.sensor_id = 0;
+            REQUIRE(CAM_SUCCEEDED(eng_sb.Configure(wp_sb, p_base)));
+            REQUIRE(CAM_SUCCEEDED(eng_sb.SetPowerMode(cam::domain::SensorPowerMode::SINGLE_WIDE)));
+            REQUIRE(CAM_SUCCEEDED(eng_sb.Start()));
+            REQUIRE(w_sb->IsOpen() && w_sb->GetAllocatedRingSlots() == 8U);
+            REQUIRE(!t_sb->IsOpen() && !t_sb->IsStandby());
+
+            // 1) First wake: cold open TELE
+            REQUIRE(CAM_SUCCEEDED(eng_sb.SetPowerMode(cam::domain::SensorPowerMode::DUAL_SYNC)));
+            REQUIRE(t_sb->IsOpen() && t_sb->cold_opens_.load() == 1 && t_sb->fast_resumes_.load() == 0);
+            REQUIRE(t_sb->GetAllocatedRingSlots() == 8U);
+
+            // 2) Downgrade to SINGLE_WIDE: TELE enters stopRepeat Standby with 0 NvBufSlots!
+            REQUIRE(CAM_SUCCEEDED(eng_sb.SetPowerMode(cam::domain::SensorPowerMode::SINGLE_WIDE)));
+            REQUIRE(!t_sb->IsOpen() && t_sb->IsStandby());
+            REQUIRE(eng_sb.IsSensorInStandby(false));
+            REQUIRE(t_sb->standby_calls_.load() == 1 && t_sb->close_calls_.load() == 0);
+            REQUIRE(t_sb->GetAllocatedRingSlots() == 0U);
+            REQUIRE(w_sb->IsOpen() && w_sb->GetAllocatedRingSlots() == 8U);
+
+            // 3) Second wake: TELE fast-resumes from Standby (0 extra cold opens!)
+            REQUIRE(CAM_SUCCEEDED(eng_sb.SetPowerMode(cam::domain::SensorPowerMode::DUAL_SYNC)));
+            REQUIRE(t_sb->IsOpen() && !t_sb->IsStandby());
+            REQUIRE(t_sb->cold_opens_.load() == 1 && t_sb->fast_resumes_.load() == 1);
+            REQUIRE(t_sb->GetAllocatedRingSlots() == 8U);
+
+            // 4) Park TELE back in Standby, then Stop() MUST perform hard Close() on both!
+            REQUIRE(CAM_SUCCEEDED(eng_sb.SetPowerMode(cam::domain::SensorPowerMode::SINGLE_WIDE)));
+            REQUIRE(t_sb->IsStandby());
+            REQUIRE(CAM_SUCCEEDED(eng_sb.Stop()));
+            REQUIRE(!w_sb->IsOpen() && !w_sb->IsStandby() && w_sb->close_calls_.load() == 1);
+            REQUIRE(!t_sb->IsOpen() && !t_sb->IsStandby() && t_sb->close_calls_.load() == 1);
+        }
+
+        // 62b. Bidirectional Shadow 3A inheritance (1x->8x TELE & 8x->1x WIDE) + immediate Frame #0 lock
+        {
+            class Shadow3AMockSource final : public cam::ports::ICameraSource {
+            public:
+                CamResult Open(const cam::domain::CameraProfile&) override { open_ = true; return CAM_RESULT_SUCCESS; }
+                CamResult ReadFrame(cam::domain::FrameBuffer&) override { return CAM_RESULT_E_NOT_READY; }
+                CamResult Close() override { open_ = false; return CAM_RESULT_SUCCESS; }
+                bool IsOpen() const override { return open_; }
+                bool Supports3AControl() const override { return true; }
+                cam::domain::Sensor3ACapability Get3ACapability() const override {
+                    cam::domain::Sensor3ACapability c{};
+                    c.supports_hw_ae = c.supports_hw_awb = c.supports_hw_ccm = true;
+                    c.min_exp_ns = 100000ULL;
+                    c.max_exp_ns = 16170000ULL;
+                    c.min_gain = 1.0f;
+                    c.max_gain = 10.625f;
+                    c.min_isp_gain = 1.0f;
+                    c.max_isp_gain = 8.0f;
+                    return c;
+                }
+                void SetInitial3ASeed(const cam::domain::Sensor3AControl& s, bool en) override {
+                    seed_enabled = en;
+                    if (en) last_seed = s;
+                }
+                CamResult Apply3AControl(const cam::domain::Sensor3AControl& ctrl) override {
+                    last_ctrl = ctrl;
+                    ++apply_calls;
+                    return CAM_RESULT_SUCCESS;
+                }
+                bool open_{false};
+                bool seed_enabled{false};
+                cam::domain::Sensor3AControl last_seed{};
+                cam::domain::Sensor3AControl last_ctrl{};
+                int apply_calls{0};
+            };
+
+            auto w_src = std::make_shared<Shadow3AMockSource>();
+            auto t_src = std::make_shared<Shadow3AMockSource>();
+            w_src->open_ = true;
+            t_src->open_ = false;
+
+            cam::application::ThreeASyncController ctrl(t_src, cam::domain::ThreeASyncMode::MASTER_SLAVE_ALL);
+            ctrl.SetMasterSource(w_src);
+            ctrl.SetInitialSensRatio(1.81f);
+            ctrl.SetMaxSlewEvPerStep(0.20f);
+
+            cam::domain::FrameMetadata wm{};
+            wm.exposure_ns = 12000000ULL;
+            wm.analog_gain = 4.0f;
+            wm.isp_digital_gain = 1.0f;
+            wm.frame_duration_ns = 16666667ULL;
+            wm.awb_valid = true;
+            wm.awb_gains[0] = 1.68f; wm.awb_gains[1] = 1.0f;
+            wm.awb_gains[2] = 1.0f;  wm.awb_gains[3] = 1.42f;
+            wm.ccm_valid = true;
+            wm.ccm[0] = 1.25f; wm.ccm[4] = 1.05f; wm.ccm[8] = 1.15f;
+            ctrl.RecordFrame3A(cam::domain::CameraId::WIDE, 10, wm, 120.0f);
+
+            // 1x -> 8x: Prepare pre-seeds TELE; OnPowerModeChanged commits hw_locked_ on Frame #0!
+            ctrl.PreparePowerModeTransition(cam::domain::SensorPowerMode::DUAL_SYNC);
+            REQUIRE(t_src->seed_enabled);
+            REQUIRE(t_src->last_seed.manual_ae && t_src->last_seed.manual_awb && t_src->last_seed.apply_ccm);
+            t_src->open_ = true;
+            ctrl.OnPowerModeChanged(cam::domain::SensorPowerMode::DUAL_SYNC);
+            REQUIRE(ctrl.IsHwLocked());
+
+            // Frame #1 with dark Tele residual (-32 Y): immediate closed-loop sens_ratio trim on Frame #1!
+            cam::domain::SyncedDualFrame df{};
+            auto fill_nv12 = [](uint8_t yv, const cam::domain::FrameMetadata& m) {
+                cam::domain::FrameBuffer fb{};
+                fb.valid = true;
+                fb.format = cam::domain::PixelFormat::NV12;
+                fb.width = 160; fb.height = 90; fb.stride = 160; fb.uv_stride = 160;
+                fb.data.assign(160U * 90U * 3U / 2U, 128U);
+                std::fill(fb.data.begin(), fb.data.begin() + 160U * 90U, yv);
+                fb.meta = m;
+                return fb;
+            };
+            cam::domain::FrameMetadata tm = wm;
+            tm.exposure_ns = t_src->last_seed.exposure_ns;
+            tm.analog_gain = t_src->last_seed.analog_gain;
+            tm.isp_digital_gain = t_src->last_seed.isp_digital_gain;
+            df.wide = fill_nv12(120, wm);
+            df.tele = fill_nv12(88, tm);
+
+            cam::application::ThreeASyncDecision dec{};
+            REQUIRE(CAM_SUCCEEDED(ctrl.ComputeMasterDecision(df, dec)));
+            REQUIRE(dec.should_apply_hw);
+            // Closed-loop feedback updated sens_ratio_ immediately on Frame #1 (no 120ms wait!)
+            REQUIRE(ctrl.GetStats().sens_ratio > 1.85f);
+
+            // 8x -> 1x reverse Shadow 3A seed carries converged WB gains when releasing WIDE to Auto-3A
+            w_src->open_ = false;
+            t_src->open_ = true;
+            ctrl.RecordFrame3A(cam::domain::CameraId::TELE, 30, tm, 120.0f);
+            ctrl.PreparePowerModeTransition(cam::domain::SensorPowerMode::DUAL_SYNC);
+            REQUIRE(w_src->seed_enabled && w_src->last_seed.manual_ae && w_src->last_seed.manual_awb);
+            w_src->open_ = true;
+            ctrl.OnPowerModeChanged(cam::domain::SensorPowerMode::DUAL_SYNC);
+            REQUIRE(w_src->apply_calls >= 1);
+            REQUIRE(!w_src->last_ctrl.manual_ae && !w_src->last_ctrl.manual_awb);
+            REQUIRE(w_src->last_ctrl.awb_gains[0] > 1.05f);
+        }
+
+        // 62c. Short zoom hot-standby Cooldown (5.5s, no 800ms clamp, preserves SetCooldownMs(0) & non-zoom 2.5s)
+        {
+            using ZC = cam::application::ZoomSatController;
+            REQUIRE(ZC::ComputeEffectiveCooldownMs(0U, true) == 0U);
+            REQUIRE(ZC::ComputeEffectiveCooldownMs(120U, true) == 120U);
+            REQUIRE(ZC::ComputeEffectiveCooldownMs(2500U, false) == 2500U);
+            REQUIRE(ZC::ComputeEffectiveCooldownMs(2500U, true) == ZC::kZoomHotStandbyCooldownMs);
+            REQUIRE(ZC::kZoomHotStandbyCooldownMs >= 5000U && ZC::kZoomHotStandbyCooldownMs <= 8000U);
+            REQUIRE(ZC::ComputeEffectiveCooldownMs(7000U, true) == 7000U);
+
+            ZC zcd;
+            zcd.SetMaxZoom(8.0f);
+            zcd.SetDefaultOpticalScale(2.45f);
+            zcd.SetCooldownMs(2500U);
+            REQUIRE(CAM_SUCCEEDED(zcd.SetZoomRatio(8.0f)));
+            // At 8.0x extreme zoom, must hold DUAL_SYNC (no legacy 800ms clamp!)
+            REQUIRE(zcd.ComputeDesiredPowerMode(cam::domain::SensorPowerMode::DUAL_SYNC) ==
+                    cam::domain::SensorPowerMode::DUAL_SYNC);
+            // SetCooldownMs(0) still downgrades immediately for unit-test compatibility
+            zcd.SetCooldownMs(0U);
+            REQUIRE(zcd.ComputeDesiredPowerMode(cam::domain::SensorPowerMode::DUAL_SYNC) ==
+                    cam::domain::SensorPowerMode::SINGLE_TELE);
+        }
+
+        // 62d. Forced 4-frame FUSION transition + active-cam boundary hold (zero 0-frame hard-cut)
+        {
+            cam::application::ZoomSatController zf;
+            zf.SetMaxZoom(8.0f);
+            zf.SetDefaultOpticalScale(2.45f);
+            zf.SetSmoothDurationMs(0U);
+            zf.SetMinFusionFrames(4U);
+
+            auto make_fb = [](cam::domain::CameraId cid, uint64_t seq, uint8_t yv) {
+                cam::domain::FrameBuffer fb{};
+                fb.valid = true;
+                fb.camera_id = cid;
+                fb.seq = seq;
+                fb.format = cam::domain::PixelFormat::NV12;
+                fb.width = 160; fb.height = 90; fb.stride = 160; fb.uv_stride = 160;
+                fb.data.assign(160U * 90U * 3U / 2U, 128U);
+                std::fill(fb.data.begin(), fb.data.begin() + 160U * 90U, yv);
+                return fb;
+            };
+
+            // Start at 1.0x WIDE-only -> jump target to 8.0x while TELE is still waking
+            cam::domain::SyncedDualFrame f_wonly{};
+            f_wonly.wide = make_fb(cam::domain::CameraId::WIDE, 1, 110);
+            REQUIRE(CAM_SUCCEEDED(zf.SetZoomRatio(1.0f)));
+            auto s0 = zf.StepFrameTransition(f_wonly);
+            REQUIRE(!s0.forced_fusion && s0.alpha <= 0.001f);
+
+            REQUIRE(CAM_SUCCEEDED(zf.SetZoomRatio(8.0f)));
+            f_wonly.wide.seq = 2;
+            auto s_hold = zf.StepFrameTransition(f_wonly);
+            // Boundary hold prevents Wide from stalling at blurry 8.0x while Tele wakes!
+            REQUIRE(!s_hold.forced_fusion);
+            REQUIRE(s_hold.render_zoom < 3.0f && s_hold.render_zoom >= 2.40f);
+
+            // Now TELE arrives in DUAL_SYNC: must execute 4 monotonic FUSION frames before pure TELE!
+            cam::domain::SyncedDualFrame f_dual{};
+            f_dual.wide = make_fb(cam::domain::CameraId::WIDE, 3, 110);
+            f_dual.tele = make_fb(cam::domain::CameraId::TELE, 1, 130);
+            float prev_a = 0.0f;
+            for (uint64_t step = 0; step < 4U; ++step) {
+                f_dual.wide.seq = 3U + step;
+                f_dual.tele.seq = 1U + step;
+                auto st = zf.StepFrameTransition(f_dual);
+                REQUIRE(st.forced_fusion);
+                REQUIRE(st.alpha > prev_a && st.alpha > 0.01f && st.alpha < 0.99f);
+                REQUIRE(st.render_zoom >= 2.40f && st.render_zoom <= 3.00f);
+                // Idempotent on same (wide.seq, tele.seq)
+                auto st_dup = zf.StepFrameTransition(f_dual);
+                REQUIRE(st_dup.forced_fusion && std::fabs(st_dup.alpha - st.alpha) < 1e-5f);
+                const auto zs = zf.GetStats(cam::domain::SensorPowerMode::DUAL_SYNC);
+                REQUIRE(zs.blend_alpha > 0.01f && zs.blend_alpha < 0.99f);
+                prev_a = st.alpha;
+            }
+            // Frame 5 releases cleanly to pure TELE at target 8.0x
+            f_dual.wide.seq = 7U;
+            f_dual.tele.seq = 5U;
+            auto s_done = zf.StepFrameTransition(f_dual);
+            REQUIRE(!s_done.forced_fusion && s_done.alpha >= 0.999f);
+            REQUIRE(std::fabs(s_done.render_zoom - 8.0f) < 1e-3f);
+
+            // Reverse 8.0x -> 1.0x must also execute 4 monotonically decreasing FUSION frames!
+            REQUIRE(CAM_SUCCEEDED(zf.SetZoomRatio(1.0f)));
+            float prev_rev = 1.0f;
+            for (uint64_t step = 0; step < 4U; ++step) {
+                f_dual.wide.seq = 8U + step;
+                f_dual.tele.seq = 6U + step;
+                auto st = zf.StepFrameTransition(f_dual);
+                REQUIRE(st.forced_fusion);
+                REQUIRE(st.alpha < prev_rev && st.alpha > 0.01f && st.alpha < 0.99f);
+                prev_rev = st.alpha;
+            }
+            f_dual.wide.seq = 12U;
+            f_dual.tele.seq = 10U;
+            auto s_rev_done = zf.StepFrameTransition(f_dual);
+            REQUIRE(!s_rev_done.forced_fusion && s_rev_done.alpha <= 0.001f);
+            REQUIRE(std::fabs(s_rev_done.render_zoom - 1.0f) < 1e-3f);
+        }
+
+        // 62e. Standby memory slimming: ZoomSatController, ColorShadingCorrector, PhotoCaptureService & PreviewPool
+        {
+            // PreviewFrameBufferPool bounded trim (5 -> 2 -> 0)
+            auto p_pool = std::make_shared<cam::application::PreviewFrameBufferPool>(5U);
+            {
+                std::vector<std::shared_ptr<cam::application::LocalPreviewFrame>> held;
+                for (int i = 0; i < 5; ++i) {
+                    auto f = p_pool->Acquire();
+                    p_pool->PrepareBuffer(*f, 64U * 64U * 3U);
+                    held.push_back(std::move(f));
+                }
+            }
+            REQUIRE(p_pool->PooledCount() == 5U);
+            p_pool->TrimIdleBuffers(2U);
+            REQUIRE(p_pool->PooledCount() == 2U);
+            p_pool->ReleaseIdleBuffers();
+            REQUIRE(p_pool->PooledCount() == 0U);
+            p_pool->Shutdown();
+
+            // ZoomSatController::ReleaseTransientScratch reclaims all scratch cleanly
+            cam::application::ZoomSatController zmem;
+            zmem.SetSmoothDurationMs(0U);
+            zmem.SetCooldownMs(2500U);
+            cam::domain::SyncedDualFrame fmem{};
+            fmem.wide.valid = true;
+            fmem.wide.format = cam::domain::PixelFormat::NV12;
+            fmem.wide.width = 1280; fmem.wide.height = 720;
+            fmem.wide.stride = 1280; fmem.wide.uv_stride = 1280;
+            fmem.wide.seq = 1;
+            fmem.wide.data.assign(1280U * 720U * 3U / 2U, 120U);
+            fmem.tele = fmem.wide;
+            fmem.tele.camera_id = cam::domain::CameraId::TELE;
+            cv::Mat bgr_mem(720, 1280, CV_8UC3);
+            REQUIRE(CAM_SUCCEEDED(zmem.SetZoomRatio(2.65f)));
+            REQUIRE(CAM_SUCCEEDED(zmem.RenderZoomFrame(fmem, 1280, 720, bgr_mem)));
+            REQUIRE(zmem.GetScratchCapacityBytes() > 0U);
+            zmem.ReleaseTransientScratch(true);
+            REQUIRE(zmem.GetScratchCapacityBytes() == 0U);
+
+            // ColorShadingCorrector::ReleaseExpandedCache + PhotoCaptureService::ReleaseIdleScratch
+            cam::application::ColorShadingCorrector lsc("/tmp/nonexistent_lsc_item14.txt");
+            lsc.ReleaseExpandedCache();
+            REQUIRE(lsc.GetExpandedCacheBytes() == 0U);
+
+            cam::application::PhotoCaptureService photo("/tmp/cam_test_photo_item14");
+            photo.ReleaseIdleScratch();
+            REQUIRE(photo.GetScratchCapacityBytes() == 0U);
+        }
+    }
+
     std::cout << "[test_camera_core] ALL TESTS PASSED!\n";
     return 0;
 }
