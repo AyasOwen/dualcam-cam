@@ -44,7 +44,7 @@ DualCameraService::DualCameraService(
       frame_composer_(std::move(frame_composer)),
       capture_root_dir_(std::move(capture_root_dir)),
       pipeline_depth_(pipeline_depth > 0 ? pipeline_depth : kDefaultPipelineDepth),
-      preview_frame_pool_(std::make_shared<PreviewFrameBufferPool>(4U)) {
+      preview_frame_pool_(std::make_shared<PreviewFrameBufferPool>(5U)) {
     if (three_a_sync_) {
         three_a_sync_->SetMasterSource(wide_source_);
     }
@@ -300,6 +300,8 @@ CamResult DualCameraService::Initialize(const domain::CameraProfile& wide_profil
                              "AnalysisStream(Zoom/EIS/AI)"},
         false);
 
+    InitNodeFactoryAndTopology();
+
     CamResult conf_res = sync_engine_->Configure(wide_profile_, tele_profile_);
     if (CAM_FAILED(conf_res)) {
         return conf_res;
@@ -491,14 +493,147 @@ void DualCameraService::SubmitFeederLoop() {
     }
 }
 
+namespace {
+
+struct DualCamFrameBuildData {
+    std::shared_ptr<domain::SyncedDualFrame> frame;
+    domain::SensorPowerMode power_mode{domain::SensorPowerMode::SINGLE_WIDE};
+    Slave3AIpcNode::MasterEvFn master_ev_cb;
+    Slave3AIpcNode::PostIpcFn post_ipc_cb;
+    Slave3AIpcNode::SceneActionFn scene_action_cb;
+};
+
+}  // namespace
+
+void DualCameraService::InitNodeFactoryAndTopology() {
+    if (topology_initialized_) return;
+
+    // Register all 7 CamX ICamNodes ONCE in NodeFactory (including Hal3ResultJoin!)
+    node_factory_.Register("SceneAnalysis", [this](const core::NodeBuildContext& bc) {
+        auto* d = static_cast<const DualCamFrameBuildData*>(bc.user_data);
+        return std::make_shared<SceneAnalysisNode>(scene_analyzer_.get(), d ? d->frame : nullptr);
+    });
+    node_factory_.Register("StreamDispatch", [this](const core::NodeBuildContext& bc) {
+        auto* d = static_cast<const DualCamFrameBuildData*>(bc.user_data);
+        return std::make_shared<StreamDispatchNode>(
+            &pipeline_, zoom_sat_.get(), &master_frame_seq_,
+            d ? d->power_mode : domain::SensorPowerMode::SINGLE_WIDE,
+            bc.sync_status, d ? d->frame : nullptr);
+    });
+    node_factory_.Register("AeSync", [this](const core::NodeBuildContext& bc) {
+        auto* d = static_cast<const DualCamFrameBuildData*>(bc.user_data);
+        return std::make_shared<AeSyncNode>(
+            three_a_sync_.get(), tele_lsc_.get(), d ? d->frame : nullptr);
+    });
+    node_factory_.Register("AwbSync", [this](const core::NodeBuildContext&) {
+        return std::make_shared<AwbSyncNode>(three_a_sync_.get());
+    });
+    node_factory_.Register("ZoomSatAlign", [this](const core::NodeBuildContext& bc) {
+        auto* d = static_cast<const DualCamFrameBuildData*>(bc.user_data);
+        return std::make_shared<ZoomSatAlignNode>(zoom_sat_.get(), d ? d->frame : nullptr);
+    });
+    node_factory_.Register("Slave3AIpc", [this](const core::NodeBuildContext& bc) {
+        auto* d = static_cast<const DualCamFrameBuildData*>(bc.user_data);
+        return std::make_shared<Slave3AIpcNode>(
+            bc.dual_topology ? three_a_sync_.get() : nullptr,
+            d ? d->master_ev_cb : Slave3AIpcNode::MasterEvFn{},
+            bc.dual_topology,
+            bc.sync_status,
+            d ? d->post_ipc_cb : Slave3AIpcNode::PostIpcFn{},
+            d ? d->scene_action_cb : Slave3AIpcNode::SceneActionFn{});
+    });
+    node_factory_.Register("Hal3ResultJoin", [](const core::NodeBuildContext& bc) {
+        return std::make_shared<Hal3ResultJoinNode>(bc.sync_status);
+    });
+
+    // Build declarative CamX PipelineTopology ONCE (dynamic predicates prune single-cam / throttled nodes)
+    pipeline_topology_.Clear();
+    pipeline_topology_.AddNode(core::TopologyNodeSpec{
+        "SceneAnalysis",
+        {"SyncFrame_Fence"},
+        {},
+        "SceneAnalysis::Seq1",
+        "SceneAnalysis::Seq2",
+        false,
+        false,
+        nullptr,
+    });
+    pipeline_topology_.AddNode(core::TopologyNodeSpec{
+        "StreamDispatch",
+        {"SceneAnalysis::Seq1"},
+        {},
+        "",
+        "StreamDispatch::Seq1",
+        true,
+        false,
+        nullptr,
+    });
+    pipeline_topology_.AddNode(core::TopologyNodeSpec{
+        "AeSync",
+        {"SyncFrame_Fence"},
+        {},
+        "AeSync::Seq1",
+        "AeSync::Seq2",
+        false,
+        false,
+        [](const core::NodeBuildContext& bc) { return bc.dual_topology; },
+    });
+    pipeline_topology_.AddNode(core::TopologyNodeSpec{
+        "AwbSync",
+        {"AeSync::Seq2"},
+        {core::PropertyId::kPropAeDecision},
+        "",
+        "AwbSync::Seq1",
+        true,
+        false,
+        [](const core::NodeBuildContext& bc) { return bc.dual_topology; },
+    });
+    pipeline_topology_.AddNode(core::TopologyNodeSpec{
+        "ZoomSatAlign",
+        {"SyncFrame_Fence"},
+        {},
+        "ZoomSatAlign::Seq1",
+        "ZoomSatAlign::Seq2",
+        false,
+        false,
+        [](const core::NodeBuildContext& bc) { return bc.dual_topology && bc.run_zoom_align; },
+    });
+    pipeline_topology_.AddNode(core::TopologyNodeSpec{
+        "Slave3AIpc",
+        {"AwbSync::Seq1", "AeSync::Seq2", "SceneAnalysis::Seq2"},
+        {},
+        "",
+        "Slave3AIpc::Seq1",
+        true,
+        false,
+        nullptr,
+    });
+    pipeline_topology_.AddNode(core::TopologyNodeSpec{
+        "Hal3ResultJoin",
+        {"Slave3AIpc::Seq1", "StreamDispatch::Seq1"},
+        {},
+        "",
+        "HAL3_ResultDone_Fence",
+        true,
+        true,
+        nullptr,
+    });
+
+    topology_initialized_ = true;
+}
+
 void DualCameraService::ProcessResult(const InFlightRequest& inflight,
                                       CamResult sync_status,
                                       std::shared_ptr<domain::SyncedDualFrame> frame_ptr) {
-    // Non-blocking CamX DRQ DAG submission (<40us): 6-node parallel dependency graph linked purely
-    // by CamFences. Root SyncFrame_Fence fans out to 3 independent CPU branches (3ASyncMaster,
-    // SceneAnalysis, ZoomSatAlign). StreamDispatch depends ONLY on SceneAnalysis_Fence (pure CPU,
-    // zero HW IPC!), while all Argus HW 3A/EV IPC runs in parallel inside 3ASyncSlave!
+    // Non-blocking CamX DRQ 3.0 DAG submission (<40us) via pre-built NodeFactory + PipelineTopology:
+    //   - SceneAnalysis (Seq1 CRITICAL fast screen -> Seq2 NORMAL histogram/glare)
+    //   - StreamDispatch (CRITICAL, depends ONLY on SceneAnalysis::Seq1!)
+    //   - Dual-cam 3A (AeSync Seq1->Seq2 || AwbSync -> Slave3AIpc) + detached ZoomSatAlign Seq1->Seq2
+    //   - Hal3ResultJoin (standard ICamNode converging active in-frame branches)
     CAM_TRACE_SCOPE(TRACE_MASK_FRAME_PIPE, "CHI::ProcessResult");
+    if (!topology_initialized_) {
+        InitNodeFactoryAndTopology();
+    }
 
     const uint64_t req_id = inflight.req.request_id;
     const uint64_t pipe_start_us = NowUs();
@@ -535,68 +670,11 @@ void DualCameraService::ProcessResult(const InFlightRequest& inflight,
     const auto pmode = GetPowerMode();
     const bool dual_topology =
         ctx->frame && ctx->frame->wide.HasValidPixels() && ctx->frame->tele.HasValidPixels();
+    const bool run_zoom_align =
+        dual_topology && zoom_sat_ && drq_.ActiveBackgroundCount() == 0 &&
+        zoom_sat_->NeedsSpatialAlignNow() &&
+        !(InFlightCount() >= pipeline_depth_ && zoom_sat_->GetTargetZoomRatio() <= 1.05f);
 
-    auto f_sync_frame = inflight.acquire_fence
-                            ? inflight.acquire_fence
-                            : std::make_shared<core::CamFence>(req_id, "SyncFrame_Fence");
-    auto f_scene_early = std::make_shared<core::CamFence>(req_id, "Scene_EarlyFence");
-    auto f_scene_done = std::make_shared<core::CamFence>(req_id, "SceneAnalysis_Fence");
-    auto f_dispatch = std::make_shared<core::CamFence>(req_id, "StreamDispatch_Fence");
-    auto f_ipc_done = std::make_shared<core::CamFence>(
-        req_id, dual_topology ? "Slave3A_Fence" : "MasterEv_Fence");
-    auto f_complete = inflight.complete_fence
-                          ? inflight.complete_fence
-                          : std::make_shared<core::CamFence>(req_id, "HAL3_ResultDone_Fence");
-
-    auto make_node_item = [&](const std::shared_ptr<core::ICamNode>& node,
-                              std::vector<std::shared_ptr<core::CamFence>> wait_fences,
-                              std::vector<core::PropertyId> req_props,
-                              std::shared_ptr<core::CamFence> early_f,
-                              std::shared_ptr<core::CamFence> done_f,
-                              bool run_on_err) {
-        core::DrqWorkItem item{};
-        item.request_id = req_id;
-        item.node_name = node->Name();
-        item.priority = node->Priority();
-        item.wait_fences = std::move(wait_fences);
-        item.required_properties = std::move(req_props);
-        item.prop_bus = &ctx->req_props;
-        item.early_fence = early_f;
-        item.signal_fence = std::move(done_f);
-        item.run_on_dep_error = run_on_err;
-        item.detached = node->IsDetached();
-        item.work_fn = [this, ctx, node, early_f, req_id]() -> CamResult {
-            core::NodeExecContext nctx{};
-            nctx.request_id = req_id;
-            nctx.req_props = &ctx->req_props;
-            nctx.sticky_props = &sticky_props_;
-            nctx.early_fence = early_f;
-            return node->Execute(nctx);
-        };
-        if (!item.detached) {
-            item.on_complete = [ctx](const core::DrqNodeProfile& p) {
-                ctx->AddNodeProfile(p);
-            };
-        }
-        return item;
-    };
-
-    // 1. Core Preview Path (Always Active, CRITICAL priority)
-    auto scene_node = std::make_shared<SceneAnalysisNode>(scene_analyzer_.get(), ctx->frame);
-    auto dispatch_node = std::make_shared<StreamDispatchNode>(
-        &pipeline_, zoom_sat_.get(), &master_frame_seq_, pmode, sync_status, ctx->frame);
-
-    (void)drq_.Submit(make_node_item(
-        scene_node, {f_sync_frame}, {}, f_scene_early, f_scene_done, false));
-    (void)drq_.Submit(make_node_item(
-        dispatch_node, {f_scene_early}, {}, nullptr, f_dispatch, true));
-
-    // 2. Dynamic Usecase Topology:
-    //    - Single-Cam: ZERO AeSync/AwbSync/ZoomSatAlign nodes submitted (zero empty DRQ overhead!)
-    //    - Dual-Cam  : Split 3A (AeSync -> AwbSync -> Slave3AIpc) + Detached BACKGROUND ZoomSatAlign
-    auto master_ev_cb = [this](float ev) -> CamResult { return ApplyMasterExposureComp(ev); };
-    // Frame-to-frame 3A temporal tracking + SINGLE_TELE continuous 3A relay + low-rate HW ISP adaptation.
-    // All run inside Slave3AIpcNode strictly off the <1ms preview critical path!
     const bool need_isp_adapt =
         isp_auto_denoise_.load(std::memory_order_relaxed) &&
         (last_isp_adapt_us_.load(std::memory_order_relaxed) == 0ULL ||
@@ -608,14 +686,22 @@ void DualCameraService::ProcessResult(const InFlightRequest& inflight,
         (!dual_topology && ctx->frame && ctx->frame->wide.HasValidPixels() &&
          !ctx->frame->tele.HasValidPixels());
 
-    Slave3AIpcNode::PostIpcFn post_ipc_cb;
+    DualCamFrameBuildData build_data{};
+    build_data.frame = ctx->frame;
+    build_data.power_mode = pmode;
+    build_data.master_ev_cb = [this](float ev) -> CamResult { return ApplyMasterExposureComp(ev); };
+    build_data.scene_action_cb = [this](const SceneEvalAction& action) {
+        HandleSceneActionHooks(action);
+    };
     if (need_isp_adapt || single_tele_frame || single_wide_frame || dual_topology) {
-        post_ipc_cb = [this, f = ctx->frame, need_isp_adapt, single_tele_frame, single_wide_frame]() {
+        build_data.post_ipc_cb = [this, f = ctx->frame, need_isp_adapt, single_tele_frame, single_wide_frame]() {
             if (!f) return;
             if (three_a_sync_) {
                 if (single_tele_frame) {
+                    CAM_TRACE_SCOPE(TRACE_MASK_3A_DETAIL, "Slave3AIpc::StandaloneTele3A");
                     (void)three_a_sync_->UpdateStandaloneTele3A(f->tele, tele_lsc_.get());
                 } else if (single_wide_frame) {
+                    CAM_TRACE_SCOPE(TRACE_MASK_3A_DETAIL, "Slave3AIpc::RecordFrame3A");
                     const float mean_y =
                         scene_analyzer_ ? scene_analyzer_->GetState().metrics.mean_y : -1.0f;
                     three_a_sync_->RecordFrame3A(domain::CameraId::WIDE, f->wide.seq,
@@ -627,57 +713,25 @@ void DualCameraService::ProcessResult(const InFlightRequest& inflight,
                 }
             }
             if (need_isp_adapt) {
+                CAM_TRACE_SCOPE(TRACE_MASK_3A_DETAIL, "Slave3AIpc::AdaptIspDenoise");
                 MaybeAdaptIspDenoise(*f);
             }
         };
     }
-    auto scene_action_cb = [this](const SceneEvalAction& action) {
-        HandleSceneActionHooks(action);
-    };
-    if (dual_topology) {
-        auto f_ae = std::make_shared<core::CamFence>(req_id, "AeSync_Fence");
-        auto f_awb = std::make_shared<core::CamFence>(req_id, "AwbSync_Fence");
 
-        auto ae_node = std::make_shared<AeSyncNode>(three_a_sync_.get(), tele_lsc_.get(), ctx->frame);
-        auto awb_node = std::make_shared<AwbSyncNode>(three_a_sync_.get());
-        auto ipc_node = std::make_shared<Slave3AIpcNode>(
-            three_a_sync_.get(), master_ev_cb, true, sync_status, post_ipc_cb, scene_action_cb);
+    core::NodeBuildContext build_ctx{};
+    build_ctx.request_id = req_id;
+    build_ctx.dual_topology = dual_topology;
+    build_ctx.run_zoom_align = run_zoom_align;
+    build_ctx.sync_status = sync_status;
+    build_ctx.user_data = &build_data;
 
-        (void)drq_.Submit(make_node_item(ae_node, {f_sync_frame}, {}, nullptr, f_ae, false));
-        (void)drq_.Submit(make_node_item(
-            awb_node, {f_ae}, {core::PropertyId::kPropAeDecision}, nullptr, f_awb, true));
-        (void)drq_.Submit(make_node_item(
-            ipc_node, {f_awb, f_scene_done}, {}, nullptr, f_ipc_done, true));
-
-        // Detached BACKGROUND Side-Branch: never blocks Hal3ResultJoin and skips DRQ submission
-        // + DMA-BUF pinning on the 58-59 frames/sec where OnlineSpatialAligner is rate-throttled!
-        if (zoom_sat_ && drq_.ActiveBackgroundCount() == 0 &&
-            zoom_sat_->NeedsSpatialAlignNow() &&
-            !(InFlightCount() >= pipeline_depth_ && zoom_sat_->GetTargetZoomRatio() <= 1.05f)) {
-            auto align_node = std::make_shared<ZoomSatAlignNode>(zoom_sat_.get(), ctx->frame);
-            (void)drq_.Submit(make_node_item(
-                align_node, {f_sync_frame}, {}, nullptr, nullptr, false));
-        }
-    } else {
-        auto ev_node = std::make_shared<Slave3AIpcNode>(
-            nullptr, master_ev_cb, false, sync_status, post_ipc_cb, scene_action_cb);
-        (void)drq_.Submit(make_node_item(
-            ev_node, {f_scene_done}, {}, nullptr, f_ipc_done, true));
-    }
-
-    // 3. Stage 3 (Join): Hal3ResultJoin (waits ONLY on active in-frame branches -> signals complete_fence)
-    core::DrqWorkItem join_item{};
-    join_item.request_id = req_id;
-    join_item.node_name = "Hal3ResultJoin";
-    join_item.priority = core::NodePriority::NORMAL;
-    join_item.wait_fences = {f_ipc_done, f_dispatch};
-    join_item.signal_fence = f_complete;
-    join_item.run_on_dep_error = true;
-    join_item.work_fn = [ctx]() -> CamResult {
-        return ctx->sync_status;
-    };
-    join_item.on_complete = [this, ctx, req_id](const core::DrqNodeProfile& p) {
+    auto on_stage_complete = [ctx](const core::DrqNodeProfile& p) {
         ctx->AddNodeProfile(p);
+    };
+    auto on_node_done = [this, ctx, req_id](const std::string& node_type,
+                                            const core::DrqNodeProfile& /*p*/) {
+        if (node_type != "Hal3ResultJoin") return;
         {
             std::lock_guard<std::mutex> lock(ctx->prof_mtx);
             ctx->hal3_profile.Finalize(NowUs());
@@ -731,10 +785,12 @@ void DualCameraService::ProcessResult(const InFlightRequest& inflight,
         }
     };
 
-    (void)drq_.Submit(std::move(join_item));
-
-    // Submit-Before-Signal: all topology nodes are registered before firing root SyncFrame_Fence!
-    (void)f_sync_frame->Signal(sync_status);
+    (void)pipeline_topology_.SubmitRequest(
+        drq_, node_factory_, build_ctx,
+        &ctx->req_props, &sticky_props_,
+        inflight.acquire_fence, "SyncFrame_Fence",
+        inflight.complete_fence,
+        std::move(on_stage_complete), std::move(on_node_done));
 }
 
 void DualCameraService::ResultDispatchLoop() {
@@ -2730,7 +2786,10 @@ void DualCameraService::PreviewRenderLoop() {
 
 void DualCameraService::PreviewRecWriterLoop() {
     (void)core::PinCurrentThreadToNonSensorCores("CHI_PrevRec");
-    (void)core::DemoteCurrentThreadPriority("CHI_PrevRec", 12, true);
+    // Stay strictly below SCHED_FIFO camera threads (4..10) & nvargus-daemon (nice -5),
+    // while avoiding SCHED_BATCH + nice +12 starvation under 3-core stress (which drops
+    // consecutive frames mid-zoom ramp and creates artificial multi-frame FOV jumps).
+    (void)core::DemoteCurrentThreadPriority("CHI_PrevRec", 1, false);
 
     while (local_preview_rec_active_.load(std::memory_order_relaxed)) {
         std::shared_ptr<const LocalPreviewFrame> pf;

@@ -28,6 +28,21 @@ struct SceneEvalAction {
 };
 
 /**
+ * @brief Lightweight Seq1 fast-screen output handed from SceneAnalysisNode::Seq1
+ * to SceneAnalysisNode::Seq2 (full 160x90 histogram, glare clustering & FSM).
+ */
+struct SceneFastScreenState {
+    bool should_run_detail{false};
+    uint64_t eval_start_us{0};
+    uint64_t now_us{0};
+    float fast_mean_y{0.0f};
+    float fast_fg_y{0.0f};
+    float fast_bg_y{0.0f};
+    float fast_ev100{0.0f};
+    domain::SceneDecision fast_hint{domain::SceneDecision::NORMAL};
+};
+
+/**
  * @brief Zero-copy Adaptive Scene Analyzer & Highlight-Weighted AE Controller (libcam_chi.so).
  *
  * Samples a 160x90 grid directly from zero-copy NV12 Y/UV planes (<0.5ms) at throttled
@@ -65,6 +80,17 @@ public:
     CamResult Evaluate(const domain::FrameBuffer& frame,
                        SceneEvalAction* out_action = nullptr,
                        bool force = false);
+
+    // Multi-stage CamX DRQ split for SceneAnalysisNode:
+    //   Seq1 (CRITICAL): Ultra-fast 32x18 core luma/backlight/night screen (<50us) -> signals Seq1Fence
+    //   Seq2 (NORMAL)  : Full 160x90 histogram P05/P98, glare BFS & hysteresis FSM -> publishes EV action
+    CamResult EvaluateFastScreen(const domain::FrameBuffer& frame,
+                                 SceneFastScreenState& out_fast,
+                                 bool force = false);
+    CamResult EvaluateDetailStats(const domain::FrameBuffer& frame,
+                                  const SceneFastScreenState& fast,
+                                  SceneEvalAction* out_action = nullptr,
+                                  bool force = false);
 
     // Fetch active sparse glare ROIs. Returns CAM_RESULT_SCENE_NOT_MATCHED when glare mode
     // is OFF or no specular glare ROIs are active (zero-overhead skip for downstream remover).

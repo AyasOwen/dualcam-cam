@@ -3232,6 +3232,22 @@ float ZoomSatController::SolveShadowToeGamma(float wide_p05_bgr,
     return std::max(1.0f, std::min(cap_g, g));
 }
 
+float ZoomSatController::StepSmoothedP05Gamma(float prev_gamma,
+                                              float target_gamma,
+                                              float max_step) noexcept {
+    const float p = std::max(1.0f, std::min(3.5f, prev_gamma));
+    const float t = std::max(1.0f, std::min(3.5f, target_gamma));
+    const float cap = std::max(0.02f, std::min(1.0f, max_step));
+    if (p <= 1.001f && t <= 1.015f) {
+        return 1.0f;
+    }
+    const float blended = 0.55f * p + 0.45f * t;
+    const float delta = blended - p;
+    if (delta > cap) return p + cap;
+    if (delta < -cap) return p - cap;
+    return blended;
+}
+
 void ZoomSatController::ComputeAlignedShadowToeStrengths(float wide_p05,
                                                          float tele_p05,
                                                          float max_strength,
@@ -3799,6 +3815,30 @@ CamResult ZoomSatController::OnSyncedFrame(const domain::SyncedDualFrame& frame,
     return r;
 }
 
+CamResult ZoomSatController::PrepareSpatialAlignSeq1(const domain::SyncedDualFrame& frame,
+                                                     OnlineSpatialAligner::PreparedAlignJob& out_job,
+                                                     bool force_align) {
+    out_job = OnlineSpatialAligner::PreparedAlignJob{};
+    if (!frame.wide.HasValidPixels() || !frame.tele.HasValidPixels()) {
+        return CAM_RESULT_SCENE_NOT_MATCHED;
+    }
+    return aligner_.PrepareGrayRois(
+        frame.wide, frame.tele, out_job, force_align, IsSpatialAlignZoomActive());
+}
+
+CamResult ZoomSatController::RunSpatialAlignSeq2(const OnlineSpatialAligner::PreparedAlignJob& job) {
+    if (!job.ready) {
+        return CAM_RESULT_SCENE_NOT_MATCHED;
+    }
+    CamResult r = aligner_.RunPreparedMatch(job);
+    const auto al = aligner_.GetAlignment();
+    if (al.valid && al.scale >= 1.15f && al.scale <= 9.5f) {
+        std::lock_guard<std::mutex> lock(state_mtx_);
+        learned_scale_ = al.scale;
+    }
+    return r;
+}
+
 CamResult ZoomSatController::MatchTransitionTone(cv::Mat& wide_view,
                                                  cv::Mat& tele_view,
                                                  const cv::Mat& tele_valid_small,
@@ -4093,9 +4133,7 @@ CamResult ZoomSatController::RenderZoomFrame(const domain::SyncedDualFrame& fram
                                                          0.587f * tele_tone_gain_[1] +
                                                          0.299f * tele_tone_gain_[2];
                                     const float raw_pg = SolveShadowToeGamma(w_p05_q, t_p05_q * g_luma, 2.60f);
-                                    tele_p05_gamma_ = (tele_tone_ts_us_ == 0ULL)
-                                                          ? raw_pg
-                                                          : (0.45f * tele_p05_gamma_ + 0.55f * raw_pg);
+                                    tele_p05_gamma_ = StepSmoothedP05Gamma(tele_p05_gamma_, raw_pg);
                                 }
                                 tele_tone_ts_us_ = SteadyNowUs();
                             }
@@ -4298,9 +4336,7 @@ CamResult ZoomSatController::RenderZoomFrame(const domain::SyncedDualFrame& fram
                                                          0.587f * tele_tone_gain_[1] +
                                                          0.299f * tele_tone_gain_[2];
                                     const float raw_pg = SolveShadowToeGamma(w_p05_q, t_p05_q * g_luma, 2.60f);
-                                    tele_p05_gamma_ = (tele_tone_ts_us_ == 0ULL)
-                                                          ? raw_pg
-                                                          : (0.45f * tele_p05_gamma_ + 0.55f * raw_pg);
+                                    tele_p05_gamma_ = StepSmoothedP05Gamma(tele_p05_gamma_, raw_pg);
                                 }
                                 tele_tone_ts_us_ = SteadyNowUs();
                             }
@@ -4446,11 +4482,18 @@ CamResult ZoomSatController::RenderZoomFrame(const domain::SyncedDualFrame& fram
                 } else if (live_wide_p05 >= 0.0f) {
                     target_p05 = live_wide_p05;
                 }
-                float final_p05_gamma = 1.0f;
-                if (target_p05 >= 0.0f && cur_tele_p05 >= 0.0f) {
-                    final_p05_gamma = SolveShadowToeGamma(target_p05, cur_tele_p05, 2.40f);
-                } else if (stored_p05_gamma > 1.015f) {
-                    final_p05_gamma = stored_p05_gamma;
+                float final_p05_gamma = stored_p05_gamma;
+                // Keep closed-loop rendered-crop p05 alignment across handoff..4.0x (matching Wide
+                // center FOV); above 4.05x (tiny sub-crop <2% Wide area) hold the converged physical
+                // sensor gamma so a shadow-free 8x patch cannot spike gamma to 2.40 and cliff on zoom-out.
+                if (z <= 4.05f) {
+                    float raw_p05_gamma = stored_p05_gamma;
+                    if (target_p05 >= 0.0f && cur_tele_p05 >= 0.0f) {
+                        raw_p05_gamma = SolveShadowToeGamma(target_p05, cur_tele_p05, 2.40f);
+                    }
+                    std::lock_guard<std::mutex> tlock(tone_mtx_);
+                    tele_p05_gamma_ = StepSmoothedP05Gamma(tele_p05_gamma_, raw_p05_gamma);
+                    final_p05_gamma = tele_p05_gamma_;
                 }
                 if (final_p05_gamma > 1.015f) {
                     uint8_t p05_lut1d[256];
@@ -4515,11 +4558,18 @@ CamResult ZoomSatController::RenderZoomFrame(const domain::SyncedDualFrame& fram
                     target_p05 = live_wide_p05;
                 }
 
-                float final_p05_gamma = 1.0f;
-                if (target_p05 >= 0.0f && cur_tele_p05 >= 0.0f) {
-                    final_p05_gamma = SolveShadowToeGamma(target_p05, cur_tele_p05, 2.40f);
-                } else if (stored_p05_gamma > 1.015f) {
-                    final_p05_gamma = stored_p05_gamma;
+                float final_p05_gamma = stored_p05_gamma;
+                // Keep closed-loop rendered-crop p05 alignment across handoff..4.0x (matching Wide
+                // center FOV); above 4.05x (tiny sub-crop <2% Wide area) hold the converged physical
+                // sensor gamma so a shadow-free 8x patch cannot spike gamma to 2.40 and cliff on zoom-out.
+                if (z <= 4.05f) {
+                    float raw_p05_gamma = stored_p05_gamma;
+                    if (target_p05 >= 0.0f && cur_tele_p05 >= 0.0f) {
+                        raw_p05_gamma = SolveShadowToeGamma(target_p05, cur_tele_p05, 2.40f);
+                    }
+                    std::lock_guard<std::mutex> tlock(tone_mtx_);
+                    tele_p05_gamma_ = StepSmoothedP05Gamma(tele_p05_gamma_, raw_p05_gamma);
+                    final_p05_gamma = tele_p05_gamma_;
                 }
                 if (final_p05_gamma > 1.015f) {
                     uint8_t p05_lut1d[256];
@@ -4754,14 +4804,14 @@ CamResult ZoomSatController::RenderZoomFrame(const domain::SyncedDualFrame& fram
                     }
                 }
                 const float xf_p05_gamma = SolveShadowToeGamma(target_p05, t_p05_post, 2.40f);
+                float applied_p05_gamma = 1.0f;
                 {
                     std::lock_guard<std::mutex> tlock(tone_mtx_);
-                    tele_p05_gamma_ = (tele_p05_gamma_ <= 1.001f)
-                                          ? xf_p05_gamma
-                                          : (0.40f * tele_p05_gamma_ + 0.60f * xf_p05_gamma);
+                    tele_p05_gamma_ = StepSmoothedP05Gamma(tele_p05_gamma_, xf_p05_gamma);
+                    applied_p05_gamma = tele_p05_gamma_;
                 }
-                if (xf_p05_gamma > 1.015f) {
-                    BuildGammaShadowLut1D(p05_lut1d, xf_p05_gamma);
+                if (applied_p05_gamma > 1.015f) {
+                    BuildGammaShadowLut1D(p05_lut1d, applied_p05_gamma);
                     has_p05 = true;
                     BuildStudioYuvLutsFromBgr(apply_tele_toe ? tele_toe_lut : nullptr,
                                               apply_tt ? gt : nullptr, p05_lut1d, y_lut_t, chroma_t, has_yt);
@@ -5084,15 +5134,15 @@ CamResult ZoomSatController::RenderZoomFrame(const domain::SyncedDualFrame& fram
                     }
                 }
                 const float xf_p05_gamma = SolveShadowToeGamma(target_p05, t_p05_post, 2.40f);
+                float applied_p05_gamma = 1.0f;
                 {
                     std::lock_guard<std::mutex> tlock(tone_mtx_);
-                    tele_p05_gamma_ = (tele_p05_gamma_ <= 1.001f)
-                                          ? xf_p05_gamma
-                                          : (0.40f * tele_p05_gamma_ + 0.60f * xf_p05_gamma);
+                    tele_p05_gamma_ = StepSmoothedP05Gamma(tele_p05_gamma_, xf_p05_gamma);
+                    applied_p05_gamma = tele_p05_gamma_;
                 }
-                if (xf_p05_gamma > 1.015f) {
+                if (applied_p05_gamma > 1.015f) {
                     uint8_t p05_lut1d[256];
-                    BuildGammaShadowLut1D(p05_lut1d, xf_p05_gamma);
+                    BuildGammaShadowLut1D(p05_lut1d, applied_p05_gamma);
                     for (int c = 0; c < 3; ++c) {
                         for (int v = 0; v < 256; ++v) final_t_lut[c][v] = p05_lut1d[final_t_lut[c][v]];
                     }

@@ -76,6 +76,11 @@ public:
     static float SolveShadowToeGamma(float wide_p05_bgr,
                                      float tele_p05_bgr,
                                      float max_gamma = 2.60f) noexcept;
+    // Slew-rate-limited shadow-toe gamma smoothing (unit-testable): prevents 1-frame luma cliffs
+    // across rapid 8.0x <-> 2.8x <-> 1.0x SAT transitions while converging within ~10 frames.
+    static float StepSmoothedP05Gamma(float prev_gamma,
+                                      float target_gamma,
+                                      float max_step = 0.14f) noexcept;
     void SetNoiseStress(float stress) noexcept {
         noise_stress_.store(std::max(0.0f, std::min(1.0f, stress)), std::memory_order_relaxed);
     }
@@ -167,6 +172,14 @@ public:
     CamResult OnSyncedFrame(const domain::SyncedDualFrame& frame,
                             bool force_align = false,
                             const std::function<void()>& on_frames_consumed = nullptr);
+
+    // Multi-stage CamX DRQ split for ZoomSatAlignNode:
+    //   Seq1 (NORMAL)    : Lock current alignment/fusion matrix + copy 36KB gray ROI (<0.25ms)
+    //   Seq2 (BACKGROUND): Heavy ORB/KNN/RANSAC similarity fit + learned_scale_ update
+    CamResult PrepareSpatialAlignSeq1(const domain::SyncedDualFrame& frame,
+                                      OnlineSpatialAligner::PreparedAlignJob& out_job,
+                                      bool force_align = false);
+    CamResult RunSpatialAlignSeq2(const OnlineSpatialAligner::PreparedAlignJob& job);
 
     // Render continuous aligned Zoom frame (Wide -> aligned cross-fade -> Tele) into BGR canvas
     CamResult RenderZoomFrame(const domain::SyncedDualFrame& frame,

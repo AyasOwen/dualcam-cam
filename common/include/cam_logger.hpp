@@ -542,7 +542,7 @@ public:
 private:
     uint32_t trace_bit_;
     bool enabled_;
-    char buf_[128]{};
+    char buf_[192]{};
 };
 
 /**

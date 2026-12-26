@@ -512,6 +512,7 @@ private:
     CamResult ExecutePowerModeLocked(domain::SensorPowerMode mode);
     std::shared_ptr<core::CamFence> RequestPowerModeAsyncImpl(domain::SensorPowerMode mode,
                                                               bool from_sat);
+    void InitNodeFactoryAndTopology();
     void SubmitFeederLoop();
     void ResultDispatchLoop();
     void PowerTransitionLoop();
@@ -549,6 +550,9 @@ private:
     size_t pipeline_depth_;
 
     core::DeferredRequestQueue drq_{"CamX_DRQ", 4, 1};
+    core::NodeFactory node_factory_;
+    core::PipelineTopology pipeline_topology_{"DualCam_CamX_Topology"};
+    bool topology_initialized_{false};
     core::PropertyBus sticky_props_;
     std::atomic<uint64_t> master_frame_seq_{1};
     core::CamPipeline pipeline_{"DualCamNv12Pipeline"};
@@ -640,9 +644,9 @@ private:
     mutable double local_preview_fps_{0.0};
 
     std::atomic<bool> local_preview_rec_active_{false};
-    // Bounded depth=2 ensures preview_frame_pool_(4) never misses during 60fps recording
-    // (1 latest_preview_frame_ + <=2 queued + 1 active render = 4 slots).
-    core::BufferQueue<std::shared_ptr<const LocalPreviewFrame>> preview_rec_queue_{2, "PrevRecBufQ"};
+    // Bounded depth=3 absorbs transient CFS jitter during 60fps recording while keeping
+    // preview_frame_pool_(5) zero-miss (1 latest_preview_frame_ + <=3 queued + 1 active render).
+    core::BufferQueue<std::shared_ptr<const LocalPreviewFrame>> preview_rec_queue_{3, "PrevRecBufQ"};
     std::thread preview_rec_thread_;
     mutable std::mutex preview_rec_mtx_;
     std::FILE* preview_rec_fp_{nullptr};

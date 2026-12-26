@@ -654,13 +654,10 @@ domain::SceneDecision SceneAnalyzer::ClassifyWithHysteresis(const domain::SceneM
     return domain::SceneDecision::NORMAL;
 }
 
-CamResult SceneAnalyzer::Evaluate(const domain::FrameBuffer& frame,
-                                  SceneEvalAction* out_action,
-                                  bool force) {
-    if (out_action) {
-        *out_action = SceneEvalAction{};
-    }
-
+CamResult SceneAnalyzer::EvaluateFastScreen(const domain::FrameBuffer& frame,
+                                            SceneFastScreenState& out_fast,
+                                            bool force) {
+    out_fast = SceneFastScreenState{};
     const uint64_t now_us = SteadyNowUs();
     {
         std::lock_guard<std::mutex> lock(mtx_);
@@ -685,8 +682,115 @@ CamResult SceneAnalyzer::Evaluate(const domain::FrameBuffer& frame,
         return CAM_RESULT_E_INVALID_PARAM;
     }
 
-    CAM_TRACE_SCOPE(TRACE_MASK_SCENE, "SceneAnalyzer::Evaluate");
+    CAM_TRACE_SCOPE(TRACE_MASK_SCENE_DETAIL, "Scene::FastScreen");
     const uint64_t t0 = SteadyNowUs();
+    const int W = frame.width;
+    const int H = frame.height;
+    const int ys = frame.YStride();
+
+    // Ultra-fast 32x18 core luma + foreground/background backlight + night EV100 screen (<50us)
+    constexpr int kFastW = 32;
+    constexpr int kFastH = 18;
+    constexpr int kFgX0 = (kFastW * 30) / 100;
+    constexpr int kFgX1 = (kFastW * 70) / 100;
+    constexpr int kFgY0 = (kFastH * 30) / 100;
+    constexpr int kFgY1 = (kFastH * 75) / 100;
+    uint64_t sum_y = 0, fg_sum = 0, bg_sum = 0;
+    uint32_t fg_cnt = 0, bg_cnt = 0;
+    for (int gy = 0; gy < kFastH; ++gy) {
+        const int sy = (gy * H) / kFastH;
+        const bool in_fg_y = (gy >= kFgY0 && gy < kFgY1);
+        if (frame.format == domain::PixelFormat::NV12 || frame.format == domain::PixelFormat::NV21 ||
+            frame.format == domain::PixelFormat::I420) {
+            const uint8_t* y_row = y_plane + static_cast<size_t>(sy) * static_cast<size_t>(ys);
+            for (int gx = 0; gx < kFastW; ++gx) {
+                const uint8_t yv = y_row[(gx * W) / kFastW];
+                sum_y += yv;
+                if (in_fg_y && gx >= kFgX0 && gx < kFgX1) {
+                    fg_sum += yv;
+                    ++fg_cnt;
+                } else {
+                    bg_sum += yv;
+                    ++bg_cnt;
+                }
+            }
+        } else {
+            for (int gx = 0; gx < kFastW; ++gx) {
+                int yv_i = 0, cbv = 128, crv = 128;
+                (void)detail::SamplePixelYuv(frame, (gx * W) / kFastW, sy, yv_i, cbv, crv);
+                sum_y += static_cast<uint8_t>(yv_i);
+                if (in_fg_y && gx >= kFgX0 && gx < kFgX1) {
+                    fg_sum += static_cast<uint8_t>(yv_i);
+                    ++fg_cnt;
+                } else {
+                    bg_sum += static_cast<uint8_t>(yv_i);
+                    ++bg_cnt;
+                }
+            }
+        }
+    }
+
+    const float mean_y = static_cast<float>(sum_y) / static_cast<float>(kFastW * kFastH);
+    const float fg_y = (fg_cnt > 0U) ? (static_cast<float>(fg_sum) / static_cast<float>(fg_cnt)) : mean_y;
+    const float bg_y = (bg_cnt > 0U) ? (static_cast<float>(bg_sum) / static_cast<float>(bg_cnt)) : mean_y;
+    float ev100 = 0.0f;
+    if (frame.meta.exposure_ns > 0ULL) {
+        const double exp_s = static_cast<double>(frame.meta.exposure_ns) * 1e-9;
+        const double total_gain = std::max(0.5, static_cast<double>(frame.meta.analog_gain) *
+                                                    static_cast<double>(std::max(1.0f, frame.meta.isp_digital_gain)));
+        ev100 = ClampVal(static_cast<float>(
+            std::log2(4.0 / std::max(1e-7, exp_s * total_gain)) +
+            std::log2(std::max(12.0, static_cast<double>(mean_y)) / 118.0)), -4.0f, 20.0f);
+    }
+
+    domain::SceneDecision hint = domain::SceneDecision::NORMAL;
+    if (bg_y - fg_y >= 65.0f && fg_y < 80.0f) {
+        hint = domain::SceneDecision::BACKLIGHT;
+    } else if ((frame.meta.exposure_ns > 0ULL && ev100 <= 4.5f) || mean_y < 42.0f) {
+        hint = domain::SceneDecision::NIGHT;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(mtx_);
+        last_eval_ts_us_ = now_us;
+    }
+
+    out_fast.should_run_detail = true;
+    out_fast.eval_start_us = t0;
+    out_fast.now_us = now_us;
+    out_fast.fast_mean_y = mean_y;
+    out_fast.fast_fg_y = fg_y;
+    out_fast.fast_bg_y = bg_y;
+    out_fast.fast_ev100 = ev100;
+    out_fast.fast_hint = hint;
+    return CAM_RESULT_SUCCESS;
+}
+
+CamResult SceneAnalyzer::EvaluateDetailStats(const domain::FrameBuffer& frame,
+                                             const SceneFastScreenState& fast,
+                                             SceneEvalAction* out_action,
+                                             bool force) {
+    if (out_action) {
+        *out_action = SceneEvalAction{};
+    }
+    if (!fast.should_run_detail) {
+        return CAM_RESULT_SCENE_NOT_MATCHED;
+    }
+    if (!frame.HasValidPixels() || !detail::IsSupportedColorFormat(frame.format)) {
+        return CAM_RESULT_E_INVALID_PARAM;
+    }
+    const uint8_t* y_plane = frame.YPlane();
+    const uint8_t* uv_plane = frame.UvPlane();
+    if (!y_plane ||
+        ((frame.format == domain::PixelFormat::NV12 || frame.format == domain::PixelFormat::NV21) && !uv_plane) ||
+        (frame.format == domain::PixelFormat::I420 && (!uv_plane || !frame.VPlane())) ||
+        frame.width < 16 || frame.height < 16) {
+        return CAM_RESULT_E_INVALID_PARAM;
+    }
+
+    CAM_TRACE_SCOPE(TRACE_MASK_SCENE, "SceneAnalyzer::EvaluateDetail");
+    const uint64_t t0 = fast.eval_start_us > 0ULL ? fast.eval_start_us : SteadyNowUs();
+    const uint64_t now_us = fast.now_us > 0ULL ? fast.now_us : SteadyNowUs();
 
     std::lock_guard<std::mutex> lock(mtx_);
     last_eval_ts_us_ = now_us;
@@ -697,12 +801,10 @@ CamResult SceneAnalyzer::Evaluate(const domain::FrameBuffer& frame,
     const int uvs = frame.UvStride();
 
     // 1. Single-pass zero-copy 160x90 grid sample directly from DMA-BUF / packed frame
-    //    Precompute sx lookup table once to eliminate 14,400 integer divisions per eval.
     uint32_t hist[256] = {};
     uint64_t sum_y = 0;
     uint32_t hi_cnt = 0;
     uint32_t lo_cnt = 0;
-    // Zero-copy backlight foreground ROI (center 40% x [30%..75%] height) vs surround/top background
     constexpr int kFgX0 = (kGridW * 30) / 100;
     constexpr int kFgX1 = (kGridW * 70) / 100;
     constexpr int kFgY0 = (kGridH * 30) / 100;
@@ -722,90 +824,96 @@ CamResult SceneAnalyzer::Evaluate(const domain::FrameBuffer& frame,
         uvx_lut[gx] = sx & ~1;
     }
 
-    if (frame.format == domain::PixelFormat::NV12 || frame.format == domain::PixelFormat::NV21) {
-        const int cb_off = (frame.format == domain::PixelFormat::NV21) ? 1 : 0;
-        const int cr_off = 1 - cb_off;
-        for (int gy = 0; gy < kGridH; ++gy) {
-            const int sy = (gy * H) / kGridH;
-            const uint8_t* y_row = y_plane + static_cast<size_t>(sy) * static_cast<size_t>(ys);
-            const uint8_t* uv_row = uv_plane + static_cast<size_t>(sy / 2) * static_cast<size_t>(uvs);
-            const int row_off = gy * kGridW;
-            const bool in_fg_y = (gy >= kFgY0 && gy < kFgY1);
+    {
+        CAM_TRACE_SCOPE(TRACE_MASK_SCENE_DETAIL, "Scene::GridSample");
+        if (frame.format == domain::PixelFormat::NV12 || frame.format == domain::PixelFormat::NV21) {
+            const int cb_off = (frame.format == domain::PixelFormat::NV21) ? 1 : 0;
+            const int cr_off = 1 - cb_off;
+            for (int gy = 0; gy < kGridH; ++gy) {
+                const int sy = (gy * H) / kGridH;
+                const uint8_t* y_row = y_plane + static_cast<size_t>(sy) * static_cast<size_t>(ys);
+                const uint8_t* uv_row = uv_plane + static_cast<size_t>(sy / 2) * static_cast<size_t>(uvs);
+                const int row_off = gy * kGridW;
+                const bool in_fg_y = (gy >= kFgY0 && gy < kFgY1);
 
-            for (int gx = 0; gx < kGridW; ++gx) {
-                const uint8_t yv = y_row[sx_lut[gx]];
-                const int uv_x = uvx_lut[gx];
-                const int cb = static_cast<int>(uv_row[uv_x + cb_off]) - 128;
-                const int cr = static_cast<int>(uv_row[uv_x + cr_off]) - 128;
-                const int chroma = std::abs(cb) + std::abs(cr);
+                for (int gx = 0; gx < kGridW; ++gx) {
+                    const uint8_t yv = y_row[sx_lut[gx]];
+                    const int uv_x = uvx_lut[gx];
+                    const int cb = static_cast<int>(uv_row[uv_x + cb_off]) - 128;
+                    const int cr = static_cast<int>(uv_row[uv_x + cr_off]) - 128;
+                    const int chroma = std::abs(cb) + std::abs(cr);
 
-                grid_y_[row_off + gx] = yv;
-                grid_chroma_[row_off + gx] = static_cast<uint8_t>(std::min(255, chroma));
-                grid_spec_[row_off + gx] = 0;
+                    grid_y_[row_off + gx] = yv;
+                    grid_chroma_[row_off + gx] = static_cast<uint8_t>(std::min(255, chroma));
+                    grid_spec_[row_off + gx] = 0;
 
-                ++hist[yv];
-                sum_y += yv;
-                if (yv > 240U) ++hi_cnt;
-                if (yv < 35U) ++lo_cnt;
-                if (in_fg_y && gx >= kFgX0 && gx < kFgX1) {
-                    fg_sum_y += yv;
-                    ++fg_cnt;
-                    if (yv < 55U) ++fg_shadow_cnt;
-                } else {
-                    bg_sum_y += yv;
-                    ++bg_cnt;
-                    if (yv > 215U) ++bg_hi_cnt;
+                    ++hist[yv];
+                    sum_y += yv;
+                    if (yv > 240U) ++hi_cnt;
+                    if (yv < 35U) ++lo_cnt;
+                    if (in_fg_y && gx >= kFgX0 && gx < kFgX1) {
+                        fg_sum_y += yv;
+                        ++fg_cnt;
+                        if (yv < 55U) ++fg_shadow_cnt;
+                    } else {
+                        bg_sum_y += yv;
+                        ++bg_cnt;
+                        if (yv > 215U) ++bg_hi_cnt;
+                    }
                 }
             }
-        }
-    } else {
-        for (int gy = 0; gy < kGridH; ++gy) {
-            const int sy = (gy * H) / kGridH;
-            const int row_off = gy * kGridW;
-            const bool in_fg_y = (gy >= kFgY0 && gy < kFgY1);
-            for (int gx = 0; gx < kGridW; ++gx) {
-                int yv_i = 0, cbv = 128, crv = 128;
-                (void)detail::SamplePixelYuv(frame, sx_lut[gx], sy, yv_i, cbv, crv);
-                const uint8_t yv = static_cast<uint8_t>(yv_i);
-                const int chroma = std::abs(cbv - 128) + std::abs(crv - 128);
+        } else {
+            for (int gy = 0; gy < kGridH; ++gy) {
+                const int sy = (gy * H) / kGridH;
+                const int row_off = gy * kGridW;
+                const bool in_fg_y = (gy >= kFgY0 && gy < kFgY1);
+                for (int gx = 0; gx < kGridW; ++gx) {
+                    int yv_i = 0, cbv = 128, crv = 128;
+                    (void)detail::SamplePixelYuv(frame, sx_lut[gx], sy, yv_i, cbv, crv);
+                    const uint8_t yv = static_cast<uint8_t>(yv_i);
+                    const int chroma = std::abs(cbv - 128) + std::abs(crv - 128);
 
-                grid_y_[row_off + gx] = yv;
-                grid_chroma_[row_off + gx] = static_cast<uint8_t>(std::min(255, chroma));
-                grid_spec_[row_off + gx] = 0;
+                    grid_y_[row_off + gx] = yv;
+                    grid_chroma_[row_off + gx] = static_cast<uint8_t>(std::min(255, chroma));
+                    grid_spec_[row_off + gx] = 0;
 
-                ++hist[yv];
-                sum_y += yv;
-                if (yv > 240U) ++hi_cnt;
-                if (yv < 35U) ++lo_cnt;
-                if (in_fg_y && gx >= kFgX0 && gx < kFgX1) {
-                    fg_sum_y += yv;
-                    ++fg_cnt;
-                    if (yv < 55U) ++fg_shadow_cnt;
-                } else {
-                    bg_sum_y += yv;
-                    ++bg_cnt;
-                    if (yv > 215U) ++bg_hi_cnt;
+                    ++hist[yv];
+                    sum_y += yv;
+                    if (yv > 240U) ++hi_cnt;
+                    if (yv < 35U) ++lo_cnt;
+                    if (in_fg_y && gx >= kFgX0 && gx < kFgX1) {
+                        fg_sum_y += yv;
+                        ++fg_cnt;
+                        if (yv < 55U) ++fg_shadow_cnt;
+                    } else {
+                        bg_sum_y += yv;
+                        ++bg_cnt;
+                        if (yv > 215U) ++bg_hi_cnt;
+                    }
                 }
             }
         }
     }
 
     // 2. Compute exact P05 & P98 percentiles from 256-bin histogram
-    const uint32_t target_p05 = (kTotalSamples * 5U) / 100U;
-    const uint32_t target_p98 = (kTotalSamples * 98U) / 100U;
-    uint32_t acc = 0;
     int p05 = 0;
     int p98 = 255;
-    bool got_p05 = false;
-    for (int v = 0; v < 256; ++v) {
-        acc += hist[v];
-        if (!got_p05 && acc >= target_p05) {
-            p05 = v;
-            got_p05 = true;
-        }
-        if (acc >= target_p98) {
-            p98 = v;
-            break;
+    {
+        CAM_TRACE_SCOPE(TRACE_MASK_SCENE_DETAIL, "Scene::HistogramPct");
+        const uint32_t target_p05 = (kTotalSamples * 5U) / 100U;
+        const uint32_t target_p98 = (kTotalSamples * 98U) / 100U;
+        uint32_t acc = 0;
+        bool got_p05 = false;
+        for (int v = 0; v < 256; ++v) {
+            acc += hist[v];
+            if (!got_p05 && acc >= target_p05) {
+                p05 = v;
+                got_p05 = true;
+            }
+            if (acc >= target_p98) {
+                p98 = v;
+                break;
+            }
         }
     }
 
@@ -817,7 +925,6 @@ CamResult SceneAnalyzer::Evaluate(const domain::FrameBuffer& frame,
         const double exp_s = static_cast<double>(frame.meta.exposure_ns) * 1e-9;
         const double total_gain = std::max(0.5, static_cast<double>(frame.meta.analog_gain) *
                                                     static_cast<double>(std::max(1.0f, frame.meta.isp_digital_gain)));
-        // APEX EV100 assuming IMX219 f/2.0 (N^2 = 4.0) normalized to target mid-gray Y=118
         const double raw_ev = std::log2(4.0 / std::max(1e-7, exp_s * total_gain)) +
                               std::log2(std::max(12.0, static_cast<double>(frame_mean_y)) / 118.0);
         ev100 = ClampVal(static_cast<float>(raw_ev), -4.0f, 20.0f);
@@ -835,69 +942,63 @@ CamResult SceneAnalyzer::Evaluate(const domain::FrameBuffer& frame,
         env = domain::EnvironmentType::UNKNOWN;
     }
 
-    // 3. Sparse specular glare candidate pass on 160x90 L1-resident grid:
-    //    Combine mean_y floor AND p98+8 floor so ordinary white matte walls pushed to Y=235 during
-    //    Tap-to-AE on dark regions NEVER explode into false-positive glare/light ROIs!
-    const int outdoor_bias = (env == domain::EnvironmentType::OUTDOOR) ? 6 : 0;
-    const int y_floor_mean = static_cast<int>(std::round(frame_mean_y + 68.0f)) + outdoor_bias;
-    const int y_floor_p98 = p98 + 8;
-    const uint8_t adaptive_y_min = static_cast<uint8_t>(
-        ClampVal(std::max(y_floor_mean, y_floor_p98), 230, 248));
-
-    uint32_t spec_cnt = 0;
-    constexpr int kR = 6;  // ~48px surround ring on 1280x720: clears glare spot interior while staying inside walls!
-    for (int gy = 1; gy < kGridH - 1; ++gy) {
-        const int row_off = gy * kGridW;
-        const int y_lo = std::max(0, gy - kR);
-        const int y_hi = std::min(kGridH - 1, gy + kR);
-        for (int gx = 1; gx < kGridW - 1; ++gx) {
-            const int idx = row_off + gx;
-            const uint8_t yv = grid_y_[idx];
-            if (yv <= adaptive_y_min || grid_chroma_[idx] >= 18U) continue;
-
-            const int x_lo = std::max(0, gx - kR);
-            const int x_hi = std::min(kGridW - 1, gx + kR);
-            // Median of 8 surround ring samples at radius kR:
-            //  - Inside a compact specular spot: all/most ring samples are darker diffuse surround -> fires cleanly
-            //  - On a bright matte wall next to a black monitor: majority of ring is still bright wall -> 0 false positives!
-            uint8_t nbs[8] = {
-                grid_y_[y_lo * kGridW + x_lo],
-                grid_y_[y_lo * kGridW + gx],
-                grid_y_[y_lo * kGridW + x_hi],
-                grid_y_[gy * kGridW + x_lo],
-                grid_y_[gy * kGridW + x_hi],
-                grid_y_[y_hi * kGridW + x_lo],
-                grid_y_[y_hi * kGridW + gx],
-                grid_y_[y_hi * kGridW + x_hi],
-            };
-            std::nth_element(nbs, nbs + 4, nbs + 8);
-            const int med_nb = static_cast<int>(nbs[4]);
-            if (static_cast<int>(yv) - med_nb > 36) {
-                grid_spec_[idx] = 1U;
-                ++spec_cnt;
-            }
-        }
-    }
-
-    // 3.5 Cluster & classify highlights BEFORE scene decision so direct light sources
-    //     (ceiling lamps, desk lamps, sun) are protected and do NOT falsely trigger SPECULAR_GLARE!
-    //     During steep AE exposure ramps (e.g. immediately after Tap-to-AE click), hold existing
-    //     tracks steady rather than spawning transient false-positive ROIs mid-transition.
-    const bool ae_transient =
-        (!force && prev_mean_y_ > 1.0f && std::fabs(frame_mean_y - prev_mean_y_) > 9.0f);
-    prev_mean_y_ = frame_mean_y;
-
+    // 3. Sparse specular glare candidate pass + BFS clustering
     uint32_t non_light_cells = 0U;
     uint32_t rejected_lights = state_.metrics.rejected_light_sources;
-    if (!ae_transient) {
-        rejected_lights = 0U;
-        if (spec_cnt >= 8U || state_.glare_mode == domain::GlareMode::FORCE || !glare_tracks_.empty()) {
-            (void)ExtractGlareRoisLocked(env, frame_mean_y, p98, &non_light_cells, &rejected_lights);
-        } else {
-            state_.light_rois.clear();
-            if (state_.glare_mode == domain::GlareMode::OFF) {
-                state_.glare_rois.clear();
-                state_.total_glare_area_ratio = 0.0f;
+    {
+        CAM_TRACE_SCOPE(TRACE_MASK_SCENE_DETAIL, "Scene::GlareCand");
+        const int outdoor_bias = (env == domain::EnvironmentType::OUTDOOR) ? 6 : 0;
+        const int y_floor_mean = static_cast<int>(std::round(frame_mean_y + 68.0f)) + outdoor_bias;
+        const int y_floor_p98 = p98 + 8;
+        const uint8_t adaptive_y_min = static_cast<uint8_t>(
+            ClampVal(std::max(y_floor_mean, y_floor_p98), 230, 248));
+
+        uint32_t spec_cnt = 0;
+        constexpr int kR = 6;
+        for (int gy = 1; gy < kGridH - 1; ++gy) {
+            const int row_off = gy * kGridW;
+            const int y_lo = std::max(0, gy - kR);
+            const int y_hi = std::min(kGridH - 1, gy + kR);
+            for (int gx = 1; gx < kGridW - 1; ++gx) {
+                const int idx = row_off + gx;
+                const uint8_t yv = grid_y_[idx];
+                if (yv <= adaptive_y_min || grid_chroma_[idx] >= 18U) continue;
+
+                const int x_lo = std::max(0, gx - kR);
+                const int x_hi = std::min(kGridW - 1, gx + kR);
+                uint8_t nbs[8] = {
+                    grid_y_[y_lo * kGridW + x_lo],
+                    grid_y_[y_lo * kGridW + gx],
+                    grid_y_[y_lo * kGridW + x_hi],
+                    grid_y_[gy * kGridW + x_lo],
+                    grid_y_[gy * kGridW + x_hi],
+                    grid_y_[y_hi * kGridW + x_lo],
+                    grid_y_[y_hi * kGridW + gx],
+                    grid_y_[y_hi * kGridW + x_hi],
+                };
+                std::nth_element(nbs, nbs + 4, nbs + 8);
+                const int med_nb = static_cast<int>(nbs[4]);
+                if (static_cast<int>(yv) - med_nb > 36) {
+                    grid_spec_[idx] = 1U;
+                    ++spec_cnt;
+                }
+            }
+        }
+
+        const bool ae_transient =
+            (!force && prev_mean_y_ > 1.0f && std::fabs(frame_mean_y - prev_mean_y_) > 9.0f);
+        prev_mean_y_ = frame_mean_y;
+
+        if (!ae_transient) {
+            rejected_lights = 0U;
+            if (spec_cnt >= 8U || state_.glare_mode == domain::GlareMode::FORCE || !glare_tracks_.empty()) {
+                (void)ExtractGlareRoisLocked(env, frame_mean_y, p98, &non_light_cells, &rejected_lights);
+            } else {
+                state_.light_rois.clear();
+                if (state_.glare_mode == domain::GlareMode::OFF) {
+                    state_.glare_rois.clear();
+                    state_.total_glare_area_ratio = 0.0f;
+                }
             }
         }
     }
@@ -919,78 +1020,79 @@ CamResult SceneAnalyzer::Evaluate(const domain::FrameBuffer& frame,
     m.fg_shadow_ratio = (fg_cnt > 0U) ? (static_cast<float>(fg_shadow_cnt) / static_cast<float>(fg_cnt)) : 0.0f;
     m.bg_highlight_ratio = (bg_cnt > 0U) ? (static_cast<float>(bg_hi_cnt) / static_cast<float>(bg_cnt)) : 0.0f;
 
-    // 4. Hysteresis + N-frame consecutive confirmation + Cooldown state machine
-    const domain::SceneDecision raw_cand = ClassifyWithHysteresis(m, frame.meta, state_.decision);
-    if (raw_cand == state_.decision) {
-        state_.candidate = raw_cand;
-        state_.candidate_streak = 0;
-    } else {
-        if (raw_cand == state_.candidate) {
-            ++state_.candidate_streak;
-        } else {
-            state_.candidate = raw_cand;
-            state_.candidate_streak = 1;
-        }
-        const bool cooldown_ok =
-            (last_transition_ts_us_ == 0ULL) ||
-            ((now_us - last_transition_ts_us_) >= cooldown_us_);
-        if (state_.candidate_streak >= confirm_streak_req_ && cooldown_ok) {
-            const auto prev = state_.decision;
-            state_.decision = raw_cand;
-            state_.candidate_streak = 0;
-            last_transition_ts_us_ = now_us;
-            ++state_.transition_count;
-            UMD_LOG(UMD_LOG_SCENE,
-                    "Scene transition: %s -> %s | hl=%.2f%% sh=%.2f%% dr=%.0f(P05=%.0f,P98=%.0f) meanY=%.1f spec=%.2f%%",
-                    domain::SceneDecisionToStr(prev),
-                    domain::SceneDecisionToStr(state_.decision),
-                    static_cast<double>(m.highlight_overflow_ratio * 100.0f),
-                    static_cast<double>(m.shadow_underexp_ratio * 100.0f),
-                    static_cast<double>(m.dynamic_range_span),
-                    static_cast<double>(m.p05_y), static_cast<double>(m.p98_y),
-                    static_cast<double>(m.mean_y),
-                    static_cast<double>(m.specular_candidate_ratio * 100.0f));
-        }
-    }
-
-    // 5. Highlight-Weighted AE smooth EV offset controller
-    //    Priority: AEB burst (P1) > User Tap-to-AE ROI (P2) > Backlight yield > Highlight-Weighted AE (P3)
-    float target_ev = state_.target_ev_offset;
-    if (!state_.highlight_ae_enabled || state_.ae_region.active ||
-        state_.decision == domain::SceneDecision::BACKLIGHT) {
-        target_ev = 0.0f;
-    } else if (!aeb_suspended_) {
-        if (m.highlight_overflow_ratio > 0.025f ||
-            state_.decision == domain::SceneDecision::HIGHLIGHT_HDR) {
-            const float norm = ClampVal((m.highlight_overflow_ratio - 0.025f) / 0.155f, 0.0f, 1.0f);
-            target_ev = -(0.30f + norm * 1.20f);  // [-0.30 .. -1.50 EV]
-        } else if (m.highlight_overflow_ratio < 0.015f) {
-            target_ev = 0.0f;
-        }
-    }
-    state_.target_ev_offset = target_ev;
-
-    float dt_s = 0.067f;
-    if (last_ev_ramp_ts_us_ > 0 && now_us > last_ev_ramp_ts_us_) {
-        dt_s = ClampVal(static_cast<float>(now_us - last_ev_ramp_ts_us_) / 1e6f, 0.01f, 0.25f);
-    }
-    last_ev_ramp_ts_us_ = now_us;
-
-    const float max_delta = std::min(kMaxEvStepPerEval, kMaxEvRampRatePerSec * dt_s);
-    const float diff = target_ev - state_.active_ev_offset;
-    if (std::fabs(diff) <= max_delta) {
-        state_.active_ev_offset = target_ev;
-    } else {
-        state_.active_ev_offset += (diff > 0.0f ? max_delta : -max_delta);
-    }
-
+    // 4 & 5. Hysteresis state machine + Highlight-Weighted AE smooth EV offset controller
     bool should_apply_ev = false;
-    if (!aeb_suspended_) {
-        const bool snap_zero = (std::fabs(state_.active_ev_offset) < 0.01f &&
-                                std::fabs(last_applied_ev_) >= 0.01f);
-        if (snap_zero || std::fabs(state_.active_ev_offset - last_applied_ev_) >= kEvApplyDeadband) {
-            should_apply_ev = true;
-            last_applied_ev_ = state_.active_ev_offset;
+    {
+        CAM_TRACE_SCOPE(TRACE_MASK_SCENE_DETAIL, "Scene::StateMachine");
+        const domain::SceneDecision raw_cand = ClassifyWithHysteresis(m, frame.meta, state_.decision);
+        if (raw_cand == state_.decision) {
+            state_.candidate = raw_cand;
+            state_.candidate_streak = 0;
+        } else {
+            if (raw_cand == state_.candidate) {
+                ++state_.candidate_streak;
+            } else {
+                state_.candidate = raw_cand;
+                state_.candidate_streak = 1;
+            }
+            const bool cooldown_ok =
+                (last_transition_ts_us_ == 0ULL) ||
+                ((now_us - last_transition_ts_us_) >= cooldown_us_);
+            if (state_.candidate_streak >= confirm_streak_req_ && cooldown_ok) {
+                const auto prev = state_.decision;
+                state_.decision = raw_cand;
+                state_.candidate_streak = 0;
+                last_transition_ts_us_ = now_us;
+                ++state_.transition_count;
+                UMD_LOG(UMD_LOG_SCENE,
+                        "Scene transition: %s -> %s | hl=%.2f%% sh=%.2f%% dr=%.0f(P05=%.0f,P98=%.0f) meanY=%.1f spec=%.2f%%",
+                        domain::SceneDecisionToStr(prev),
+                        domain::SceneDecisionToStr(state_.decision),
+                        static_cast<double>(m.highlight_overflow_ratio * 100.0f),
+                        static_cast<double>(m.shadow_underexp_ratio * 100.0f),
+                        static_cast<double>(m.dynamic_range_span),
+                        static_cast<double>(m.p05_y), static_cast<double>(m.p98_y),
+                        static_cast<double>(m.mean_y),
+                        static_cast<double>(m.specular_candidate_ratio * 100.0f));
+            }
+        }
+
+        float target_ev = state_.target_ev_offset;
+        if (!state_.highlight_ae_enabled || state_.ae_region.active ||
+            state_.decision == domain::SceneDecision::BACKLIGHT) {
+            target_ev = 0.0f;
+        } else if (!aeb_suspended_) {
+            if (m.highlight_overflow_ratio > 0.025f ||
+                state_.decision == domain::SceneDecision::HIGHLIGHT_HDR) {
+                const float norm = ClampVal((m.highlight_overflow_ratio - 0.025f) / 0.155f, 0.0f, 1.0f);
+                target_ev = -(0.30f + norm * 1.20f);
+            } else if (m.highlight_overflow_ratio < 0.015f) {
+                target_ev = 0.0f;
+            }
+        }
+        state_.target_ev_offset = target_ev;
+
+        float dt_s = 0.067f;
+        if (last_ev_ramp_ts_us_ > 0 && now_us > last_ev_ramp_ts_us_) {
+            dt_s = ClampVal(static_cast<float>(now_us - last_ev_ramp_ts_us_) / 1e6f, 0.01f, 0.25f);
+        }
+        last_ev_ramp_ts_us_ = now_us;
+
+        const float max_delta = std::min(kMaxEvStepPerEval, kMaxEvRampRatePerSec * dt_s);
+        const float diff = target_ev - state_.active_ev_offset;
+        if (std::fabs(diff) <= max_delta) {
+            state_.active_ev_offset = target_ev;
+        } else {
+            state_.active_ev_offset += (diff > 0.0f ? max_delta : -max_delta);
+        }
+
+        if (!aeb_suspended_) {
+            const bool snap_zero = (std::fabs(state_.active_ev_offset) < 0.01f &&
+                                    std::fabs(last_applied_ev_) >= 0.01f);
+            if (snap_zero || std::fabs(state_.active_ev_offset - last_applied_ev_) >= kEvApplyDeadband) {
+                should_apply_ev = true;
+                last_applied_ev_ = state_.active_ev_offset;
+            }
         }
     }
 
@@ -1042,7 +1144,6 @@ CamResult SceneAnalyzer::Evaluate(const domain::FrameBuffer& frame,
 
         if (state_.decision == domain::SceneDecision::BACKLIGHT) {
             out_action->hdr_trigger_hint = true;
-            // Mutually exclusive with user Tap-to-AE ROI
             if (!state_.ae_region.active) {
                 out_action->ev_compensation =
                     ClampVal(0.35f + (m.backlight_contrast - 65.0f) * 0.008f, 0.35f, 1.00f);
@@ -1062,6 +1163,19 @@ CamResult SceneAnalyzer::Evaluate(const domain::FrameBuffer& frame,
         }
     }
     return CAM_RESULT_SUCCESS;
+}
+
+CamResult SceneAnalyzer::Evaluate(const domain::FrameBuffer& frame,
+                                  SceneEvalAction* out_action,
+                                  bool force) {
+    CAM_TRACE_SCOPE(TRACE_MASK_SCENE, "SceneAnalyzer::Evaluate");
+    SceneFastScreenState fast{};
+    CamResult r1 = EvaluateFastScreen(frame, fast, force);
+    if (CAM_FAILED(r1) || CAM_IS_SCENE_NOT_MATCHED(r1)) {
+        if (out_action) *out_action = SceneEvalAction{};
+        return r1;
+    }
+    return EvaluateDetailStats(frame, fast, out_action, force);
 }
 
 domain::SceneState SceneAnalyzer::GetState() const {

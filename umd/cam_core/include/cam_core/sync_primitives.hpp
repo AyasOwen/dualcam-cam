@@ -32,6 +32,7 @@ public:
     }
 
     CamResult Signal(CamResult signal_status = CAM_RESULT_SUCCESS) {
+        CAM_TRACE_SCOPE_FMT(TRACE_MASK_FENCE, "CamFence::Signal[%s]", tag_.c_str());
         std::vector<SignalCallback> cbs;
         uint64_t ts_us = 0;
         {
@@ -75,7 +76,7 @@ public:
     }
 
     CamResult Wait(uint32_t timeout_ms) {
-        CAM_TRACE_SCOPE(TRACE_MASK_FENCE, "CamFence::Wait");
+        CAM_TRACE_SCOPE_FMT(TRACE_MASK_FENCE, "CamFence::Wait[%s]", tag_.c_str());
         std::unique_lock<std::mutex> lock(mtx_);
         if (!signaled_) {
             const bool ok = cv_.wait_for(

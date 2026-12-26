@@ -20,6 +20,7 @@ namespace cam::application {
  */
 struct AeSyncProperty {
     bool valid{false};
+    bool awb_ccm_finalized{false};
     ThreeASyncDecision full_decision{};
 };
 
@@ -34,25 +35,34 @@ struct AwbSyncProperty {
 };
 
 /**
- * @brief [CRITICAL] SceneAnalysisNode: pure-CPU 15Hz scene & glare evaluation.
- * Signals early_fence (Scene_EarlyFence) immediately once overlay is snapshotted so
- * StreamDispatchNode fires in <0.1ms (TFE-style two-stage early fence callback).
+ * @brief [CRITICAL -> NORMAL, Multi-Stage Seq1/Seq2, Stateful] SceneAnalysisNode:
+ *   - Seq1 (CRITICAL): Ultra-fast 32x18 core luma/backlight/night screen + SnapshotFrameOverlay
+ *     -> releases SceneAnalysis::Seq1 fence immediately so StreamDispatch runs in parallel!
+ *   - Seq2 (NORMAL)  : Full 160x90 histogram P05/P98, glare BFS & hysteresis FSM -> EV action.
  */
 class SceneAnalysisNode final : public core::ICamNode {
 public:
     SceneAnalysisNode(SceneAnalyzer* analyzer, std::shared_ptr<domain::SyncedDualFrame> frame);
     const char* Name() const noexcept override { return "SceneAnalysis"; }
     core::NodePriority Priority() const noexcept override { return core::NodePriority::CRITICAL; }
+    bool IsStateful() const noexcept override { return true; }
+    bool HasSeq2() const noexcept override { return true; }
+    core::NodePriority Seq2Priority() const noexcept override { return core::NodePriority::NORMAL; }
     CamResult Execute(core::NodeExecContext& ctx) override;
+    CamResult ExecuteSeq2(core::NodeExecContext& ctx) override;
 
 private:
     SceneAnalyzer* analyzer_;
     std::shared_ptr<domain::SyncedDualFrame> frame_;
+    SceneFastScreenState fast_state_{};
 };
 
 /**
- * @brief [NORMAL, Dual-Cam only] AeSyncNode: computes Master->Slave AE exposure/gain/slew
- * decision using sticky kPropSpatialAlignment from PropertyBus.
+ * @brief [NORMAL -> LOW, Multi-Stage Seq1/Seq2, Stateful, Dual-Cam only] AeSyncNode:
+ *   - Seq1 (NORMAL): Fast overlap YUV + AE exposure/gain/slew decision -> publishes preliminary
+ *     kPropAeDecision (awb_ccm_finalized=false) and signals AeSync::Seq1.
+ *   - Seq2 (LOW)   : AWB/CCM coupling, closed-loop chroma trim & damping smoothing -> republishes
+ *     finalized kPropAeDecision (awb_ccm_finalized=true) and signals AeSync::Seq2 for AwbSync.
  */
 class AeSyncNode final : public core::ICamNode {
 public:
@@ -61,12 +71,18 @@ public:
                std::shared_ptr<domain::SyncedDualFrame> frame);
     const char* Name() const noexcept override { return "AeSync"; }
     core::NodePriority Priority() const noexcept override { return core::NodePriority::NORMAL; }
+    bool IsStateful() const noexcept override { return true; }
+    bool HasSeq2() const noexcept override { return true; }
+    core::NodePriority Seq2Priority() const noexcept override { return core::NodePriority::LOW; }
     CamResult Execute(core::NodeExecContext& ctx) override;
+    CamResult ExecuteSeq2(core::NodeExecContext& ctx) override;
 
 private:
     ThreeASyncController* ctrl_;
     const ColorShadingCorrector* tele_lsc_;
     std::shared_ptr<domain::SyncedDualFrame> frame_;
+    ThreeAAeStageState ae_stage_{};
+    AeSyncProperty ae_prop_{};
 };
 
 /**
@@ -101,6 +117,7 @@ public:
                    SceneActionFn scene_action_fn = nullptr);
     const char* Name() const noexcept override { return "Slave3AIpc"; }
     core::NodePriority Priority() const noexcept override { return core::NodePriority::NORMAL; }
+    bool IsStateful() const noexcept override { return true; }
     CamResult Execute(core::NodeExecContext& ctx) override;
 
 private:
@@ -113,21 +130,45 @@ private:
 };
 
 /**
- * @brief [BACKGROUND, Detached Side-Branch, Dual-Cam only] ZoomSatAlignNode:
- * Runs low-frequency ORB+RANSAC (0.5-3Hz, ~15-20ms) completely decoupled from 60Hz
- * Hal3ResultJoin and publishes SpatialAlignment to sticky PropertyBus (kPropSpatialAlignment).
+ * @brief [NORMAL -> BACKGROUND(detached), Multi-Stage Seq1/Seq2, Stateful, Dual-Cam only]
+ * ZoomSatAlignNode:
+ *   - Seq1 (NORMAL): Publishes locked alignment/fusion params + copies 36KB gray ROI (<0.25ms)
+ *     and immediately releases Wide/Tele NvBuf DMA-BUF ring slots.
+ *   - Seq2 (BACKGROUND, detached): Runs heavy ORB+KNN+RANSAC similarity/homography update and
+ *     commits updated matrix to sticky PropertyBus without blocking 60Hz Hal3ResultJoin.
  */
 class ZoomSatAlignNode final : public core::ICamNode {
 public:
     ZoomSatAlignNode(ZoomSatController* zoom_sat, std::shared_ptr<domain::SyncedDualFrame> frame);
     const char* Name() const noexcept override { return "ZoomSatAlign"; }
-    core::NodePriority Priority() const noexcept override { return core::NodePriority::BACKGROUND; }
-    bool IsDetached() const noexcept override { return true; }
+    core::NodePriority Priority() const noexcept override { return core::NodePriority::NORMAL; }
+    bool IsDetached() const noexcept override { return false; }
+    bool IsStateful() const noexcept override { return true; }
+    bool HasSeq2() const noexcept override { return true; }
+    core::NodePriority Seq2Priority() const noexcept override { return core::NodePriority::BACKGROUND; }
+    bool IsSeq2Detached() const noexcept override { return true; }
     CamResult Execute(core::NodeExecContext& ctx) override;
+    CamResult ExecuteSeq2(core::NodeExecContext& ctx) override;
 
 private:
     ZoomSatController* zoom_sat_;
     std::shared_ptr<domain::SyncedDualFrame> frame_;
+    OnlineSpatialAligner::PreparedAlignJob align_job_{};
+};
+
+/**
+ * @brief [NORMAL] Hal3ResultJoinNode: standard CamX ICamNode converging active in-frame
+ * DRQ branches (StreamDispatch + Slave3AIpc) and releasing HAL3_ResultDone_Fence.
+ */
+class Hal3ResultJoinNode final : public core::ICamNode {
+public:
+    explicit Hal3ResultJoinNode(CamResult sync_status);
+    const char* Name() const noexcept override { return "Hal3ResultJoin"; }
+    core::NodePriority Priority() const noexcept override { return core::NodePriority::NORMAL; }
+    CamResult Execute(core::NodeExecContext& ctx) override;
+
+private:
+    CamResult sync_status_;
 };
 
 /**

@@ -28,6 +28,7 @@ namespace cam::core {
 struct DrqNodeProfile {
     uint64_t request_id{0};
     std::string node_name;
+    std::string seq_name{"Seq1"};
     uint64_t enqueue_ts_us{0};
     uint64_t deps_ready_ts_us{0};
     uint64_t exec_start_ts_us{0};
@@ -38,6 +39,13 @@ struct DrqNodeProfile {
     uint64_t total_us{0};        // exec_end_ts_us - enqueue_ts_us
     std::string blocker_dep_name{"NONE"};
     CamResult status{CAM_RESULT_SUCCESS};
+
+    std::string QualifiedName() const {
+        if (node_name.find("::") != std::string::npos || seq_name.empty()) {
+            return node_name;
+        }
+        return node_name + "::" + seq_name;
+    }
 };
 
 /**
@@ -74,6 +82,7 @@ struct DrqNodeAggregateStats {
 struct DrqStallInfo {
     uint64_t request_id{0};
     std::string node_name;
+    std::string seq_name{"Seq1"};
     uint64_t waited_us{0};
     std::vector<std::string> unsignaled_deps;
 };
@@ -92,9 +101,24 @@ struct DrqSnapshotStats {
 };
 
 /**
- * @brief Work descriptor submitted to DeferredRequestQueue (CamX DRQ 2.0).
- * Supports priority scheduling, TFE-style two-stage early_fence, PropertyBus dependency
- * gating (CheckDependenciesMet), and detached asynchronous side-branches.
+ * @brief One execution sequence stage inside a multi-stage CamX DRQ work item (Seq1 -> Seq2 -> ...).
+ * When Seq(k) completes, DRQ immediately signals Seq(k)'s signal_fence so same-frame downstream
+ * consumers execute in parallel, then re-enqueues Seq(k+1) at its (typically lower) priority.
+ */
+struct DrqStage {
+    std::string seq_name{"Seq1"};
+    NodePriority priority{NodePriority::NORMAL};
+    std::vector<std::shared_ptr<CamFence>> wait_fences;
+    std::shared_ptr<CamFence> signal_fence;
+    std::function<CamResult()> work_fn;
+    bool detached{false};
+};
+
+/**
+ * @brief Work descriptor submitted to DeferredRequestQueue (CamX DRQ 3.0).
+ * Supports priority scheduling, legacy single-stage early_fence, general multi-stage Seq1/Seq2
+ * re-enqueueing, cross-frame stateful serialization (req(N-1)::SeqLast -> req(N)::Seq1),
+ * PropertyBus dependency gating (CheckDependenciesMet), and detached asynchronous side-branches.
  */
 struct DrqWorkItem {
     uint64_t request_id{0};
@@ -108,8 +132,12 @@ struct DrqWorkItem {
     NodePriority priority{NodePriority::NORMAL};
     std::vector<PropertyId> required_properties;
     const PropertyBus* prop_bus{nullptr};
-    std::shared_ptr<CamFence> early_fence;   // Optional TFE-style early callback fence
+    std::shared_ptr<CamFence> early_fence;   // Optional legacy TFE-style early callback fence
     bool detached{false};  // True for async side-branches (excluded from HAL3 stall alarms)
+    // CamX DRQ 3.0 Multi-Stage Seq & Cross-Frame Stateful Guard extensions
+    std::vector<DrqStage> stages;  // Non-empty => executes Seq1 -> Seq2 -> ... in order
+    bool stateful{false};          // Enforces req(N)::Seq1 waits for req(N-1)::SeqLast Fence
+    std::string stateful_key;      // Optional stateful serialization key (defaults to node_name)
 };
 
 /**
@@ -151,11 +179,14 @@ public:
 private:
     struct PendingEntry;
     bool CheckDependenciesMetLocked(const PendingEntry& entry, std::string* out_missing_prop = nullptr) const;
+    void ActivateStageEntry(const std::shared_ptr<PendingEntry>& entry);
+    void SignalChainAbort(const std::shared_ptr<PendingEntry>& entry, CamResult status);
     void TryDispatchEntry(const std::shared_ptr<PendingEntry>& entry);
     void OnDependencySignaled(const std::shared_ptr<PendingEntry>& entry,
                               const std::string& fence_tag,
                               uint64_t signal_ts_us,
-                              CamResult dep_status);
+                              CamResult dep_status,
+                              bool ignore_dep_error);
     void EnqueueReady(const std::shared_ptr<PendingEntry>& entry);
     void WorkerLoop(size_t worker_idx);
     void UpdateNodeAggregate(const DrqNodeProfile& prof);
@@ -170,12 +201,15 @@ private:
     std::atomic<uint64_t> total_stalls_{0};
     std::atomic<size_t> active_bg_count_{0};
 
+    mutable std::mutex stateful_mtx_;
+    std::unordered_map<std::string, std::shared_ptr<CamFence>> last_stateful_fence_;
+
     mutable std::mutex pending_mtx_;
     std::unordered_map<uint64_t, std::shared_ptr<PendingEntry>> pending_map_;
 
     mutable std::mutex ready_mtx_;
     std::condition_variable ready_cv_;
-    std::array<std::deque<std::shared_ptr<PendingEntry>>, 3> ready_q_;  // CRITICAL, NORMAL, BACKGROUND
+    std::array<std::deque<std::shared_ptr<PendingEntry>>, 4> ready_q_;  // CRITICAL, NORMAL, LOW, BACKGROUND
 
     mutable std::mutex stats_mtx_;
     struct RollingNodeAcc {
@@ -194,6 +228,53 @@ private:
     Hal3RequestProfile last_hal3_profile_{};
 
     std::vector<std::thread> workers_;
+};
+
+/**
+ * @brief Declarative node wiring descriptor inside a CamX PipelineTopology.
+ * Built once during initialization; dynamic predicates prune inactive nodes per frame
+ * (e.g. dual-cam 3A/SAT nodes on single-cam frames) while preserving Submit-Before-Signal.
+ */
+struct TopologyNodeSpec {
+    std::string node_type;
+    std::vector<std::string> wait_fence_keys;
+    std::vector<PropertyId> required_properties;
+    std::string seq1_fence_key;
+    std::string done_fence_key;
+    bool run_on_dep_error{false};
+    bool use_complete_fence{false};
+    std::function<bool(const NodeBuildContext&)> enabled_fn;
+};
+
+/**
+ * @brief CamX-style declarative PipelineTopology constructed once and reused every frame.
+ * Instantiates active ICamNodes via NodeFactory, resolves Seq1/Seq2 fence wiring, enforces
+ * Submit-Before-Signal, and dispatches multi-stage DrqWorkItems into DeferredRequestQueue.
+ */
+class PipelineTopology {
+public:
+    explicit PipelineTopology(std::string name = "CamX_Topology") : name_(std::move(name)) {}
+
+    void Clear() { specs_.clear(); }
+    void AddNode(TopologyNodeSpec spec) { specs_.push_back(std::move(spec)); }
+    size_t NodeCount() const noexcept { return specs_.size(); }
+    const std::string& Name() const noexcept { return name_; }
+
+    CamResult SubmitRequest(
+        DeferredRequestQueue& drq,
+        const NodeFactory& factory,
+        const NodeBuildContext& build_ctx,
+        PropertyBus* req_props,
+        PropertyBus* sticky_props,
+        std::shared_ptr<CamFence> root_fence,
+        const std::string& root_fence_key,
+        std::shared_ptr<CamFence> complete_fence,
+        const std::function<void(const DrqNodeProfile&)>& on_stage_complete = nullptr,
+        const std::function<void(const std::string&, const DrqNodeProfile&)>& on_node_done = nullptr) const;
+
+private:
+    std::string name_;
+    std::vector<TopologyNodeSpec> specs_;
 };
 
 }  // namespace cam::core

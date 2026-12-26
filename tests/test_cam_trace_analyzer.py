@@ -444,6 +444,95 @@ class TestCamTraceAnalyzerStrict(unittest.TestCase):
             self.assertEqual(cur_nice[202], -10)
             self.assertEqual(cur_nice[203], 0)
 
+    def test_drq_node_seq_exec_sched_and_blocker_chain_json(self):
+        with tempfile.TemporaryDirectory() as td:
+            tr_path = os.path.join(td, "drq_seq.json")
+            steady = [16.67] * 8
+            events = []
+            # Clean 60fps tracks to verify --strict still passes
+            for name in ("CAM0_Wide_Frame", "MasterCam_Frame", "UMD_FrameOut", "LocalPreview_Frame"):
+                for ts_us, val in _pulse_series(100_000.0, steady):
+                    events.append({"ph": "C", "ts": ts_us, "pid": 1000, "tid": 1001,
+                                   "name": name, "args": {"val": val}})
+            # DRQ multi-stage B/E + b/e events for req=10
+            t0 = 100_500.0
+            # AeSync::Seq1 (Exec=1.2ms) -> AeSync::Seq2 (SchedDelay=0.4ms, Exec=2.5ms) -> Slave3AIpc (WaitDep=2.9ms) -> Hal3ResultJoin (WaitDep=3.8ms)
+            events += [
+                {"ph": "b", "ts": t0, "pid": 1000, "id": 1, "name": "DRQ::WaitDep[AeSync::Seq1;req=10;blocker=SyncFrame_Fence]"},
+                {"ph": "e", "ts": t0 + 100.0, "pid": 1000, "id": 1, "name": "DRQ::WaitDep[AeSync::Seq1;req=10;blocker=SyncFrame_Fence]"},
+                {"ph": "b", "ts": t0 + 100.0, "pid": 1000, "id": 1, "name": "DRQ::SchedDelay[AeSync::Seq1;req=10;blocker=SyncFrame_Fence]"},
+                {"ph": "e", "ts": t0 + 250.0, "pid": 1000, "id": 1, "name": "DRQ::SchedDelay[AeSync::Seq1;req=10;blocker=SyncFrame_Fence]"},
+                {"ph": "B", "ts": t0 + 250.0, "pid": 1000, "tid": 101, "name": "DRQ::Exec[AeSync::Seq1;req=10;blocker=SyncFrame_Fence]"},
+                {"ph": "E", "ts": t0 + 1450.0, "pid": 1000, "tid": 101, "name": "DRQ::Exec[AeSync::Seq1;req=10;blocker=SyncFrame_Fence]"},
+                {"ph": "b", "ts": t0 + 1450.0, "pid": 1000, "id": 2, "name": "DRQ::SchedDelay[AeSync::Seq2;req=10;blocker=AeSync::Seq1]"},
+                {"ph": "e", "ts": t0 + 1850.0, "pid": 1000, "id": 2, "name": "DRQ::SchedDelay[AeSync::Seq2;req=10;blocker=AeSync::Seq1]"},
+                {"ph": "B", "ts": t0 + 1850.0, "pid": 1000, "tid": 102, "name": "DRQ::Exec[AeSync::Seq2;req=10;blocker=AeSync::Seq1]"},
+                {"ph": "E", "ts": t0 + 4350.0, "pid": 1000, "tid": 102, "name": "DRQ::Exec[AeSync::Seq2;req=10;blocker=AeSync::Seq1]"},
+                {"ph": "b", "ts": t0 + 1450.0, "pid": 1000, "id": 3, "name": "DRQ::WaitDep[Slave3AIpc::Seq1;req=10;blocker=AeSync::Seq2]"},
+                {"ph": "e", "ts": t0 + 4350.0, "pid": 1000, "id": 3, "name": "DRQ::WaitDep[Slave3AIpc::Seq1;req=10;blocker=AeSync::Seq2]"},
+                {"ph": "B", "ts": t0 + 4400.0, "pid": 1000, "tid": 103, "name": "DRQ::Exec[Slave3AIpc::Seq1;req=10;blocker=AeSync::Seq2]"},
+                {"ph": "E", "ts": t0 + 5200.0, "pid": 1000, "tid": 103, "name": "DRQ::Exec[Slave3AIpc::Seq1;req=10;blocker=AeSync::Seq2]"},
+                {"ph": "b", "ts": t0 + 1400.0, "pid": 1000, "id": 4, "name": "DRQ::WaitDep[Hal3ResultJoin::Seq1;req=10;blocker=Slave3AIpc::Seq1]"},
+                {"ph": "e", "ts": t0 + 5200.0, "pid": 1000, "id": 4, "name": "DRQ::WaitDep[Hal3ResultJoin::Seq1;req=10;blocker=Slave3AIpc::Seq1]"},
+                {"ph": "B", "ts": t0 + 5220.0, "pid": 1000, "tid": 104, "name": "DRQ::Exec[Hal3ResultJoin::Seq1;req=10;blocker=Slave3AIpc::Seq1]"},
+                {"ph": "E", "ts": t0 + 5300.0, "pid": 1000, "tid": 104, "name": "DRQ::Exec[Hal3ResultJoin::Seq1;req=10;blocker=Slave3AIpc::Seq1]"},
+            ]
+            with open(tr_path, "w", encoding="utf-8") as f:
+                json.dump({"traceEvents": events}, f)
+
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = ta.main(["--file", tr_path, "--strict", "--log", "none"])
+            out = buf.getvalue()
+            self.assertEqual(rc, 0)
+            self.assertIn("[STRICT GATE PASS]", out)
+            self.assertIn("2b. CamX DRQ Node::Seq Latency, SchedDelay & WaitDep Blocker Chains", out)
+            self.assertIn("AeSync::Seq2", out)
+            self.assertIn("Hal3ResultJoin::Seq1 <- Slave3AIpc::Seq1 <- AeSync::Seq2 <- AeSync::Seq1 <- SyncFrame_Fence", out)
+
+            rep = ta.analyze_trace(tr_path, log_spec="none")
+            drq_seq = rep["drq_seq"]
+            self.assertEqual(drq_seq["exec_top"][0]["node_seq"], "AeSync::Seq2")
+            self.assertAlmostEqual(drq_seq["exec_top"][0]["max_ms"], 2.5, places=2)
+            self.assertEqual(drq_seq["sched_delay"][0]["node_seq"], "AeSync::Seq2")
+            self.assertAlmostEqual(drq_seq["sched_delay"][0]["max_ms"], 0.4, places=2)
+            self.assertEqual(
+                drq_seq["blocker_chains"][0]["chain"],
+                "Hal3ResultJoin::Seq1 <- Slave3AIpc::Seq1 <- AeSync::Seq2 <- AeSync::Seq1 <- SyncFrame_Fence",
+            )
+
+    def test_drq_node_seq_pftrace_parsing(self):
+        with tempfile.TemporaryDirectory() as td:
+            pf_path = os.path.join(td, "drq_seq.pftrace")
+            t0_ns = 2_000_000_000
+            evs = []
+
+            def add_print(rel_ms: float, text: str, pid: int = 2100):
+                ts_ns = t0_ns + int(rel_ms * 1_000_000)
+                pr = _pb_bytes(2, (text + "\n").encode("utf-8"))
+                ev = _pb_varint(1, ts_ns) + _pb_varint(2, pid) + _pb_bytes(3, pr)
+                evs.append(_pb_bytes(2, ev))
+
+            add_print(0.0, "S|2000|DRQ::WaitDep[StreamDispatch::Seq1;req=7;blocker=SceneAnalysis::Seq1]|11", 2101)
+            add_print(0.3, "F|2000|DRQ::WaitDep[StreamDispatch::Seq1;req=7;blocker=SceneAnalysis::Seq1]|11", 2101)
+            add_print(0.3, "S|2000|DRQ::SchedDelay[StreamDispatch::Seq1;req=7;blocker=SceneAnalysis::Seq1]|11", 2101)
+            add_print(0.5, "F|2000|DRQ::SchedDelay[StreamDispatch::Seq1;req=7;blocker=SceneAnalysis::Seq1]|11", 2101)
+            add_print(0.5, "B|2000|DRQ::Exec[StreamDispatch::Seq1;req=7;blocker=SceneAnalysis::Seq1]", 2102)
+            add_print(1.1, "E|2000", 2102)
+
+            bundle = _pb_varint(1, 0) + b"".join(evs)
+            packet = _pb_bytes(1, bundle)
+            with open(pf_path, "wb") as f:
+                f.write(_pb_bytes(1, packet))
+
+            rep = ta.analyze_trace(pf_path, log_spec="none")
+            drq_seq = rep["drq_seq"]
+            self.assertEqual(drq_seq["exec_top"][0]["node_seq"], "StreamDispatch::Seq1")
+            self.assertAlmostEqual(drq_seq["exec_top"][0]["max_ms"], 0.6, places=2)
+            self.assertAlmostEqual(drq_seq["sched_delay"][0]["max_ms"], 0.2, places=2)
+            self.assertEqual(drq_seq["wait_dep_blockers"][0]["blocker"], "SceneAnalysis::Seq1")
+            self.assertAlmostEqual(drq_seq["wait_dep_blockers"][0]["max_ms"], 0.3, places=2)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
