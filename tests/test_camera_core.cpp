@@ -7239,6 +7239,461 @@ int main() {
         }
     }
 
+    // 45. Item 15: Graded Trace Masks, Silent DRQ Alarm Fix, Multi-Stage Seq1/Seq2,
+    //     Cross-Frame Stateful Guard, NodeFactory/PipelineTopology & Heavy-Node Split
+    {
+        // 45a. Graded Trace Mask hierarchy & TxtConfigProvider 20-bit parsing
+        REQUIRE(std::string(TraceGroupName(TRACE_MASK_DRQ_DETAIL)) == "DRQ_DETAIL");
+        REQUIRE(std::string(TraceGroupName(TRACE_MASK_3A_DETAIL)) == "3A_DETAIL");
+        REQUIRE(std::string(TraceGroupName(TRACE_MASK_SAT_DETAIL)) == "SAT_DETAIL");
+        REQUIRE(std::string(TraceGroupName(TRACE_MASK_SCENE_DETAIL)) == "SCENE_DETAIL");
+        REQUIRE((TRACE_MASK_SKELETON & TRACE_MASK_DRQ) != 0U);
+        REQUIRE((TRACE_MASK_SKELETON & TRACE_MASK_DETAIL_ALL) == 0U);
+        REQUIRE((TRACE_MASK_ALL & TRACE_MASK_DETAIL_ALL) == TRACE_MASK_DETAIL_ALL);
+
+        cam::domain::OverrideSettings cfg15{};
+        REQUIRE(CAM_SUCCEEDED(cam::adapters::outbound::TxtConfigProvider::ParseContent(
+            "traceMask=0xF01D4;umdLogMask=0xDD91D;", cfg15)));
+        REQUIRE(cfg15.trace_mask == (TRACE_MASK_SKELETON | TRACE_MASK_DRQ_DETAIL |
+                                     TRACE_MASK_3A_DETAIL | TRACE_MASK_SAT_DETAIL |
+                                     TRACE_MASK_SCENE_DETAIL));
+        REQUIRE(cfg15.umd_log_mask == UMD_LOG_DEFAULT);
+
+        // 45b. Silent DRQ >8ms slow-node & >15ms [STALL] alarm fix when UMD_LOG_DRQ is OFF
+        const std::string tmp_log_dir = "/tmp/cam_test_item15_logs";
+        std::error_code ec;
+        std::filesystem::remove_all(tmp_log_dir, ec);
+        auto& lm = cam::LogManager::Instance();
+        const uint32_t prev_umd_mask = lm.GetUmdMask();
+        const uint32_t prev_trace_mask = lm.GetTraceMask();
+        REQUIRE(CAM_SUCCEEDED(lm.InitFileLogging(tmp_log_dir, false)));
+        lm.SetUmdMask(UMD_LOG_DEFAULT);  // UMD_LOG_DRQ (0x2000) is OFF!
+        REQUIRE(!lm.IsUmdEnabled(UMD_LOG_DRQ));
+        const std::string log_path = lm.GetUmdLogPath();
+
+        {
+            cam::core::DeferredRequestQueue drq_alarm("Item15_AlarmDRQ", 2, 1);
+            REQUIRE(CAM_SUCCEEDED(drq_alarm.Start()));
+
+            // Slow non-detached node (>8ms exec) MUST emit mask-independent WARN!
+            auto f_slow_done = std::make_shared<cam::core::CamFence>(501, "SlowNode_Done");
+            cam::core::DrqWorkItem slow_it{};
+            slow_it.request_id = 501;
+            slow_it.node_name = "SlowSeqNode";
+            slow_it.signal_fence = f_slow_done;
+            slow_it.work_fn = []() -> CamResult {
+                std::this_thread::sleep_for(std::chrono::milliseconds(11));
+                return CAM_RESULT_SUCCESS;
+            };
+            REQUIRE(CAM_SUCCEEDED(drq_alarm.Submit(std::move(slow_it))));
+            REQUIRE(CAM_SUCCEEDED(f_slow_done->Wait(500)));
+
+            // Stalled node (>15ms wait) MUST emit mask-independent [STALL] WARN!
+            auto f_missing = std::make_shared<cam::core::CamFence>(502, "MissingBarrier_Fence");
+            auto f_stall_done = std::make_shared<cam::core::CamFence>(502, "Stall_Done");
+            cam::core::DrqWorkItem stall_it{};
+            stall_it.request_id = 502;
+            stall_it.node_name = "StalledSeqNode";
+            stall_it.wait_fences = {f_missing};
+            stall_it.signal_fence = f_stall_done;
+            stall_it.work_fn = []() -> CamResult { return CAM_RESULT_SUCCESS; };
+            REQUIRE(CAM_SUCCEEDED(drq_alarm.Submit(std::move(stall_it))));
+            std::this_thread::sleep_for(std::chrono::milliseconds(18));
+            const auto stalls = drq_alarm.DumpPendingStalls(15000ULL, true);
+            REQUIRE(stalls.size() == 1U);
+            (void)f_missing->Signal(CAM_RESULT_SUCCESS);
+            REQUIRE(CAM_SUCCEEDED(f_stall_done->Wait(500)));
+            REQUIRE(CAM_SUCCEEDED(drq_alarm.Stop()));
+        }
+
+        lm.CloseFiles();
+        {
+            std::ifstream ifs(log_path);
+            REQUIRE(ifs.good());
+            std::string content((std::istreambuf_iterator<char>(ifs)),
+                                std::istreambuf_iterator<char>());
+            REQUIRE(content.find("[WARN]") != std::string::npos);
+            REQUIRE(content.find("[SLOW_NODE]") != std::string::npos);
+            REQUIRE(content.find("req_id=#501") != std::string::npos);
+            REQUIRE(content.find("node=SlowSeqNode::Seq1") != std::string::npos);
+            REQUIRE(content.find("sched_delay_us=") != std::string::npos);
+            REQUIRE(content.find("exec_us=") != std::string::npos);
+            REQUIRE(content.find("[STALL]") != std::string::npos);
+            REQUIRE(content.find("req_id=#502") != std::string::npos);
+            REQUIRE(content.find("node=StalledSeqNode::Seq1") != std::string::npos);
+            REQUIRE(content.find("blocker=MissingBarrier_Fence") != std::string::npos);
+        }
+
+        // 45c. Multi-Stage Seq1 release + Seq2 lower-priority re-enqueue (1-worker preemption proof)
+        {
+            cam::core::DeferredRequestQueue drq_seq("Item15_SeqPrioDRQ", 1, 1);
+            REQUIRE(CAM_SUCCEEDED(drq_seq.Start()));
+            std::vector<std::string> order;
+            std::mutex ord_mtx;
+
+            auto f_root = std::make_shared<cam::core::CamFence>(601, "SyncFrame_Fence");
+            auto f_s1 = std::make_shared<cam::core::CamFence>(601, "Producer::Seq1");
+            auto f_s2 = std::make_shared<cam::core::CamFence>(601, "Producer::Seq2");
+            auto f_cons = std::make_shared<cam::core::CamFence>(601, "CriticalConsumer::Seq1");
+
+            cam::core::DrqWorkItem cons{};
+            cons.request_id = 601;
+            cons.node_name = "CriticalConsumer";
+            cons.priority = cam::core::NodePriority::CRITICAL;
+            cons.wait_fences = {f_s1};
+            cons.signal_fence = f_cons;
+            cons.work_fn = [&]() -> CamResult {
+                std::lock_guard<std::mutex> l(ord_mtx);
+                order.push_back("CriticalConsumer");
+                return CAM_RESULT_SUCCESS;
+            };
+
+            cam::core::DrqWorkItem prod{};
+            prod.request_id = 601;
+            prod.node_name = "Producer";
+            prod.wait_fences = {f_root};
+            cam::core::DrqStage st1{};
+            st1.seq_name = "Seq1";
+            st1.priority = cam::core::NodePriority::CRITICAL;
+            st1.signal_fence = f_s1;
+            st1.work_fn = [&]() -> CamResult {
+                std::lock_guard<std::mutex> l(ord_mtx);
+                order.push_back("Producer::Seq1");
+                return CAM_RESULT_SUCCESS;
+            };
+            cam::core::DrqStage st2{};
+            st2.seq_name = "Seq2";
+            st2.priority = cam::core::NodePriority::NORMAL;  // Lower tier than CRITICAL!
+            st2.signal_fence = f_s2;
+            st2.work_fn = [&]() -> CamResult {
+                std::lock_guard<std::mutex> l(ord_mtx);
+                order.push_back("Producer::Seq2");
+                return CAM_RESULT_SUCCESS;
+            };
+            prod.stages = {st1, st2};
+
+            REQUIRE(CAM_SUCCEEDED(drq_seq.Submit(std::move(cons))));
+            REQUIRE(CAM_SUCCEEDED(drq_seq.Submit(std::move(prod))));
+            REQUIRE(CAM_SUCCEEDED(f_root->Signal(CAM_RESULT_SUCCESS)));
+            REQUIRE(CAM_SUCCEEDED(f_cons->Wait(500)));
+            REQUIRE(CAM_SUCCEEDED(f_s2->Wait(500)));
+            REQUIRE(order.size() == 3U);
+            REQUIRE(order[0] == "Producer::Seq1");
+            // Because Seq1 signals f_s1 before Seq2 re-enqueues at NORMAL, CRITICAL consumer runs BEFORE Seq2!
+            REQUIRE(order[1] == "CriticalConsumer");
+            REQUIRE(order[2] == "Producer::Seq2");
+            REQUIRE(CAM_SUCCEEDED(drq_seq.Stop()));
+        }
+
+        // 45d. Cross-Frame Stateful Serialization: req(N)::Seq1 waits for req(N-1)::Seq2
+        //      and Frame N-1 error does NOT poison Frame N!
+        {
+            cam::core::DeferredRequestQueue drq_sf("Item15_StatefulDRQ", 4, 1);
+            REQUIRE(CAM_SUCCEEDED(drq_sf.Start()));
+
+            std::array<uint64_t, 3> s1_start{};
+            std::array<uint64_t, 3> s2_end{};
+            std::array<std::string, 3> s1_blocker{};
+            std::array<std::shared_ptr<cam::core::CamFence>, 3> f_done;
+            std::atomic<int> executed_s1{0};
+
+            for (int i = 0; i < 3; ++i) {
+                const uint64_t rid = static_cast<uint64_t>(700 + i);
+                f_done[i] = std::make_shared<cam::core::CamFence>(rid, "Stateful3A::Seq2");
+                cam::core::DrqWorkItem it{};
+                it.request_id = rid;
+                it.node_name = "Stateful3A";
+                it.stateful = true;
+                it.on_complete = [&, i](const cam::core::DrqNodeProfile& p) {
+                    if (p.seq_name == "Seq1") {
+                        s1_blocker[i] = p.blocker_dep_name;
+                    }
+                };
+
+                cam::core::DrqStage st1{};
+                st1.seq_name = "Seq1";
+                st1.priority = cam::core::NodePriority::NORMAL;
+                st1.signal_fence = std::make_shared<cam::core::CamFence>(rid, "Stateful3A::Seq1");
+                st1.work_fn = [&, i]() -> CamResult {
+                    s1_start[i] = cam::core::DeferredRequestQueue::SteadyNowUs();
+                    executed_s1.fetch_add(1);
+                    return CAM_RESULT_SUCCESS;
+                };
+
+                cam::core::DrqStage st2{};
+                st2.seq_name = "Seq2";
+                st2.priority = cam::core::NodePriority::LOW;
+                st2.signal_fence = f_done[i];
+                st2.work_fn = [&, i]() -> CamResult {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(6));
+                    s2_end[i] = cam::core::DeferredRequestQueue::SteadyNowUs();
+                    // Inject transient error on Frame 0 Seq2 to verify Frame 1 is NOT poisoned
+                    return (i == 0) ? CAM_RESULT_E_FAILED : CAM_RESULT_SUCCESS;
+                };
+
+                it.stages = {st1, st2};
+                REQUIRE(CAM_SUCCEEDED(drq_sf.Submit(std::move(it))));
+            }
+
+            for (int i = 0; i < 3; ++i) {
+                (void)f_done[i]->Wait(1000);
+            }
+            REQUIRE(executed_s1.load() == 3);
+            REQUIRE(s2_end[0] <= s1_start[1]);
+            REQUIRE(s2_end[1] <= s1_start[2]);
+            REQUIRE(s1_blocker[1] == "Stateful3A::Seq2");
+            REQUIRE(s1_blocker[2] == "Stateful3A::Seq2");
+            REQUIRE(CAM_SUCCEEDED(drq_sf.Stop()));
+        }
+
+        // 45e. NodeFactory + PipelineTopology + Hal3ResultJoinNode + Split Heavy Nodes
+        {
+            cam::core::DeferredRequestQueue drq_topo("Item15_TopoDRQ", 4, 1);
+            REQUIRE(CAM_SUCCEEDED(drq_topo.Start()));
+
+            cam::application::SceneAnalyzer scene_an;
+            scene_an.SetEvalHz(30);
+            auto mock_slave = std::make_shared<MockCameraSource>(true);
+            cam::application::ThreeASyncController sync3a(
+                mock_slave, cam::domain::ThreeASyncMode::MASTER_SLAVE_ALL);
+            cam::application::ZoomSatController zoom_sat;
+            cam::core::CamPipeline pipe("Item15_Pipe");
+            std::atomic<uint64_t> mseq{1};
+
+            struct TestFrameData {
+                std::shared_ptr<cam::domain::SyncedDualFrame> frame;
+            };
+
+            cam::core::NodeFactory factory;
+            REQUIRE(factory.Register("SceneAnalysis", [&](const cam::core::NodeBuildContext& bc) {
+                auto* fd = static_cast<const TestFrameData*>(bc.user_data);
+                return std::make_shared<cam::application::SceneAnalysisNode>(&scene_an, fd->frame);
+            }));
+            REQUIRE(factory.Register("StreamDispatch", [&](const cam::core::NodeBuildContext& bc) {
+                auto* fd = static_cast<const TestFrameData*>(bc.user_data);
+                return std::make_shared<cam::application::StreamDispatchNode>(
+                    &pipe, &zoom_sat, &mseq, cam::domain::SensorPowerMode::DUAL_SYNC,
+                    bc.sync_status, fd->frame);
+            }));
+            REQUIRE(factory.Register("AeSync", [&](const cam::core::NodeBuildContext& bc) {
+                auto* fd = static_cast<const TestFrameData*>(bc.user_data);
+                return std::make_shared<cam::application::AeSyncNode>(&sync3a, nullptr, fd->frame);
+            }));
+            REQUIRE(factory.Register("AwbSync", [&](const cam::core::NodeBuildContext&) {
+                return std::make_shared<cam::application::AwbSyncNode>(&sync3a);
+            }));
+            REQUIRE(factory.Register("ZoomSatAlign", [&](const cam::core::NodeBuildContext& bc) {
+                auto* fd = static_cast<const TestFrameData*>(bc.user_data);
+                return std::make_shared<cam::application::ZoomSatAlignNode>(&zoom_sat, fd->frame);
+            }));
+            REQUIRE(factory.Register("Slave3AIpc", [&](const cam::core::NodeBuildContext& bc) {
+                return std::make_shared<cam::application::Slave3AIpcNode>(
+                    bc.dual_topology ? &sync3a : nullptr, nullptr, bc.dual_topology, bc.sync_status);
+            }));
+            REQUIRE(factory.Register("Hal3ResultJoin", [](const cam::core::NodeBuildContext& bc) {
+                return std::make_shared<cam::application::Hal3ResultJoinNode>(bc.sync_status);
+            }));
+            REQUIRE(factory.Has("Hal3ResultJoin"));
+
+            cam::core::PipelineTopology topo("Item15_TestTopo");
+            topo.AddNode({"SceneAnalysis", {"SyncFrame_Fence"}, {}, "SceneAnalysis::Seq1", "SceneAnalysis::Seq2", false, false, nullptr});
+            topo.AddNode({"StreamDispatch", {"SceneAnalysis::Seq1"}, {}, "", "StreamDispatch::Seq1", true, false, nullptr});
+            topo.AddNode({"AeSync", {"SyncFrame_Fence"}, {}, "AeSync::Seq1", "AeSync::Seq2", false, false,
+                          [](const cam::core::NodeBuildContext& bc) { return bc.dual_topology; }});
+            topo.AddNode({"AwbSync", {"AeSync::Seq1"}, {cam::core::PropertyId::kPropAeDecision}, "", "AwbSync::Seq1", true, false,
+                          [](const cam::core::NodeBuildContext& bc) { return bc.dual_topology; }});
+            topo.AddNode({"ZoomSatAlign", {"SyncFrame_Fence"}, {}, "ZoomSatAlign::Seq1", "ZoomSatAlign::Seq2", false, false,
+                          [](const cam::core::NodeBuildContext& bc) { return bc.dual_topology && bc.run_zoom_align; }});
+            topo.AddNode({"Slave3AIpc", {"AwbSync::Seq1", "AeSync::Seq2", "SceneAnalysis::Seq2"}, {}, "", "Slave3AIpc::Seq1", true, false, nullptr});
+            topo.AddNode({"Hal3ResultJoin", {"Slave3AIpc::Seq1", "StreamDispatch::Seq1"}, {}, "", "HAL3_ResultDone_Fence", true, true, nullptr});
+            REQUIRE(topo.NodeCount() == 7U);
+
+            auto make_nv12_fb = [](uint64_t seq, uint8_t y_val) {
+                cam::domain::FrameBuffer fb{};
+                fb.valid = true;
+                fb.seq = seq;
+                fb.format = cam::domain::PixelFormat::NV12;
+                fb.width = 320;
+                fb.height = 180;
+                fb.stride = 320;
+                fb.data.assign(320U * 180U * 3U / 2U, 128);
+                std::fill(fb.data.begin(), fb.data.begin() + 320U * 180U, y_val);
+                fb.meta.exposure_ns = 8000000ULL;
+                fb.meta.analog_gain = 2.0f;
+                fb.meta.awb_valid = true;
+                fb.meta.awb_gains[0] = 1.6f;
+                fb.meta.awb_gains[1] = 1.0f;
+                fb.meta.awb_gains[2] = 1.0f;
+                fb.meta.awb_gains[3] = 1.4f;
+                return fb;
+            };
+
+            // Dual-cam topology run + JSON DRQ Trace emission check (SKELETON vs DRQ_DETAIL)
+            REQUIRE(CAM_SUCCEEDED(lm.InitFileLogging(tmp_log_dir, false)));
+            lm.SetTraceMask(TRACE_MASK_SKELETON);
+            const std::string skel_trace_path = lm.GetTracePath();
+
+            auto dual_f = std::make_shared<cam::domain::SyncedDualFrame>();
+            dual_f->wide = make_nv12_fb(1, 120);
+            dual_f->tele = make_nv12_fb(1, 110);
+            TestFrameData tfd{dual_f};
+
+            cam::core::PropertyBus req_props;
+            cam::core::PropertyBus sticky_props;
+            req_props.RegisterPublishListener([&](cam::core::PropertyId id) {
+                drq_topo.NotifyPropertyPublished(id);
+            });
+            auto f_root = std::make_shared<cam::core::CamFence>(801, "SyncFrame_Fence");
+            auto f_done = std::make_shared<cam::core::CamFence>(801, "HAL3_ResultDone_Fence");
+
+            std::mutex pmtx;
+            std::vector<std::string> seen_stages;
+            std::atomic<bool> join_done_hook{false};
+            cam::core::NodeBuildContext bc{801, true, true, CAM_RESULT_SUCCESS, &tfd};
+            REQUIRE(CAM_SUCCEEDED(topo.SubmitRequest(
+                drq_topo, factory, bc, &req_props, &sticky_props,
+                f_root, "SyncFrame_Fence", f_done,
+                [&](const cam::core::DrqNodeProfile& p) {
+                    std::lock_guard<std::mutex> l(pmtx);
+                    seen_stages.push_back(p.node_name);
+                },
+                [&](const std::string& ntype, const cam::core::DrqNodeProfile&) {
+                    if (ntype == "Hal3ResultJoin") join_done_hook.store(true);
+                })));
+            REQUIRE(CAM_SUCCEEDED(f_done->Wait(1000)));
+            REQUIRE(join_done_hook.load());
+
+            auto has_stage = [&](const std::string& nm) {
+                std::lock_guard<std::mutex> l(pmtx);
+                return std::find(seen_stages.begin(), seen_stages.end(), nm) != seen_stages.end();
+            };
+            REQUIRE(has_stage("SceneAnalysis::Seq1"));
+            REQUIRE(has_stage("SceneAnalysis::Seq2"));
+            REQUIRE(has_stage("StreamDispatch"));
+            REQUIRE(has_stage("AeSync::Seq1"));
+            REQUIRE(has_stage("AeSync::Seq2"));
+            REQUIRE(has_stage("AwbSync"));
+            REQUIRE(has_stage("Slave3AIpc"));
+            REQUIRE(has_stage("Hal3ResultJoin"));
+
+            // Verify SKELETON JSON trace has WaitDep/SchedDelay/Exec spans and NO heavy DRQ_Wait_ counters
+            lm.SetTraceMask(TRACE_MASK_NONE);
+            if (!skel_trace_path.empty() && std::filesystem::exists(skel_trace_path)) {
+                std::ifstream tfs(skel_trace_path);
+                std::string tjson((std::istreambuf_iterator<char>(tfs)),
+                                  std::istreambuf_iterator<char>());
+                REQUIRE(tjson.find("DRQ::Exec[AeSync::Seq1;req=801") != std::string::npos);
+                REQUIRE(tjson.find("DRQ::Exec[AeSync::Seq2;req=801;blocker=AeSync::Seq1]") != std::string::npos);
+                REQUIRE(tjson.find("DRQ::SchedDelay[") != std::string::npos);
+                REQUIRE(tjson.find("DRQ::WaitDep[") != std::string::npos);
+                REQUIRE(tjson.find("DRQ_Wait_") == std::string::npos);
+            }
+
+            // Now enable TRACE_MASK_DRQ_DETAIL and verify per-stage DRQ counters ARE emitted
+            lm.SetTraceMask(TRACE_MASK_SKELETON | TRACE_MASK_DRQ_DETAIL);
+            const std::string det_trace_path = lm.GetTracePath();
+            cam::core::PropertyBus req_props2;
+            req_props2.RegisterPublishListener([&](cam::core::PropertyId id) {
+                drq_topo.NotifyPropertyPublished(id);
+            });
+            auto f_root2 = std::make_shared<cam::core::CamFence>(802, "SyncFrame_Fence");
+            auto f_done2 = std::make_shared<cam::core::CamFence>(802, "HAL3_ResultDone_Fence");
+            cam::core::NodeBuildContext bc2{802, false, false, CAM_RESULT_SUCCESS, &tfd};
+            REQUIRE(CAM_SUCCEEDED(topo.SubmitRequest(
+                drq_topo, factory, bc2, &req_props2, &sticky_props,
+                f_root2, "SyncFrame_Fence", f_done2)));
+            REQUIRE(CAM_SUCCEEDED(f_done2->Wait(1000)));
+            lm.SetTraceMask(TRACE_MASK_NONE);
+            if (!det_trace_path.empty() && std::filesystem::exists(det_trace_path)) {
+                std::ifstream tfs(det_trace_path);
+                std::string tjson((std::istreambuf_iterator<char>(tfs)),
+                                  std::istreambuf_iterator<char>());
+                REQUIRE(tjson.find("DRQ_Wait_") != std::string::npos);
+                REQUIRE(tjson.find("DRQ_Sched_") != std::string::npos);
+                REQUIRE(tjson.find("DRQ_Exec_") != std::string::npos);
+            }
+
+            // Direct SceneAnalyzer Seq1/Seq2 & ThreeASyncController Seq1/Seq2 API checks
+            cam::application::SceneFastScreenState sc_fast{};
+            REQUIRE(CAM_SUCCEEDED(scene_an.EvaluateFastScreen(dual_f->wide, sc_fast, true)));
+            REQUIRE(sc_fast.should_run_detail);
+            cam::application::SceneEvalAction sc_act{};
+            REQUIRE(CAM_SUCCEEDED(scene_an.EvaluateDetailStats(dual_f->wide, sc_fast, &sc_act, true)));
+
+            cam::application::ThreeASyncDecision d_split{};
+            cam::application::ThreeAAeStageState st_split{};
+            REQUIRE(CAM_SUCCEEDED(sync3a.ComputeMasterAeFast(*dual_f, d_split, st_split)));
+            REQUIRE(CAM_SUCCEEDED(sync3a.ComputeMasterAwbCcmCoupling(st_split, d_split)));
+            REQUIRE(std::fabs(d_split.y_delta - (-10.0f)) < 2.0f);
+
+            // Direct ZoomSatController/OnlineSpatialAligner Seq1 (ROI copy) + Seq2 (ORB match) check
+            const int sw = 640, sh = 360;
+            cv::Mat sat_wide_y(sh, sw, CV_8UC1, cv::Scalar(40));
+            uint32_t s_seed = 7654321U;
+            auto next_r = [&]() -> uint32_t {
+                s_seed = s_seed * 1664525U + 1013904223U;
+                return s_seed;
+            };
+            for (int i = 0; i < 90; ++i) {
+                const int x = 140 + static_cast<int>(next_r() % (sw - 280));
+                const int y = 70 + static_cast<int>(next_r() % (sh - 140));
+                const int rw = 10 + static_cast<int>(next_r() % 30);
+                const int rh = 8 + static_cast<int>(next_r() % 24);
+                const int lum = 120 + static_cast<int>(next_r() % 130);
+                if (i % 3 == 0) {
+                    cv::rectangle(sat_wide_y, cv::Point(x, y), cv::Point(x + rw, y + rh), cv::Scalar(lum), -1);
+                    cv::line(sat_wide_y, cv::Point(x, y), cv::Point(x + rw, y + rh), cv::Scalar(20), 2);
+                } else if (i % 3 == 1) {
+                    cv::circle(sat_wide_y, cv::Point(x, y), 5 + (rw % 12), cv::Scalar(lum), -1);
+                } else {
+                    char txt[8];
+                    std::snprintf(txt, sizeof(txt), "S%02d", i);
+                    cv::putText(sat_wide_y, txt, cv::Point(x, y), cv::FONT_HERSHEY_SIMPLEX,
+                                0.4 + (rw % 4) * 0.08, cv::Scalar(lum), 2);
+                }
+            }
+            cv::Mat warp_m = cv::getRotationMatrix2D(cv::Point2f(sw * 0.5f, sh * 0.5f), -1.5, 2.45);
+            warp_m.at<double>(0, 2) += 12.0;
+            warp_m.at<double>(1, 2) -= 8.0;
+            cv::Mat sat_tele_y;
+            cv::warpAffine(sat_wide_y, sat_tele_y, warp_m, cv::Size(sw, sh), cv::INTER_LINEAR);
+
+            auto wrap_sat_nv12 = [&](const cv::Mat& ym) {
+                cam::domain::FrameBuffer fb{};
+                fb.valid = true;
+                fb.seq = 1;
+                fb.format = cam::domain::PixelFormat::NV12;
+                fb.width = sw;
+                fb.height = sh;
+                fb.stride = sw;
+                fb.uv_stride = sw;
+                fb.data.assign(static_cast<size_t>(sw * sh * 3 / 2), 128);
+                std::memcpy(fb.data.data(), ym.data, static_cast<size_t>(sw * sh));
+                return fb;
+            };
+            cam::domain::SyncedDualFrame sat_df{};
+            sat_df.wide = wrap_sat_nv12(sat_wide_y);
+            sat_df.tele = wrap_sat_nv12(sat_tele_y);
+            cam::application::ZoomSatController sat_split;
+            cam::application::OnlineSpatialAligner::PreparedAlignJob job{};
+            REQUIRE(CAM_SUCCEEDED(sat_split.PrepareSpatialAlignSeq1(sat_df, job, true)));
+            REQUIRE(job.ready);
+            // Release source buffers BEFORE running Seq2 to prove zero DMA-BUF dependency in Seq2!
+            sat_df.wide.data.clear();
+            sat_df.tele.data.clear();
+            REQUIRE(CAM_SUCCEEDED(sat_split.RunSpatialAlignSeq2(job)));
+            REQUIRE(sat_split.GetAlignment().valid);
+            REQUIRE(std::fabs(sat_split.GetAlignment().scale - 2.45f) < 0.20f);
+
+            REQUIRE(CAM_SUCCEEDED(drq_topo.Stop()));
+        }
+
+        lm.SetTraceMask(prev_trace_mask);
+        lm.SetUmdMask(prev_umd_mask);
+        lm.CloseFiles();
+        std::filesystem::remove_all(tmp_log_dir, ec);
+    }
+
     std::cout << "[test_camera_core] ALL TESTS PASSED!\n";
     return 0;
 }
