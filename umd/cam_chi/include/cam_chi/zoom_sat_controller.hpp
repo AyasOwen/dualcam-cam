@@ -322,6 +322,19 @@ private:
         uint64_t waiting_partner_since_us{0};
         float active_alpha{0.0f};
         float active_zoom{1.0f};
+        struct StepMemo {
+            bool valid{false};
+            bool has_wide{false};
+            bool has_tele{false};
+            uint64_t w_seq{0};
+            uint64_t t_seq{0};
+            domain::MainCameraSource msrc{domain::MainCameraSource::AUTO_SAT};
+            uint64_t zoom_change_us{0};
+            TransitionStep step{};
+        };
+        static constexpr size_t kStepMemoCap = 8U;
+        std::array<StepMemo, kStepMemoCap> memo{};
+        size_t memo_head{0};
     };
     mutable std::atomic<bool> fusion_hold_active_{false};
     mutable std::atomic<float> last_rendered_zoom_{1.0f};

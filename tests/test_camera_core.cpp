@@ -8632,6 +8632,253 @@ int main() {
                 run_sweep(1.0f, false);
             }
         }
+
+        // 65. Item 14 Fix 4: non-lighting concurrency regressions
+        //     (a) Async LogManager non-blocking enqueue & urgent WARN flush + ApplySlaveControl unlocked log
+        //     (b) /zoom (HandleZoomRequest / SetZoomRatio) decoupled from slow Standby Open & slow 3A IPC
+        //     (c) StepFrameTransition per-frame memo prevents StreamDispatch vs RenderZoomFrame double-step
+        {
+            // 65a. Async LogManager + ApplySlaveControl unlocked logging
+            {
+                const std::string tmp_log_dir = "/tmp/cam_test_item14_fix4_logs";
+                std::error_code ec;
+                std::filesystem::remove_all(tmp_log_dir, ec);
+                auto& lm = cam::LogManager::Instance();
+                const uint32_t prev_mask = lm.GetUmdMask();
+                REQUIRE(CAM_SUCCEEDED(lm.InitFileLogging(tmp_log_dir, false)));
+                REQUIRE(lm.IsAsyncWriterActive());
+                lm.SetUmdMask(UMD_LOG_DEFAULT);
+
+                std::atomic<uint64_t> max_call_us{0};
+                auto worker_fn = [&](int wid) {
+                    for (int i = 0; i < 150; ++i) {
+                        const auto t0 = std::chrono::steady_clock::now();
+                        if ((i % 15) == 0) {
+                            UMD_LOG_WARN(UMD_LOG_SYNC, "fix4_warn_w%d_i%d", wid, i);
+                        } else {
+                            UMD_LOG(UMD_LOG_3A_SYNC, "fix4_info_w%d_i%d", wid, i);
+                        }
+                        const uint64_t dt_us = static_cast<uint64_t>(
+                            std::chrono::duration_cast<std::chrono::microseconds>(
+                                std::chrono::steady_clock::now() - t0).count());
+                        uint64_t cur = max_call_us.load(std::memory_order_relaxed);
+                        while (dt_us > cur && !max_call_us.compare_exchange_weak(
+                                                  cur, dt_us, std::memory_order_relaxed)) {
+                        }
+                    }
+                };
+                std::thread t1(worker_fn, 1);
+                std::thread t2(worker_fn, 2);
+                std::thread t3(worker_fn, 3);
+                t1.join();
+                t2.join();
+                t3.join();
+
+                const std::string log_path = lm.GetUmdLogPath();  // flushes async queue
+                lm.SetUmdMask(prev_mask);
+                lm.CloseFiles();
+                REQUIRE(!lm.IsAsyncWriterActive());
+
+                std::ifstream ifs(log_path);
+                REQUIRE(ifs.good());
+                std::string content((std::istreambuf_iterator<char>(ifs)),
+                                    std::istreambuf_iterator<char>());
+                // Every urgent WARN anchor across all 3 concurrent threads must be durably written
+                for (int w = 1; w <= 3; ++w) {
+                    for (int i = 0; i < 150; i += 15) {
+                        const std::string tok = "fix4_warn_w" + std::to_string(w) + "_i" + std::to_string(i);
+                        REQUIRE(content.find(tok) != std::string::npos);
+                    }
+                }
+                std::filesystem::remove_all(tmp_log_dir, ec);
+            }
+
+            // 65b. /zoom HTTP handler & SetZoomRatio remain <15ms even while Tele Standby Open (100ms)
+            //      and Slave3AIpc Apply3AControl (60ms) are blocked in background threads
+            {
+                struct SlowWakeAnd3ASource final : public cam::ports::ICameraSource {
+                    bool is_tele{false};
+                    std::atomic<bool> open{false};
+                    std::atomic<bool> in_open{false};
+                    std::atomic<int> open_calls{0};
+                    std::atomic<int> apply_calls{0};
+                    std::atomic<uint64_t> seq{0};
+                    cam::domain::CameraProfile prof{};
+
+                    explicit SlowWakeAnd3ASource(bool tele) : is_tele(tele) {}
+
+                    CamResult Open(const cam::domain::CameraProfile& p) override {
+                        prof = p;
+                        open_calls.fetch_add(1, std::memory_order_relaxed);
+                        if (is_tele) {
+                            in_open.store(true, std::memory_order_release);
+                            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                            in_open.store(false, std::memory_order_release);
+                        }
+                        open.store(true, std::memory_order_release);
+                        return CAM_RESULT_SUCCESS;
+                    }
+                    CamResult Close() override {
+                        open.store(false, std::memory_order_release);
+                        return CAM_RESULT_SUCCESS;
+                    }
+                    bool IsOpen() const override { return open.load(std::memory_order_acquire); }
+                    CamResult ReadFrame(cam::domain::FrameBuffer& out_frame) override {
+                        if (!open.load(std::memory_order_acquire)) return CAM_RESULT_E_NOT_READY;
+                        std::this_thread::sleep_for(std::chrono::milliseconds(8));
+                        const uint64_t s = seq.fetch_add(1, std::memory_order_relaxed) + 1ULL;
+                        out_frame = cam::domain::FrameBuffer{};
+                        out_frame.valid = true;
+                        out_frame.camera_id = prof.id;
+                        out_frame.seq = s;
+                        out_frame.width = 160;
+                        out_frame.height = 90;
+                        out_frame.stride = 160;
+                        out_frame.uv_stride = 160;
+                        out_frame.format = cam::domain::PixelFormat::NV12;
+                        out_frame.data.assign(160U * 90U * 3U / 2U, 128U);
+                        const uint64_t now_us = static_cast<uint64_t>(
+                            std::chrono::duration_cast<std::chrono::microseconds>(
+                                std::chrono::steady_clock::now().time_since_epoch()).count());
+                        out_frame.sof_ts_us = now_us;
+                        out_frame.eof_ts_us = now_us;
+                        out_frame.meta.exposure_ns = 10000000ULL;
+                        out_frame.meta.analog_gain = 2.0f;
+                        out_frame.meta.isp_digital_gain = 1.0f;
+                        out_frame.meta.awb_valid = true;
+                        out_frame.meta.awb_gains[0] = 1.5f;
+                        out_frame.meta.awb_gains[1] = 1.0f;
+                        out_frame.meta.awb_gains[2] = 1.0f;
+                        out_frame.meta.awb_gains[3] = 1.5f;
+                        return CAM_RESULT_SUCCESS;
+                    }
+                    bool Supports3AControl() const override { return is_tele; }
+                    CamResult Apply3AControl(const cam::domain::Sensor3AControl&) override {
+                        apply_calls.fetch_add(1, std::memory_order_relaxed);
+                        std::this_thread::sleep_for(std::chrono::milliseconds(60));
+                        return CAM_RESULT_SUCCESS;
+                    }
+                };
+
+                auto w_src = std::make_shared<SlowWakeAnd3ASource>(false);
+                auto t_src = std::make_shared<SlowWakeAnd3ASource>(true);
+                auto cfg_z = std::make_shared<cam::adapters::outbound::TxtConfigProvider>(
+                    "/tmp/cam_test_zoom_nonblock_cfg.txt");
+                cam::application::DualCameraService svc_z(
+                    w_src, t_src, cfg_z, std::make_shared<MockKmdControl>(),
+                    std::make_shared<MockComposer>(), "/tmp/cam_test_zoom_nonblock", 4);
+                cam::domain::CameraProfile wp_z{cam::domain::CameraId::WIDE, 0, 160, 90, 60, "WIDE"};
+                cam::domain::CameraProfile tp_z{cam::domain::CameraId::TELE, 1, 160, 90, 60, "TELE"};
+                REQUIRE(CAM_SUCCEEDED(svc_z.Initialize(wp_z, tp_z)));
+                REQUIRE(CAM_SUCCEEDED(svc_z.SetSatPowerSave(true)));
+                REQUIRE(CAM_SUCCEEDED(svc_z.Start()));
+
+                // Trigger Tele wake (100ms Open in CHI_PowerCtrl) via /zoom?ratio=2.30,
+                // then fire rapid /zoom queries while Open() & Apply3AControl(60ms) run in background!
+                double max_zoom_ms = 0.0;
+                const char* zoom_paths[] = {
+                    "/zoom?ratio=2.30",
+                    "/zoom?ratio=4.00",
+                    "/zoom?ratio=6.00",
+                    "/zoom?ratio=8.00",
+                    "/zoom?ratio=1.00",
+                };
+                for (const char* p : zoom_paths) {
+                    std::string body;
+                    const auto t0 = std::chrono::steady_clock::now();
+                    cam::adapters::inbound::HttpMjpegServer::HandleZoomRequest(svc_z, p, body);
+                    const double dt_ms =
+                        std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - t0).count();
+                    max_zoom_ms = std::max(max_zoom_ms, dt_ms);
+                    REQUIRE(body.find("\"targetZoom\":") != std::string::npos);
+                    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+                }
+                REQUIRE(max_zoom_ms < 15.0);
+                REQUIRE(CAM_SUCCEEDED(svc_z.Stop()));
+            }
+
+            // 65c. StepFrameTransition per-frame memo prevents StreamDispatch (DRQ prio 6) vs
+            //      lagging RenderZoomFrame (CHI_PrevRender prio 4) double-stepping or early fusion exit!
+            {
+                cam::application::ZoomSatController zm;
+                zm.SetMaxZoom(8.0f);
+                zm.SetDefaultOpticalScale(2.45f);
+                zm.SetSmoothDurationMs(0U);
+                zm.SetMinFusionFrames(4U);
+
+                auto make_pair = [](uint64_t w_seq, uint64_t t_seq) {
+                    cam::domain::SyncedDualFrame f{};
+                    auto fill = [](cam::domain::FrameBuffer& fb, cam::domain::CameraId cid, uint64_t s) {
+                        fb.valid = true;
+                        fb.camera_id = cid;
+                        fb.seq = s;
+                        fb.format = cam::domain::PixelFormat::NV12;
+                        fb.width = 64;
+                        fb.height = 36;
+                        fb.stride = 64;
+                        fb.uv_stride = 64;
+                        fb.data.assign(64U * 36U * 3U / 2U, 128U);
+                    };
+                    fill(f.wide, cam::domain::CameraId::WIDE, w_seq);
+                    fill(f.tele, cam::domain::CameraId::TELE, t_seq);
+                    return f;
+                };
+
+                // Anchor at pure TELE (8.0x), then jump to 1.0x (triggers 4 forced-fusion frames)
+                REQUIRE(CAM_SUCCEEDED(zm.SetZoomRatio(8.0f)));
+                auto f_anchor = make_pair(100, 50);
+                auto s_anchor = zm.StepFrameTransition(f_anchor);
+                REQUIRE(!s_anchor.forced_fusion && s_anchor.alpha >= 0.999f);
+
+                REQUIRE(CAM_SUCCEEDED(zm.SetZoomRatio(1.0f)));
+                // Simulate StreamDispatch stepping frames 101..105 (4 fusion frames + exit on 105),
+                // interleaved with lagging RenderZoomFrame replaying frames 101..104 behind by 1-2 frames!
+                std::vector<cam::application::ZoomSatController::TransitionStep> sd_steps;
+                auto f101 = make_pair(101, 51);
+                auto f102 = make_pair(102, 52);
+                auto f103 = make_pair(103, 53);
+                auto f104 = make_pair(104, 54);
+                auto f105 = make_pair(105, 55);
+
+                sd_steps.push_back(zm.StepFrameTransition(f101));  // step 1
+                sd_steps.push_back(zm.StepFrameTransition(f102));  // step 2 (ahead of renderer!)
+                // Renderer renders lagging f101 AFTER StreamDispatch already stepped f102!
+                auto r101 = zm.StepFrameTransition(f101);
+                REQUIRE(r101.forced_fusion == sd_steps[0].forced_fusion);
+                REQUIRE(std::fabs(r101.alpha - sd_steps[0].alpha) < 1e-5f);
+                REQUIRE(std::fabs(r101.render_zoom - sd_steps[0].render_zoom) < 1e-5f);
+
+                sd_steps.push_back(zm.StepFrameTransition(f103));  // step 3 (must NOT be corrupted by r101!)
+                sd_steps.push_back(zm.StepFrameTransition(f104));  // step 4
+                sd_steps.push_back(zm.StepFrameTransition(f105));  // exit -> pure WIDE
+
+                // Verify all 4 StreamDispatch steps were exact monotonic forced-fusion frames, exit on #5
+                for (int k = 0; k < 4; ++k) {
+                    REQUIRE(sd_steps[k].forced_fusion);
+                    REQUIRE(sd_steps[k].alpha > 0.01f && sd_steps[k].alpha < 0.99f);
+                    if (k > 0) {
+                        REQUIRE(sd_steps[k].alpha < sd_steps[k - 1].alpha);
+                    }
+                }
+                REQUIRE(!sd_steps[4].forced_fusion && sd_steps[4].alpha <= 0.001f);
+
+                // Renderer renders lagging f104 AFTER StreamDispatch already exited fusion on f105!
+                // Must still return exact f104 FUSION step (NOT f105's pure WIDE)!
+                auto r104 = zm.StepFrameTransition(f104);
+                REQUIRE(r104.forced_fusion);
+                REQUIRE(std::fabs(r104.alpha - sd_steps[3].alpha) < 1e-5f);
+                REQUIRE(std::fabs(r104.render_zoom - sd_steps[3].render_zoom) < 1e-5f);
+
+                // Even an old frame evicted from 8-slot memo (lag=10) must NOT advance/corrupt state!
+                auto f_old = make_pair(95, 45);
+                auto r_old = zm.StepFrameTransition(f_old);
+                REQUIRE(!r_old.forced_fusion);
+                auto f106 = make_pair(106, 56);
+                auto s106 = zm.StepFrameTransition(f106);
+                REQUIRE(!s106.forced_fusion && s106.alpha <= 0.001f);
+            }
+        }
     }
 
     std::cout << "[test_camera_core] ALL TESTS PASSED!\n";

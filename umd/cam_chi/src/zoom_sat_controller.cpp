@@ -3202,12 +3202,27 @@ ZoomSatController::TransitionStep ZoomSatController::StepFrameTransition(
     const uint64_t now_us = SteadyNowUs();
     const uint64_t w_seq = frame.wide.seq;
     const uint64_t t_seq = frame.tele.seq;
+    const uint64_t z_chg_us = last_zoom_change_us_.load(std::memory_order_relaxed);
 
     std::lock_guard<std::mutex> lock(fusion_mtx_);
+    auto clear_memo = [&]() {
+        for (auto& m : fusion_.memo) m.valid = false;
+        fusion_.memo_head = 0U;
+    };
+    auto record_memo = [&](const TransitionStep& st) -> TransitionStep {
+        if (has_wide && has_tele && (w_seq > 0ULL || t_seq > 0ULL)) {
+            fusion_.memo[fusion_.memo_head] = ForcedFusionState::StepMemo{
+                true, has_wide, has_tele, w_seq, t_seq, msrc, z_chg_us, st};
+            fusion_.memo_head = (fusion_.memo_head + 1U) % ForcedFusionState::kStepMemoCap;
+        }
+        return st;
+    };
+
     if (msrc != domain::MainCameraSource::AUTO_SAT || min_frames == 0U) {
         fusion_.active = false;
         fusion_.waiting_partner_since_us = 0ULL;
         fusion_.natural_fusion_frames = 0;
+        clear_memo();
         if (has_wide || has_tele) {
             fusion_.has_prev = true;
             fusion_.prev_in_fusion = (raw_alpha > 0.001f && raw_alpha < 0.999f);
@@ -3243,6 +3258,9 @@ ZoomSatController::TransitionStep ZoomSatController::StepFrameTransition(
         fusion_.prev_dom_cam = 0;
         fusion_.prev_in_fusion = false;
         fusion_.natural_fusion_frames = 0;
+        fusion_.last_w_seq = 0ULL;
+        fusion_.last_t_seq = 0ULL;
+        clear_memo();
         fusion_hold_active_.store(held, std::memory_order_release);
         last_rendered_zoom_.store(z_eff, std::memory_order_relaxed);
         return TransitionStep{false, 0.0f, z_eff};
@@ -3266,6 +3284,9 @@ ZoomSatController::TransitionStep ZoomSatController::StepFrameTransition(
         fusion_.prev_dom_cam = 1;
         fusion_.prev_in_fusion = false;
         fusion_.natural_fusion_frames = 0;
+        fusion_.last_w_seq = 0ULL;
+        fusion_.last_t_seq = 0ULL;
+        clear_memo();
         fusion_hold_active_.store(held, std::memory_order_release);
         last_rendered_zoom_.store(z_eff, std::memory_order_relaxed);
         return TransitionStep{false, 1.0f, z_eff};
@@ -3277,8 +3298,36 @@ ZoomSatController::TransitionStep ZoomSatController::StepFrameTransition(
         return TransitionStep{false, raw_alpha, z};
     }
 
+    // 1b. Per-frame memo & out-of-order lag guard: StreamDispatchNode (DRQ prio 6) steps frames
+    //     ahead of RenderZoomFrame (CHI_PrevRender prio 4). Returning the exact memoized step for
+    //     an already-stepped (w_seq, t_seq) prevents double-stepping fusion_.step_index, rewinding
+    //     last_w_seq/last_t_seq, or rendering frame N with frame N+1's post-fusion camera state!
+    const bool is_latest_pair = (w_seq == fusion_.last_w_seq) && (t_seq == fusion_.last_t_seq);
+    const bool is_lagging_pair =
+        (fusion_.last_w_seq > 0ULL && w_seq <= fusion_.last_w_seq &&
+         (fusion_.last_w_seq - w_seq) <= 32ULL) &&
+        (fusion_.last_t_seq > 0ULL && t_seq <= fusion_.last_t_seq &&
+         (fusion_.last_t_seq - t_seq) <= 32ULL) &&
+        !is_latest_pair;
+    if (w_seq > 0ULL || t_seq > 0ULL) {
+        for (const auto& m : fusion_.memo) {
+            if (m.valid && m.has_wide == has_wide && m.has_tele == has_tele &&
+                m.w_seq == w_seq && m.t_seq == t_seq && m.msrc == msrc &&
+                (is_lagging_pair || m.zoom_change_us == z_chg_us)) {
+                return m.step;
+            }
+        }
+        if (is_lagging_pair) {
+            // Lagging frame evicted from memo ring: never advance/rewind state machine backwards!
+            if (fusion_.active) {
+                return TransitionStep{true, fusion_.active_alpha, fusion_.active_zoom};
+            }
+            return TransitionStep{false, raw_alpha, z};
+        }
+    }
+
     // 2. Both sensors valid in DUAL_SYNC: advance active forced-fusion ramp once per new frame pair
-    const bool new_frame = (w_seq != fusion_.last_w_seq) || (t_seq != fusion_.last_t_seq);
+    const bool new_frame = !is_latest_pair;
     if (fusion_.active) {
         if (!new_frame) {
             return TransitionStep{true, fusion_.active_alpha, fusion_.active_zoom};
@@ -3295,7 +3344,7 @@ ZoomSatController::TransitionStep ZoomSatController::StepFrameTransition(
             fusion_.active_zoom = h_start + fusion_.active_alpha * (h_end - h_start);
             fusion_hold_active_.store(true, std::memory_order_release);
             last_rendered_zoom_.store(fusion_.active_zoom, std::memory_order_relaxed);
-            return TransitionStep{true, fusion_.active_alpha, fusion_.active_zoom};
+            return record_memo(TransitionStep{true, fusion_.active_alpha, fusion_.active_zoom});
         }
         // Forced fusion completed cleanly -> release to target camera.
         // If smooth_ms > 0 and the wall-clock S-curve raced far ahead during the 4 forced-fusion
@@ -3342,7 +3391,7 @@ ZoomSatController::TransitionStep ZoomSatController::StepFrameTransition(
                                    : ((out_a <= 0.001f) ? 0 : ((finished_dir > 0) ? 1 : 0));
         fusion_hold_active_.store(false, std::memory_order_release);
         last_rendered_zoom_.store(out_z, std::memory_order_relaxed);
-        return TransitionStep{false, out_a, out_z};
+        return record_memo(TransitionStep{false, out_a, out_z});
     }
 
     const bool want_tele = (raw_alpha >= 0.999f);
@@ -3360,7 +3409,7 @@ ZoomSatController::TransitionStep ZoomSatController::StepFrameTransition(
         fusion_.prev_in_fusion = true;
         fusion_hold_active_.store(false, std::memory_order_release);
         last_rendered_zoom_.store(z, std::memory_order_relaxed);
-        return TransitionStep{false, raw_alpha, z};
+        return record_memo(TransitionStep{false, raw_alpha, z});
     }
 
     // Crossing detected (WIDE->TELE or TELE->WIDE) with fewer than min_frames fusion frames:
@@ -3390,7 +3439,7 @@ ZoomSatController::TransitionStep ZoomSatController::StepFrameTransition(
         fusion_.natural_fusion_frames = 0;
         fusion_hold_active_.store(true, std::memory_order_release);
         last_rendered_zoom_.store(fusion_.active_zoom, std::memory_order_relaxed);
-        return TransitionStep{true, fusion_.active_alpha, fusion_.active_zoom};
+        return record_memo(TransitionStep{true, fusion_.active_alpha, fusion_.active_zoom});
     }
 
     fusion_.has_prev = true;
@@ -3401,7 +3450,7 @@ ZoomSatController::TransitionStep ZoomSatController::StepFrameTransition(
     fusion_.last_t_seq = t_seq;
     fusion_hold_active_.store(false, std::memory_order_release);
     last_rendered_zoom_.store(z, std::memory_order_relaxed);
-    return TransitionStep{false, raw_alpha, z};
+    return record_memo(TransitionStep{false, raw_alpha, z});
 }
 
 float ZoomSatController::GetZoomRatio() const noexcept {

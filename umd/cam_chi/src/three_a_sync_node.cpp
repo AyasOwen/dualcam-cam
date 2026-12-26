@@ -1719,24 +1719,33 @@ CamResult ThreeASyncController::ApplySlaveControl(const ThreeASyncDecision& deci
     const uint64_t apply_us = SteadyNowUs() - t0;
 
     if (CAM_SUCCEEDED(res)) {
-        std::lock_guard<std::mutex> lock(mtx_);
-        const bool was_manual_awb = hw_locked_ && last_applied_.manual_awb;
-        const bool now_manual_awb = decision.target_ctrl.manual_ae && decision.target_ctrl.manual_awb;
-        hw_locked_ = decision.target_ctrl.manual_ae;
-        last_applied_ = decision.target_ctrl;
-        const uint64_t applied_now_us = SteadyNowUs();
-        last_apply_ts_us_ = applied_now_us;
-        apply_guard.ReleaseLocked();
-        if (was_manual_awb && !now_manual_awb) {
-            last_unlock_ts_us_ = applied_now_us;
-        } else if (!was_manual_awb && now_manual_awb) {
-            // Wait one sensor/ISP settle interval before closed-loop samples pixels from the new
-            // manual AWB+CCM state so stale pre-lock OFF frames never cause double-correction bounce.
-            last_feedback_ts_us_ = applied_now_us;
+        float log_sens = 1.0f;
+        float log_wb_r = 1.0f;
+        float log_wb_b = 1.0f;
+        {
+            std::lock_guard<std::mutex> lock(mtx_);
+            const bool was_manual_awb = hw_locked_ && last_applied_.manual_awb;
+            const bool now_manual_awb = decision.target_ctrl.manual_ae && decision.target_ctrl.manual_awb;
+            hw_locked_ = decision.target_ctrl.manual_ae;
+            last_applied_ = decision.target_ctrl;
+            const uint64_t applied_now_us = SteadyNowUs();
+            last_apply_ts_us_ = applied_now_us;
+            apply_guard.ReleaseLocked();
+            if (was_manual_awb && !now_manual_awb) {
+                last_unlock_ts_us_ = applied_now_us;
+            } else if (!was_manual_awb && now_manual_awb) {
+                // Wait one sensor/ISP settle interval before closed-loop samples pixels from the new
+                // manual AWB+CCM state so stale pre-lock OFF frames never cause double-correction bounce.
+                last_feedback_ts_us_ = applied_now_us;
+            }
+            ++stats_.sync_updates;
+            stats_.last_apply_us = apply_us;
+            log_sens = sens_ratio_;
+            log_wb_r = wb_trim_r_;
+            log_wb_b = wb_trim_b_;
         }
-        ++stats_.sync_updates;
-        stats_.last_apply_us = apply_us;
 
+        // Emit log strictly outside mtx_ so AeSync::Seq1 never contends with logging!
         UMD_LOG(UMD_LOG_3A_SYNC,
                 "Applied Slave 3A #%llu (%s%s): exp=%.2fms gain=%.2fx isp=%.2fx awb=(%.2f,%.2f,%.2f,%.2f) | yuv_dt=(Y=%.1f Cb=%.1f Cr=%.1f) trim=(sens=%.2f R=%.2f B=%.2f) apply=%.2fms",
                 static_cast<unsigned long long>(decision.target_ctrl.seq_id),
@@ -1748,7 +1757,7 @@ CamResult ThreeASyncController::ApplySlaveControl(const ThreeASyncDecision& deci
                 decision.target_ctrl.awb_gains[0], decision.target_ctrl.awb_gains[1],
                 decision.target_ctrl.awb_gains[2], decision.target_ctrl.awb_gains[3],
                 decision.y_delta, decision.cb_delta, decision.cr_delta,
-                sens_ratio_, wb_trim_r_, wb_trim_b_,
+                log_sens, log_wb_r, log_wb_b,
                 static_cast<double>(apply_us) / 1000.0);
     }
     return res;
