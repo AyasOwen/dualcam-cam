@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cstdio>
 #include <sstream>
+#include <unordered_map>
 
 #include "cam_logger.hpp"
 
@@ -48,7 +49,7 @@ std::string Hal3RequestProfile::FormatHal3KpiLine() const {
                   static_cast<double>(total_latency_us) / 1000.0);
     std::string out(head);
     for (const auto& n : nodes) {
-        char buf[192];
+        char buf[224];
         std::snprintf(buf, sizeof(buf), " %s[wait=%.2fms(dep=%s) sched=%.2fms exec=%.2fms]",
                       n.node_name.c_str(),
                       static_cast<double>(n.wait_dep_us) / 1000.0,
@@ -73,10 +74,29 @@ std::string Hal3RequestProfile::FormatHal3KpiLine() const {
 
 struct DeferredRequestQueue::PendingEntry {
     uint64_t entry_id{0};
-    DrqWorkItem item;
+    uint64_t request_id{0};
+    std::string node_name;
+    std::string seq_name{"Seq1"};
+    std::string qualified_name;
+    bool is_multi_stage{false};
+    NodePriority priority{NodePriority::NORMAL};
+    std::vector<std::shared_ptr<CamFence>> wait_fences;
+    std::vector<bool> wait_ignore_err;
+    std::vector<PropertyId> required_properties;
+    const PropertyBus* prop_bus{nullptr};
+    std::shared_ptr<CamFence> early_fence;
+    std::shared_ptr<CamFence> signal_fence;
+    std::function<CamResult()> work_fn;
+    std::function<void(const DrqNodeProfile&)> on_complete;
+    bool run_on_dep_error{false};
+    bool detached{false};
+    std::shared_ptr<PendingEntry> next_stage;
+
     uint64_t enqueue_ts_us{0};
     std::string wait_track_name;
     bool wait_trace_active{false};
+    std::string sched_track_name;
+    bool sched_trace_active{false};
 
     std::mutex dep_mtx;
     size_t remaining_deps{0};
@@ -85,6 +105,49 @@ struct DeferredRequestQueue::PendingEntry {
     CamResult dep_error{CAM_RESULT_SUCCESS};
     bool dispatched{false};
 };
+
+namespace {
+
+std::string FormatDrqSpan(const char* phase,
+                          const std::string& qualified_name,
+                          uint64_t req_id,
+                          const std::string& blocker) {
+    char buf[192];
+    // Never use '|' inside atrace slice names (Android atrace S|pid|name|cookie delimiter!)
+    std::snprintf(buf, sizeof(buf), "DRQ::%s[%s;req=%llu;blocker=%s]",
+                  phase, qualified_name.c_str(),
+                  static_cast<unsigned long long>(req_id),
+                  blocker.empty() ? "NONE" : blocker.c_str());
+    return std::string(buf);
+}
+
+std::string SummarizeInitialBlocker(const std::vector<std::shared_ptr<CamFence>>& fences,
+                                    const std::vector<PropertyId>& req_props,
+                                    const PropertyBus* bus) {
+    std::string out;
+    size_t added = 0;
+    for (const auto& f : fences) {
+        if (!f || f->IsSignaled()) continue;
+        if (added > 0) out += "+";
+        out += f->Tag();
+        if (++added >= 2U) break;
+    }
+    if (added == 0 && bus) {
+        for (PropertyId pid : req_props) {
+            if (!bus->Has(pid)) {
+                out = PropertyIdToStr(pid);
+                ++added;
+                break;
+            }
+        }
+    }
+    if (added == 0 && !fences.empty() && fences.back()) {
+        out = fences.back()->Tag();
+    }
+    return out.empty() ? "NONE" : out;
+}
+
+}  // namespace
 
 uint64_t DeferredRequestQueue::SteadyNowUs() {
     return static_cast<uint64_t>(
@@ -116,6 +179,28 @@ CamResult DeferredRequestQueue::Start() {
     return CAM_RESULT_SUCCESS;
 }
 
+void DeferredRequestQueue::SignalChainAbort(const std::shared_ptr<PendingEntry>& entry,
+                                            CamResult status) {
+    auto cur = entry;
+    while (cur) {
+        if (cur->wait_trace_active) {
+            CAM_TRACE_ASYNC_END(TRACE_MASK_DRQ, cur->wait_track_name.c_str(), cur->entry_id);
+            cur->wait_trace_active = false;
+        }
+        if (cur->sched_trace_active) {
+            CAM_TRACE_ASYNC_END(TRACE_MASK_DRQ, cur->sched_track_name.c_str(), cur->entry_id);
+            cur->sched_trace_active = false;
+        }
+        if (cur->early_fence && !cur->early_fence->IsSignaled()) {
+            (void)cur->early_fence->Signal(status);
+        }
+        if (cur->signal_fence && !cur->signal_fence->IsSignaled()) {
+            (void)cur->signal_fence->Signal(status);
+        }
+        cur = cur->next_stage;
+    }
+}
+
 CamResult DeferredRequestQueue::Stop() {
     if (!running_.exchange(false)) {
         return CAM_RESULT_SUCCESS;
@@ -126,7 +211,7 @@ CamResult DeferredRequestQueue::Stop() {
     }
     workers_.clear();
 
-    // Unblock any lingering pending or ready items so no fence waits forever on shutdown
+    // Unblock any lingering pending or ready items (including chained Seq2 stages)
     std::vector<std::shared_ptr<PendingEntry>> leftovers;
     {
         std::lock_guard<std::mutex> lock(pending_mtx_);
@@ -145,13 +230,11 @@ CamResult DeferredRequestQueue::Stop() {
         }
     }
     for (auto& e : leftovers) {
-        if (!e) continue;
-        if (e->item.early_fence && !e->item.early_fence->IsSignaled()) {
-            (void)e->item.early_fence->Signal(CAM_RESULT_E_NOT_READY);
-        }
-        if (e->item.signal_fence && !e->item.signal_fence->IsSignaled()) {
-            (void)e->item.signal_fence->Signal(CAM_RESULT_E_NOT_READY);
-        }
+        SignalChainAbort(e, CAM_RESULT_E_NOT_READY);
+    }
+    {
+        std::lock_guard<std::mutex> lock(stateful_mtx_);
+        last_stateful_fence_.clear();
     }
     UMD_LOG(UMD_LOG_DRQ, "[%s] stopped (submitted=%llu completed=%llu)",
             name_.c_str(),
@@ -165,9 +248,9 @@ bool DeferredRequestQueue::CheckDependenciesMetLocked(const PendingEntry& entry,
     if (entry.remaining_deps > 0) {
         return false;
     }
-    if (!entry.item.required_properties.empty() && entry.item.prop_bus) {
-        for (PropertyId pid : entry.item.required_properties) {
-            if (!entry.item.prop_bus->Has(pid)) {
+    if (!entry.required_properties.empty() && entry.prop_bus) {
+        for (PropertyId pid : entry.required_properties) {
+            if (!entry.prop_bus->Has(pid)) {
                 if (out_missing_prop) *out_missing_prop = PropertyIdToStr(pid);
                 return false;
             }
@@ -179,6 +262,9 @@ bool DeferredRequestQueue::CheckDependenciesMetLocked(const PendingEntry& entry,
 void DeferredRequestQueue::TryDispatchEntry(const std::shared_ptr<PendingEntry>& entry) {
     bool should_dispatch = false;
     bool close_wait_trace = false;
+    bool open_sched_trace = false;
+    std::string wait_name;
+    std::string sched_name;
     {
         std::lock_guard<std::mutex> lock(entry->dep_mtx);
         if (entry->dispatched) return;
@@ -188,7 +274,15 @@ void DeferredRequestQueue::TryDispatchEntry(const std::shared_ptr<PendingEntry>&
             entry->dispatched = true;
             should_dispatch = true;
             close_wait_trace = entry->wait_trace_active;
+            wait_name = entry->wait_track_name;
             entry->wait_trace_active = false;
+            if (LogManager::Instance().IsTraceEnabled(TRACE_MASK_DRQ)) {
+                entry->sched_track_name = FormatDrqSpan(
+                    "SchedDelay", entry->qualified_name, entry->request_id, entry->last_blocker);
+                entry->sched_trace_active = true;
+                open_sched_trace = true;
+                sched_name = entry->sched_track_name;
+            }
         } else if (!missing_prop.empty()) {
             entry->last_blocker = missing_prop;
         }
@@ -196,7 +290,10 @@ void DeferredRequestQueue::TryDispatchEntry(const std::shared_ptr<PendingEntry>&
     if (!should_dispatch) return;
 
     if (close_wait_trace) {
-        CAM_TRACE_ASYNC_END(TRACE_MASK_DRQ, entry->wait_track_name.c_str(), entry->entry_id);
+        CAM_TRACE_ASYNC_END(TRACE_MASK_DRQ, wait_name.c_str(), entry->entry_id);
+    }
+    if (open_sched_trace) {
+        CAM_TRACE_ASYNC_BEGIN(TRACE_MASK_DRQ, sched_name.c_str(), entry->entry_id);
     }
     size_t pending_depth = 0;
     {
@@ -204,7 +301,7 @@ void DeferredRequestQueue::TryDispatchEntry(const std::shared_ptr<PendingEntry>&
         pending_map_.erase(entry->entry_id);
         pending_depth = pending_map_.size();
     }
-    CAM_TRACE_COUNTER(TRACE_MASK_DRQ, "DRQ_PendingDepth", pending_depth);
+    CAM_TRACE_COUNTER(TRACE_MASK_DRQ_DETAIL, "DRQ_PendingDepth", pending_depth);
     EnqueueReady(entry);
 }
 
@@ -214,7 +311,7 @@ void DeferredRequestQueue::NotifyPropertyPublished(PropertyId /*id*/) {
         std::lock_guard<std::mutex> lock(pending_mtx_);
         candidates.reserve(pending_map_.size());
         for (const auto& kv : pending_map_) {
-            if (kv.second && !kv.second->item.required_properties.empty()) {
+            if (kv.second && !kv.second->required_properties.empty()) {
                 candidates.push_back(kv.second);
             }
         }
@@ -224,37 +321,38 @@ void DeferredRequestQueue::NotifyPropertyPublished(PropertyId /*id*/) {
     }
 }
 
-CamResult DeferredRequestQueue::Submit(DrqWorkItem item) {
-    if (!running_.load(std::memory_order_relaxed)) {
-        if (item.early_fence && !item.early_fence->IsSignaled()) {
-            (void)item.early_fence->Signal(CAM_RESULT_E_NOT_READY);
-        }
-        if (item.signal_fence) {
-            (void)item.signal_fence->Signal(CAM_RESULT_E_NOT_READY);
-        }
-        return CAM_RESULT_E_NOT_READY;
-    }
-
-    auto entry = std::make_shared<PendingEntry>();
+void DeferredRequestQueue::ActivateStageEntry(const std::shared_ptr<PendingEntry>& entry) {
     entry->entry_id = next_entry_id_.fetch_add(1, std::memory_order_relaxed);
-    entry->item = std::move(item);
     entry->enqueue_ts_us = SteadyNowUs();
     total_submitted_.fetch_add(1, std::memory_order_relaxed);
 
-    // Filter out null fences
+    // Filter out null fences while keeping parallel ignore-error flags
     std::vector<std::shared_ptr<CamFence>> valid_fences;
-    valid_fences.reserve(entry->item.wait_fences.size());
-    for (const auto& f : entry->item.wait_fences) {
-        if (f) valid_fences.push_back(f);
+    std::vector<bool> valid_ignore_err;
+    valid_fences.reserve(entry->wait_fences.size());
+    valid_ignore_err.reserve(entry->wait_fences.size());
+    for (size_t i = 0; i < entry->wait_fences.size(); ++i) {
+        if (entry->wait_fences[i]) {
+            valid_fences.push_back(entry->wait_fences[i]);
+            const bool ign = (i < entry->wait_ignore_err.size()) ? entry->wait_ignore_err[i] : false;
+            valid_ignore_err.push_back(ign);
+        }
     }
+    entry->wait_fences = valid_fences;
+    entry->wait_ignore_err = valid_ignore_err;
 
     entry->remaining_deps = valid_fences.size();
     if (valid_fences.empty() && CheckDependenciesMetLocked(*entry)) {
         entry->deps_ready_ts_us = entry->enqueue_ts_us;
-        entry->last_blocker = "NONE";
         entry->dispatched = true;
+        if (LogManager::Instance().IsTraceEnabled(TRACE_MASK_DRQ)) {
+            entry->sched_track_name = FormatDrqSpan(
+                "SchedDelay", entry->qualified_name, entry->request_id, entry->last_blocker);
+            entry->sched_trace_active = true;
+            CAM_TRACE_ASYNC_BEGIN(TRACE_MASK_DRQ, entry->sched_track_name.c_str(), entry->entry_id);
+        }
         EnqueueReady(entry);
-        return CAM_RESULT_SUCCESS;
+        return;
     }
 
     size_t pending_depth = 0;
@@ -263,36 +361,142 @@ CamResult DeferredRequestQueue::Submit(DrqWorkItem item) {
         pending_map_[entry->entry_id] = entry;
         pending_depth = pending_map_.size();
     }
-    CAM_TRACE_COUNTER(TRACE_MASK_DRQ, "DRQ_PendingDepth", pending_depth);
+    CAM_TRACE_COUNTER(TRACE_MASK_DRQ_DETAIL, "DRQ_PendingDepth", pending_depth);
 
     if (LogManager::Instance().IsTraceEnabled(TRACE_MASK_DRQ)) {
-        entry->wait_track_name = "DRQ_WaitDep::" + entry->item.node_name;
+        const std::string init_blocker = SummarizeInitialBlocker(
+            valid_fences, entry->required_properties, entry->prop_bus);
+        entry->wait_track_name = FormatDrqSpan(
+            "WaitDep", entry->qualified_name, entry->request_id, init_blocker);
         entry->wait_trace_active = true;
         CAM_TRACE_ASYNC_BEGIN(TRACE_MASK_DRQ, entry->wait_track_name.c_str(), entry->entry_id);
     }
 
-    // Register event-driven callbacks on all wait fences.
-    for (const auto& fence : valid_fences) {
-        fence->RegisterCallback(
-            [this, entry](const std::string& tag, uint64_t ts_us, CamResult st) {
-                OnDependencySignaled(entry, tag, ts_us, st);
+    // Register event-driven callbacks on all wait fences (zero polling).
+    for (size_t i = 0; i < valid_fences.size(); ++i) {
+        const bool ignore_err = valid_ignore_err[i];
+        valid_fences[i]->RegisterCallback(
+            [this, entry, ignore_err](const std::string& tag, uint64_t ts_us, CamResult st) {
+                OnDependencySignaled(entry, tag, ts_us, st, ignore_err);
             });
     }
-    // If no fences were needed (property-only wait), re-check once after inserting into pending_map_
     if (valid_fences.empty()) {
         TryDispatchEntry(entry);
     }
+}
+
+CamResult DeferredRequestQueue::Submit(DrqWorkItem item) {
+    if (!running_.load(std::memory_order_relaxed)) {
+        if (item.early_fence && !item.early_fence->IsSignaled()) {
+            (void)item.early_fence->Signal(CAM_RESULT_E_NOT_READY);
+        }
+        for (auto& st : item.stages) {
+            if (st.signal_fence && !st.signal_fence->IsSignaled()) {
+                (void)st.signal_fence->Signal(CAM_RESULT_E_NOT_READY);
+            }
+        }
+        if (item.signal_fence && !item.signal_fence->IsSignaled()) {
+            (void)item.signal_fence->Signal(CAM_RESULT_E_NOT_READY);
+        }
+        return CAM_RESULT_E_NOT_READY;
+    }
+
+    std::vector<std::shared_ptr<PendingEntry>> stage_entries;
+    if (item.stages.empty()) {
+        auto e = std::make_shared<PendingEntry>();
+        e->request_id = item.request_id;
+        e->node_name = item.node_name;
+        e->seq_name = "Seq1";
+        e->qualified_name = item.node_name + "::Seq1";
+        e->is_multi_stage = false;
+        e->priority = item.priority;
+        e->wait_fences = std::move(item.wait_fences);
+        e->wait_ignore_err.assign(e->wait_fences.size(), false);
+        e->required_properties = std::move(item.required_properties);
+        e->prop_bus = item.prop_bus;
+        e->early_fence = std::move(item.early_fence);
+        e->signal_fence = std::move(item.signal_fence);
+        e->work_fn = std::move(item.work_fn);
+        e->on_complete = std::move(item.on_complete);
+        e->run_on_dep_error = item.run_on_dep_error;
+        e->detached = item.detached;
+        stage_entries.push_back(std::move(e));
+    } else {
+        const size_t n = item.stages.size();
+        const bool is_multi = (n > 1U);
+        stage_entries.reserve(n);
+        for (size_t i = 0; i < n; ++i) {
+            auto& st = item.stages[i];
+            auto e = std::make_shared<PendingEntry>();
+            e->request_id = item.request_id;
+            e->node_name = item.node_name;
+            e->seq_name = st.seq_name.empty() ? ("Seq" + std::to_string(i + 1U)) : st.seq_name;
+            e->qualified_name = item.node_name + "::" + e->seq_name;
+            e->is_multi_stage = is_multi;
+            e->priority = st.priority;
+            if (i == 0) {
+                e->wait_fences = std::move(item.wait_fences);
+                e->required_properties = std::move(item.required_properties);
+                e->early_fence = std::move(item.early_fence);
+            }
+            for (auto& wf : st.wait_fences) {
+                if (wf) e->wait_fences.push_back(std::move(wf));
+            }
+            e->wait_ignore_err.assign(e->wait_fences.size(), false);
+            e->prop_bus = item.prop_bus;
+            e->signal_fence = std::move(st.signal_fence);
+            if (i + 1U == n && !e->signal_fence) {
+                e->signal_fence = std::move(item.signal_fence);
+            }
+            e->work_fn = std::move(st.work_fn);
+            e->on_complete = item.on_complete;
+            e->run_on_dep_error = item.run_on_dep_error;
+            e->detached = st.detached || (i == 0 && item.detached);
+            stage_entries.push_back(std::move(e));
+        }
+        for (size_t i = 0; i + 1U < n; ++i) {
+            stage_entries[i]->next_stage = stage_entries[i + 1U];
+        }
+    }
+
+    // Cross-frame stateful serialization guard:
+    // req(N)::Seq1 MUST wait for req(N-1)::SeqLast Fence to signal before executing!
+    // Treated as an ordering-only barrier (ignore_err=true) so a transient failure on
+    // Frame N-1 never poisons Frame N once Frame N-1 releases the stateful node.
+    if (item.stateful && !stage_entries.empty()) {
+        const std::string key = item.stateful_key.empty() ? item.node_name : item.stateful_key;
+        auto& tail = stage_entries.back();
+        if (!tail->signal_fence) {
+            tail->signal_fence = std::make_shared<CamFence>(item.request_id, tail->qualified_name);
+        }
+        std::shared_ptr<CamFence> prev_fence;
+        {
+            std::lock_guard<std::mutex> lock(stateful_mtx_);
+            auto it = last_stateful_fence_.find(key);
+            if (it != last_stateful_fence_.end()) {
+                prev_fence = it->second;
+            }
+            last_stateful_fence_[key] = tail->signal_fence;
+        }
+        if (prev_fence) {
+            stage_entries[0]->wait_fences.push_back(std::move(prev_fence));
+            stage_entries[0]->wait_ignore_err.push_back(true);
+        }
+    }
+
+    ActivateStageEntry(stage_entries[0]);
     return CAM_RESULT_SUCCESS;
 }
 
 void DeferredRequestQueue::OnDependencySignaled(const std::shared_ptr<PendingEntry>& entry,
                                                 const std::string& fence_tag,
                                                 uint64_t /*signal_ts_us*/,
-                                                CamResult dep_status) {
+                                                CamResult dep_status,
+                                                bool ignore_dep_error) {
     {
         std::lock_guard<std::mutex> lock(entry->dep_mtx);
         if (entry->dispatched) return;
-        if (CAM_FAILED(dep_status) && CAM_SUCCEEDED(entry->dep_error)) {
+        if (!ignore_dep_error && CAM_FAILED(dep_status) && CAM_SUCCEEDED(entry->dep_error)) {
             entry->dep_error = dep_status;
         }
         entry->last_blocker = fence_tag;
@@ -304,7 +508,7 @@ void DeferredRequestQueue::OnDependencySignaled(const std::shared_ptr<PendingEnt
 }
 
 void DeferredRequestQueue::EnqueueReady(const std::shared_ptr<PendingEntry>& entry) {
-    const size_t prio = std::min<size_t>(static_cast<size_t>(entry->item.priority), 2U);
+    const size_t prio = std::min<size_t>(static_cast<size_t>(entry->priority), 3U);
     {
         std::lock_guard<std::mutex> lock(ready_mtx_);
         ready_q_[prio].push_back(entry);
@@ -318,8 +522,8 @@ void DeferredRequestQueue::WorkerLoop(size_t worker_idx) {
     // Isolate DRQ workers off dedicated 60fps sensor cores (Core 2=CAM0, Core 3=CAM1)
     (void)PinCurrentThreadToNonSensorCores(tname);
     // Elevate DRQ workers above SCHED_OTHER CPU stress (below KMD=10 and CHI_ResultPipe=8,
-    // above CHI_PrevRender=4). Heavy BACKGROUND jobs (e.g. ZoomSatAlign ORB) temporarily yield
-    // out of SCHED_FIFO so they NEVER preempt nvargus-daemon or delay capture/ISP delivery!
+    // above CHI_PrevRender=4). Heavy BACKGROUND jobs (e.g. ZoomSatAlign::Seq2 ORB) temporarily
+    // yield out of SCHED_FIFO so they NEVER preempt nvargus-daemon or delay capture/ISP delivery!
     constexpr int kDrqFifoPrio = kDrqWorkerFifoPrio;
     const bool is_rt_worker =
         (ElevateCurrentThreadPriority(tname, kDrqFifoPrio, -12) == ThreadSchedResult::kRtFifoApplied);
@@ -330,8 +534,10 @@ void DeferredRequestQueue::WorkerLoop(size_t worker_idx) {
         {
             std::unique_lock<std::mutex> lock(ready_mtx_);
             auto has_runnable = [this]() {
-                if (!ready_q_[0].empty() || !ready_q_[1].empty()) return true;
-                return !ready_q_[2].empty() &&
+                if (!ready_q_[0].empty() || !ready_q_[1].empty() || !ready_q_[2].empty()) {
+                    return true;
+                }
+                return !ready_q_[3].empty() &&
                        (active_bg_count_.load(std::memory_order_relaxed) < max_concurrent_background_);
             };
             ready_cv_.wait(lock, [this, &has_runnable]() {
@@ -344,10 +550,13 @@ void DeferredRequestQueue::WorkerLoop(size_t worker_idx) {
             } else if (!ready_q_[1].empty()) {
                 entry = std::move(ready_q_[1].front());
                 ready_q_[1].pop_front();
-            } else if (!ready_q_[2].empty() &&
-                       active_bg_count_.load(std::memory_order_relaxed) < max_concurrent_background_) {
+            } else if (!ready_q_[2].empty()) {
                 entry = std::move(ready_q_[2].front());
                 ready_q_[2].pop_front();
+            } else if (!ready_q_[3].empty() &&
+                       active_bg_count_.load(std::memory_order_relaxed) < max_concurrent_background_) {
+                entry = std::move(ready_q_[3].front());
+                ready_q_[3].pop_front();
                 active_bg_count_.fetch_add(1, std::memory_order_relaxed);
                 is_bg = true;
             } else {
@@ -357,10 +566,17 @@ void DeferredRequestQueue::WorkerLoop(size_t worker_idx) {
         if (!entry) continue;
 
         const uint64_t exec_start = SteadyNowUs();
-        CamResult res = CAM_RESULT_SUCCESS;
+        if (entry->sched_trace_active) {
+            CAM_TRACE_ASYNC_END(TRACE_MASK_DRQ, entry->sched_track_name.c_str(), entry->entry_id);
+            entry->sched_trace_active = false;
+        }
 
+        CamResult res = CAM_RESULT_SUCCESS;
         {
-            CAM_TRACE_SCOPE_FMT(TRACE_MASK_DRQ, "DRQ::Exec[%s]", entry->item.node_name.c_str());
+            CAM_TRACE_SCOPE_FMT(TRACE_MASK_DRQ, "DRQ::Exec[%s;req=%llu;blocker=%s]",
+                                entry->qualified_name.c_str(),
+                                static_cast<unsigned long long>(entry->request_id),
+                                entry->last_blocker.c_str());
             struct ScopedBgSchedYield {
                 bool active{false};
                 int restore_prio{0};
@@ -379,18 +595,19 @@ void DeferredRequestQueue::WorkerLoop(size_t worker_idx) {
                     }
                 }
             } bg_yield(is_bg && is_rt_worker, kDrqFifoPrio);
-            if (CAM_FAILED(entry->dep_error) && !entry->item.run_on_dep_error) {
+            if (CAM_FAILED(entry->dep_error) && !entry->run_on_dep_error) {
                 res = entry->dep_error;
-            } else if (entry->item.work_fn) {
-                res = entry->item.work_fn();
+            } else if (entry->work_fn) {
+                res = entry->work_fn();
             }
         }
 
         const uint64_t exec_end = SteadyNowUs();
 
         DrqNodeProfile prof{};
-        prof.request_id = entry->item.request_id;
-        prof.node_name = entry->item.node_name;
+        prof.request_id = entry->request_id;
+        prof.node_name = entry->is_multi_stage ? entry->qualified_name : entry->node_name;
+        prof.seq_name = entry->seq_name;
         prof.enqueue_ts_us = entry->enqueue_ts_us;
         prof.deps_ready_ts_us = entry->deps_ready_ts_us;
         prof.exec_start_ts_us = exec_start;
@@ -413,39 +630,74 @@ void DeferredRequestQueue::WorkerLoop(size_t worker_idx) {
         UpdateNodeAggregate(prof);
         total_completed_.fetch_add(1, std::memory_order_relaxed);
 
-        // Emit per-node wait_dep and exec Perfetto counters when TRACE_MASK_DRQ is active
-        if (LogManager::Instance().IsTraceEnabled(TRACE_MASK_DRQ)) {
-            char c_wait[96];
-            char c_exec[96];
+        // High-frequency per-stage counters gated behind opt-in TRACE_MASK_DRQ_DETAIL
+        // so default lightweight SKELETON trace never spams trace_marker at 60fps.
+        if (LogManager::Instance().IsTraceEnabled(TRACE_MASK_DRQ_DETAIL)) {
+            char c_wait[112];
+            char c_sched[112];
+            char c_exec[112];
             std::snprintf(c_wait, sizeof(c_wait), "DRQ_Wait_%s_us", prof.node_name.c_str());
+            std::snprintf(c_sched, sizeof(c_sched), "DRQ_Sched_%s_us", prof.node_name.c_str());
             std::snprintf(c_exec, sizeof(c_exec), "DRQ_Exec_%s_us", prof.node_name.c_str());
-            CAM_TRACE_COUNTER(TRACE_MASK_DRQ, c_wait, prof.wait_dep_us);
-            CAM_TRACE_COUNTER(TRACE_MASK_DRQ, c_exec, prof.exec_us);
+            CAM_TRACE_COUNTER(TRACE_MASK_DRQ_DETAIL, c_wait, prof.wait_dep_us);
+            CAM_TRACE_COUNTER(TRACE_MASK_DRQ_DETAIL, c_sched, prof.sched_delay_us);
+            CAM_TRACE_COUNTER(TRACE_MASK_DRQ_DETAIL, c_exec, prof.exec_us);
         }
 
-        // Log detailed DRQ node breakdown if UMD_LOG_DRQ is enabled OR on abnormal slow node (>8ms)
-        if (LogManager::Instance().IsUmdEnabled(UMD_LOG_DRQ) ||
-            prof.wait_dep_us > 8000ULL || prof.exec_us > 8000ULL) {
+        // Abnormal slow-node alarm (>8ms wait/sched/exec on real-time non-detached stages) uses
+        // mask-independent UMD_LOG_WARN + immediate flush (fixes silent alarms when UMD_LOG_DRQ=0).
+        const bool slow_node = (!entry->detached) &&
+                               (prof.wait_dep_us > 8000ULL ||
+                                prof.sched_delay_us > 8000ULL ||
+                                prof.exec_us > 8000ULL);
+        if (slow_node) {
+            UMD_LOG_WARN(UMD_LOG_DRQ,
+                         "[SLOW_NODE] req_id=#%llu node=%s blocker=%s wait_dep_us=%llu sched_delay_us=%llu exec_us=%llu status=%s",
+                         static_cast<unsigned long long>(prof.request_id),
+                         entry->qualified_name.c_str(),
+                         prof.blocker_dep_name.c_str(),
+                         static_cast<unsigned long long>(prof.wait_dep_us),
+                         static_cast<unsigned long long>(prof.sched_delay_us),
+                         static_cast<unsigned long long>(prof.exec_us),
+                         CamResultToStr(prof.status));
+        } else if (LogManager::Instance().IsUmdEnabled(UMD_LOG_DRQ)) {
             UMD_LOG(UMD_LOG_DRQ,
-                    "req=#%llu node=%s wait_dep=%.2fms(blocker=%s) sched=%.2fms exec=%.2fms status=%s",
+                    "req_id=#%llu node=%s blocker=%s wait_dep_us=%llu sched_delay_us=%llu exec_us=%llu status=%s",
                     static_cast<unsigned long long>(prof.request_id),
-                    prof.node_name.c_str(),
-                    static_cast<double>(prof.wait_dep_us) / 1000.0,
+                    entry->qualified_name.c_str(),
                     prof.blocker_dep_name.c_str(),
-                    static_cast<double>(prof.sched_delay_us) / 1000.0,
-                    static_cast<double>(prof.exec_us) / 1000.0,
+                    static_cast<unsigned long long>(prof.wait_dep_us),
+                    static_cast<unsigned long long>(prof.sched_delay_us),
+                    static_cast<unsigned long long>(prof.exec_us),
                     CamResultToStr(prof.status));
         }
 
-        if (entry->item.early_fence && !entry->item.early_fence->IsSignaled()) {
-            (void)entry->item.early_fence->Signal(res);
+        if (entry->early_fence && !entry->early_fence->IsSignaled()) {
+            (void)entry->early_fence->Signal(res);
         }
-        if (entry->item.on_complete) {
-            entry->item.on_complete(prof);
+        if (entry->on_complete) {
+            entry->on_complete(prof);
         }
-        if (entry->item.signal_fence && !entry->item.signal_fence->IsSignaled()) {
-            (void)entry->item.signal_fence->Signal(res);
+        // Release this stage's fence FIRST so same-frame downstream consumers enter ready_q_
+        // immediately and run in parallel with Seq2!
+        if (entry->signal_fence && !entry->signal_fence->IsSignaled()) {
+            (void)entry->signal_fence->Signal(res);
         }
+
+        // Re-enqueue next stage (e.g. Seq2) at its lower priority, yielding this worker cleanly
+        if (entry->next_stage) {
+            auto next = entry->next_stage;
+            next->last_blocker = entry->qualified_name;
+            if (CAM_FAILED(res) && !next->run_on_dep_error) {
+                next->dep_error = res;
+            }
+            if (running_.load(std::memory_order_relaxed)) {
+                ActivateStageEntry(next);
+            } else {
+                SignalChainAbort(next, CAM_RESULT_E_NOT_READY);
+            }
+        }
+
         if (is_bg) {
             active_bg_count_.fetch_sub(1, std::memory_order_relaxed);
             ready_cv_.notify_one();
@@ -479,12 +731,12 @@ void DeferredRequestQueue::RecordHal3Profile(const Hal3RequestProfile& profile, 
     CAM_TRACE_COUNTER(TRACE_MASK_HAL3, "HAL3_ReqLatency_us", profile.total_latency_us);
     CAM_TRACE_COUNTER(TRACE_MASK_HAL3, "HAL3_Bottleneck_us", profile.bottleneck_us);
 
-    // Genuine stall warning (>25ms) always logs at INFO; detailed per-node breakdown logs under umdVerboseMask=HAL3.
-    // Lazily format KPI line only when actually emitting a log (saves 60Hz snprintf overhead on normal frames).
+    // Genuine stall warning (>25ms) always emits via mask-independent UMD_LOG_WARN + immediate flush;
+    // detailed per-node breakdown logs under umdVerboseMask=HAL3.
     const bool genuine_stall = (profile.total_latency_us > 25000ULL);
     if (genuine_stall) {
         const std::string line = profile.FormatHal3KpiLine();
-        UMD_LOG(UMD_LOG_HAL3, "SLOW_PIPE %s", line.c_str());
+        UMD_LOG_WARN(UMD_LOG_HAL3, "SLOW_PIPE %s", line.c_str());
     } else if (LogManager::Instance().IsUmdVerboseEnabled(UMD_LOG_HAL3) &&
                (log_every_n <= 1 || (profile.request_id % log_every_n) == 0)) {
         const std::string line = profile.FormatHal3KpiLine();
@@ -499,22 +751,23 @@ std::vector<DrqStallInfo> DeferredRequestQueue::DumpPendingStalls(uint64_t thres
     std::lock_guard<std::mutex> lock(pending_mtx_);
     for (const auto& kv : pending_map_) {
         const auto& e = kv.second;
-        if (!e || e->item.detached || now < e->enqueue_ts_us) continue;
+        if (!e || e->detached || now < e->enqueue_ts_us) continue;
         const uint64_t waited = now - e->enqueue_ts_us;
         if (waited < threshold_us) continue;
 
         DrqStallInfo info{};
-        info.request_id = e->item.request_id;
-        info.node_name = e->item.node_name;
+        info.request_id = e->request_id;
+        info.node_name = e->is_multi_stage ? e->qualified_name : e->node_name;
+        info.seq_name = e->seq_name;
         info.waited_us = waited;
-        for (const auto& f : e->item.wait_fences) {
+        for (const auto& f : e->wait_fences) {
             if (f && !f->IsSignaled()) {
                 info.unsignaled_deps.push_back(f->Tag());
             }
         }
-        if (!e->item.required_properties.empty() && e->item.prop_bus) {
-            for (PropertyId pid : e->item.required_properties) {
-                if (!e->item.prop_bus->Has(pid)) {
+        if (!e->required_properties.empty() && e->prop_bus) {
+            for (PropertyId pid : e->required_properties) {
+                if (!e->prop_bus->Has(pid)) {
                     info.unsignaled_deps.push_back(PropertyIdToStr(pid));
                 }
             }
@@ -525,12 +778,15 @@ std::vector<DrqStallInfo> DeferredRequestQueue::DumpPendingStalls(uint64_t thres
                 if (i > 0) dep_list += ",";
                 dep_list += info.unsignaled_deps[i];
             }
-            UMD_LOG(UMD_LOG_DRQ,
-                    "[STALL] req=#%llu node=%s stuck=%.2fms waiting_on=[%s]",
-                    static_cast<unsigned long long>(info.request_id),
-                    info.node_name.c_str(),
-                    static_cast<double>(info.waited_us) / 1000.0,
-                    dep_list.empty() ? "UNKNOWN" : dep_list.c_str());
+            const char* primary_blocker =
+                info.unsignaled_deps.empty() ? "UNKNOWN" : info.unsignaled_deps[0].c_str();
+            UMD_LOG_WARN(UMD_LOG_DRQ,
+                         "[STALL] req_id=#%llu node=%s blocker=%s waited_us=%llu sched_delay_us=0 exec_us=0 waiting_on=[%s]",
+                         static_cast<unsigned long long>(info.request_id),
+                         e->qualified_name.c_str(),
+                         primary_blocker,
+                         static_cast<unsigned long long>(info.waited_us),
+                         dep_list.empty() ? "UNKNOWN" : dep_list.c_str());
         }
         stalls.push_back(std::move(info));
     }
@@ -579,6 +835,172 @@ DrqSnapshotStats DeferredRequestQueue::GetSnapshotStats() const {
         snap.last_hal3_kpi_line = last_profile_copy.FormatHal3KpiLine();
     }
     return snap;
+}
+
+// ============================================================================
+// PipelineTopology: Declarative One-Time DAG Builder + Per-Request Submission
+// ============================================================================
+CamResult PipelineTopology::SubmitRequest(
+    DeferredRequestQueue& drq,
+    const NodeFactory& factory,
+    const NodeBuildContext& build_ctx,
+    PropertyBus* req_props,
+    PropertyBus* sticky_props,
+    std::shared_ptr<CamFence> root_fence,
+    const std::string& root_fence_key,
+    std::shared_ptr<CamFence> complete_fence,
+    const std::function<void(const DrqNodeProfile&)>& on_stage_complete,
+    const std::function<void(const std::string&, const DrqNodeProfile&)>& on_node_done) const {
+    const uint64_t req_id = build_ctx.request_id;
+    auto f_root = root_fence ? root_fence : std::make_shared<CamFence>(req_id, root_fence_key);
+
+    // 1. Prune topology dynamically & pre-allocate all fences (Submit-Before-Signal)
+    struct ActiveNode {
+        const TopologyNodeSpec* spec{nullptr};
+        std::shared_ptr<ICamNode> node;
+        std::shared_ptr<CamFence> seq1_fence;
+        std::shared_ptr<CamFence> done_fence;
+    };
+    std::vector<ActiveNode> active;
+    active.reserve(specs_.size());
+
+    std::unordered_map<std::string, std::shared_ptr<CamFence>> fences;
+    fences.reserve(specs_.size() * 2U + 2U);
+    fences[root_fence_key] = f_root;
+
+    for (const auto& spec : specs_) {
+        if (spec.enabled_fn && !spec.enabled_fn(build_ctx)) {
+            continue;
+        }
+        auto node = factory.Create(spec.node_type, build_ctx);
+        if (!node) {
+            UMD_LOG_ERR(UMD_LOG_DRQ, CAM_RESULT_E_NOT_READY,
+                        "PipelineTopology[%s] NodeFactory missing type '%s'",
+                        name_.c_str(), spec.node_type.c_str());
+            continue;
+        }
+
+        ActiveNode an{};
+        an.spec = &spec;
+        an.node = std::move(node);
+        const bool multi = an.node->HasSeq2();
+
+        if (multi && !spec.seq1_fence_key.empty()) {
+            an.seq1_fence = std::make_shared<CamFence>(req_id, spec.seq1_fence_key);
+            fences[spec.seq1_fence_key] = an.seq1_fence;
+        }
+        if (spec.use_complete_fence) {
+            an.done_fence = complete_fence
+                                ? complete_fence
+                                : std::make_shared<CamFence>(req_id, "HAL3_ResultDone_Fence");
+            if (!spec.done_fence_key.empty()) {
+                fences[spec.done_fence_key] = an.done_fence;
+            }
+        } else if (!spec.done_fence_key.empty()) {
+            an.done_fence = std::make_shared<CamFence>(req_id, spec.done_fence_key);
+            fences[spec.done_fence_key] = an.done_fence;
+            if (!multi && !spec.seq1_fence_key.empty()) {
+                fences[spec.seq1_fence_key] = an.done_fence;
+            }
+        }
+        active.push_back(std::move(an));
+    }
+
+    // 2. Submit every active node (single-stage or multi-stage Seq1->Seq2) before signaling root
+    for (auto& an : active) {
+        const auto& spec = *an.spec;
+        auto node = an.node;
+
+        DrqWorkItem item{};
+        item.request_id = req_id;
+        item.node_name = node->Name();
+        item.priority = node->Priority();
+        item.required_properties = spec.required_properties;
+        item.prop_bus = req_props;
+        item.run_on_dep_error = spec.run_on_dep_error;
+        item.detached = node->IsDetached();
+        item.stateful = node->IsStateful();
+
+        item.wait_fences.reserve(spec.wait_fence_keys.size());
+        for (const auto& wkey : spec.wait_fence_keys) {
+            auto it = fences.find(wkey);
+            if (it != fences.end() && it->second) {
+                item.wait_fences.push_back(it->second);
+            }
+        }
+
+        const bool multi = node->HasSeq2();
+        const std::string ntype = spec.node_type;
+        if (multi) {
+            const bool seq2_det = node->IsSeq2Detached();
+            DrqStage s1{};
+            s1.seq_name = node->Seq1Name();
+            s1.priority = node->Priority();
+            s1.signal_fence = an.seq1_fence;
+            s1.detached = false;
+            s1.work_fn = [node, req_id, req_props, sticky_props, early = an.seq1_fence]() -> CamResult {
+                NodeExecContext nctx{};
+                nctx.request_id = req_id;
+                nctx.req_props = req_props;
+                nctx.sticky_props = sticky_props;
+                nctx.early_fence = early;
+                return node->Execute(nctx);
+            };
+
+            DrqStage s2{};
+            s2.seq_name = node->Seq2Name();
+            s2.priority = node->Seq2Priority();
+            s2.signal_fence = an.done_fence;
+            s2.detached = seq2_det;
+            s2.work_fn = [node, req_id, req_props, sticky_props]() -> CamResult {
+                NodeExecContext nctx{};
+                nctx.request_id = req_id;
+                nctx.req_props = req_props;
+                nctx.sticky_props = sticky_props;
+                return node->ExecuteSeq2(nctx);
+            };
+
+            item.stages.push_back(std::move(s1));
+            item.stages.push_back(std::move(s2));
+
+            const std::string seq2_name = node->Seq2Name();
+            item.on_complete = [on_stage_complete, on_node_done, ntype, seq2_det, seq2_name](
+                                   const DrqNodeProfile& prof) {
+                const bool is_seq2 = (prof.seq_name == seq2_name);
+                if (!(is_seq2 && seq2_det) && on_stage_complete) {
+                    on_stage_complete(prof);
+                }
+                if (is_seq2 && on_node_done) {
+                    on_node_done(ntype, prof);
+                }
+            };
+        } else {
+            item.signal_fence = an.done_fence;
+            item.work_fn = [node, req_id, req_props, sticky_props]() -> CamResult {
+                NodeExecContext nctx{};
+                nctx.request_id = req_id;
+                nctx.req_props = req_props;
+                nctx.sticky_props = sticky_props;
+                return node->Execute(nctx);
+            };
+            const bool det = node->IsDetached();
+            item.on_complete = [on_stage_complete, on_node_done, ntype, det](
+                                   const DrqNodeProfile& prof) {
+                if (!det && on_stage_complete) {
+                    on_stage_complete(prof);
+                }
+                if (on_node_done) {
+                    on_node_done(ntype, prof);
+                }
+            };
+        }
+
+        (void)drq.Submit(std::move(item));
+    }
+
+    // 3. Submit-Before-Signal: fire root SyncFrame_Fence only after every node is armed!
+    (void)f_root->Signal(build_ctx.sync_status);
+    return CAM_RESULT_SUCCESS;
 }
 
 }  // namespace cam::core

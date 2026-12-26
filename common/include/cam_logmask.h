@@ -79,10 +79,20 @@ extern "C" {
 #define TRACE_MASK_SCENE      (1U << 11) /* 0x0800: SceneAnalyzer & Highlight AE */
 #define TRACE_MASK_GLARE      (1U << 12) /* 0x1000: ROI Glare detection & removal */
 #define TRACE_MASK_CAPTURE    (1U << 13) /* 0x2000: ZSL / AEB Mertens HDR capture */
-#define TRACE_MASK_LSC        (1U << 14) /* 0x4000: Flat-field color shading / inverse LSC */
-#define TRACE_MASK_MEM        (1U << 15) /* 0x8000: Low-freq RSS, NvBufRing, Pool & StillStream counters */
-#define TRACE_MASK_ALL        (0xFFFFU)
-#define TRACE_MASK_DEFAULT    (TRACE_MASK_NONE)
+#define TRACE_MASK_LSC          (1U << 14) /* 0x00004000: Flat-field color shading / inverse LSC */
+#define TRACE_MASK_MEM          (1U << 15) /* 0x00008000: Low-freq RSS, NvBufRing, Pool & StillStream counters */
+#define TRACE_MASK_DRQ_DETAIL   (1U << 16) /* 0x00010000: DRQ per-stage counters & Stream deliver detail (opt-in) */
+#define TRACE_MASK_3A_DETAIL    (1U << 17) /* 0x00020000: 3A sub-stage spans (Overlap/AE/AWB/CCM/PostIpc, opt-in) */
+#define TRACE_MASK_SAT_DETAIL   (1U << 18) /* 0x00040000: SAT sub-stage spans (ROI/ORB/KNN/RANSAC/Commit, opt-in) */
+#define TRACE_MASK_SCENE_DETAIL (1U << 19) /* 0x00080000: Scene sub-stage spans (FastScreen/Hist/Glare/FSM, opt-in) */
+#define TRACE_MASK_SKELETON     (TRACE_MASK_FRAME_PIPE | TRACE_MASK_SYNC | \
+                                 TRACE_MASK_PIPELINE | TRACE_MASK_DRQ | \
+                                 TRACE_MASK_HAL3) /* 0x000001D4: Lightweight 60fps skeleton */
+#define TRACE_MASK_DETAIL_ALL   (TRACE_MASK_FENCE | TRACE_MASK_DRQ_DETAIL | \
+                                 TRACE_MASK_3A_DETAIL | TRACE_MASK_SAT_DETAIL | \
+                                 TRACE_MASK_SCENE_DETAIL) /* 0x000F0020: Heavy opt-in details */
+#define TRACE_MASK_ALL          (0x000FFFFFU)
+#define TRACE_MASK_DEFAULT      (TRACE_MASK_NONE)
 
 /* Shared mask check helpers */
 #define CAM_MASK_ENABLED(active_mask, bit) (((active_mask) & (bit)) != 0U)
@@ -132,9 +142,13 @@ static inline const char *TraceGroupName(uint32_t bit)
     case TRACE_MASK_SCENE:      return "SCENE";
     case TRACE_MASK_GLARE:      return "GLARE";
     case TRACE_MASK_CAPTURE:    return "CAPTURE";
-    case TRACE_MASK_LSC:        return "LSC";
-    case TRACE_MASK_MEM:        return "MEM";
-    default:                    return "TRACE";
+    case TRACE_MASK_LSC:          return "LSC";
+    case TRACE_MASK_MEM:          return "MEM";
+    case TRACE_MASK_DRQ_DETAIL:   return "DRQ_DETAIL";
+    case TRACE_MASK_3A_DETAIL:    return "3A_DETAIL";
+    case TRACE_MASK_SAT_DETAIL:   return "SAT_DETAIL";
+    case TRACE_MASK_SCENE_DETAIL: return "SCENE_DETAIL";
+    default:                      return "TRACE";
     }
 }
 

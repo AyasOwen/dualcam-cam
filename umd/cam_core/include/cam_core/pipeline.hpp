@@ -53,6 +53,7 @@ public:
 
     CamResult Deliver(const FramePtr& frame) {
         if (!IsEnabled()) return CAM_RESULT_SCENE_NOT_MATCHED;
+        CAM_TRACE_SCOPE_FMT(TRACE_MASK_DRQ_DETAIL, "CamStream::Deliver[%s]", cfg_.name.c_str());
 
         ConsumerFn fn;
         {
