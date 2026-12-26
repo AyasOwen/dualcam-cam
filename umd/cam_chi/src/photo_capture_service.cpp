@@ -61,6 +61,23 @@ CamResult PhotoCaptureService::Start() {
     if (running_.exchange(true)) {
         return CAM_RESULT_SUCCESS;
     }
+    // Pre-reserve demand-paged VA ranges for 720p ZSL/AEB/Mertens scratch BEFORE spawning the
+    // nice +5 CHI_PhotoWorker thread (0 physical RAM / 0 PSS until touched). Keeping VA mapped
+    // across captures and reclaiming physical pages exclusively via MADV_DONTNEED (mmap_read_lock)
+    // eliminates mm->mmap_lock write-lock priority inversion against 60fps CAM0_Wide_KMD.
+    {
+        std::lock_guard<std::mutex> lock(job_mtx_);
+        constexpr size_t kReserveBgrBytes = ((1280U * 720U * 3U) + 63U) & ~static_cast<size_t>(63U);
+        constexpr size_t kReserveAebBytes = 3U * kReserveBgrBytes;
+        constexpr size_t kReserveMertensBytes = 15U * 1024U * 1024U;
+        constexpr size_t kReserveJpgBytes = 768U * 1024U;
+        (void)work_bgr_slab_.Reserve(kReserveBgrBytes);
+        (void)work_aeb_slab_.Reserve(kReserveAebBytes);
+        (void)work_mertens_.slab.Reserve(kReserveMertensBytes);
+        if (work_jpg_.capacity() < kReserveJpgBytes) {
+            work_jpg_.reserve(kReserveJpgBytes);
+        }
+    }
     worker_thread_ = std::thread(&PhotoCaptureService::WorkerLoop, this);
     return CAM_RESULT_SUCCESS;
 }
@@ -113,17 +130,17 @@ void PhotoCaptureService::ReleaseIdleScratch() noexcept {
     if (job_in_progress_ || has_pending_job_) {
         return;
     }
-    work_bgr_slab_.Release();
-    work_aeb_slab_.Release();
-    std::vector<uint8_t>().swap(work_jpg_);
-    work_mertens_.Release();
+    // Keep pre-reserved VA ranges mapped and evict only physical pages via MADV_DONTNEED
+    // (mmap_read_lock only); unmapping VA here forces nice +5 CHI_PhotoWorker to re-mmap on the
+    // next capture, causing mm->mmap_lock write-lock priority inversion against CAM0_Wide_KMD!
+    ReclaimTransientPagesAfterJob();
 }
 
 void PhotoCaptureService::ReclaimTransientPagesAfterJob() noexcept {
     (void)work_aeb_slab_.DontNeed();
     work_mertens_.DontNeed();
     (void)work_bgr_slab_.DontNeed();
-    std::vector<uint8_t>().swap(work_jpg_);
+    work_jpg_.clear();
 }
 
 size_t PhotoCaptureService::GetScratchCapacityBytes() const noexcept {
@@ -138,6 +155,13 @@ size_t PhotoCaptureService::GetResidentScratchBytes() const noexcept {
     std::lock_guard<std::mutex> lock(job_mtx_);
     return work_jpg_.capacity() +
            work_bgr_slab_.resident_bytes() +
+           work_aeb_slab_.resident_bytes() +
+           work_mertens_.slab.resident_bytes();
+}
+
+size_t PhotoCaptureService::GetResidentSlabBytes() const noexcept {
+    std::lock_guard<std::mutex> lock(job_mtx_);
+    return work_bgr_slab_.resident_bytes() +
            work_aeb_slab_.resident_bytes() +
            work_mertens_.slab.resident_bytes();
 }
@@ -653,12 +677,9 @@ void PhotoCaptureService::WorkerLoop() {
             });
             if (!running_.load(std::memory_order_relaxed)) break;
             if (!woke && !has_pending_job_ && !job_in_progress_) {
-                // Unmap anonymous-mmap scratch VA ranges once idle >3s (physical pages were
-                // already returned immediately via MADV_DONTNEED at the end of ExecuteJob!).
-                work_bgr_slab_.Release();
-                work_aeb_slab_.Release();
-                std::vector<uint8_t>().swap(work_jpg_);
-                work_mertens_.Release();
+                // Re-assert physical page eviction via MADV_DONTNEED (mmap_read_lock only) while
+                // keeping VA mappings warm until Stop() so next capture never re-mmaps on nice +5.
+                ReclaimTransientPagesAfterJob();
                 continue;
             }
             if (!has_pending_job_) continue;

@@ -608,11 +608,12 @@ CamResult ThreeASyncController::UpdateStandaloneTele3A(const domain::FrameBuffer
 }
 
 CamResult ThreeASyncController::SetMode(domain::ThreeASyncMode mode) {
-    const auto prev = mode_.exchange(mode, std::memory_order_relaxed);
+    domain::ThreeASyncMode prev = domain::ThreeASyncMode::OFF;
     bool unlock_standalone = false;
     domain::Sensor3AControl unlock_ctrl{};
     {
         std::lock_guard<std::mutex> lock(mtx_);
+        prev = mode_.exchange(mode, std::memory_order_acq_rel);
         stats_.mode = mode;
         if (prev != mode) {
             // Reset EMA & CCM history on every mode switch (OFF <-> MASTER_SLAVE_*) so stale
@@ -672,7 +673,7 @@ CamResult ThreeASyncController::SetMode(domain::ThreeASyncMode mode) {
 }
 
 domain::ThreeASyncMode ThreeASyncController::GetMode() const noexcept {
-    return mode_.load(std::memory_order_relaxed);
+    return mode_.load(std::memory_order_acquire);
 }
 
 void ThreeASyncController::SetMaxSlewEvPerStep(float max_ev) {
@@ -1061,7 +1062,6 @@ CamResult ThreeASyncController::ComputeMasterAeFast(const domain::SyncedDualFram
     out_decision = ThreeASyncDecision{};
     out_stage = ThreeAAeStageState{};
 
-    const auto mode = mode_.load(std::memory_order_relaxed);
     const auto& wm = frame.wide.meta;
     const auto& tm = frame.tele.meta;
 
@@ -1113,6 +1113,17 @@ CamResult ThreeASyncController::ComputeMasterAeFast(const domain::SyncedDualFram
         CAM_TRACE_COUNTER(TRACE_MASK_3A, "3A_Delta_Cr_x10", static_cast<int64_t>(cr_delta * 10.0f));
     }
 
+    out_decision.exp_delta_us = exp_delta_us;
+    out_decision.gain_delta = gain_delta;
+    out_decision.cct_delta = cct_delta;
+    out_decision.y_delta = y_delta;
+    out_decision.cb_delta = cb_delta;
+    out_decision.cr_delta = cr_delta;
+
+    std::lock_guard<std::mutex> lock(mtx_);
+    // Sample authoritative mode_ AFTER acquiring mtx_ (and after unlocked YUV overlap sampling)
+    // so a concurrent SetMode() is never clobbered by a stale pre-sample mode snapshot.
+    const auto mode = mode_.load(std::memory_order_acquire);
     const bool converged = yuv_valid
                                ? (std::fabs(y_delta) <= luma_deadband &&
                                   (mode != domain::ThreeASyncMode::MASTER_SLAVE_ALL ||
@@ -1121,16 +1132,8 @@ CamResult ThreeASyncController::ComputeMasterAeFast(const domain::SyncedDualFram
                                : (dual_meta_valid &&
                                   std::llabs(exp_delta_us) <= 400 &&
                                   std::fabs(gain_delta) <= 0.25f);
-
-    out_decision.exp_delta_us = exp_delta_us;
-    out_decision.gain_delta = gain_delta;
-    out_decision.cct_delta = cct_delta;
-    out_decision.y_delta = y_delta;
-    out_decision.cb_delta = cb_delta;
-    out_decision.cr_delta = cr_delta;
     out_decision.converged = converged;
 
-    std::lock_guard<std::mutex> lock(mtx_);
     stats_.mode = mode;
     stats_.hw_control_supported = (slave_source_ && slave_source_->Supports3AControl());
     stats_.exp_delta_us = exp_delta_us;
@@ -1753,7 +1756,9 @@ CamResult ThreeASyncController::ApplySlaveControl(const ThreeASyncDecision& deci
 
 domain::ThreeASyncStats ThreeASyncController::GetStats() const {
     std::lock_guard<std::mutex> lock(mtx_);
-    return stats_;
+    domain::ThreeASyncStats out = stats_;
+    out.mode = mode_.load(std::memory_order_acquire);
+    return out;
 }
 
 }  // namespace cam::application

@@ -47,10 +47,12 @@ public:
     // Called from PreviewStream consumer (<3us, pure shared_ptr push, zero pixel copy)
     void PushZslFrame(const std::shared_ptr<domain::SyncedDualFrame>& frame);
     void ClearZsl();
-    // Reclaim idle HDR/encode scratch buffers when no capture job is active (0 S8 contention)
+    // Reclaim physical pages of idle HDR/encode scratch buffers via MADV_DONTNEED when no capture
+    // job is active, preserving VA mappings until Stop() to prevent runtime mmap_lock write contention
     void ReleaseIdleScratch() noexcept;
     size_t GetScratchCapacityBytes() const noexcept;
     size_t GetResidentScratchBytes() const noexcept;
+    size_t GetResidentSlabBytes() const noexcept;
 
     // Pure algorithmic ZSL best-frame selector (exposed for unit testing)
     static CamResult SelectBestZslFrame(
@@ -130,9 +132,10 @@ private:
     domain::PhotoCaptureStatus last_status_{};
 
     // Worker-owned page-aligned anonymous-mmap scratch slabs:
-    // - Eliminate glibc heap/arena bloat (~30MB during HDR) & M_MMAP_THRESHOLD inflation.
+    // - Pre-reserved in Start() (demand-paged VA, 0 physical RAM until touched) so nice +5
+    //   CHI_PhotoWorker never invokes hot-path mmap()/munmap() under mm->mmap_lock write lock.
     // - Reclaim physical pages immediately via MADV_DONTNEED (mmap_read_lock only, 0 drop risk)
-    //   at the end of each stage/job, and unmap cleanly on idle/standby/stop.
+    //   at the end of each stage/job and on idle/standby; unmap VA cleanly only in Stop().
     core::TransientPageSlab work_bgr_slab_;
     core::TransientPageSlab work_aeb_slab_;
     std::vector<uint8_t> work_jpg_;

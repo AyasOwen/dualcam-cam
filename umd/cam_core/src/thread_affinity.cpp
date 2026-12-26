@@ -205,7 +205,7 @@ bool DemoteCurrentThreadPriority(const char* thread_name,
                                  int nice_val,
                                  bool use_batch_policy) noexcept {
     const char* name = (thread_name && thread_name[0] != '\0') ? thread_name : "CAM_BgThread";
-    const int target_nice = (nice_val < 1) ? 1 : ((nice_val > 19) ? 19 : nice_val);
+    const int target_nice = (nice_val < 0) ? 0 : ((nice_val > 19) ? 19 : nice_val);
     bool policy_applied = false;
     struct sched_param sp{};
     sp.sched_priority = 0;
@@ -457,6 +457,31 @@ TransientPageSlab& TransientPageSlab::operator=(TransientPageSlab&& other) noexc
         other.resident_ = false;
     }
     return *this;
+}
+
+bool TransientPageSlab::Reserve(size_t bytes) noexcept {
+    if (bytes == 0U) {
+        return true;
+    }
+    if (ptr_ != nullptr && bytes <= mapped_bytes_) {
+        return true;
+    }
+    const size_t pg = GetPageSizeBytes();
+    if (bytes > (static_cast<size_t>(-1) - pg)) {
+        return false;
+    }
+    const size_t aligned = (bytes + pg - 1U) & ~(pg - 1U);
+    void* mapped = ::mmap(nullptr, aligned, PROT_READ | PROT_WRITE,
+                          MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (mapped == MAP_FAILED || mapped == nullptr) {
+        return false;
+    }
+    Release();
+    ptr_ = static_cast<uint8_t*>(mapped);
+    mapped_bytes_ = aligned;
+    size_ = 0U;
+    resident_ = false;
+    return true;
 }
 
 bool TransientPageSlab::resize(size_t bytes) noexcept {

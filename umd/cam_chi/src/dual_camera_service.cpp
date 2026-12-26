@@ -2808,9 +2808,9 @@ void DualCameraService::PreviewRenderLoop() {
 void DualCameraService::PreviewRecWriterLoop() {
     (void)core::PinCurrentThreadToNonSensorCores("CHI_PrevRec");
     // Stay strictly below SCHED_FIFO camera threads (4..10) & nvargus-daemon (nice -5),
-    // while avoiding SCHED_BATCH + nice +12 starvation under 3-core stress (which drops
-    // consecutive frames mid-zoom ramp and creates artificial multi-frame FOV jumps).
-    (void)core::DemoteCurrentThreadPriority("CHI_PrevRec", 1, false);
+    // while running at neutral SCHED_OTHER nice 0 (no +1 CFS weight penalty vs nice 0 CPU stress)
+    // so 3-core S3 rapid-zoom recording never drops mid-ramp frames.
+    (void)core::DemoteCurrentThreadPriority("CHI_PrevRec", 0, false);
 
     while (local_preview_rec_active_.load(std::memory_order_relaxed)) {
         std::shared_ptr<const LocalPreviewFrame> pf;

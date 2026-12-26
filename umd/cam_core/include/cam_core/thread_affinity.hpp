@@ -55,8 +55,8 @@ ThreadSchedResult ElevateCurrentThreadPriority(const char* thread_name,
                                                int fifo_priority,
                                                int fallback_nice = -15) noexcept;
 
-// Demote best-effort background threads (e.g. CHI_PhotoWorker, CHI_PrevRec) to
-// SCHED_OTHER or SCHED_BATCH + positive nice [1..19] so they NEVER preempt CHI_PrevRender,
+// Demote best-effort background threads (e.g. CHI_PhotoWorker, CHI_VideoRec, CHI_PrevRec) to
+// SCHED_OTHER or SCHED_BATCH + non-negative nice [0..19] so they NEVER preempt CHI_PrevRender,
 // ResultDispatchLoop, DRQ_Worker, KMD capture threads, or nvargus-daemon.
 bool DemoteCurrentThreadPriority(const char* thread_name,
                                  int nice_val = 10,
@@ -88,10 +88,12 @@ size_t GetPinnedWorkingSetBytes() noexcept;
 
 // Page-aligned anonymous mmap scratch slab for large transient image buffers (e.g. AEB/HDR):
 // - Bypasses glibc malloc/brk arenas completely (zero M_MMAP_THRESHOLD inflation or heap bloat).
+// - Reserve() pre-maps demand-paged VA at startup (0 physical pages / 0 PSS until touched) so
+//   low-priority worker threads never execute hot-path mmap()/munmap() under mm->mmap_lock write lock.
 // - DontNeed() issues madvise(MADV_DONTNEED) under mm->mmap_lock READ lock (zero write-lock
 //   priority inversion against 60fps KMD threads) and immediately returns 100% of physical RAM
 //   pages to the OS while keeping the VA mapping warm for zero-mmap reuse on subsequent captures.
-// - Release() unmaps the VA range cleanly during idle/standby/shutdown.
+// - Release() unmaps the VA range cleanly on Stop()/destruction.
 class TransientPageSlab {
 public:
     TransientPageSlab() noexcept = default;
@@ -103,6 +105,7 @@ public:
     TransientPageSlab(TransientPageSlab&& other) noexcept;
     TransientPageSlab& operator=(TransientPageSlab&& other) noexcept;
 
+    bool Reserve(size_t bytes) noexcept;
     bool resize(size_t bytes) noexcept;
     bool DontNeed() noexcept;
     void Release() noexcept;

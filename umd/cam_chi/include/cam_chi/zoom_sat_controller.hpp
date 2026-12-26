@@ -310,22 +310,28 @@ private:
         int prev_dom_cam{0};       // 0=WIDE, 1=TELE
         bool prev_in_fusion{false};
         int natural_fusion_frames{0};
+        float last_natural_alpha{0.0f};
         bool active{false};
         int direction{0};          // +1 = WIDE->TELE, -1 = TELE->WIDE
         int total_frames{4};
         int step_index{0};
+        float start_alpha{0.0f};
+        float end_alpha{1.0f};
         uint64_t last_w_seq{0};
         uint64_t last_t_seq{0};
         uint64_t waiting_partner_since_us{0};
         float active_alpha{0.0f};
         float active_zoom{1.0f};
     };
+    mutable std::atomic<bool> fusion_hold_active_{false};
+    mutable std::atomic<float> last_rendered_zoom_{1.0f};
     mutable std::mutex fusion_mtx_;
     mutable ForcedFusionState fusion_{};
     mutable std::mutex state_mtx_;
     std::string lens_profile_;
-    float ramp_start_zoom_{1.0f};
-    uint64_t ramp_start_us_{0};
+    mutable float ramp_start_zoom_{1.0f};
+    mutable uint64_t ramp_start_us_{0};
+    mutable uint32_t ramp_dur_ms_{0};
     float default_scale_{2.45f};
     float learned_scale_{2.45f};
     mutable domain::SensorPowerMode pending_downgrade_mode_{domain::SensorPowerMode::DUAL_SYNC};

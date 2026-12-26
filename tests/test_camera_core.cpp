@@ -8435,6 +8435,10 @@ int main() {
                 std::filesystem::remove_all(tmp_dir, ec);
                 cam::application::PhotoCaptureService pcs(tmp_dir);
                 REQUIRE(CAM_SUCCEEDED(pcs.Start()));
+                // Start() pre-reserves demand-paged 720p VA ranges (0 slab physical pages!)
+                const size_t cap_after_start = pcs.GetScratchCapacityBytes();
+                REQUIRE(cap_after_start >= 25U * 1024U * 1024U);
+                REQUIRE(pcs.GetResidentSlabBytes() == 0U);
                 auto src = std::make_shared<Mock720pAebSource>();
                 cam::domain::PhotoCaptureStatus st{};
                 REQUIRE(CAM_SUCCEEDED(pcs.TriggerCapture(
@@ -8443,14 +8447,189 @@ int main() {
                 REQUIRE(st.executed_mode == "HDR_AEB");
                 REQUIRE(st.aeb_frames_used == 3);
                 REQUIRE(!st.jpeg_path.empty() && std::filesystem::exists(st.jpeg_path));
-                // VA mappings stay warm (>0) for zero-mmap reuse, while physical resident pages == 0 immediately!
-                REQUIRE(pcs.GetScratchCapacityBytes() > 0U);
-                REQUIRE(pcs.GetResidentScratchBytes() == 0U);
+                // VA mappings stay warm without runtime remapping while physical slab pages == 0!
+                REQUIRE(pcs.GetScratchCapacityBytes() >= cap_after_start);
+                REQUIRE(pcs.GetResidentSlabBytes() == 0U);
+                // ReleaseIdleScratch() evicts physical pages via MADV_DONTNEED while preserving VA
+                // (no runtime munmap/mmap on nice +5 CHI_PhotoWorker); Stop() unmaps cleanly.
                 pcs.ReleaseIdleScratch();
+                REQUIRE(pcs.GetScratchCapacityBytes() >= cap_after_start);
+                REQUIRE(pcs.GetResidentSlabBytes() == 0U);
+                REQUIRE(CAM_SUCCEEDED(pcs.Stop()));
                 REQUIRE(pcs.GetScratchCapacityBytes() == 0U);
                 REQUIRE(pcs.GetResidentScratchBytes() == 0U);
-                REQUIRE(CAM_SUCCEEDED(pcs.Stop()));
                 std::filesystem::remove_all(tmp_dir, ec);
+            }
+        }
+
+        // 64. Item 14 Fix 3 regressions:
+        //     64a: TransientPageSlab::Reserve() 0-page VA reservation + zero-remap reuse across DontNeed
+        //     64b: ThreeASyncController SetMode/ComputeMasterAeFast/GetStats concurrent race guard
+        //     64c: ZoomSatController monotonic forced-fusion + post-fusion smooth ramp (no 1-frame teleport)
+        {
+            // 64a. TransientPageSlab::Reserve() maps VA with 0 resident pages and avoids remaps
+            {
+                cam::core::TransientPageSlab slab;
+                constexpr size_t kResBytes = 3U * 1024U * 1024U;
+                REQUIRE(slab.Reserve(kResBytes));
+                REQUIRE(slab.data() != nullptr);
+                REQUIRE(slab.capacity() >= kResBytes);
+                REQUIRE(slab.empty());
+                REQUIRE(slab.resident_bytes() == 0U);
+                REQUIRE(cam::core::TransientPageSlab::CountResidentPages(slab.data(), slab.capacity()) == 0U);
+
+                const uint8_t* va_base = slab.data();
+                const size_t va_cap = slab.capacity();
+                REQUIRE(slab.resize(2764800U));
+                REQUIRE(slab.data() == va_base);
+                REQUIRE(slab.capacity() == va_cap);
+                std::memset(slab.data(), 0x3C, 2764800U);
+                REQUIRE(cam::core::TransientPageSlab::CountResidentPages(slab.data(), slab.capacity()) > 0U);
+
+                REQUIRE(slab.DontNeed());
+                REQUIRE(slab.data() == va_base);
+                REQUIRE(slab.capacity() == va_cap);
+                REQUIRE(slab.resident_bytes() == 0U);
+                REQUIRE(cam::core::TransientPageSlab::CountResidentPages(slab.data(), slab.capacity()) == 0U);
+
+                // Subsequent capture reuses exact same VA with zero mmap
+                REQUIRE(slab.resize(2764800U));
+                REQUIRE(slab.data() == va_base);
+                slab.Release();
+                REQUIRE(slab.capacity() == 0U && slab.data() == nullptr);
+            }
+
+            // 64b. ThreeASyncController concurrent SetMode() + ComputeMasterAeFast() + GetStats()
+            //      must NEVER revert stats_.mode to a stale pre-sample mode snapshot
+            {
+                struct Mock3ASource final : public cam::ports::ICameraSource {
+                    CamResult Open(const cam::domain::CameraProfile&) override { return CAM_RESULT_SUCCESS; }
+                    CamResult ReadFrame(cam::domain::FrameBuffer&) override { return CAM_RESULT_E_TIMEOUT; }
+                    CamResult Close() override { return CAM_RESULT_SUCCESS; }
+                    bool IsOpen() const override { return true; }
+                    bool Supports3AControl() const override { return true; }
+                    CamResult Apply3AControl(const cam::domain::Sensor3AControl&) override {
+                        return CAM_RESULT_SUCCESS;
+                    }
+                };
+
+                auto slave = std::make_shared<Mock3ASource>();
+                cam::application::ThreeASyncController ctrl(
+                    slave, cam::domain::ThreeASyncMode::MASTER_SLAVE_ALL);
+
+                cam::domain::SyncedDualFrame f{};
+                f.wide.valid = true;
+                f.wide.camera_id = cam::domain::CameraId::WIDE;
+                f.wide.format = cam::domain::PixelFormat::NV12;
+                f.wide.width = 640;
+                f.wide.height = 360;
+                f.wide.stride = 640;
+                f.wide.uv_stride = 640;
+                f.wide.seq = 1;
+                f.wide.data.assign(640U * 360U * 3U / 2U, 128U);
+                f.wide.meta.exposure_ns = 10000000ULL;
+                f.wide.meta.analog_gain = 4.0f;
+                f.wide.meta.isp_digital_gain = 1.0f;
+                f.wide.meta.awb_valid = true;
+                f.wide.meta.awb_gains[0] = 1.6f;
+                f.wide.meta.awb_gains[1] = 1.0f;
+                f.wide.meta.awb_gains[2] = 1.0f;
+                f.wide.meta.awb_gains[3] = 1.5f;
+                f.tele = f.wide;
+                f.tele.camera_id = cam::domain::CameraId::TELE;
+
+                std::atomic<bool> stop_worker{false};
+                std::thread ae_worker([&]() {
+                    cam::application::ThreeASyncDecision dec{};
+                    cam::application::ThreeAAeStageState stg{};
+                    while (!stop_worker.load(std::memory_order_relaxed)) {
+                        (void)ctrl.ComputeMasterAeFast(f, dec, stg, nullptr, nullptr);
+                    }
+                });
+
+                const cam::domain::ThreeASyncMode seq[3] = {
+                    cam::domain::ThreeASyncMode::MASTER_SLAVE_AE,
+                    cam::domain::ThreeASyncMode::OFF,
+                    cam::domain::ThreeASyncMode::MASTER_SLAVE_ALL,
+                };
+                for (int iter = 0; iter < 400; ++iter) {
+                    const auto target = seq[iter % 3];
+                    REQUIRE(CAM_SUCCEEDED(ctrl.SetMode(target)));
+                    const auto st = ctrl.GetStats();
+                    REQUIRE(st.mode == target);
+                    REQUIRE(ctrl.GetMode() == target);
+                }
+                stop_worker.store(true, std::memory_order_relaxed);
+                ae_worker.join();
+            }
+
+            // 64c. ZoomSatController rapid 1.0x -> 8.0x -> 1.0x with smooth=180ms & 4-frame fusion:
+            //      no backward zoom jerk on forced-fusion entry and no single-frame post-fusion teleport!
+            {
+                cam::application::ZoomSatController zc;
+                zc.SetMaxZoom(8.0f);
+                zc.SetDefaultOpticalScale(2.45f);
+                zc.SetSmoothDurationMs(180U);
+                zc.SetMinFusionFrames(4U);
+
+                auto make_nv12 = [](cam::domain::CameraId cid, uint64_t seq) {
+                    cam::domain::FrameBuffer fb{};
+                    fb.valid = true;
+                    fb.camera_id = cid;
+                    fb.seq = seq;
+                    fb.format = cam::domain::PixelFormat::NV12;
+                    fb.width = 160;
+                    fb.height = 90;
+                    fb.stride = 160;
+                    fb.uv_stride = 160;
+                    fb.data.assign(160U * 90U * 3U / 2U, 128U);
+                    return fb;
+                };
+
+                cam::domain::SyncedDualFrame fd{};
+                fd.wide = make_nv12(cam::domain::CameraId::WIDE, 1);
+                fd.tele = make_nv12(cam::domain::CameraId::TELE, 1);
+                REQUIRE(CAM_SUCCEEDED(zc.SetZoomRatio(1.0f)));
+                auto s_init = zc.StepFrameTransition(fd);
+                REQUIRE(s_init.alpha <= 0.001f);
+
+                auto run_sweep = [&](float target_z, bool expect_up) {
+                    REQUIRE(CAM_SUCCEEDED(zc.SetZoomRatio(target_z)));
+                    float prev_z = s_init.render_zoom;
+                    float max_ratio = 1.0f;
+                    int fusion_frames = 0;
+                    uint64_t seq_base = fd.wide.seq;
+                    for (int k = 1; k <= 18; ++k) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(16));
+                        fd.wide.seq = seq_base + static_cast<uint64_t>(k);
+                        fd.tele.seq = seq_base + static_cast<uint64_t>(k);
+                        const auto st = zc.StepFrameTransition(fd);
+                        if (st.alpha > 0.001f && st.alpha < 0.999f) {
+                            ++fusion_frames;
+                        }
+                        if (k > 1) {
+                            // Strictly monotonic (no backward zoom jerk!)
+                            if (expect_up) {
+                                REQUIRE(st.render_zoom + 1e-3f >= prev_z);
+                            } else {
+                                REQUIRE(st.render_zoom <= prev_z + 1e-3f);
+                            }
+                            const float ratio = (st.render_zoom >= prev_z)
+                                                    ? (st.render_zoom / std::max(0.1f, prev_z))
+                                                    : (prev_z / std::max(0.1f, st.render_zoom));
+                            max_ratio = std::max(max_ratio, ratio);
+                        }
+                        prev_z = st.render_zoom;
+                        s_init = st;
+                    }
+                    REQUIRE(fusion_frames >= 4);
+                    // Post-fusion re-anchor eliminates 2.81x->7.75x (2.76x) / 2.49x->1.00x (2.49x) teleports!
+                    REQUIRE(max_ratio <= 1.55f);
+                    REQUIRE(std::fabs(prev_z - target_z) < 0.05f);
+                };
+
+                run_sweep(8.0f, true);
+                run_sweep(1.0f, false);
             }
         }
     }
