@@ -11,6 +11,7 @@
 
 #include "cam_core/domain/camera_types.hpp"
 #include "cam_core/ports/camera_ports.hpp"
+#include "cam_core/standby_control.hpp"
 #include "cam_core/sync_primitives.hpp"
 
 namespace cam::kmd_sync {
@@ -94,6 +95,17 @@ public:
                                             size_t count,
                                             uint64_t now_us) noexcept;
 
+    // Warm-up blind-discard frame policy (unit-testable): warm stopRepeat Standby resume with
+    // Shadow 3A pre-seed only needs 2..3 frames (~33-50ms) vs 4..6 frames on cold open.
+    struct WarmupPolicy {
+        uint64_t min_frames{4};
+        int need_streak{2};
+        uint64_t max_frames{18};
+    };
+    static WarmupPolicy ComputeWarmupPolicy(bool is_wide, bool from_standby) noexcept;
+
+    bool IsSensorInStandby(bool is_wide) const noexcept;
+
 private:
     using FramePtr = std::shared_ptr<domain::FrameBuffer>;
 
@@ -101,7 +113,7 @@ private:
     std::shared_ptr<domain::SyncedDualFrame> AllocatePooledSyncedFrame();
 
     void StartSensorThread(bool is_wide, bool wait_warmup = false);
-    void StopSensorThread(bool is_wide);
+    void StopSensorThread(bool is_wide, bool hard_close = false);
     void ProducerLoop(bool is_wide);
     void EvaluateSyncInstant();
     static uint64_t SteadyNowUs();
@@ -127,6 +139,8 @@ private:
 
     std::atomic<bool> wide_running_{false};
     std::atomic<bool> tele_running_{false};
+    std::atomic<bool> wide_woke_from_standby_{false};
+    std::atomic<bool> tele_woke_from_standby_{false};
     std::atomic<bool> wide_warmed_{false};
     std::atomic<bool> tele_warmed_{false};
     std::atomic<bool> wide_warmup_timed_out_{false};
