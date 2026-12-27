@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 
 namespace cam::core {
 
@@ -54,8 +55,8 @@ ThreadSchedResult ElevateCurrentThreadPriority(const char* thread_name,
                                                int fifo_priority,
                                                int fallback_nice = -15) noexcept;
 
-// Demote best-effort background threads (e.g. CHI_PhotoWorker, CHI_PrevRec) to
-// SCHED_OTHER or SCHED_BATCH + positive nice [1..19] so they NEVER preempt CHI_PrevRender,
+// Demote best-effort background threads (e.g. CHI_PhotoWorker, CHI_VideoRec, CHI_PrevRec) to
+// SCHED_OTHER or SCHED_BATCH + non-negative nice [0..19] so they NEVER preempt CHI_PrevRender,
 // ResultDispatchLoop, DRQ_Worker, KMD capture threads, or nvargus-daemon.
 bool DemoteCurrentThreadPriority(const char* thread_name,
                                  int nice_val = 10,
@@ -84,5 +85,46 @@ void UnpinWorkingSetPages(void* addr, size_t locked_bytes) noexcept;
 
 // Current process-wide mlock-ed working-set bytes tracked by PinWorkingSetPages().
 size_t GetPinnedWorkingSetBytes() noexcept;
+
+// Page-aligned anonymous mmap scratch slab for large transient image buffers (e.g. AEB/HDR):
+// - Bypasses glibc malloc/brk arenas completely (zero M_MMAP_THRESHOLD inflation or heap bloat).
+// - Reserve() pre-maps demand-paged VA at startup (0 physical pages / 0 PSS until touched) so
+//   low-priority worker threads never execute hot-path mmap()/munmap() under mm->mmap_lock write lock.
+// - DontNeed() issues madvise(MADV_DONTNEED) under mm->mmap_lock READ lock (zero write-lock
+//   priority inversion against 60fps KMD threads) and immediately returns 100% of physical RAM
+//   pages to the OS while keeping the VA mapping warm for zero-mmap reuse on subsequent captures.
+// - Release() unmaps the VA range cleanly on Stop()/destruction.
+class TransientPageSlab {
+public:
+    TransientPageSlab() noexcept = default;
+    ~TransientPageSlab() noexcept { Release(); }
+
+    TransientPageSlab(const TransientPageSlab&) = delete;
+    TransientPageSlab& operator=(const TransientPageSlab&) = delete;
+
+    TransientPageSlab(TransientPageSlab&& other) noexcept;
+    TransientPageSlab& operator=(TransientPageSlab&& other) noexcept;
+
+    bool Reserve(size_t bytes) noexcept;
+    bool resize(size_t bytes) noexcept;
+    bool DontNeed() noexcept;
+    void Release() noexcept;
+
+    uint8_t* data() noexcept { return ptr_; }
+    const uint8_t* data() const noexcept { return ptr_; }
+    size_t size() const noexcept { return size_; }
+    size_t capacity() const noexcept { return mapped_bytes_; }
+    size_t resident_bytes() const noexcept { return resident_ ? mapped_bytes_ : 0U; }
+    bool empty() const noexcept { return size_ == 0U; }
+
+    // Kernel page-table residency probe via mincore() (for telemetry & unit tests).
+    static size_t CountResidentPages(const void* addr, size_t bytes) noexcept;
+
+private:
+    uint8_t* ptr_{nullptr};
+    size_t size_{0U};
+    size_t mapped_bytes_{0U};
+    bool resident_{false};
+};
 
 }  // namespace cam::core

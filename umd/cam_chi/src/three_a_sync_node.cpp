@@ -608,11 +608,12 @@ CamResult ThreeASyncController::UpdateStandaloneTele3A(const domain::FrameBuffer
 }
 
 CamResult ThreeASyncController::SetMode(domain::ThreeASyncMode mode) {
-    const auto prev = mode_.exchange(mode, std::memory_order_relaxed);
+    domain::ThreeASyncMode prev = domain::ThreeASyncMode::OFF;
     bool unlock_standalone = false;
     domain::Sensor3AControl unlock_ctrl{};
     {
         std::lock_guard<std::mutex> lock(mtx_);
+        prev = mode_.exchange(mode, std::memory_order_acq_rel);
         stats_.mode = mode;
         if (prev != mode) {
             // Reset EMA & CCM history on every mode switch (OFF <-> MASTER_SLAVE_*) so stale
@@ -672,7 +673,7 @@ CamResult ThreeASyncController::SetMode(domain::ThreeASyncMode mode) {
 }
 
 domain::ThreeASyncMode ThreeASyncController::GetMode() const noexcept {
-    return mode_.load(std::memory_order_relaxed);
+    return mode_.load(std::memory_order_acquire);
 }
 
 void ThreeASyncController::SetMaxSlewEvPerStep(float max_ev) {
@@ -904,15 +905,28 @@ void ThreeASyncController::PreparePowerModeTransition(domain::SensorPowerMode ta
                target_mode == domain::SensorPowerMode::WARMUP_TELE ||
                target_mode == domain::SensorPowerMode::WARMUP_WIDE ||
                target_mode == domain::SensorPowerMode::SINGLE_WIDE) {
-        // Bidirectional cross-camera first-frame 3A seed:
-        //  - Waking TELE: seed from WIDE's previous frame (x sens_ratio, wb_trim)
-        //  - Waking WIDE: seed from TELE's previous frame (/ sens_ratio, wb_trim) -> 22 frames -> ~8 frames!
+        // Bidirectional cross-camera first-frame Shadow 3A seed:
+        //  - Waking TELE (1x->8x): seed from WIDE's live 3A (x sens_ratio, wb_trim, CCM)
+        //  - Waking WIDE (8x->1x): seed from TELE's live 3A (/ sens_ratio, wb_trim, CCM)
         if (slave_source_ && !slave_source_->IsOpen() &&
             (target_mode == domain::SensorPowerMode::DUAL_SYNC ||
              target_mode == domain::SensorPowerMode::WARMUP_TELE)) {
             domain::Sensor3AControl seed{};
             if (BuildCrossCameraSeed(domain::CameraId::TELE, seed)) {
                 slave_source_->SetInitial3ASeed(seed, true);
+                {
+                    std::lock_guard<std::mutex> lock(mtx_);
+                    pending_slave_seed_ = seed;
+                    slave_seeded_pending_ = true;
+                }
+                UMD_LOG(UMD_LOG_3A_SYNC,
+                        "Shadow 3A pre-seeded TELE before wake: exp=%.2fms gain=%.2fx isp=%.2fx awb=(%.2f,%.2f) ccm=%d",
+                        static_cast<double>(seed.exposure_ns) / 1e6,
+                        static_cast<double>(seed.analog_gain),
+                        static_cast<double>(seed.isp_digital_gain),
+                        static_cast<double>(seed.awb_gains[0]),
+                        static_cast<double>(seed.awb_gains[3]),
+                        seed.apply_ccm ? 1 : 0);
             }
         }
         if (master_source_ && !master_source_->IsOpen() &&
@@ -923,6 +937,7 @@ void ThreeASyncController::PreparePowerModeTransition(domain::SensorPowerMode ta
             if (BuildCrossCameraSeed(domain::CameraId::WIDE, wseed)) {
                 master_source_->SetInitial3ASeed(wseed, true);
                 std::lock_guard<std::mutex> lock(mtx_);
+                pending_master_seed_ = wseed;
                 master_seeded_locked_ = true;
             }
         }
@@ -931,32 +946,86 @@ void ThreeASyncController::PreparePowerModeTransition(domain::SensorPowerMode ta
 
 void ThreeASyncController::OnPowerModeChanged(domain::SensorPowerMode new_mode) {
     bool release_master_seed = false;
+    domain::Sensor3AControl master_seed_copy{};
+    bool committed_slave_seed = false;
+    domain::Sensor3AControl committed_seed_copy{};
     {
         std::lock_guard<std::mutex> lock(mtx_);
         if (new_mode == domain::SensorPowerMode::SINGLE_WIDE) {
             hw_locked_ = false;
+            slave_seeded_pending_ = false;
+            wake_fast_converge_until_us_ = 0ULL;
             standalone_tele_relay_ = false;
             last_apply_ts_us_ = 0;
             last_feedback_ts_us_ = 0;
             unconverged_frames_ = 0;
             release_master_seed = master_seeded_locked_;
+            master_seed_copy = pending_master_seed_;
             master_seeded_locked_ = false;
         } else if (new_mode == domain::SensorPowerMode::DUAL_SYNC) {
             standalone_tele_relay_ = false;
-            // Reset EMA so fresh warmed-up Master metadata starts clean, while preserving
-            // learned cross-lens/cross-sensor physical trim (sens_ratio_, wb_trim_r_, wb_trim_b_).
-            ema_initialized_ = false;
-            last_apply_ts_us_ = 0;
-            last_feedback_ts_us_ = SteadyNowUs();  // Let first synced lock settle >=120ms before adapting trim
             unconverged_frames_ = 0;
             release_master_seed = master_seeded_locked_;
+            master_seed_copy = pending_master_seed_;
             master_seeded_locked_ = false;
+
+            const bool sync_active =
+                (mode_.load(std::memory_order_relaxed) != domain::ThreeASyncMode::OFF);
+            const bool slave_live = (slave_source_ && slave_source_->IsOpen());
+            if (slave_seeded_pending_ && sync_active && slave_live) {
+                // Commit Shadow 3A inheritance immediately on DUAL_SYNC entry so Frame #1
+                // starts locked to the pre-seeded exposure/gain/AWB/CCM with zero 120ms blind
+                // wait and zero redundant initial unlock/relock bounce!
+                hw_locked_ = pending_slave_seed_.manual_ae;
+                last_applied_ = pending_slave_seed_;
+                last_applied_.seq_id = ++ctrl_seq_;
+                committed_slave_seed = true;
+                committed_seed_copy = pending_slave_seed_;
+                if (last_valid_3a_.valid && last_valid_3a_.source_cam == domain::CameraId::WIDE) {
+                    ema_exp_ns_ = last_valid_3a_.exposure_ns;
+                    ema_gain_ = last_valid_3a_.analog_gain;
+                    ema_isp_gain_ = std::max(1.0f, last_valid_3a_.isp_digital_gain);
+                    if (last_valid_3a_.awb_valid) {
+                        for (int i = 0; i < 4; ++i) ema_awb_[i] = last_valid_3a_.awb_gains[i];
+                    }
+                    if (last_valid_3a_.ccm_valid) {
+                        for (int i = 0; i < 9; ++i) ema_ccm_[i] = last_valid_3a_.ccm[i];
+                        ccm_initialized_ = true;
+                    }
+                    ema_initialized_ = true;
+                } else {
+                    ema_initialized_ = false;
+                }
+                last_apply_ts_us_ = 0ULL;
+                last_feedback_ts_us_ = 0ULL;
+                wake_fast_converge_until_us_ =
+                    (!sens_ratio_learned_) ? (SteadyNowUs() + 350000ULL) : 0ULL;
+            } else {
+                // Reset EMA so fresh warmed-up Master metadata starts clean, while preserving
+                // learned cross-lens/cross-sensor physical trim (sens_ratio_, wb_trim_r_, wb_trim_b_).
+                ema_initialized_ = false;
+                last_apply_ts_us_ = 0;
+                last_feedback_ts_us_ = SteadyNowUs();  // Let first synced lock settle >=120ms before adapting trim
+                wake_fast_converge_until_us_ = 0ULL;
+            }
+            slave_seeded_pending_ = false;
             if (slave_source_) {
                 slave_source_->SetInitial3ASeed(domain::Sensor3AControl{}, false);
             }
         }
     }
+    if (committed_slave_seed) {
+        UMD_LOG(UMD_LOG_3A_SYNC,
+                "TELE inherited Shadow 3A on DUAL_SYNC Frame #0: exp=%.2fms gain=%.2fx isp=%.2fx awb=(%.2f,%.2f) ccm=%d",
+                static_cast<double>(committed_seed_copy.exposure_ns) / 1e6,
+                static_cast<double>(committed_seed_copy.analog_gain),
+                static_cast<double>(committed_seed_copy.isp_digital_gain),
+                static_cast<double>(committed_seed_copy.awb_gains[0]),
+                static_cast<double>(committed_seed_copy.awb_gains[3]),
+                committed_seed_copy.apply_ccm ? 1 : 0);
+    }
     // Once WIDE has booted & warmed up on Tele's seed, smoothly release WIDE back to Master Auto-3A
+    // while carrying forward converged WB gains so Argus Auto-AWB starts without color bounce.
     if (release_master_seed && master_source_) {
         master_source_->SetInitial3ASeed(domain::Sensor3AControl{}, false);
         if (master_source_->IsOpen() && master_source_->Supports3AControl()) {
@@ -964,8 +1033,11 @@ void ThreeASyncController::OnPowerModeChanged(domain::SensorPowerMode new_mode) 
             unlock.manual_ae = false;
             unlock.manual_awb = false;
             unlock.apply_ccm = false;
+            if (master_seed_copy.manual_awb) {
+                for (int i = 0; i < 4; ++i) unlock.awb_gains[i] = master_seed_copy.awb_gains[i];
+            }
             (void)master_source_->Apply3AControl(unlock);
-            UMD_LOG(UMD_LOG_3A_SYNC, "WIDE warmed up on TELE 3A seed -> smoothly released to Master Auto-3A");
+            UMD_LOG(UMD_LOG_3A_SYNC, "WIDE warmed up on TELE Shadow 3A seed -> smoothly released to Master Auto-3A");
         }
     }
 }
@@ -990,7 +1062,6 @@ CamResult ThreeASyncController::ComputeMasterAeFast(const domain::SyncedDualFram
     out_decision = ThreeASyncDecision{};
     out_stage = ThreeAAeStageState{};
 
-    const auto mode = mode_.load(std::memory_order_relaxed);
     const auto& wm = frame.wide.meta;
     const auto& tm = frame.tele.meta;
 
@@ -1042,6 +1113,17 @@ CamResult ThreeASyncController::ComputeMasterAeFast(const domain::SyncedDualFram
         CAM_TRACE_COUNTER(TRACE_MASK_3A, "3A_Delta_Cr_x10", static_cast<int64_t>(cr_delta * 10.0f));
     }
 
+    out_decision.exp_delta_us = exp_delta_us;
+    out_decision.gain_delta = gain_delta;
+    out_decision.cct_delta = cct_delta;
+    out_decision.y_delta = y_delta;
+    out_decision.cb_delta = cb_delta;
+    out_decision.cr_delta = cr_delta;
+
+    std::lock_guard<std::mutex> lock(mtx_);
+    // Sample authoritative mode_ AFTER acquiring mtx_ (and after unlocked YUV overlap sampling)
+    // so a concurrent SetMode() is never clobbered by a stale pre-sample mode snapshot.
+    const auto mode = mode_.load(std::memory_order_acquire);
     const bool converged = yuv_valid
                                ? (std::fabs(y_delta) <= luma_deadband &&
                                   (mode != domain::ThreeASyncMode::MASTER_SLAVE_ALL ||
@@ -1050,16 +1132,8 @@ CamResult ThreeASyncController::ComputeMasterAeFast(const domain::SyncedDualFram
                                : (dual_meta_valid &&
                                   std::llabs(exp_delta_us) <= 400 &&
                                   std::fabs(gain_delta) <= 0.25f);
-
-    out_decision.exp_delta_us = exp_delta_us;
-    out_decision.gain_delta = gain_delta;
-    out_decision.cct_delta = cct_delta;
-    out_decision.y_delta = y_delta;
-    out_decision.cb_delta = cb_delta;
-    out_decision.cr_delta = cr_delta;
     out_decision.converged = converged;
 
-    std::lock_guard<std::mutex> lock(mtx_);
     stats_.mode = mode;
     stats_.hw_control_supported = (slave_source_ && slave_source_->Supports3AControl());
     stats_.exp_delta_us = exp_delta_us;
@@ -1210,7 +1284,13 @@ CamResult ThreeASyncController::ComputeMasterAeFast(const domain::SyncedDualFram
                   static_cast<double>(std::max(1.0f, tm.isp_digital_gain));
     }
     if (prev_et > 1.0) {
-        const double max_ratio = std::exp2(static_cast<double>(max_slew_ev_per_step_));
+        const bool in_wake_fast =
+            (wake_fast_converge_until_us_ > 0ULL && now_us < wake_fast_converge_until_us_ &&
+             yuv_valid && std::fabs(y_delta) > 8.0f);
+        const float eff_slew_ev = in_wake_fast
+                                      ? std::max(max_slew_ev_per_step_, 0.45f)
+                                      : max_slew_ev_per_step_;
+        const double max_ratio = std::exp2(static_cast<double>(eff_slew_ev));
         const double min_ratio = 1.0 / max_ratio;
         const double lo_et = prev_et * min_ratio;
         const double hi_et = prev_et * max_ratio;
@@ -1639,24 +1719,33 @@ CamResult ThreeASyncController::ApplySlaveControl(const ThreeASyncDecision& deci
     const uint64_t apply_us = SteadyNowUs() - t0;
 
     if (CAM_SUCCEEDED(res)) {
-        std::lock_guard<std::mutex> lock(mtx_);
-        const bool was_manual_awb = hw_locked_ && last_applied_.manual_awb;
-        const bool now_manual_awb = decision.target_ctrl.manual_ae && decision.target_ctrl.manual_awb;
-        hw_locked_ = decision.target_ctrl.manual_ae;
-        last_applied_ = decision.target_ctrl;
-        const uint64_t applied_now_us = SteadyNowUs();
-        last_apply_ts_us_ = applied_now_us;
-        apply_guard.ReleaseLocked();
-        if (was_manual_awb && !now_manual_awb) {
-            last_unlock_ts_us_ = applied_now_us;
-        } else if (!was_manual_awb && now_manual_awb) {
-            // Wait one sensor/ISP settle interval before closed-loop samples pixels from the new
-            // manual AWB+CCM state so stale pre-lock OFF frames never cause double-correction bounce.
-            last_feedback_ts_us_ = applied_now_us;
+        float log_sens = 1.0f;
+        float log_wb_r = 1.0f;
+        float log_wb_b = 1.0f;
+        {
+            std::lock_guard<std::mutex> lock(mtx_);
+            const bool was_manual_awb = hw_locked_ && last_applied_.manual_awb;
+            const bool now_manual_awb = decision.target_ctrl.manual_ae && decision.target_ctrl.manual_awb;
+            hw_locked_ = decision.target_ctrl.manual_ae;
+            last_applied_ = decision.target_ctrl;
+            const uint64_t applied_now_us = SteadyNowUs();
+            last_apply_ts_us_ = applied_now_us;
+            apply_guard.ReleaseLocked();
+            if (was_manual_awb && !now_manual_awb) {
+                last_unlock_ts_us_ = applied_now_us;
+            } else if (!was_manual_awb && now_manual_awb) {
+                // Wait one sensor/ISP settle interval before closed-loop samples pixels from the new
+                // manual AWB+CCM state so stale pre-lock OFF frames never cause double-correction bounce.
+                last_feedback_ts_us_ = applied_now_us;
+            }
+            ++stats_.sync_updates;
+            stats_.last_apply_us = apply_us;
+            log_sens = sens_ratio_;
+            log_wb_r = wb_trim_r_;
+            log_wb_b = wb_trim_b_;
         }
-        ++stats_.sync_updates;
-        stats_.last_apply_us = apply_us;
 
+        // Emit log strictly outside mtx_ so AeSync::Seq1 never contends with logging!
         UMD_LOG(UMD_LOG_3A_SYNC,
                 "Applied Slave 3A #%llu (%s%s): exp=%.2fms gain=%.2fx isp=%.2fx awb=(%.2f,%.2f,%.2f,%.2f) | yuv_dt=(Y=%.1f Cb=%.1f Cr=%.1f) trim=(sens=%.2f R=%.2f B=%.2f) apply=%.2fms",
                 static_cast<unsigned long long>(decision.target_ctrl.seq_id),
@@ -1668,7 +1757,7 @@ CamResult ThreeASyncController::ApplySlaveControl(const ThreeASyncDecision& deci
                 decision.target_ctrl.awb_gains[0], decision.target_ctrl.awb_gains[1],
                 decision.target_ctrl.awb_gains[2], decision.target_ctrl.awb_gains[3],
                 decision.y_delta, decision.cb_delta, decision.cr_delta,
-                sens_ratio_, wb_trim_r_, wb_trim_b_,
+                log_sens, log_wb_r, log_wb_b,
                 static_cast<double>(apply_us) / 1000.0);
     }
     return res;
@@ -1676,7 +1765,9 @@ CamResult ThreeASyncController::ApplySlaveControl(const ThreeASyncDecision& deci
 
 domain::ThreeASyncStats ThreeASyncController::GetStats() const {
     std::lock_guard<std::mutex> lock(mtx_);
-    return stats_;
+    domain::ThreeASyncStats out = stats_;
+    out.mode = mode_.load(std::memory_order_acquire);
+    return out;
 }
 
 }  // namespace cam::application

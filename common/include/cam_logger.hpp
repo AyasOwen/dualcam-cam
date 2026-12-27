@@ -1,19 +1,24 @@
 #pragma once
 
 #include <fcntl.h>
+#include <pthread.h>
+#include <sched.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
 #include <ctime>
+#include <deque>
 #include <filesystem>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include "cam_logmask.h"
 #include "cam_result.h"
@@ -47,19 +52,27 @@ public:
                               bool echo_console = false,
                               size_t max_file_bytes = 10U * 1024U * 1024U)
     {
-        std::lock_guard<std::mutex> lock(io_mutex_);
-        base_log_dir_ = base_log_dir;
-        echo_console_ = echo_console;
-        max_file_bytes_ = max_file_bytes;
-        pid_ = static_cast<int>(::getpid());
+        StopLogWriter();
+        CamResult rc = CAM_RESULT_SUCCESS;
+        {
+            std::lock_guard<std::mutex> lock(io_mutex_);
+            base_log_dir_ = base_log_dir;
+            echo_console_ = echo_console;
+            max_file_bytes_ = max_file_bytes;
+            pid_ = static_cast<int>(::getpid());
 
-        std::error_code ec;
-        std::filesystem::create_directories(base_log_dir_ + "/umd", ec);
-        if (ec) return CAM_RESULT_E_IO;
-        std::filesystem::create_directories(base_log_dir_ + "/trace", ec);
-        if (ec) return CAM_RESULT_E_IO;
+            std::error_code ec;
+            std::filesystem::create_directories(base_log_dir_ + "/umd", ec);
+            if (ec) return CAM_RESULT_E_IO;
+            std::filesystem::create_directories(base_log_dir_ + "/trace", ec);
+            if (ec) return CAM_RESULT_E_IO;
 
-        return OpenUmdLogFileLocked();
+            rc = OpenUmdLogFileLocked();
+        }
+        if (CAM_SUCCEEDED(rc)) {
+            StartLogWriter();
+        }
+        return rc;
     }
 
     void SetUmdMask(uint32_t mask) noexcept { umd_mask_.store(mask, std::memory_order_relaxed); }
@@ -109,8 +122,44 @@ public:
         return trace_marker_fd_ >= 0;
     }
 
+    void FlushUmdLog() noexcept
+    {
+        {
+            std::unique_lock<std::mutex> qlk(log_q_mtx_);
+            if (writer_running_) {
+                const uint64_t target_seq = log_enqueued_seq_;
+                if (target_seq > flush_target_seq_) {
+                    flush_target_seq_ = target_seq;
+                }
+                flush_requested_ = true;
+                log_q_cv_.notify_one();
+                log_flush_cv_.wait(qlk, [this, target_seq]() {
+                    return !writer_running_ || (log_flushed_seq_ >= target_seq);
+                });
+                return;
+            }
+        }
+        std::lock_guard<std::mutex> lock(io_mutex_);
+        if (umd_fp_) {
+            std::fflush(umd_fp_);
+            umd_unflushed_lines_ = 0;
+        }
+    }
+
+    bool IsAsyncWriterActive() const noexcept
+    {
+        std::lock_guard<std::mutex> qlk(log_q_mtx_);
+        return writer_running_;
+    }
+
+    uint64_t GetDroppedLogCount() const noexcept
+    {
+        return log_dropped_count_.load(std::memory_order_relaxed);
+    }
+
     std::string GetUmdLogPath() const
     {
+        const_cast<LogManager*>(this)->FlushUmdLog();
         std::lock_guard<std::mutex> lock(io_mutex_);
         return umd_log_path_;
     }
@@ -230,25 +279,47 @@ private:
             boot_ms, tid, domain, group, level, loc_buf, msg_buf);
         if (n <= 0) return;
 
-        std::lock_guard<std::mutex> lock(io_mutex_);
-        if (umd_fp_) {
-            if (umd_bytes_written_ + static_cast<size_t>(n) > max_file_bytes_) {
-                (void)OpenUmdLogFileLocked();
-            }
-            if (umd_fp_) {
-                std::fwrite(line_buf, 1, static_cast<size_t>(n), umd_fp_);
-                umd_bytes_written_ += static_cast<size_t>(n);
-                ++umd_unflushed_lines_;
-                const bool is_urgent = (level && (level[0] == 'E' || level[0] == 'W'));
-                if (is_urgent || umd_unflushed_lines_ >= 16U) {
-                    std::fflush(umd_fp_);
-                    umd_unflushed_lines_ = 0;
+        const bool is_urgent = (level && (level[0] == 'E' || level[0] == 'W'));
+        const size_t line_len = static_cast<size_t>(n);
+
+        // Non-blocking async enqueue: real-time KMD/DRQ/HTTP threads NEVER block on disk
+        // fwrite()/fflush() or ext4 dirty-page writeback D-state stalls!
+        {
+            std::lock_guard<std::mutex> qlk(log_q_mtx_);
+            if (writer_running_) {
+                const size_t prev_sz = log_queue_.size();
+                if (prev_sz >= kMaxPendingLogEntries) {
+                    if (is_urgent) {
+                        // Never drop WARN/ERR under backpressure: evict oldest non-urgent line.
+                        bool evicted = false;
+                        for (auto it = log_queue_.begin(); it != log_queue_.end(); ++it) {
+                            if (!it->urgent) {
+                                log_queue_.erase(it);
+                                evicted = true;
+                                break;
+                            }
+                        }
+                        if (!evicted && !log_queue_.empty()) {
+                            log_queue_.pop_front();
+                        }
+                        log_dropped_count_.fetch_add(1ULL, std::memory_order_relaxed);
+                    } else {
+                        log_dropped_count_.fetch_add(1ULL, std::memory_order_relaxed);
+                        return;
+                    }
                 }
+                log_queue_.push_back(PendingLogEntry{std::string(line_buf, line_len), is_urgent});
+                ++log_enqueued_seq_;
+                if (is_urgent || prev_sz == 0U || log_queue_.size() >= 16U) {
+                    log_q_cv_.notify_one();
+                }
+                return;
             }
         }
-        if (echo_console_ || !umd_fp_) {
-            std::fwrite(line_buf, 1, static_cast<size_t>(n), stderr);
-        }
+
+        // Pre-InitFileLogging / post-CloseFiles fallback (no async writer active)
+        std::lock_guard<std::mutex> lock(io_mutex_);
+        WriteLineToOutputsLocked(line_buf, line_len, is_urgent);
     }
 
 public:
@@ -345,6 +416,7 @@ public:
 
     void CloseFiles() noexcept
     {
+        StopLogWriter();
         {
             std::lock_guard<std::mutex> lock(io_mutex_);
             if (umd_fp_) {
@@ -362,6 +434,136 @@ public:
     }
 
 private:
+    struct PendingLogEntry {
+        std::string line;
+        bool urgent{false};
+    };
+
+    static constexpr size_t kMaxPendingLogEntries = 2048U;
+
+    void WriteLineToOutputsLocked(const char* data, size_t len, bool is_urgent) noexcept
+    {
+        if (umd_fp_) {
+            if (umd_bytes_written_ + len > max_file_bytes_) {
+                (void)OpenUmdLogFileLocked();
+            }
+            if (umd_fp_) {
+                std::fwrite(data, 1, len, umd_fp_);
+                umd_bytes_written_ += len;
+                ++umd_unflushed_lines_;
+                if (is_urgent || umd_unflushed_lines_ >= 16U) {
+                    std::fflush(umd_fp_);
+                    umd_unflushed_lines_ = 0;
+                }
+            }
+        }
+        if (echo_console_ || !umd_fp_) {
+            std::fwrite(data, 1, len, stderr);
+        }
+    }
+
+    void StartLogWriter() noexcept
+    {
+        std::lock_guard<std::mutex> qlk(log_q_mtx_);
+        if (writer_running_) return;
+        writer_running_ = true;
+        flush_requested_ = false;
+        writer_thread_ = std::thread(&LogManager::LogWriterLoop, this);
+    }
+
+    void StopLogWriter() noexcept
+    {
+        std::thread to_join;
+        {
+            std::lock_guard<std::mutex> qlk(log_q_mtx_);
+            if (!writer_running_) {
+                if (writer_thread_.joinable()) {
+                    to_join = std::move(writer_thread_);
+                }
+            } else {
+                writer_running_ = false;
+                flush_requested_ = true;
+                log_q_cv_.notify_one();
+                to_join = std::move(writer_thread_);
+            }
+        }
+        if (to_join.joinable()) {
+            to_join.join();
+        }
+        log_flush_cv_.notify_all();
+    }
+
+    void LogWriterLoop() noexcept
+    {
+#if defined(__linux__)
+        (void)::pthread_setname_np(::pthread_self(), "UMD_LogWriter");
+        struct sched_param sp{};
+        sp.sched_priority = 0;
+        (void)::sched_setscheduler(0, SCHED_OTHER, &sp);
+        const long ncpu = ::sysconf(_SC_NPROCESSORS_ONLN);
+        if (ncpu >= 6) {
+            cpu_set_t set;
+            CPU_ZERO(&set);
+            CPU_SET(0, &set);
+            CPU_SET(1, &set);
+            CPU_SET(4, &set);
+            CPU_SET(5, &set);
+            for (long c = 6; c < ncpu && c < CPU_SETSIZE; ++c) {
+                CPU_SET(static_cast<int>(c), &set);
+            }
+            (void)::sched_setaffinity(0, sizeof(set), &set);
+        }
+#endif
+        std::deque<PendingLogEntry> batch;
+        while (true) {
+            uint64_t batch_seq = 0ULL;
+            bool want_flush = false;
+            bool stopping = false;
+            {
+                std::unique_lock<std::mutex> qlk(log_q_mtx_);
+                log_q_cv_.wait(qlk, [this]() {
+                    return !log_queue_.empty() || flush_requested_ || !writer_running_;
+                });
+                batch.swap(log_queue_);
+                batch_seq = log_enqueued_seq_;
+                want_flush = flush_requested_;
+                stopping = !writer_running_;
+            }
+
+            bool did_flush = false;
+            if (!batch.empty() || want_flush) {
+                bool batch_urgent = want_flush;
+                std::lock_guard<std::mutex> iolk(io_mutex_);
+                for (const auto& entry : batch) {
+                    if (entry.urgent) batch_urgent = true;
+                    WriteLineToOutputsLocked(entry.line.data(), entry.line.size(), false);
+                }
+                if (umd_fp_ && (batch_urgent || umd_unflushed_lines_ >= 16U)) {
+                    std::fflush(umd_fp_);
+                    umd_unflushed_lines_ = 0;
+                    did_flush = true;
+                } else if (!umd_fp_ && batch_urgent) {
+                    did_flush = true;
+                }
+                batch.clear();
+            }
+
+            {
+                std::lock_guard<std::mutex> qlk(log_q_mtx_);
+                log_written_seq_ = batch_seq;
+                if (did_flush) {
+                    log_flushed_seq_ = batch_seq;
+                }
+                if (flush_requested_ && log_flushed_seq_ >= flush_target_seq_) {
+                    flush_requested_ = false;
+                }
+                log_flush_cv_.notify_all();
+                if (stopping && log_queue_.empty()) {
+                    break;
+                }
+            }
+        }
+    }
     LogManager() : pid_(static_cast<int>(::getpid())) {}
 
     static std::string MakeTimestamp()
@@ -485,6 +687,19 @@ private:
     size_t umd_unflushed_lines_{0};
     size_t max_file_bytes_{10U * 1024U * 1024U};
     bool echo_console_{false};
+
+    mutable std::mutex log_q_mtx_;
+    std::condition_variable log_q_cv_;
+    std::condition_variable log_flush_cv_;
+    std::deque<PendingLogEntry> log_queue_;
+    uint64_t log_enqueued_seq_{0};
+    uint64_t log_written_seq_{0};
+    uint64_t log_flushed_seq_{0};
+    uint64_t flush_target_seq_{0};
+    bool flush_requested_{false};
+    bool writer_running_{false};
+    std::thread writer_thread_;
+    std::atomic<uint64_t> log_dropped_count_{0};
 
     mutable std::mutex trace_mutex_;
     int trace_marker_fd_{-1};

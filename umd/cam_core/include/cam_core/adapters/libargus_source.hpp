@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "cam_core/ports/camera_ports.hpp"
+#include "cam_core/standby_control.hpp"
 
 namespace cam::adapters::outbound {
 
@@ -17,7 +18,7 @@ namespace cam::adapters::outbound {
  *  - Per-frame 3A metadata (exposure, analog/digital gain, scene lux) for 3A Sync & scene gating
  *  - Pitch-linear NV12 Y/UV extraction via NvBufSurface (EGL_NO_DISPLAY headless)
  */
-class LibArgusSource final : public ports::ICameraSource {
+class LibArgusSource final : public ports::ICameraSource, public core::IStandbyControl {
 public:
     struct SensorModeCandidate {
         uint32_t width{0};
@@ -102,6 +103,26 @@ public:
                                           float& out_gain,
                                           float& out_isp_gain) noexcept;
 
+    // Deterministic eligibility check for fast stopRepeat->repeat() Standby resume (unit-testable).
+    static bool CanFastResumeFromStandby(bool is_standby,
+                                         bool is_open,
+                                         bool has_session,
+                                         const domain::CameraProfile& cached_profile,
+                                         const domain::CameraProfile& req_profile,
+                                         domain::PixelFormat req_fmt) noexcept;
+
+    // Prefer Tegra-wide VI5 HW TSC SOF timestamp (Argus::Ext::ISensorTimestampTsc, ns -> us)
+    // over legacy Linux-clock-converted getSensorTimestamp(), eliminating 5-10ms scheduling
+    // timestamp jitter under 5-core CPU contention while keeping both CSI sensors in one domain.
+    static uint64_t SelectPreferredSofTimestampUs(bool supports_tsc,
+                                                  uint64_t tsc_sof_ns,
+                                                  uint64_t legacy_sensor_ns,
+                                                  uint64_t fallback_eof_us,
+                                                  bool has_prev_tsc = false,
+                                                  uint64_t prev_tsc_sof_us = 0ULL,
+                                                  uint64_t frame_dur_ns = 16666667ULL,
+                                                  bool* out_used_tsc = nullptr) noexcept;
+
     LibArgusSource();
     ~LibArgusSource() override;
 
@@ -114,6 +135,11 @@ public:
     CamResult ReadFrame(domain::FrameBuffer& out_frame) override;
     CamResult Close() override;
     bool IsOpen() const override;
+
+    // Warm 0fps Standby (stopRepeat without destroying CaptureSession; releases NvBufSlot ring)
+    CamResult EnterStandby() override;
+    bool IsStandby() const noexcept override;
+    size_t GetAllocatedRingSlots() const noexcept override;
 
     bool SupportsZeroCopy() const override { return true; }
     domain::CameraProfile GetActiveProfile() const override;

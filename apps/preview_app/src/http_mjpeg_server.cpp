@@ -5,6 +5,7 @@
 #include <arpa/inet.h>
 #include <malloc.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <pthread.h>
 #include <sys/socket.h>
 #include <sys/time.h>
@@ -99,6 +100,12 @@ CamResult HttpMjpegServer::Start() {
         return CAM_RESULT_E_IO;
     }
 
+    busy_workers_.store(0U, std::memory_order_relaxed);
+    http_workers_.clear();
+    http_workers_.reserve(kHttpWorkerCount);
+    for (size_t i = 0; i < kHttpWorkerCount; ++i) {
+        http_workers_.emplace_back(&HttpMjpegServer::HttpWorkerLoop, this);
+    }
     accept_thread_ = std::thread(&HttpMjpegServer::AcceptLoop, this);
     UMD_LOG(UMD_LOG_STATUS, "HTTP MJPEG preview server listening on 0.0.0.0:%u", port_);
     return CAM_RESULT_SUCCESS;
@@ -115,6 +122,23 @@ CamResult HttpMjpegServer::Stop() {
     }
     if (accept_thread_.joinable()) {
         accept_thread_.join();
+    }
+    {
+        std::lock_guard<std::mutex> lk(worker_mtx_);
+        worker_cv_.notify_all();
+    }
+    for (auto& w : http_workers_) {
+        if (w.joinable()) {
+            w.join();
+        }
+    }
+    http_workers_.clear();
+    {
+        std::lock_guard<std::mutex> lk(worker_mtx_);
+        while (!client_q_.empty()) {
+            ::close(client_q_.front());
+            client_q_.pop_front();
+        }
     }
     UMD_LOG(UMD_LOG_STATUS, "HTTP MJPEG preview server stopped");
     return CAM_RESULT_SUCCESS;
@@ -143,13 +167,55 @@ void HttpMjpegServer::AcceptLoop() {
             if (!running_.load(std::memory_order_relaxed)) break;
             continue;
         }
-        std::thread(&HttpMjpegServer::HandleClient, this, client_fd).detach();
+        int nodelay = 1;
+        (void)::setsockopt(client_fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+
+        // Dispatch to pre-spawned persistent HTTP worker pool (zero per-request clone()/8MB mmap/
+        // sched_setaffinity under 5-core stress); overflow to detached thread only if all workers
+        // are busy on slow photo/mode requests so /zoom is NEVER head-of-line blocked.
+        bool queued = false;
+        if (busy_workers_.load(std::memory_order_acquire) < kHttpWorkerCount) {
+            std::lock_guard<std::mutex> lk(worker_mtx_);
+            if (client_q_.size() < kHttpWorkerCount * 4U) {
+                client_q_.push_back(client_fd);
+                queued = true;
+            }
+        }
+        if (queued) {
+            worker_cv_.notify_one();
+        } else {
+            std::thread(&HttpMjpegServer::HandleClient, this, client_fd, false).detach();
+        }
     }
 }
 
-void HttpMjpegServer::HandleClient(int client_fd) {
-    // Explicitly pin every dynamically created HTTP worker off sensor cores (Core 2/3)
-    (void)core::PinCurrentThreadToNonSensorCores("HTTP_Client");
+void HttpMjpegServer::HttpWorkerLoop() {
+    (void)core::PinCurrentThreadToNonSensorCores("HTTP_Worker");
+    while (true) {
+        int client_fd = -1;
+        {
+            std::unique_lock<std::mutex> lk(worker_mtx_);
+            worker_cv_.wait(lk, [this]() {
+                return !client_q_.empty() || !running_.load(std::memory_order_relaxed);
+            });
+            if (client_q_.empty()) {
+                if (!running_.load(std::memory_order_relaxed)) break;
+                continue;
+            }
+            client_fd = client_q_.front();
+            client_q_.pop_front();
+        }
+        busy_workers_.fetch_add(1U, std::memory_order_acq_rel);
+        HandleClient(client_fd, true);
+        busy_workers_.fetch_sub(1U, std::memory_order_release);
+    }
+}
+
+void HttpMjpegServer::HandleClient(int client_fd, bool from_pool) {
+    // Explicitly pin dynamically spawned overflow threads off sensor cores (Core 2/3)
+    if (!from_pool) {
+        (void)core::PinCurrentThreadToNonSensorCores("HTTP_Client");
+    }
     // Bound socket I/O so stalled clients never leak threads under load
     timeval tv{};
     tv.tv_sec = 3;
@@ -171,16 +237,31 @@ void HttpMjpegServer::HandleClient(int client_fd) {
 
     CAM_TRACE(TRACE_MASK_HTTP_IO, "%s %s", method.c_str(), path.c_str());
 
+    auto dispatch_mjpeg = [this, client_fd, from_pool](domain::PreviewMode mode) {
+        if (from_pool) {
+            // Long-lived MJPEG streams must not occupy persistent control-plane pool workers
+            std::thread([this, client_fd, mode]() {
+                (void)core::PinCurrentThreadToNonSensorCores("HTTP_MjpegCli");
+                ServeMjpegStream(client_fd, mode);
+                ::close(client_fd);
+            }).detach();
+            return true;
+        }
+        ServeMjpegStream(client_fd, mode);
+        return false;
+    };
+
+    bool handoff_closed_async = false;
     if (path == "/" || path == "/index.html") {
         ServeHtmlIndex(client_fd);
     } else if (path == "/stream") {
-        ServeMjpegStream(client_fd, domain::PreviewMode::DUAL_SIDE_BY_SIDE);
+        handoff_closed_async = dispatch_mjpeg(domain::PreviewMode::DUAL_SIDE_BY_SIDE);
     } else if (path == "/stream/wide") {
-        ServeMjpegStream(client_fd, domain::PreviewMode::WIDE_ONLY);
+        handoff_closed_async = dispatch_mjpeg(domain::PreviewMode::WIDE_ONLY);
     } else if (path == "/stream/tele") {
-        ServeMjpegStream(client_fd, domain::PreviewMode::TELE_ONLY);
+        handoff_closed_async = dispatch_mjpeg(domain::PreviewMode::TELE_ONLY);
     } else if (path == "/stream/zoom" || path == "/stream/main") {
-        ServeMjpegStream(client_fd, domain::PreviewMode::ZOOM_SAT);
+        handoff_closed_async = dispatch_mjpeg(domain::PreviewMode::ZOOM_SAT);
     } else if (path == "/snapshot") {
         ServeSnapshot(client_fd);
     } else if (path == "/snapshot/zoom" || path == "/snapshot/main") {
@@ -222,7 +303,9 @@ void HttpMjpegServer::HandleClient(int client_fd) {
         (void)SendAll(client_fd, resp, std::strlen(resp));
     }
 
-    ::close(client_fd);
+    if (!handoff_closed_async) {
+        ::close(client_fd);
+    }
 }
 
 void HttpMjpegServer::ServeHtmlIndex(int client_fd) {
@@ -805,30 +888,32 @@ void HttpMjpegServer::ServeDrqStats(int client_fd) {
     (void)SendAll(client_fd, body.data(), body.size());
 }
 
-void HttpMjpegServer::ServeZoom(int client_fd, const std::string& path) {
+void HttpMjpegServer::HandleZoomRequest(application::DualCameraService& service,
+                                        const std::string& path,
+                                        std::string& out_json_body) {
     if (path.find("recal=1") != std::string::npos) {
-        service_->ResetZoomAlignment();
+        service.ResetZoomAlignment();
     }
     if (path.find("anti_ghost=1") != std::string::npos) {
-        (void)service_->SetZoomAntiGhost(true);
+        (void)service.SetZoomAntiGhost(true);
     } else if (path.find("anti_ghost=0") != std::string::npos) {
-        (void)service_->SetZoomAntiGhost(false);
+        (void)service.SetZoomAntiGhost(false);
     }
     if (path.find("color_match=1") != std::string::npos) {
-        (void)service_->SetZoomColorMatch(true);
+        (void)service.SetZoomColorMatch(true);
     } else if (path.find("color_match=0") != std::string::npos) {
-        (void)service_->SetZoomColorMatch(false);
+        (void)service.SetZoomColorMatch(false);
     }
     if (path.find("zoom_denoise=1") != std::string::npos) {
-        (void)service_->SetZoomDenoise(true);
+        (void)service.SetZoomDenoise(true);
     } else if (path.find("zoom_denoise=0") != std::string::npos) {
-        (void)service_->SetZoomDenoise(false);
+        (void)service.SetZoomDenoise(false);
     }
     const auto smpos = path.find("smooth_ms=");
     if (smpos != std::string::npos) {
         const long ms = std::strtol(path.c_str() + smpos + 10, nullptr, 10);
         if (ms >= 0 && ms <= 2000) {
-            (void)service_->SetZoomSmoothMs(static_cast<uint32_t>(ms));
+            (void)service.SetZoomSmoothMs(static_cast<uint32_t>(ms));
         }
     }
     // Apply power_save=0 BEFORE ratio so ?ratio=1.0&power_save=0 never triggers a spurious
@@ -837,20 +922,20 @@ void HttpMjpegServer::ServeZoom(int client_fd, const std::string& path) {
     const bool disable_power_save = (path.find("power_save=0") != std::string::npos);
     const bool enable_power_save = (path.find("power_save=1") != std::string::npos);
     if (disable_power_save) {
-        (void)service_->SetSatPowerSave(false);
+        (void)service.SetSatPowerSave(false);
     }
     const auto rpos = path.find("ratio=");
     if (rpos != std::string::npos) {
         const float r = std::strtof(path.c_str() + rpos + 6, nullptr);
         if (r >= 0.5f && r <= 12.0f) {
-            (void)service_->SetZoomRatio(r);
+            (void)service.SetZoomRatio(r);
         }
     }
     if (enable_power_save) {
-        (void)service_->SetSatPowerSave(true);
+        (void)service.SetSatPowerSave(true);
     }
 
-    const auto z = service_->GetZoomStats();
+    const auto z = service.GetZoomStats();
     const auto& al = z.alignment;
     char body[896];
     const int blen = std::snprintf(
@@ -881,14 +966,35 @@ void HttpMjpegServer::ServeZoom(int client_fd, const std::string& path) {
         static_cast<unsigned long long>(al.updates),
         static_cast<unsigned long long>(al.recal_count),
         static_cast<double>(al.last_align_us) / 1000.0);
+    if (blen > 0) {
+        const size_t safe_len = std::min(static_cast<size_t>(blen), sizeof(body) - 1U);
+        out_json_body.assign(body, safe_len);
+    } else {
+        out_json_body = "{}\n";
+    }
+}
 
-    char hdr[160];
-    const int hlen = std::snprintf(
-        hdr, sizeof(hdr),
-        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n",
-        blen);
-    (void)SendAll(client_fd, hdr, static_cast<size_t>(hlen));
-    (void)SendAll(client_fd, body, static_cast<size_t>(blen));
+void HttpMjpegServer::ServeZoom(int client_fd, const std::string& path) {
+    std::string body;
+    HandleZoomRequest(*service_, path, body);
+
+    // Send header + JSON body in ONE contiguous buffer to avoid split-write TCP Nagle / delayed-ACK
+    char resp[1152];
+    const int rlen = std::snprintf(
+        resp, sizeof(resp),
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n%s",
+        body.size(), body.c_str());
+    if (rlen > 0 && static_cast<size_t>(rlen) < sizeof(resp)) {
+        (void)SendAll(client_fd, resp, static_cast<size_t>(rlen));
+    } else {
+        char hdr[160];
+        const int hlen = std::snprintf(
+            hdr, sizeof(hdr),
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
+            body.size());
+        (void)SendAll(client_fd, hdr, static_cast<size_t>(hlen));
+        (void)SendAll(client_fd, body.data(), body.size());
+    }
 }
 
 void HttpMjpegServer::ServeMainCam(int client_fd, const std::string& path) {

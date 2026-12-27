@@ -402,6 +402,22 @@ void OnlineSpatialAligner::SetExpectedScale(float scale) {
     }
 }
 
+void OnlineSpatialAligner::ReleaseScratch() noexcept {
+    std::lock_guard<std::mutex> elock(impl_->exec_mtx);
+    impl_->wide_small_buf.release();
+    impl_->tele_small_buf.release();
+    impl_->desc_w_buf.release();
+    impl_->desc_t_buf.release();
+    impl_->inlier_mask_buf.release();
+    std::vector<cv::KeyPoint>().swap(impl_->kp_w_buf);
+    std::vector<cv::KeyPoint>().swap(impl_->kp_t_buf);
+    std::vector<std::vector<cv::DMatch>>().swap(impl_->knn_buf);
+    std::vector<cv::Point2f>().swap(impl_->pts_w_buf);
+    std::vector<cv::Point2f>().swap(impl_->pts_t_buf);
+    std::vector<cv::Point2f>().swap(impl_->fit_w_buf);
+    std::vector<cv::Point2f>().swap(impl_->fit_t_buf);
+}
+
 void OnlineSpatialAligner::Reset() {
     std::lock_guard<std::mutex> lock(impl_->mtx);
     impl_->state = domain::SpatialAlignment{};

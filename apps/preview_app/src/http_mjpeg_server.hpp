@@ -1,9 +1,13 @@
 #pragma once
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <memory>
+#include <mutex>
 #include <thread>
+#include <vector>
 
 #include "cam_chi/dual_camera_service.hpp"
 
@@ -26,9 +30,17 @@ public:
                                     int& out_http_status,
                                     std::string& out_json_body);
 
+    // Unit-testable non-blocking HTTP /zoom handler (socket-free)
+    static void HandleZoomRequest(application::DualCameraService& service,
+                                  const std::string& path,
+                                  std::string& out_json_body);
+
 private:
+    static constexpr size_t kHttpWorkerCount = 4U;
+
     void AcceptLoop();
-    void HandleClient(int client_fd);
+    void HttpWorkerLoop();
+    void HandleClient(int client_fd, bool from_pool);
     void ServeHtmlIndex(int client_fd);
     void ServeMjpegStream(int client_fd, domain::PreviewMode mode);
     void ServeSnapshot(int client_fd);
@@ -57,6 +69,11 @@ private:
     std::atomic<bool> running_{false};
     std::atomic<int> active_mjpeg_clients_{0};
     std::thread accept_thread_;
+    std::mutex worker_mtx_;
+    std::condition_variable worker_cv_;
+    std::deque<int> client_q_;
+    std::atomic<size_t> busy_workers_{0};
+    std::vector<std::thread> http_workers_;
 };
 
 }  // namespace cam::adapters::inbound

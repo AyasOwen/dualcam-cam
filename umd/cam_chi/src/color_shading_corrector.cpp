@@ -743,6 +743,18 @@ CamResult ColorShadingCorrector::LoadFromFile(const std::string& path) {
     return CAM_RESULT_SUCCESS;
 }
 
+void ColorShadingCorrector::ReleaseExpandedCache() noexcept {
+    std::lock_guard<std::mutex> lock(gain_cache_mtx_);
+    expanded_gain_cache_.reset();
+}
+
+size_t ColorShadingCorrector::GetExpandedCacheBytes() const noexcept {
+    std::lock_guard<std::mutex> lock(gain_cache_mtx_);
+    if (!expanded_gain_cache_) return 0U;
+    return (expanded_gain_cache_->gr_q8.capacity() + expanded_gain_cache_->gb_q8.capacity()) *
+           sizeof(uint16_t);
+}
+
 CamResult ColorShadingCorrector::Reset() {
     {
         std::lock_guard<std::mutex> lock(mtx_);

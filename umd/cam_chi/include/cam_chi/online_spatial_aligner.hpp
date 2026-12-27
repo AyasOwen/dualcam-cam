@@ -67,6 +67,8 @@ public:
 
     void SetExpectedScale(float scale);
     void Reset();
+    // Reclaim ORB/KNN scratch buffers during single-camera standby while preserving locked alignment
+    void ReleaseScratch() noexcept;
     // Optional OpenCV YAML/XML stereo intrinsics (K0,D0,K1,D1) + extrinsics (R,T) loader.
     // Returns CAM_RESULT_SCENE_NOT_MATCHED when path is empty/missing -> seamless online ORB fallback.
     CamResult LoadStereoCalibration(const std::string& path);

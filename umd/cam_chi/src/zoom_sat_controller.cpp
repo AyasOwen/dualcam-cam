@@ -3133,24 +3133,348 @@ size_t ZoomSatController::GetScratchCapacityBytes() const noexcept {
            mat_bytes(tnr_prev_bgr_);
 }
 
+void ZoomSatController::ReleaseTransientScratch(bool release_all) noexcept {
+    aligner_.ReleaseScratch();
+    std::lock_guard<std::mutex> lock(tnr_mtx_);
+    scratch_wide_view_.release();
+    scratch_tele_bgr_.release();
+    scratch_tele_view_.release();
+    scratch_cf_half_.release();
+    scratch_cf_half_blur_.release();
+    scratch_cf_lp_.release();
+    std::vector<uint8_t>().swap(scratch_tele_y_buf_);
+    std::vector<uint8_t>().swap(scratch_tele_uv_buf_);
+    std::vector<uint8_t>().swap(scratch_cf_half_buf_);
+    std::vector<uint8_t>().swap(scratch_cf_lp_buf_);
+    if (release_all) {
+        tnr_prev_bgr_.release();
+        scratch_blur_.release();
+        std::vector<uint8_t>().swap(scratch_y_up_buf_);
+        std::vector<uint8_t>().swap(scratch_uv_up_buf_);
+        std::vector<uint8_t>().swap(scratch_roi_sharp_buf_);
+        std::vector<uint8_t>().swap(scratch_blur_buf_);
+        std::vector<uint8_t>().swap(scratch_blur_tmp_buf_);
+        tnr_prev_cam_ = -1;
+        tnr_prev_seq_ = 0ULL;
+    }
+}
+
+uint32_t ZoomSatController::ComputeEffectiveCooldownMs(uint32_t configured_ms,
+                                                       bool recent_zoom_trigger) noexcept {
+    if (configured_ms == 0U) {
+        return 0U;
+    }
+    if (recent_zoom_trigger && configured_ms >= 2000U) {
+        return std::max<uint32_t>(configured_ms, kZoomHotStandbyCooldownMs);
+    }
+    return configured_ms;
+}
+
+void ZoomSatController::SetMinFusionFrames(uint32_t frames) noexcept {
+    min_fusion_frames_.store(std::min<uint32_t>(8U, frames), std::memory_order_relaxed);
+    min_fusion_explicit_.store(true, std::memory_order_relaxed);
+}
+
+uint32_t ZoomSatController::GetMinFusionFrames() const noexcept {
+    if (min_fusion_explicit_.load(std::memory_order_relaxed)) {
+        return min_fusion_frames_.load(std::memory_order_relaxed);
+    }
+    return (smooth_ms_.load(std::memory_order_relaxed) > 0U)
+               ? min_fusion_frames_.load(std::memory_order_relaxed)
+               : 0U;
+}
+
+ZoomSatController::TransitionStep ZoomSatController::StepFrameTransition(
+    const domain::SyncedDualFrame& frame) const noexcept {
+    const float z = GetZoomRatio();
+    const auto al = aligner_.GetAlignment();
+    float h_start = 1.55f, h_end = 1.85f, s = kDefaultOpticalScale;
+    ComputeHandoffParams(al, h_start, h_end, s);
+
+    const bool has_wide = frame.wide.HasValidPixels();
+    const bool has_tele = frame.tele.HasValidPixels();
+    const auto msrc = main_source_.load(std::memory_order_relaxed);
+
+    float raw_alpha = 0.0f;
+    (void)ResolveRenderAlpha(z, h_start, h_end, has_wide, has_tele, msrc, false, raw_alpha);
+
+    const uint32_t min_frames = GetMinFusionFrames();
+    const uint64_t now_us = SteadyNowUs();
+    const uint64_t w_seq = frame.wide.seq;
+    const uint64_t t_seq = frame.tele.seq;
+    const uint64_t z_chg_us = last_zoom_change_us_.load(std::memory_order_relaxed);
+
+    std::lock_guard<std::mutex> lock(fusion_mtx_);
+    auto clear_memo = [&]() {
+        for (auto& m : fusion_.memo) m.valid = false;
+        fusion_.memo_head = 0U;
+    };
+    auto record_memo = [&](const TransitionStep& st) -> TransitionStep {
+        if (has_wide && has_tele && (w_seq > 0ULL || t_seq > 0ULL)) {
+            fusion_.memo[fusion_.memo_head] = ForcedFusionState::StepMemo{
+                true, has_wide, has_tele, w_seq, t_seq, msrc, z_chg_us, st};
+            fusion_.memo_head = (fusion_.memo_head + 1U) % ForcedFusionState::kStepMemoCap;
+        }
+        return st;
+    };
+
+    if (msrc != domain::MainCameraSource::AUTO_SAT || min_frames == 0U) {
+        fusion_.active = false;
+        fusion_.waiting_partner_since_us = 0ULL;
+        fusion_.natural_fusion_frames = 0;
+        clear_memo();
+        if (has_wide || has_tele) {
+            fusion_.has_prev = true;
+            fusion_.prev_in_fusion = (raw_alpha > 0.001f && raw_alpha < 0.999f);
+            if (!fusion_.prev_in_fusion) {
+                fusion_.prev_dom_cam = (raw_alpha >= 0.999f) ? 1 : 0;
+            }
+        }
+        fusion_hold_active_.store(false, std::memory_order_release);
+        last_rendered_zoom_.store(z, std::memory_order_relaxed);
+        return TransitionStep{false, raw_alpha, z};
+    }
+
+    // 1. Active-camera boundary hold: while standby partner is waking (~35-55ms from stopRepeat),
+    //    hold rendered zoom at handoff edge instead of letting Wide stall at pixelated 8.0x digital
+    //    zoom or Tele freeze below handoff (400ms fail-safe guarantees graceful fallback if partner fails).
+    constexpr uint64_t kMaxPartnerHoldUs = 400000ULL;
+    if (has_wide && !has_tele) {
+        float z_eff = z;
+        bool held = false;
+        if (z > h_start) {
+            if (fusion_.waiting_partner_since_us == 0ULL) {
+                fusion_.waiting_partner_since_us = now_us;
+            }
+            if ((now_us - fusion_.waiting_partner_since_us) < kMaxPartnerHoldUs) {
+                z_eff = h_start;
+                held = true;
+            }
+        } else {
+            fusion_.waiting_partner_since_us = 0ULL;
+        }
+        fusion_.active = false;
+        fusion_.has_prev = true;
+        fusion_.prev_dom_cam = 0;
+        fusion_.prev_in_fusion = false;
+        fusion_.natural_fusion_frames = 0;
+        fusion_.last_w_seq = 0ULL;
+        fusion_.last_t_seq = 0ULL;
+        clear_memo();
+        fusion_hold_active_.store(held, std::memory_order_release);
+        last_rendered_zoom_.store(z_eff, std::memory_order_relaxed);
+        return TransitionStep{false, 0.0f, z_eff};
+    }
+    if (has_tele && !has_wide) {
+        float z_eff = z;
+        bool held = false;
+        if (z < h_end) {
+            if (fusion_.waiting_partner_since_us == 0ULL) {
+                fusion_.waiting_partner_since_us = now_us;
+            }
+            if ((now_us - fusion_.waiting_partner_since_us) < kMaxPartnerHoldUs) {
+                z_eff = h_end;
+                held = true;
+            }
+        } else {
+            fusion_.waiting_partner_since_us = 0ULL;
+        }
+        fusion_.active = false;
+        fusion_.has_prev = true;
+        fusion_.prev_dom_cam = 1;
+        fusion_.prev_in_fusion = false;
+        fusion_.natural_fusion_frames = 0;
+        fusion_.last_w_seq = 0ULL;
+        fusion_.last_t_seq = 0ULL;
+        clear_memo();
+        fusion_hold_active_.store(held, std::memory_order_release);
+        last_rendered_zoom_.store(z_eff, std::memory_order_relaxed);
+        return TransitionStep{false, 1.0f, z_eff};
+    }
+
+    fusion_.waiting_partner_since_us = 0ULL;
+    if (!has_wide && !has_tele) {
+        fusion_hold_active_.store(false, std::memory_order_release);
+        return TransitionStep{false, raw_alpha, z};
+    }
+
+    // 1b. Per-frame memo & out-of-order lag guard: StreamDispatchNode (DRQ prio 6) steps frames
+    //     ahead of RenderZoomFrame (CHI_PrevRender prio 4). Returning the exact memoized step for
+    //     an already-stepped (w_seq, t_seq) prevents double-stepping fusion_.step_index, rewinding
+    //     last_w_seq/last_t_seq, or rendering frame N with frame N+1's post-fusion camera state!
+    const bool is_latest_pair = (w_seq == fusion_.last_w_seq) && (t_seq == fusion_.last_t_seq);
+    const bool is_lagging_pair =
+        (fusion_.last_w_seq > 0ULL && w_seq <= fusion_.last_w_seq &&
+         (fusion_.last_w_seq - w_seq) <= 32ULL) &&
+        (fusion_.last_t_seq > 0ULL && t_seq <= fusion_.last_t_seq &&
+         (fusion_.last_t_seq - t_seq) <= 32ULL) &&
+        !is_latest_pair;
+    if (w_seq > 0ULL || t_seq > 0ULL) {
+        for (const auto& m : fusion_.memo) {
+            if (m.valid && m.has_wide == has_wide && m.has_tele == has_tele &&
+                m.w_seq == w_seq && m.t_seq == t_seq && m.msrc == msrc &&
+                (is_lagging_pair || m.zoom_change_us == z_chg_us)) {
+                return m.step;
+            }
+        }
+        if (is_lagging_pair) {
+            // Lagging frame evicted from memo ring: never advance/rewind state machine backwards!
+            if (fusion_.active) {
+                return TransitionStep{true, fusion_.active_alpha, fusion_.active_zoom};
+            }
+            return TransitionStep{false, raw_alpha, z};
+        }
+    }
+
+    // 2. Both sensors valid in DUAL_SYNC: advance active forced-fusion ramp once per new frame pair
+    const bool new_frame = !is_latest_pair;
+    if (fusion_.active) {
+        if (!new_frame) {
+            return TransitionStep{true, fusion_.active_alpha, fusion_.active_zoom};
+        }
+        ++fusion_.step_index;
+        fusion_.last_w_seq = w_seq;
+        fusion_.last_t_seq = t_seq;
+        if (fusion_.step_index <= fusion_.total_frames) {
+            const float frac = static_cast<float>(fusion_.step_index) /
+                               static_cast<float>(fusion_.total_frames + 1);
+            const float sm = frac * frac * (3.0f - 2.0f * frac);
+            const float a = fusion_.start_alpha + sm * (fusion_.end_alpha - fusion_.start_alpha);
+            fusion_.active_alpha = std::max(0.05f, std::min(0.95f, a));
+            fusion_.active_zoom = h_start + fusion_.active_alpha * (h_end - h_start);
+            fusion_hold_active_.store(true, std::memory_order_release);
+            last_rendered_zoom_.store(fusion_.active_zoom, std::memory_order_relaxed);
+            return record_memo(TransitionStep{true, fusion_.active_alpha, fusion_.active_zoom});
+        }
+        // Forced fusion completed cleanly -> release to target camera.
+        // If smooth_ms > 0 and the wall-clock S-curve raced far ahead during the 4 forced-fusion
+        // frames (or standby wake hold), re-anchor the remaining ramp from the handoff exit edge
+        // so pure-camera takeover NEVER teleports (e.g. 2.81x -> 7.75x or 2.49x -> 1.00x in 1 frame).
+        const int finished_dir = fusion_.direction;
+        fusion_.active = false;
+        fusion_.has_prev = true;
+        fusion_.prev_in_fusion = false;
+        fusion_.natural_fusion_frames = 0;
+
+        float out_z = z;
+        float out_a = raw_alpha;
+        const uint32_t base_dur_ms = smooth_ms_.load(std::memory_order_relaxed);
+        const float tgt = target_zoom_.load(std::memory_order_relaxed);
+        if (base_dur_ms > 0U) {
+            const float exit_z = (finished_dir > 0)
+                                     ? std::min(tgt, h_end + 1e-3f)
+                                     : std::max(tgt, h_start);
+            const bool need_reanchor =
+                (finished_dir > 0 && tgt > exit_z * 1.05f && z > exit_z * 1.12f) ||
+                (finished_dir < 0 && tgt < exit_z / 1.05f && z < exit_z / 1.12f);
+            if (need_reanchor) {
+                const double log_rem = std::fabs(std::log(static_cast<double>(tgt) /
+                                                          static_cast<double>(exit_z)));
+                constexpr double kRefLogSpan = 2.0794415416798357;  // ln(8.0)
+                const double frac_rem = std::min(1.0, std::max(0.35, log_rem / kRefLogSpan));
+                const uint32_t rem_ms = std::max<uint32_t>(
+                    75U, std::min<uint32_t>(base_dur_ms,
+                                            static_cast<uint32_t>(std::lround(
+                                                static_cast<double>(base_dur_ms) * frac_rem))));
+                {
+                    std::lock_guard<std::mutex> slock(state_mtx_);
+                    ramp_start_zoom_ = exit_z;
+                    ramp_start_us_ = now_us;
+                    ramp_dur_ms_ = rem_ms;
+                }
+                out_z = exit_z;
+                out_a = (finished_dir > 0) ? 1.0f : 0.0f;
+            }
+        }
+        fusion_.prev_dom_cam = (out_a >= 0.999f)
+                                   ? 1
+                                   : ((out_a <= 0.001f) ? 0 : ((finished_dir > 0) ? 1 : 0));
+        fusion_hold_active_.store(false, std::memory_order_release);
+        last_rendered_zoom_.store(out_z, std::memory_order_relaxed);
+        return record_memo(TransitionStep{false, out_a, out_z});
+    }
+
+    const bool want_tele = (raw_alpha >= 0.999f);
+    const bool want_wide = (raw_alpha <= 0.001f);
+    const bool raw_in_fusion = (!want_wide && !want_tele);
+
+    if (raw_in_fusion) {
+        if (new_frame) {
+            ++fusion_.natural_fusion_frames;
+            fusion_.last_w_seq = w_seq;
+            fusion_.last_t_seq = t_seq;
+        }
+        fusion_.last_natural_alpha = raw_alpha;
+        fusion_.has_prev = true;
+        fusion_.prev_in_fusion = true;
+        fusion_hold_active_.store(false, std::memory_order_release);
+        last_rendered_zoom_.store(z, std::memory_order_relaxed);
+        return record_memo(TransitionStep{false, raw_alpha, z});
+    }
+
+    // Crossing detected (WIDE->TELE or TELE->WIDE) with fewer than min_frames fusion frames:
+    // enforce remaining smooth FUSION frames monotonically across [h_start, h_end] so neither
+    // 0-frame hard-cuts nor backward zoom jerks occur!
+    const bool crossed_w2t = fusion_.has_prev && (fusion_.prev_dom_cam == 0) && want_tele;
+    const bool crossed_t2w = fusion_.has_prev && (fusion_.prev_dom_cam == 1) && want_wide;
+    if ((crossed_w2t || crossed_t2w) &&
+        fusion_.natural_fusion_frames < static_cast<int>(min_frames)) {
+        const int rem_frames = std::max(1, static_cast<int>(min_frames) - fusion_.natural_fusion_frames);
+        fusion_.active = true;
+        fusion_.direction = crossed_w2t ? +1 : -1;
+        fusion_.total_frames = rem_frames;
+        fusion_.step_index = 1;
+        fusion_.start_alpha = (fusion_.natural_fusion_frames > 0)
+                                  ? fusion_.last_natural_alpha
+                                  : (crossed_w2t ? 0.0f : 1.0f);
+        fusion_.end_alpha = crossed_w2t ? 1.0f : 0.0f;
+        fusion_.last_w_seq = w_seq;
+        fusion_.last_t_seq = t_seq;
+        const float frac = static_cast<float>(fusion_.step_index) /
+                           static_cast<float>(fusion_.total_frames + 1);
+        const float sm = frac * frac * (3.0f - 2.0f * frac);
+        const float a = fusion_.start_alpha + sm * (fusion_.end_alpha - fusion_.start_alpha);
+        fusion_.active_alpha = std::max(0.05f, std::min(0.95f, a));
+        fusion_.active_zoom = h_start + fusion_.active_alpha * (h_end - h_start);
+        fusion_.natural_fusion_frames = 0;
+        fusion_hold_active_.store(true, std::memory_order_release);
+        last_rendered_zoom_.store(fusion_.active_zoom, std::memory_order_relaxed);
+        return record_memo(TransitionStep{true, fusion_.active_alpha, fusion_.active_zoom});
+    }
+
+    fusion_.has_prev = true;
+    fusion_.prev_in_fusion = false;
+    fusion_.prev_dom_cam = want_tele ? 1 : 0;
+    fusion_.natural_fusion_frames = 0;
+    fusion_.last_w_seq = w_seq;
+    fusion_.last_t_seq = t_seq;
+    fusion_hold_active_.store(false, std::memory_order_release);
+    last_rendered_zoom_.store(z, std::memory_order_relaxed);
+    return record_memo(TransitionStep{false, raw_alpha, z});
+}
+
 float ZoomSatController::GetZoomRatio() const noexcept {
     const float tgt = target_zoom_.load(std::memory_order_relaxed);
-    const uint32_t dur_ms = smooth_ms_.load(std::memory_order_relaxed);
-    if (dur_ms == 0U) {
+    const uint32_t base_dur_ms = smooth_ms_.load(std::memory_order_relaxed);
+    if (base_dur_ms == 0U) {
         return tgt;
     }
     float start_z = tgt;
     uint64_t start_us = 0;
+    uint32_t eff_dur_ms = base_dur_ms;
     {
         std::lock_guard<std::mutex> lock(state_mtx_);
         start_z = ramp_start_zoom_;
         start_us = ramp_start_us_;
+        if (ramp_dur_ms_ > 0U) {
+            eff_dur_ms = ramp_dur_ms_;
+        }
     }
     if (start_us == 0ULL || std::fabs(tgt - start_z) < 0.001f) {
         return tgt;
     }
     const uint64_t now_us = SteadyNowUs();
-    const double dur_us = static_cast<double>(dur_ms) * 1000.0;
+    const double dur_us = static_cast<double>(eff_dur_ms) * 1000.0;
     const double t = (now_us >= start_us)
                          ? std::min(1.0, static_cast<double>(now_us - start_us) / dur_us)
                          : 0.0;
@@ -3159,12 +3483,15 @@ float ZoomSatController::GetZoomRatio() const noexcept {
 
 CamResult ZoomSatController::SetZoomRatio(float ratio) {
     const float clamped = ClampZoom(ratio);
-    const float cur = GetZoomRatio();
+    const float cur = fusion_hold_active_.load(std::memory_order_acquire)
+                          ? ClampZoom(last_rendered_zoom_.load(std::memory_order_relaxed))
+                          : GetZoomRatio();
     const uint64_t now_us = SteadyNowUs();
     {
         std::lock_guard<std::mutex> lock(state_mtx_);
         ramp_start_zoom_ = cur;
         ramp_start_us_ = now_us;
+        ramp_dur_ms_ = 0U;
     }
     const float prev_tgt = target_zoom_.exchange(clamped, std::memory_order_relaxed);
     if (std::fabs(clamped - prev_tgt) >= 0.01f) {
@@ -3665,33 +3992,39 @@ domain::SensorPowerMode ZoomSatController::ComputeDesiredPowerMode(
         }
     }
 
-    // Upgrades (SINGLE -> DUAL) fire immediately; downgrades (DUAL -> SINGLE) wait for
-    // BOTH cooldown_ms_ AND !active_drag (1200ms Zoom-Activity Hold from last SetZoomRatio)
-    // so rapid 1x<->8x swings stay DUAL_SYNC without Open->Cancel->Close thrashing, then
-    // power off the unused sensor promptly once dragging stops.
+    // Upgrades (SINGLE -> DUAL) fire immediately; downgrades (DUAL -> SINGLE) wait for:
+    //  1) Configured cooldown_ms_ (honors 0ms & <2000ms unit-test overrides),
+    //  2) Zoom-triggered hot-standby window (5.5s from last zoom change, NO 800ms extreme clamp
+    //     so rapid 1x<->8x swings stay warm in DUAL_SYNC before returning to stopRepeat Standby),
+    //  3) !active_drag (1200ms drag hold from last SetZoomRatio).
     const bool is_downgrade =
         (current_mode == domain::SensorPowerMode::DUAL_SYNC) &&
         (raw_desired == domain::SensorPowerMode::SINGLE_WIDE ||
          raw_desired == domain::SensorPowerMode::SINGLE_TELE);
     const uint32_t base_cd_ms = cooldown_ms_.load(std::memory_order_relaxed);
-    const bool far_extreme = (z <= 1.25f) || (z >= h_end + 1.20f);
-    const uint32_t eff_cd_ms = (far_extreme && base_cd_ms > 800U) ? 800U : base_cd_ms;
-    const uint64_t cooldown_us = static_cast<uint64_t>(eff_cd_ms) * 1000ULL;
+    const uint64_t now_us = SteadyNowUs();
+    const uint64_t last_z_us = last_zoom_change_us_.load(std::memory_order_relaxed);
+    const uint64_t base_cd_us = static_cast<uint64_t>(base_cd_ms) * 1000ULL;
+    const uint32_t hot_cd_ms = ComputeEffectiveCooldownMs(base_cd_ms, last_z_us > 0ULL);
+    const uint64_t hot_cd_us = static_cast<uint64_t>(hot_cd_ms) * 1000ULL;
 
     std::lock_guard<std::mutex> lock(state_mtx_);
-    if (!is_downgrade || cooldown_us == 0ULL) {
+    if (!is_downgrade || base_cd_us == 0ULL) {
         pending_downgrade_since_us_ = 0ULL;
         pending_downgrade_mode_ = current_mode;
         return raw_desired;
     }
 
-    const uint64_t now_us = SteadyNowUs();
     if (pending_downgrade_mode_ != raw_desired || pending_downgrade_since_us_ == 0ULL) {
         pending_downgrade_mode_ = raw_desired;
         pending_downgrade_since_us_ = now_us;
         return current_mode;
     }
-    if (!active_drag && (now_us - pending_downgrade_since_us_) >= cooldown_us) {
+    const bool base_elapsed = (now_us >= pending_downgrade_since_us_) &&
+                              ((now_us - pending_downgrade_since_us_) >= base_cd_us);
+    const bool zoom_hot_elapsed = (last_z_us == 0ULL) ||
+                                  (now_us >= last_z_us && (now_us - last_z_us) >= hot_cd_us);
+    if (!active_drag && base_elapsed && zoom_hot_elapsed) {
         pending_downgrade_since_us_ = 0ULL;
         pending_downgrade_mode_ = raw_desired;
         return raw_desired;
@@ -3865,7 +4198,8 @@ CamResult ZoomSatController::RenderZoomFrame(const domain::SyncedDualFrame& fram
                                              bool draw_hud) const {
     CAM_TRACE_SCOPE(TRACE_MASK_ZOOM, "SAT::RenderZoomFrame");
 
-    const float z = GetZoomRatio();
+    const TransitionStep tstep = StepFrameTransition(frame);
+    const float z = tstep.render_zoom;
     const auto al = aligner_.GetAlignment();
     float h_start = 1.55f, h_end = 1.85f, s = kDefaultOpticalScale;
     ComputeHandoffParams(al, h_start, h_end, s);
@@ -3878,8 +4212,14 @@ CamResult ZoomSatController::RenderZoomFrame(const domain::SyncedDualFrame& fram
 
     const auto msrc = main_source_.load(std::memory_order_relaxed);
     float alpha = 0.0f;
-    const bool use_pure_tele =
-        ResolveRenderAlpha(z, h_start, h_end, has_wide, has_tele, msrc, true, alpha);
+    bool use_pure_tele = false;
+    if (tstep.forced_fusion && has_wide && has_tele) {
+        alpha = tstep.alpha;
+        use_pure_tele = false;
+    } else {
+        use_pure_tele =
+            ResolveRenderAlpha(z, h_start, h_end, has_wide, has_tele, msrc, true, alpha);
+    }
 
     out_bgr.create(out_height, out_width, CV_8UC3);
     cv::Mat& canvas = out_bgr;
@@ -5337,10 +5677,24 @@ domain::ZoomSatStats ZoomSatController::GetStats(domain::SensorPowerMode current
     const bool stats_has_tele = (current_power_mode != domain::SensorPowerMode::SINGLE_WIDE);
     float smooth_a = 0.0f;
     float lin_a = 0.0f;
-    const bool use_pure_tele = ResolveRenderAlpha(
+    bool use_pure_tele = ResolveRenderAlpha(
         st.zoom_ratio, h_start, h_end, stats_has_wide, stats_has_tele, st.main_source, false,
         smooth_a, &lin_a);
-    st.blend_alpha = use_pure_tele ? 1.0f : lin_a;
+    bool forced_fusion_now = false;
+    float forced_a = 0.0f;
+    if (stats_has_wide && stats_has_tele && st.main_source == domain::MainCameraSource::AUTO_SAT) {
+        std::lock_guard<std::mutex> flock(fusion_mtx_);
+        if (fusion_.active) {
+            forced_fusion_now = true;
+            forced_a = fusion_.active_alpha;
+        }
+    }
+    if (forced_fusion_now) {
+        use_pure_tele = false;
+        st.blend_alpha = forced_a;
+    } else {
+        st.blend_alpha = use_pure_tele ? 1.0f : lin_a;
+    }
     if (st.blend_alpha <= 0.001f) {
         st.active_camera = domain::CameraId::WIDE;
     } else if (use_pure_tele) {
