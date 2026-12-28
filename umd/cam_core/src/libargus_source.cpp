@@ -108,6 +108,8 @@ struct LibArgusSource::Impl {
     bool has_custom_ae_region{false};
     bool has_ev_comp{false};
     float last_ev_comp{0.0f};
+    bool has_ae_lock{false};
+    bool last_ae_lock{false};
     float denoise_strength{0.65f};
     float edge_enhance_strength{0.20f};
     domain::SensorIspTuning isp_tuning{};
@@ -1035,6 +1037,8 @@ CamResult LibArgusSource::Open(const domain::CameraProfile& profile) {
         impl_->min_ae_region_h = min_ae_sz.height() > 0 ? min_ae_sz.height() : 64U;
         impl_->has_ev_comp = false;
         impl_->last_ev_comp = 0.0f;
+        impl_->has_ae_lock = false;
+        impl_->last_ae_lock = false;
         impl_->exp_range = iMode->getExposureTimeRange();
         impl_->gain_range = iMode->getAnalogGainRange();
         impl_->isp_gain_range = iCamProps->getIspDigitalGainRange();
@@ -1732,6 +1736,42 @@ CamResult LibArgusSource::SetExposureCompensation(float ev) {
     impl_->last_ev_comp = clamped;
     UMD_LOG_VERBOSE(UMD_LOG_AE, "LibArgus sensor-id=%d setExposureCompensation=%.2f EV",
                     impl_->profile.sensor_id, static_cast<double>(clamped));
+    return CAM_RESULT_SUCCESS;
+}
+
+CamResult LibArgusSource::SetAeLock(bool locked) {
+    CAM_TRACE_SCOPE(TRACE_MASK_SCENE, "LibArgusSource::SetAeLock");
+    std::lock_guard<std::mutex> lock(impl_->ctrl_mtx);
+    if (!impl_->is_open || !impl_->capture_session || !impl_->request) {
+        return CAM_RESULT_E_NOT_READY;
+    }
+
+    if (impl_->has_ae_lock && impl_->last_ae_lock == locked) {
+        return CAM_RESULT_SUCCESS;
+    }
+
+    auto* iSession = Argus::interface_cast<Argus::ICaptureSession>(impl_->capture_session);
+    auto* iRequest = Argus::interface_cast<Argus::IRequest>(impl_->request);
+    if (!iSession || !iRequest) return CAM_RESULT_E_FAILED;
+    auto* iAuto = Argus::interface_cast<Argus::IAutoControlSettings>(iRequest->getAutoControlSettings());
+    if (!iAuto) return CAM_RESULT_E_FAILED;
+
+    if (iAuto->setAeLock(locked) != Argus::STATUS_OK) {
+        UMD_LOG_ERR(UMD_LOG_AE, CAM_RESULT_E_IO,
+                    "LibArgus setAeLock(%d) failed on sensor-id=%d",
+                    locked ? 1 : 0, impl_->profile.sensor_id);
+        return CAM_RESULT_E_IO;
+    }
+    if (iSession->repeat(impl_->request.get()) != Argus::STATUS_OK) {
+        UMD_LOG_ERR(UMD_LOG_AE, CAM_RESULT_E_IO,
+                    "LibArgus repeat() failed after setAeLock(%d) on sensor-id=%d",
+                    locked ? 1 : 0, impl_->profile.sensor_id);
+        return CAM_RESULT_E_IO;
+    }
+    impl_->has_ae_lock = true;
+    impl_->last_ae_lock = locked;
+    UMD_LOG_VERBOSE(UMD_LOG_AE, "LibArgus sensor-id=%d setAeLock=%d",
+                    impl_->profile.sensor_id, locked ? 1 : 0);
     return CAM_RESULT_SUCCESS;
 }
 

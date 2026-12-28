@@ -40,8 +40,11 @@ public:
     // Pre-seed initial 3A settings applied BEFORE stream repeat() starts (prevents cold boot flash)
     virtual void SetInitial3ASeed(const domain::Sensor3AControl& /*seed*/, bool /*enable*/) {}
 
-    // Optional hardware Auto-AE exposure compensation (EV) & Tap-to-AE metering region
+    // Optional hardware Auto-AE exposure compensation (EV), AE Lock & Tap-to-AE metering region
     virtual CamResult SetExposureCompensation(float /*ev*/) {
+        return CAM_RESULT_E_NOT_SUPPORTED;
+    }
+    virtual CamResult SetAeLock(bool /*locked*/) {
         return CAM_RESULT_E_NOT_SUPPORTED;
     }
     virtual CamResult SetAeRegion(float /*norm_x*/, float /*norm_y*/,

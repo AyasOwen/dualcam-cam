@@ -1,10 +1,13 @@
 cmake_minimum_required(VERSION 3.16)
-project(jetson_camera_platform VERSION 0.2.0 LANGUAGES CXX)
+project(jetson_camera_platform VERSION 0.2.0 LANGUAGES C CXX)
 
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE "Release" CACHE STRING "Build type (Release, RelWithDebInfo, Debug)" FORCE)
 endif()
 
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+set(CMAKE_C_EXTENSIONS OFF)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -24,10 +27,11 @@ find_package(Threads REQUIRED)
 
 option(CAM_ENABLE_GST_BACKEND "Build legacy GStreamer appsink backend (adds ~3-4MB GLib/Gst RSS)" OFF)
 
-# 1. UMD Core + KMD-domain Sync (.so) + CHI Orchestration (.so)
+# 1. UMD Core + KMD-domain Sync (.so) + CHI Orchestration (.so) + Pure-C11 SDK (.so)
 add_subdirectory(umd/cam_core)
 add_subdirectory(driver/sync)
 add_subdirectory(umd/cam_chi)
+add_subdirectory(cam_sdk)
 
 # 2. Thin Client Apps (link .so only)
 add_subdirectory(apps/preview_app)
@@ -38,6 +42,18 @@ add_executable(test_camera_core tests/test_camera_core.cpp)
 target_compile_options(test_camera_core PRIVATE -Wall -Wextra -Wpedantic)
 target_link_libraries(test_camera_core PRIVATE preview_app_core cam_chi cam_kmd_sync cam_core /usr/lib/aarch64-linux-gnu/libjpeg.so.8 opencv_imgcodecs opencv_imgproc opencv_core)
 add_test(NAME test_camera_core COMMAND test_camera_core)
+
+# Pure-C11 minimal caller test linking ONLY libcam_sdk.so
+add_executable(test_cam_sdk_c11 tests/test_cam_sdk_c11.c)
+target_compile_options(test_cam_sdk_c11 PRIVATE -Wall -Wextra -Wpedantic -Werror)
+target_link_libraries(test_cam_sdk_c11 PRIVATE cam_sdk)
+add_test(NAME test_cam_sdk_c11 COMMAND test_cam_sdk_c11)
+
+# White-box mock integration test for CamSdkInstance + SdkNv12FramePool (no CSI hardware)
+add_executable(test_cam_sdk_integration tests/test_cam_sdk_integration.cpp)
+target_compile_options(test_cam_sdk_integration PRIVATE -Wall -Wextra -Wpedantic)
+target_link_libraries(test_cam_sdk_integration PRIVATE cam_sdk_internal)
+add_test(NAME test_cam_sdk_integration COMMAND test_cam_sdk_integration)
 find_package(Python3 COMPONENTS Interpreter)
 if(Python3_FOUND)
   add_test(

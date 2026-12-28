@@ -370,6 +370,12 @@ void DualCameraService::SetResultCallback(ResultCallback cb) {
     result_cb_ = std::move(cb);
 }
 
+void DualCameraService::SetPreviewFrameCallback(PreviewFrameCallback cb) {
+    std::lock_guard<std::mutex> lock(preview_cb_mtx_);
+    has_preview_frame_cb_.store(static_cast<bool>(cb), std::memory_order_release);
+    preview_frame_cb_ = std::move(cb);
+}
+
 size_t DualCameraService::InFlightCount() const {
     std::lock_guard<std::mutex> lock(inflight_mtx_);
     return inflight_q_.size();
@@ -2057,6 +2063,34 @@ CamResult DualCameraService::ResetAeRegion() {
     return res;
 }
 
+CamResult DualCameraService::SetAeLock(bool locked) {
+    ae_locked_.store(locked, std::memory_order_release);
+    const auto pmode = GetPowerMode();
+    const bool sync_off = (three_a_sync_ && three_a_sync_->GetMode() == domain::ThreeASyncMode::OFF);
+    CamResult res = CAM_RESULT_E_NOT_SUPPORTED;
+    if (pmode == domain::SensorPowerMode::SINGLE_TELE) {
+        if (tele_source_ && tele_source_->IsOpen()) {
+            res = tele_source_->SetAeLock(locked);
+        }
+    } else {
+        if (wide_source_ && wide_source_->IsOpen()) {
+            res = wide_source_->SetAeLock(locked);
+        }
+        if (sync_off && tele_source_ && tele_source_->IsOpen()) {
+            CamResult tr = tele_source_->SetAeLock(locked);
+            if (res == CAM_RESULT_E_NOT_SUPPORTED) res = tr;
+        }
+    }
+    return res;
+}
+
+CamResult DualCameraService::SetExposureCompensation(float ev) {
+    const float clamped = (ev < -2.0f) ? -2.0f : ((ev > 2.0f) ? 2.0f : ev);
+    manual_ev_offset_.store(clamped, std::memory_order_release);
+    has_manual_ev_.store(true, std::memory_order_release);
+    return ApplyMasterExposureComp(clamped);
+}
+
 domain::SceneState DualCameraService::GetSceneState() const {
     return scene_analyzer_ ? scene_analyzer_->GetState() : domain::SceneState{};
 }
@@ -2735,6 +2769,14 @@ CamResult DualCameraService::RenderFullResPreviewForFrame(
     }
     cv::Mat pf_canvas(out_h, out_w, CV_8UC3, pf->bgr_data.data());
 
+    const auto pre_zstats = zoom_sat_->GetStats(GetPowerMode());
+    const bool use_tele_meta =
+        (!has_wide && has_tele) ||
+        (has_tele && pre_zstats.blend_alpha >= 0.5f);
+    const domain::FrameBuffer& meta_src = use_tele_meta ? frame->tele : frame->wide;
+    const uint64_t primary_sof_us = meta_src.sof_ts_us;
+    const domain::FrameMetadata primary_meta = meta_src.meta;
+
     const uint64_t t0_us = NowUs();
     CamResult r = zoom_sat_->RenderZoomFrame(
         *frame, out_w, out_h, pf_canvas, glare_hook, tele_lsc_.get(), false);
@@ -2760,6 +2802,13 @@ CamResult DualCameraService::RenderFullResPreviewForFrame(
     pf->has_wide = has_wide;
     pf->has_tele = has_tele;
     pf->center_fusion = zoom_sat_->IsCenterFusionEnabled();
+    pf->sof_ts_us = primary_sof_us;
+    pf->active_camera = use_tele_meta ? domain::CameraId::TELE : domain::CameraId::WIDE;
+    pf->primary_meta = primary_meta;
+    pf->active_ev_offset = has_manual_ev_.load(std::memory_order_acquire)
+                               ? manual_ev_offset_.load(std::memory_order_acquire)
+                               : sc_state.active_ev_offset;
+    pf->ae_locked = ae_locked_.load(std::memory_order_acquire);
     // Safety fallback only if a non-NV12 path reallocated pf_canvas away from pf->bgr_data
     if (pf_canvas.data != pf->bgr_data.data()) {
         const size_t out_row_bytes = static_cast<size_t>(pf_canvas.cols) * 3U;
@@ -2874,6 +2923,16 @@ void DualCameraService::PreviewRenderLoop() {
             last_t_seq = pf->tele_seq;
             last_zoom = pf->zoom_ratio;
             last_sig = glare_sig;
+            if (has_preview_frame_cb_.load(std::memory_order_acquire)) {
+                PreviewFrameCallback pcb;
+                {
+                    std::lock_guard<std::mutex> cblk(preview_cb_mtx_);
+                    pcb = preview_frame_cb_;
+                }
+                if (pcb) {
+                    pcb(pf);
+                }
+            }
             if (local_preview_rec_state_.load(std::memory_order_acquire) == RecordingState::RECORDING) {
                 (void)preview_rec_queue_.PushDropOldest(std::move(pf));
             }
@@ -3070,6 +3129,11 @@ CamResult DualCameraService::GetLatestPreviewFrame(LocalPreviewFrame& out_frame)
 }
 
 CamResult DualCameraService::SetLocalPreviewRecording(bool enable, std::string* out_path) {
+    return SetLocalPreviewRecording(enable, out_path, std::string{});
+}
+
+CamResult DualCameraService::SetLocalPreviewRecording(bool enable, std::string* out_path,
+                                                      const std::string& output_dir_override) {
     std::lock_guard<std::mutex> ctrl_lk(preview_rec_ctrl_mtx_);
     if (enable) {
         const RecordingState cur = local_preview_rec_state_.load(std::memory_order_acquire);
@@ -3088,7 +3152,8 @@ CamResult DualCameraService::SetLocalPreviewRecording(bool enable, std::string* 
             preview_rec_thread_.join();
         }
 
-        const std::string dir = capture_root_dir_ + "/video";
+        const std::string dir =
+            output_dir_override.empty() ? (capture_root_dir_ + "/video") : output_dir_override;
         std::error_code ec;
         std::filesystem::create_directories(dir, ec);
         if (ec) return CAM_RESULT_E_IO;

@@ -1,0 +1,22 @@
+{
+    global:
+        cam_sdk_abi_version;
+        cam_sdk_status_str;
+        cam_sdk_open;
+        cam_sdk_start;
+        cam_sdk_stop;
+        cam_sdk_close;
+        cam_sdk_set_frame_notify_cb;
+        cam_sdk_borrow_frame;
+        cam_sdk_release_frame;
+        cam_sdk_set_zoom;
+        cam_sdk_set_ae_roi;
+        cam_sdk_set_ae_lock;
+        cam_sdk_set_ev;
+        cam_sdk_capture_photo;
+        cam_sdk_start_recording;
+        cam_sdk_stop_recording;
+        cam_sdk_get_stats;
+    local:
+        *;
+};
