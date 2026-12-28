@@ -52,4 +52,8 @@ if(Python3_FOUND)
     NAME test_cam_qa_tools
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/test_cam_qa_tools.py
   )
+  add_test(
+    NAME test_cam_cts
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/test_cam_cts.py
+  )
 endif()

@@ -15,9 +15,11 @@ cam_tiered_verify.py, and future diagnostic tools never reinvent the wheel:
 
 import glob
 import json
+import multiprocessing
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import threading
@@ -80,6 +82,34 @@ class CamHttpClient:
     def get_json(self, path: str, timeout: float = None) -> tuple:
         text, lat_ms = self.get_text(path, timeout=timeout)
         return json.loads(text), lat_ms
+
+    def request_raw(self, path: str, timeout: float = None) -> tuple:
+        """Issue GET and return (status_code, body_text, parsed_json_or_none, lat_ms) without raising on 4xx/5xx."""
+        t0 = time.monotonic()
+        url = f"{self.base_url}{path}"
+        req = urllib.request.Request(url, method="GET")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout or self.timeout) as resp:
+                status = int(getattr(resp, "status", 200))
+                text = resp.read().decode("utf-8", errors="replace")
+        except urllib.error.HTTPError as err:
+            status = int(err.code)
+            try:
+                text = err.read().decode("utf-8", errors="replace")
+            except Exception:
+                text = str(err)
+        lat_ms = (time.monotonic() - t0) * 1000.0
+        parsed = None
+        if text.strip():
+            try:
+                parsed = json.loads(text)
+            except json.JSONDecodeError:
+                parsed = None
+        return status, text, parsed, lat_ms
+
+    def format_query(self, params: dict = None) -> tuple:
+        q = ("?" + urllib.parse.urlencode(params)) if params else ""
+        return self.request_raw(f"/format{q}")
 
     def stats(self) -> dict:
         data, _ = self.get_json("/stats")
@@ -825,3 +855,668 @@ def capture_perfetto_summary(duration_sec: int = 4, trace_mask: str = "0x01D4") 
         "fps": fps_summary,
         "slices": slice_summary,
     }
+
+
+# ---------------------------------------------------------------------------
+# Consolidated Harness Primitives (shared by cam_load_test.py & scripts/cts/)
+# ---------------------------------------------------------------------------
+
+DEFAULT_FRAME_TRACKS = (
+    "CAM0_Wide_Frame",
+    "CAM1_Tele_Frame",
+    "MasterCam_Frame",
+    "UMD_FrameOut",
+    "LocalPreview_Frame",
+)
+
+_REQ_ID_NEG1_RE = re.compile(r"\breq_?id\s*=\s*-1\b", re.IGNORECASE)
+_GAP_GT_25MS_RE = re.compile(
+    r"(?:LibArgus frame gap >25ms|\bdt_ms\s*=\s*(?:2[5-9]|[3-9]\d|\d{3,}))",
+    re.IGNORECASE,
+)
+_CFG_TRACE_RE = re.compile(r"^\s*traceMask\s*=\s*([^;#\s]+)", re.IGNORECASE | re.MULTILINE)
+_CFG_VERB_RE = re.compile(r"^\s*umdVerboseMask\s*=\s*([^;#\s]+)", re.IGNORECASE | re.MULTILINE)
+_TSC_FLAG_RE = re.compile(r"\btsc\s*=\s*([01])\b", re.IGNORECASE)
+_SOF_TS_RE = re.compile(
+    r"(?:sensor[_-]?id\s*=\s*(\d+))?.*?\b(?:tsc_)?sof_(ns|us)\s*=\s*(\d+)\b",
+    re.IGNORECASE,
+)
+
+
+def find_camera_app_pids() -> list:
+    """Return running camera_preview_app PIDs (excluding current process)."""
+    pids = []
+    self_pid = os.getpid()
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return pids
+    for name in entries:
+        if not name.isdigit():
+            continue
+        pid = int(name)
+        if pid == self_pid:
+            continue
+        cmdline = _read_proc_cmdline(pid)
+        argv0 = os.path.basename(cmdline[0]) if cmdline else ""
+        if argv0 == "camera_preview_app":
+            pids.append(pid)
+    return pids
+
+
+def probe_camera_processes() -> dict:
+    """Probe running camera_preview_app and nvargus-daemon PIDs without mutating state."""
+    app_pid = _find_pid("camera_preview_app", exact=True) or _find_pid("/bin/camera_preview_app", exact=False)
+    argus_pid = _find_pid("nvargus-daemon", exact=True)
+    return {
+        "camera_preview_app": {"pid": app_pid, "running": app_pid > 0},
+        "nvargus_daemon": {"pid": argus_pid, "running": argus_pid > 0},
+    }
+
+
+def port_open(port: int, host: str = "127.0.0.1", timeout: float = 0.3) -> bool:
+    """Return True if TCP host:port accepts connections."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.settimeout(timeout)
+        return s.connect_ex((host, int(port))) == 0
+
+
+def verify_override_config_clean(cfg_text: str) -> tuple:
+    """Verify traceMask and umdVerboseMask are both zero in cam_override_settings.txt."""
+    issues = []
+    m_tr = _CFG_TRACE_RE.search(cfg_text)
+    if m_tr:
+        try:
+            if int(m_tr.group(1), 0) != 0:
+                issues.append(f"traceMask={m_tr.group(1)}")
+        except ValueError:
+            issues.append(f"traceMask={m_tr.group(1)}")
+    m_vb = _CFG_VERB_RE.search(cfg_text)
+    if m_vb:
+        try:
+            if int(m_vb.group(1), 0) != 0:
+                issues.append(f"umdVerboseMask={m_vb.group(1)}")
+        except ValueError:
+            issues.append(f"umdVerboseMask={m_vb.group(1)}")
+    return (len(issues) == 0), issues
+
+
+def scan_umd_log_lines(lines: list) -> dict:
+    """Scan UMD log lines for errors, warnings, req_id=-1, drops, stalls, gaps, and TSC flags."""
+    buckets = {
+        "err": [],
+        "warn": [],
+        "req_id_neg1": [],
+        "timeout_continue": [],
+        "deadline_exceeded": [],
+        "gap_gt_25ms": [],
+        "stalls": [],
+        "drops": [],
+    }
+    tsc_enabled = 0
+    tsc_disabled = 0
+    for ln in lines or []:
+        if "[ERR]" in ln:
+            buckets["err"].append(ln)
+        if "[WARN]" in ln:
+            buckets["warn"].append(ln)
+        if _REQ_ID_NEG1_RE.search(ln):
+            buckets["req_id_neg1"].append(ln)
+        if "TIMEOUT_CONTINUE" in ln:
+            buckets["timeout_continue"].append(ln)
+        if "DEADLINE_EXCEEDED" in ln:
+            buckets["deadline_exceeded"].append(ln)
+        if _GAP_GT_25MS_RE.search(ln):
+            buckets["gap_gt_25ms"].append(ln)
+        if "STALL" in ln or "unsignaled_deps" in ln:
+            buckets["stalls"].append(ln)
+        if "frame=-1 [DROP]" in ln:
+            buckets["drops"].append(ln)
+        for m in _TSC_FLAG_RE.finditer(ln):
+            if m.group(1) == "1":
+                tsc_enabled += 1
+            else:
+                tsc_disabled += 1
+    counts = {k: len(v) for k, v in buckets.items()}
+    counts["tsc_enabled"] = tsc_enabled
+    counts["tsc_disabled"] = tsc_disabled
+    return {
+        "total_lines": len(lines or []),
+        "counts": counts,
+        "samples": {k: v[:5] for k, v in buckets.items() if v},
+    }
+
+
+def check_tsc_sof_monotonicity(
+    log_lines: list = None,
+    trace_counters: list = None,
+    tracks: tuple = DEFAULT_FRAME_TRACKS,
+) -> dict:
+    """Verify HW TSC SOF enablement (tsc=1, zero tsc=0) and timestamp/sequence monotonicity."""
+    tsc_enabled = 0
+    tsc_disabled = 0
+    last_sof_by_sensor = {}
+    sof_regressions = []
+
+    for idx, ln in enumerate(log_lines or [], start=1):
+        for m in _TSC_FLAG_RE.finditer(ln):
+            if m.group(1) == "1":
+                tsc_enabled += 1
+            else:
+                tsc_disabled += 1
+        m_sof = _SOF_TS_RE.search(ln)
+        if m_sof:
+            sensor_key = m_sof.group(1) or "default"
+            unit = m_sof.group(2).lower()
+            raw_val = int(m_sof.group(3))
+            val_ns = raw_val * 1000 if unit == "us" else raw_val
+            prev_ns = last_sof_by_sensor.get(sensor_key)
+            if prev_ns is not None and val_ns <= prev_ns:
+                sof_regressions.append(
+                    {"line": idx, "sensor": sensor_key, "prev_ns": prev_ns, "cur_ns": val_ns}
+                )
+            last_sof_by_sensor[sensor_key] = val_ns
+
+    track_set = set(tracks)
+    track_regressions = {}
+    last_ts = {}
+    last_seq = {}
+    for ts_us, name, val in trace_counters or []:
+        if name not in track_set or val <= 0:
+            continue
+        ts_val = float(ts_us)
+        seq_val = int(val)
+        if name in last_ts and ts_val < last_ts[name]:
+            track_regressions.setdefault(name, []).append(
+                {"kind": "ts_regression", "prev_us": last_ts[name], "cur_us": ts_val}
+            )
+        if name in last_seq and seq_val <= last_seq[name]:
+            track_regressions.setdefault(name, []).append(
+                {"kind": "seq_non_monotonic", "prev_seq": last_seq[name], "cur_seq": seq_val}
+            )
+        last_ts[name] = ts_val
+        last_seq[name] = seq_val
+
+    track_monotonic_ok = (len(track_regressions) == 0)
+    passed = (tsc_disabled == 0) and (len(sof_regressions) == 0) and track_monotonic_ok
+    return {
+        "passed": passed,
+        "tsc_enabled_count": tsc_enabled,
+        "tsc_disabled_count": tsc_disabled,
+        "sof_regression_count": len(sof_regressions),
+        "sof_regressions": sof_regressions[:10],
+        "track_monotonic_ok": track_monotonic_ok,
+        "track_regressions": {k: v[:5] for k, v in track_regressions.items()},
+    }
+
+
+def parse_trace_atrace(trace_file: str) -> tuple:
+    """Parse Perfetto .pftrace or fallback .json atrace counters and slices."""
+    if SCRIPT_DIR not in sys.path:
+        sys.path.insert(0, SCRIPT_DIR)
+    import test_trace_perf as ttp  # noqa: E402
+
+    if trace_file.endswith(".pftrace"):
+        return ttp.parse_pftrace_atrace(trace_file)
+    return ttp.parse_json_atrace(trace_file)
+
+
+def analyze_frame_intervals(
+    counters: list,
+    tracks: tuple = DEFAULT_FRAME_TRACKS,
+    gap_thresh_ms: float = 22.0,
+) -> dict:
+    """Analyze overall per-track frame intervals and timestamp/sequence monotonicity."""
+    gap_report = analyze_recording_phase_gaps(
+        counters, phase_windows={}, tracks=tracks, gap_thresh_ms=gap_thresh_ms
+    )
+    mono = check_tsc_sof_monotonicity(log_lines=[], trace_counters=counters, tracks=tracks)
+    gap_report["monotonic"] = mono
+    gap_report["passed"] = bool(gap_report.get("passed", False) and mono["track_monotonic_ok"])
+    return gap_report
+
+
+def run_perfetto_strict_gate(trace_file: str, gap_thresh_ms: float = 22.0) -> dict:
+    """Invoke cam_trace_analyzer.py --strict on a captured .pftrace/.json trace file."""
+    analyzer = os.path.join(SCRIPT_DIR, "cam_trace_analyzer.py")
+    res = subprocess.run(
+        [
+            sys.executable,
+            analyzer,
+            "--file",
+            trace_file,
+            "--strict",
+            "--gap-thresh-ms",
+            str(gap_thresh_ms),
+            "--log",
+            "auto",
+            "--json",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    parsed = {}
+    if res.stdout.strip():
+        try:
+            parsed = json.loads(res.stdout)
+        except json.JSONDecodeError:
+            parsed = {"raw_stdout": res.stdout[-600:]}
+    strict_blk = parsed.get("strict", {}) if isinstance(parsed, dict) else {}
+    return {
+        "rc": res.returncode,
+        "passed": (res.returncode == 0 and bool(strict_blk.get("passed", False))),
+        "gap_thresh_ms": gap_thresh_ms,
+        "violation_count": strict_blk.get("violation_count", -1),
+        "max_gap_ms": strict_blk.get("max_gap_ms", 0.0),
+        "violated_tracks": strict_blk.get("violated_tracks", []),
+        "violations": strict_blk.get("violations", [])[:10],
+        "frames": parsed.get("frames", {}) if isinstance(parsed, dict) else {},
+        "stderr": (res.stderr or "")[-400:],
+    }
+
+
+def summarize_memory_samples(samples: list) -> dict:
+    """Summarize baseline -> peak -> post RSS/PSS series and verify smaps_rollup provenance."""
+    if not samples:
+        return {}
+    base_m = samples[0]
+    post_m = samples[-1]
+    peak_rss = max(float(m.get("tot_rss_mb", 0.0)) for m in samples)
+    peak_pss = max(float(m.get("tot_pss_mb", 0.0)) for m in samples)
+    base_pss = float(base_m.get("tot_pss_mb", 0.0))
+    post_pss = float(post_m.get("tot_pss_mb", 0.0))
+
+    sources = set()
+    smaps_ok = True
+    for m in samples:
+        for proc_key in ("app", "argus"):
+            info = m.get(proc_key) or {}
+            src = info.get("source", "not_running")
+            sources.add(src)
+            if info.get("pid", 0) and src != "smaps_rollup":
+                smaps_ok = False
+
+    return {
+        "samples": len(samples),
+        "baseline_rss_mb": round(float(base_m.get("tot_rss_mb", 0.0)), 2),
+        "baseline_pss_mb": round(base_pss, 2),
+        "peak_rss_mb": round(peak_rss, 2),
+        "peak_pss_mb": round(peak_pss, 2),
+        "post_rss_mb": round(float(post_m.get("tot_rss_mb", 0.0)), 2),
+        "post_pss_mb": round(post_pss, 2),
+        "peak_delta_pss_mb": round(peak_pss - base_pss, 2),
+        "rebound_delta_pss_mb": round(post_pss - base_pss, 2),
+        "sources": sorted(sources),
+        "smaps_rollup_verified": smaps_ok,
+    }
+
+
+def wait_for_power_mode(http: CamHttpClient, expected: str, timeout_s: float = 3.0) -> tuple:
+    """Poll /stats until SensorPowerMode matches expected or timeout expires."""
+    t0 = time.monotonic()
+    last_st = {}
+    while time.monotonic() - t0 < timeout_s:
+        last_st = http.stats()
+        if str(last_st.get("mode", "")) == expected:
+            return True, round((time.monotonic() - t0) * 1000.0, 1), last_st
+        time.sleep(0.08)
+    return False, round((time.monotonic() - t0) * 1000.0, 1), last_st
+
+
+def wait_recording_finalized(http: CamHttpClient, mode: str, timeout_sec: float = 5.0) -> tuple:
+    """Poll recording state until async DropPageCache/fclose finalization reaches IDLE."""
+    t0 = time.monotonic()
+    deadline = t0 + max(0.2, timeout_sec)
+    last_resp = {}
+    while time.monotonic() < deadline:
+        try:
+            if mode == "finished":
+                resp, _ = http.local_preview()
+                last_resp = resp
+                state = str(resp.get("recordingState", "")).upper()
+                finalizing = bool(resp.get("finalizing", False))
+                recording = bool(resp.get("recording", False))
+                if not finalizing and not recording and state in ("", "IDLE"):
+                    return True, round((time.monotonic() - t0) * 1000.0, 2), last_resp
+            else:
+                resp, _ = http.video_status()
+                last_resp = resp
+                state = str(resp.get("recordingState", "")).upper()
+                finalizing = bool(resp.get("finalizing", False))
+                if not finalizing and state in ("", "IDLE"):
+                    return True, round((time.monotonic() - t0) * 1000.0, 2), last_resp
+        except Exception:
+            pass
+        time.sleep(0.025)
+    return False, round((time.monotonic() - t0) * 1000.0, 2), last_resp
+
+
+def extract_video_prefix(resp: dict) -> str:
+    return (resp or {}).get("outputPrefix") or (resp or {}).get("prefix") or ""
+
+
+def cleanup_video_files(prefix: str) -> list:
+    """Remove all files matching prefix* and return list of removed paths."""
+    removed = []
+    if not prefix:
+        return removed
+    for p in glob.glob(prefix + "*"):
+        try:
+            if os.path.isfile(p) or os.path.islink(p):
+                os.remove(p)
+                removed.append(p)
+        except OSError:
+            pass
+    return removed
+
+
+def audit_recorded_files(paths_or_prefixes: list, cleanup: bool = True) -> list:
+    """Measure size & approximate 1280x720 NV12 frame count for recorded artifacts and optionally clean."""
+    frame_bytes_720p = 1280 * 720 * 3 // 2
+    out = []
+    for item in paths_or_prefixes or []:
+        if not item:
+            continue
+        if item.endswith(".nv12"):
+            candidates = [item]
+            meta_exists = os.path.isfile(item + ".meta.txt")
+        else:
+            candidates = sorted(glob.glob(item + "*.nv12"))
+            meta_exists = False
+        for p in candidates:
+            size_b = os.path.getsize(p) if os.path.isfile(p) else 0
+            out.append(
+                {
+                    "path": p,
+                    "exists": os.path.isfile(p),
+                    "size_mb": round(size_b / (1024.0 * 1024.0), 2),
+                    "approx_frames": size_b // frame_bytes_720p if size_b > 0 else 0,
+                    "meta_exists": meta_exists if p.endswith(".nv12") and item.endswith(".nv12") else None,
+                    "cleaned": False,
+                }
+            )
+        if cleanup:
+            cleanup_video_files(item)
+            for rec in out:
+                if rec["path"].startswith(item) and not os.path.exists(rec["path"]):
+                    rec["cleaned"] = True
+    return out
+
+
+class TempFileCleaner:
+    """Context manager tracking temporary files or prefixes and cleaning them on exit."""
+
+    def __init__(self, keep: bool = False):
+        self.keep = bool(keep)
+        self._targets = []
+        self.cleaned_paths = []
+
+    def track(self, path_or_prefix: str):
+        if path_or_prefix and path_or_prefix not in self._targets:
+            self._targets.append(path_or_prefix)
+
+    def cleanup_now(self) -> list:
+        removed = []
+        for item in list(self._targets):
+            if os.path.isfile(item) or os.path.islink(item):
+                try:
+                    os.remove(item)
+                    removed.append(item)
+                except OSError:
+                    pass
+                meta = item + ".meta.txt"
+                if os.path.isfile(meta):
+                    try:
+                        os.remove(meta)
+                        removed.append(meta)
+                    except OSError:
+                        pass
+            else:
+                removed.extend(cleanup_video_files(item))
+        self._targets.clear()
+        self.cleaned_paths.extend(removed)
+        return removed
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        if not self.keep:
+            self.cleanup_now()
+
+
+def _cpu_burner(stop_evt):
+    x = 1.0001
+    while not stop_evt.is_set():
+        for _ in range(50000):
+            x = (x * 1.000001) + 0.000001
+            if x > 1e9:
+                x = 1.0001
+
+
+class CpuStorm:
+    """Multi-core background CPU load generator (reused by load test and CTS stress_mem)."""
+
+    def __init__(self, num_cores: int):
+        self.num_cores = max(0, int(num_cores))
+        self._evt = multiprocessing.Event()
+        self._procs = []
+
+    def __enter__(self):
+        for _ in range(self.num_cores):
+            p = multiprocessing.Process(target=_cpu_burner, args=(self._evt,), daemon=True)
+            p.start()
+            self._procs.append(p)
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self._evt.set()
+        for p in self._procs:
+            p.join(timeout=2)
+            if p.is_alive():
+                p.terminate()
+
+
+class ArgusNiceGuard:
+    """Moderately protects nvargus-daemon (CFS nice -5 under root, auto-restored on exit).
+
+    Never touches CPU/EMC clocks, jetson_clocks, or RT priorities so normal DVFS/Power stays intact.
+    """
+
+    def __init__(self, process_name: str = "nvargus-daemon", target_nice: int = -5):
+        self.process_name = process_name
+        self.target_nice = max(-10, min(0, int(target_nice)))
+        self.pid = 0
+        self.applied = False
+        self.restored = False
+        self.reason = ""
+        self._orig_nice = {}
+
+    def _collect_tids(self, pid: int) -> list:
+        task_dir = f"/proc/{pid}/task"
+        try:
+            tids = [int(name) for name in os.listdir(task_dir) if name.isdigit()]
+            return tids or [pid]
+        except OSError:
+            return [pid]
+
+    def _apply_for_pid(self) -> int:
+        if self.pid <= 0:
+            self.pid = _find_pid(self.process_name, exact=True)
+        if self.pid <= 0:
+            self.reason = "process-not-found"
+            return 0
+        added = 0
+        for tid in self._collect_tids(self.pid):
+            if tid in self._orig_nice:
+                continue
+            try:
+                cur_nice = os.getpriority(os.PRIO_PROCESS, tid)
+                if cur_nice > self.target_nice:
+                    os.setpriority(os.PRIO_PROCESS, tid, self.target_nice)
+                    self._orig_nice[tid] = cur_nice
+                    added += 1
+            except OSError:
+                continue
+        if len(self._orig_nice) > 0:
+            self.applied = True
+            self.reason = "applied"
+        elif not self.reason:
+            self.reason = "already-protected"
+        return added
+
+    def refresh(self) -> int:
+        """Re-scan nvargus-daemon threads (e.g. after TELE power-on spawns new ISP/capture threads)."""
+        if not hasattr(os, "geteuid") or os.geteuid() != 0:
+            return 0
+        return self._apply_for_pid()
+
+    def __enter__(self):
+        if not hasattr(os, "geteuid") or os.geteuid() != 0:
+            self.reason = "non-root"
+            return self
+        self._apply_for_pid()
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        restored_cnt = 0
+        for tid, orig_nice in list(self._orig_nice.items()):
+            try:
+                os.setpriority(os.PRIO_PROCESS, tid, orig_nice)
+                restored_cnt += 1
+            except OSError:
+                continue
+        self.restored = (len(self._orig_nice) == 0) or (restored_cnt > 0)
+
+    def summary(self) -> dict:
+        return {
+            "process": self.process_name,
+            "pid": self.pid,
+            "target_nice": self.target_nice,
+            "applied": self.applied,
+            "threads_adjusted": len(self._orig_nice),
+            "restored": self.restored,
+            "reason": self.reason,
+        }
+
+
+class CameraRtGuard:
+    """Opportunistically applies moderate SCHED_FIFO (<=10) to camera KMD/RT threads under sudo."""
+
+    DEFAULT_THREAD_PRIOS = {
+        "CAM0_Wide_KMD": 10,
+        "CAM1_Tele_KMD": 10,
+        "EglStrmComm": 9,
+        "CHI_ResultPipe": 8,
+        "CHI_ReqSubmit": 7,
+        "DRQ_Worker": 6,
+        "CHI_PrevRender": 4,
+    }
+
+    def __init__(self, process_name: str = "camera_preview_app", thread_prios: dict = None):
+        self.process_name = process_name
+        raw_map = dict(self.DEFAULT_THREAD_PRIOS if thread_prios is None else thread_prios)
+        self.thread_prios = {str(k): max(1, min(10, int(v))) for k, v in raw_map.items()}
+        self.pid = 0
+        self.applied = False
+        self.restored = False
+        self.reason = ""
+        self._orig_sched = {}
+
+    @staticmethod
+    def _scan_thread_comms(pid: int) -> dict:
+        out = {}
+        task_dir = f"/proc/{pid}/task"
+        try:
+            for name in os.listdir(task_dir):
+                if not name.isdigit():
+                    continue
+                tid = int(name)
+                try:
+                    with open(os.path.join(task_dir, name, "comm"), "r", encoding="utf-8", errors="replace") as f:
+                        out[tid] = f.read().strip()
+                except OSError:
+                    continue
+        except OSError:
+            pass
+        return out
+
+    def _match_thread_prio(self, comm: str):
+        prio = self.thread_prios.get(comm)
+        if prio is not None:
+            return prio
+        for prefix, p in self.thread_prios.items():
+            if prefix == "EglStrmComm" and comm.startswith(prefix):
+                return p
+            if comm.startswith(prefix) and comm[len(prefix) :].isdigit():
+                return p
+        return None
+
+    def _apply_for_pid(self) -> int:
+        if not hasattr(os, "sched_setscheduler") or not hasattr(os, "SCHED_FIFO"):
+            self.reason = "unsupported-os"
+            return 0
+        if self.pid <= 0:
+            self.pid = _find_pid(self.process_name, exact=True)
+        if self.pid <= 0:
+            self.reason = "process-not-found"
+            return 0
+        added = 0
+        for tid, comm in self._scan_thread_comms(self.pid).items():
+            if tid in self._orig_sched:
+                continue
+            target_prio = self._match_thread_prio(comm)
+            if target_prio is None:
+                continue
+            try:
+                cur_pol = os.sched_getscheduler(tid)
+                cur_param = os.sched_getparam(tid)
+                cur_prio = int(cur_param.sched_priority)
+                if cur_pol == os.SCHED_FIFO and cur_prio >= target_prio:
+                    continue
+                os.sched_setscheduler(tid, os.SCHED_FIFO, os.sched_param(target_prio))
+                self._orig_sched[tid] = (cur_pol, cur_prio, comm)
+                added += 1
+            except OSError:
+                continue
+        if len(self._orig_sched) > 0:
+            self.applied = True
+            self.reason = "applied"
+        elif not self.reason:
+            self.reason = "already-protected"
+        return added
+
+    def refresh(self) -> int:
+        if not hasattr(os, "geteuid") or os.geteuid() != 0:
+            return 0
+        return self._apply_for_pid()
+
+    def __enter__(self):
+        if not hasattr(os, "geteuid") or os.geteuid() != 0:
+            self.reason = "non-root"
+            return self
+        self._apply_for_pid()
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        restored_cnt = 0
+        for tid, (orig_pol, orig_prio, _comm) in list(self._orig_sched.items()):
+            try:
+                os.sched_setscheduler(tid, orig_pol, os.sched_param(orig_prio))
+                restored_cnt += 1
+            except OSError:
+                continue
+        self.restored = (len(self._orig_sched) == 0) or (restored_cnt > 0)
+
+    def summary(self) -> dict:
+        return {
+            "process": self.process_name,
+            "pid": self.pid,
+            "thread_prios": dict(self.thread_prios),
+            "applied": self.applied,
+            "threads_adjusted": len(self._orig_sched),
+            "adjusted_comms": sorted({v[2] for v in self._orig_sched.values()}),
+            "restored": self.restored,
+            "reason": self.reason,
+        }
