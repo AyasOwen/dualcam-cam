@@ -44,13 +44,16 @@ struct CenterYuvStats {
 };
 
 // Zero-copy ultra-fast (<5us) center-weighted sparse Y/Cb/Cr sampler directly from DMA-BUF!
-// Samples a 24x14 grid in the central 70% ROI (avoiding 120-deg wide lens corner vignetting).
+// Samples a 24x14 grid inside a centered ROI covering roi_frac of width/height (default 70%,
+// avoiding 120-deg wide lens corner vignetting; Wide unaligned fallback scales down by 1/fov_scale
+// so Wide & Tele measure the same angular center FOV even before ORB locks).
 // When apply_chroma_lsc == false, Tele Cb/Cr are measured strictly from raw ISP output inside the
 // central low-CRA core [25%..75%] so post-ISP LSC center gain (>1.0) never biases 3A-Sync WB trim.
 CenterYuvStats SampleCenterYuv(const domain::FrameBuffer& fb,
                                const ColorShadingCorrector::LutData* lsc_lut = nullptr,
                                bool apply_chroma_lsc = true,
-                               float lsc_strength = 1.0f) {
+                               float lsc_strength = 1.0f,
+                               float roi_frac = 0.70f) {
     CenterYuvStats out{};
     if (!fb.HasValidPixels() || !detail::IsSupportedColorFormat(fb.format)) {
         return out;
@@ -64,10 +67,13 @@ CenterYuvStats SampleCenterYuv(const domain::FrameBuffer& fb,
     const float inv_w = 1.0f / static_cast<float>(std::max(1, w - 1));
     const float inv_h = 1.0f / static_cast<float>(std::max(1, h - 1));
 
-    const int x0 = (w * 15) / 100;
-    const int x1 = (w * 85) / 100;
-    const int y0 = (h * 15) / 100;
-    const int y1 = (h * 85) / 100;
+    const float clamped_frac = ClampVal(roi_frac, 0.15f, 0.90f);
+    const int roi_w = std::max(8, static_cast<int>(std::lround(static_cast<float>(w) * clamped_frac)));
+    const int roi_h = std::max(8, static_cast<int>(std::lround(static_cast<float>(h) * clamped_frac)));
+    const int x0 = std::max(0, (w - roi_w) / 2);
+    const int x1 = std::min(w, x0 + roi_w);
+    const int y0 = std::max(0, (h - roi_h) / 2);
+    const int y1 = std::min(h, y0 + roi_h);
     const int step_x = std::max(2, ((x1 - x0) / 24) & ~1);
     const int step_y = std::max(2, ((y1 - y0) / 14) & ~1);
 
@@ -186,10 +192,12 @@ bool SampleAlignedOverlapYuv(const domain::FrameBuffer& wide,
     const float inv_tw = 1.0f / static_cast<float>(std::max(1, tw - 1));
     const float inv_th = 1.0f / static_cast<float>(std::max(1, th - 1));
 
-    const int tx0 = (tw * 10) / 100;
-    const int tx1 = (tw * 90) / 100;
-    const int ty0 = (th * 10) / 100;
-    const int ty1 = (th * 90) / 100;
+    // Sample Tele's central 70% ROI [15%..85%] (matching SampleCenterYuv and offline IQ ROI,
+    // excluding outer 5% heavy-CRA/vignetting rim where inverse LSC gain drops below 0.65).
+    const int tx0 = (tw * 15) / 100;
+    const int tx1 = (tw * 85) / 100;
+    const int ty0 = (th * 15) / 100;
+    const int ty1 = (th * 85) / 100;
     const int step_x = std::max(2, ((tx1 - tx0) / 24) & ~1);
     const int step_y = std::max(2, ((ty1 - ty0) / 14) & ~1);
     const int w_margin_x = ww / 40;
@@ -695,6 +703,11 @@ void ThreeASyncController::SetInitialSensRatio(float ratio) {
     }
 }
 
+void ThreeASyncController::SetExpectedFovScale(float scale) noexcept {
+    if (scale < 1.0f || scale > 10.0f) return;
+    expected_fov_scale_.store(ClampVal(scale, 1.0f, 10.0f), std::memory_order_relaxed);
+}
+
 void ThreeASyncController::SetInitialWbTrim(float r_trim, float b_trim) {
     if (r_trim < kWbTrimMin || r_trim > kWbTrimMax || b_trim < kWbTrimMin || b_trim > kWbTrimMax) {
         return;
@@ -1084,8 +1097,10 @@ CamResult ThreeASyncController::ComputeMasterAeFast(const domain::SyncedDualFram
             SampleAlignedOverlapYuv(frame.wide, frame.tele, *alignment, wy, ty, lsc_lut.get(),
                                     /*apply_chroma_lsc=*/false, tele_lsc_strength);
         if (!aligned_overlap) {
-            wy = SampleCenterYuv(frame.wide, nullptr, /*apply_chroma_lsc=*/false);
-            ty = SampleCenterYuv(frame.tele, lsc_lut.get(), /*apply_chroma_lsc=*/false, tele_lsc_strength);
+            const float fov_scale = std::max(1.0f, expected_fov_scale_.load(std::memory_order_relaxed));
+            const float wide_roi_frac = ClampVal(0.70f / fov_scale, 0.15f, 0.70f);
+            wy = SampleCenterYuv(frame.wide, nullptr, /*apply_chroma_lsc=*/false, 1.0f, wide_roi_frac);
+            ty = SampleCenterYuv(frame.tele, lsc_lut.get(), /*apply_chroma_lsc=*/false, tele_lsc_strength, 0.70f);
         }
     }
     const bool yuv_valid = wy.valid && ty.valid;

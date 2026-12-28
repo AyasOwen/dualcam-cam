@@ -121,6 +121,13 @@ public:
     // preserves dst.data capacity across calls for zero per-frame heap churn!)
     CamResult ApplyNv12ToCopy(const domain::FrameBuffer& src, domain::FrameBuffer& dst) const;
 
+    // Produce an inverse-LSC corrected native NV12 view into caller-owned tight planar storage
+    // (e.g. TransientPageSlab with MADV_DONTNEED reclamation, avoiding munmap write-lock stalls on stop).
+    CamResult ApplyNv12ToBuffer(const domain::FrameBuffer& src,
+                                uint8_t* dst_y,
+                                uint8_t* dst_uv,
+                                domain::FrameBuffer& dst_view) const;
+
     // Midtone-preserving shadow-toe LUT (256 bytes, <0.12ms on 640x360, 0MB RAM):
     // Deepens washed-out shadows (v < 128) while keeping v >= 128 EXACTLY unchanged
     // so 3A-Sync midtone exposure loop never fights shadow contrast restoration!
@@ -150,6 +157,16 @@ private:
 
     static void BuildDerivedTables(LutData& d) noexcept;
     static void SmoothGrid(float* grid, int w, int h, int iterations);
+    CamResult ApplyNv12PlanesInternal(const uint8_t* src_y, int src_y_stride,
+                                      const uint8_t* src_uv, int src_uv_stride,
+                                      uint8_t* dst_y, int dst_y_stride,
+                                      uint8_t* dst_uv, int dst_uv_stride,
+                                      int width, int height,
+                                      bool is_nv21,
+                                      float u0, float v0,
+                                      float uw, float vh,
+                                      bool apply_chroma_smooth,
+                                      float lsc_strength) const;
 
     std::string lut_path_;
     std::atomic<bool> enabled_{true};

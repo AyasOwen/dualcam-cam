@@ -115,6 +115,7 @@ CamResult DualCameraService::ReloadConfig(domain::OverrideSettings* out_applied)
         three_a_sync_->SetMaxSlewEvPerStep(loaded.three_a_slew_ev_per_step);
         three_a_sync_->SetPreferExposureOverIspGain(loaded.three_a_prefer_exp_over_isp_gain);
         three_a_sync_->SetSlaveSaturationGain(loaded.tele_hw_ccm_sat_gain);
+        three_a_sync_->SetExpectedFovScale(loaded.sat_default_scale);
         if (loaded.three_a_initial_sens_ratio >= 0.25f) {
             three_a_sync_->SetInitialSensRatio(loaded.three_a_initial_sens_ratio);
         }
@@ -1132,6 +1133,10 @@ CamResult DualCameraService::SetVideoStreamEnabled(bool enable, std::string* out
             }
             return r;
         }
+        const size_t tele_pre_bytes =
+            (static_cast<size_t>(std::max(16, wide_profile_.width)) *
+             static_cast<size_t>(std::max(16, wide_profile_.height)) * 3U) / 2U;
+        (void)video_rec_tele_lsc_slab_.Reserve(tele_pre_bytes);
         video_queue_.Reset();
         video_rec_state_.store(RecordingState::RECORDING, std::memory_order_release);
         video_writer_thread_ = std::thread(&DualCameraService::VideoWriterLoop, this);
@@ -1178,13 +1183,14 @@ CamResult DualCameraService::WaitVideoStreamFinalized(uint32_t timeout_ms) {
 }
 
 void DualCameraService::VideoWriterLoop() {
-    // Isolate disk I/O writer off sensor cores (Core 2=CAM0, Core 3=CAM1) and demote cleanly
-    // so NV12 disk writes + Tele inverse LSC NEVER preempt CHI_ResultPipe under load!
-    // Debug dual-cam raw recording shares the same async drain/DropPageCache/fclose backend
-    // semantics as the finished 1280x720 NV12 stream (non-blocking Stop -> FINALIZING -> IDLE).
-    (void)core::PinCurrentThreadToNonSensorCores("CHI_VideoRec");
-    (void)core::DemoteCurrentThreadPriority("CHI_VideoRec", 12, true);
-    domain::FrameBuffer tele_lsc_buf;
+    // Isolate heavy disk I/O + Tele LSC onto background cores {4, 5} so Cores 2/3 stay
+    // exclusive to CAM0/CAM1 and Cores 0/1 stay clear for nvmap-bz / nvargus-daemon / DRQ!
+    // Use moderate SCHED_OTHER nice +5 (below SCHED_FIFO 4..10, nvargus-daemon -5, and
+    // CHI_PrevRec 0) to avoid SCHED_BATCH +12 runnable starvation under 3-core stress.
+    constexpr int kRecBgCores[2] = {4, 5};
+    (void)core::PinCurrentThreadToCores(kRecBgCores, 2U, "CHI_VideoRec");
+    (void)core::DemoteCurrentThreadPriority("CHI_VideoRec", 5, false);
+    domain::FrameBuffer tele_lsc_view;
     for (;;) {
         std::shared_ptr<domain::SyncedDualFrame> f;
         CamResult r = video_queue_.PopWait(f, 50);
@@ -1199,19 +1205,39 @@ void DualCameraService::VideoWriterLoop() {
             continue;
         }
         CAM_TRACE_SCOPE(TRACE_MASK_PIPELINE, "VideoStream::WriteNV12");
-        const domain::FrameBuffer* tele_to_write = &f->tele;
+        bool tele_in_lsc_buf = false;
         if (tele_lsc_ && tele_lsc_->IsActive() &&
             f->tele.HasValidPixels() &&
-            f->tele.format == domain::PixelFormat::NV12) {
-            // Apply CAM1 inverse LSC into reusable FrameBuffer (0 heap churn, ~2.9ms NEON)
-            // so _cam1_tele.nv12 matches corrected preview/photo color neutrality!
-            if (CAM_SUCCEEDED(tele_lsc_->ApplyNv12ToCopy(f->tele, tele_lsc_buf))) {
-                tele_to_write = &tele_lsc_buf;
+            f->tele.format == domain::PixelFormat::NV12 &&
+            f->tele.width > 0 && f->tele.height > 0) {
+            // Single-pass fused NEON inverse LSC into reusable TransientPageSlab (0 memcpy,
+            // 0 runtime mmap/munmap, MADV_DONTNEED reclamation under mmap_lock READ lock!).
+            const size_t y_bytes =
+                static_cast<size_t>(f->tele.width) * static_cast<size_t>(f->tele.height);
+            const size_t total_bytes = y_bytes + (y_bytes / 2U);
+            if (video_rec_tele_lsc_slab_.resize(total_bytes) && video_rec_tele_lsc_slab_.data()) {
+                uint8_t* dst_y = video_rec_tele_lsc_slab_.data();
+                uint8_t* dst_uv = dst_y + y_bytes;
+                if (CAM_SUCCEEDED(tele_lsc_->ApplyNv12ToBuffer(f->tele, dst_y, dst_uv, tele_lsc_view))) {
+                    tele_in_lsc_buf = true;
+                }
             }
         }
-        (void)video_recorder_.WriteFrames(f->wide, *tele_to_write);
-        f.reset();
+        // Write Wide first without triggering rolling writeback while DMA-BUF slots are held;
+        // release SyncedDualFrame (Wide + Tele DMA-BUF ring slots) BEFORE Tele disk I/O and
+        // BEFORE staggered sync_file_range/posix_fadvise so ring slots never pin during disk I/O!
+        (void)video_recorder_.WriteWideFrame(f->wide, false);
+        if (tele_in_lsc_buf) {
+            f.reset();
+            (void)video_recorder_.WriteTeleFrame(tele_lsc_view, true, false);
+        } else {
+            (void)video_recorder_.WriteTeleFrame(f->tele, true, false);
+            f.reset();
+        }
+        video_recorder_.AdviseRollingCache();
     }
+    // Reclaim Tele LSC scratch physical pages under mmap_lock READ lock (0 munmap stall, 0 PSS)
+    (void)video_rec_tele_lsc_slab_.DontNeed();
     // Offload DropPageCache/fclose cleanly off the caller thread and await recorder idle
     (void)video_recorder_.Stop();
     (void)video_recorder_.WaitFinalized(10000);
@@ -2853,10 +2879,13 @@ CamResult DualCameraService::RenderFullResPreviewForFrame(
 }
 
 void DualCameraService::PreviewRenderLoop() {
-    // Isolate off sensor cores (Core 2/3) and elevate to moderate low-RT tier (SCHED_FIFO=4,
-    // graceful fallback nice -10): strictly below CAM0/1_KMD(10) > ResultPipe(8) > DRQ(6) and
-    // strictly above SCHED_OTHER CPU stress (0) & CHI_PhotoWorker (nice +5).
-    (void)core::PinCurrentThreadToNonSensorCores("CHI_PrevRender");
+    // Isolate CHI_PrevRender onto dedicated Core 1 (lowest nvmap-bz/SCF/kworker load on 6-core
+    // Orin Nano) at moderate low-RT tier (SCHED_FIFO=4, fallback nice -10): avoids preempting
+    // Core 0 (nvmap-bz ~51% wakeups / Argus PS handleReques), Cores 2/3 (CAM0/1_KMD=10), and
+    // Cores 4/5 (CHI_VideoRec/CHI_PrevRec/CHI_VidFin/NVMe IRQ), while strictly below EglStrm(9)
+    // / ResultPipe(8) / DRQ(6) and above SCHED_OTHER stress (0).
+    constexpr int kPrevRenderCores[1] = {core::kPreviewRenderCore};
+    (void)core::PinCurrentThreadToCores(kPrevRenderCores, 1U, "CHI_PrevRender");
     (void)core::ElevateCurrentThreadPriority("CHI_PrevRender", core::kPreviewRenderFifoPrio, -10);
     uint64_t last_wake_gen = 0;
     uint64_t last_w_seq = 0;
@@ -2941,13 +2970,18 @@ void DualCameraService::PreviewRenderLoop() {
 }
 
 void DualCameraService::PreviewRecWriterLoop() {
-    (void)core::PinCurrentThreadToNonSensorCores("CHI_PrevRec");
+    // Isolate BGR->NV12 conversion & disk writes onto background cores {4, 5} so Cores 0/1
+    // stay clear for nvargus-daemon / nvmap-bz / DRQ and Cores 2/3 stay exclusive to CAM0/CAM1.
+    constexpr int kRecBgCores[2] = {4, 5};
+    (void)core::PinCurrentThreadToCores(kRecBgCores, 2U, "CHI_PrevRec");
     // Stay strictly below SCHED_FIFO camera threads (4..10) & nvargus-daemon (nice -5),
     // while running at neutral SCHED_OTHER nice 0 (no +1 CFS weight penalty vs nice 0 CPU stress)
     // so 3-core S3 rapid-zoom recording never drops mid-ramp frames.
     (void)core::DemoteCurrentThreadPriority("CHI_PrevRec", 0, false);
 
     std::FILE* fp = nullptr;
+    int64_t synced_off = 0;
+    int64_t dropped_off = 0;
     {
         std::lock_guard<std::mutex> lk(preview_rec_mtx_);
         fp = preview_rec_fp_;
@@ -2974,20 +3008,24 @@ void DualCameraService::PreviewRecWriterLoop() {
                                : bgr(cv::Rect(0, 0, pf->width & ~1, pf->height & ~1));
         const int ew = bgr_even.cols;
         const int eh = bgr_even.rows;
-        // Reuse pre-allocated preview_rec_i420_ & preview_rec_uv_buf_ (0 runtime mmap/kcompactd0!)
-        cv::cvtColor(bgr_even, preview_rec_i420_, cv::COLOR_BGR2YUV_I420);
-        // Release pooled preview frame slot immediately after BGR->I420 conversion!
-        pf.reset();
-
         const size_t y_bytes = static_cast<size_t>(ew) * static_cast<size_t>(eh);
         const size_t uv_plane_bytes = y_bytes / 4U;
         const size_t uv_total = uv_plane_bytes * 2U;
-        if (preview_rec_uv_buf_.size() != uv_total) {
-            preview_rec_uv_buf_.resize(uv_total);
+        const size_t i420_total = y_bytes + uv_total;
+        // Reuse pre-mapped TransientPageSlabs (0 runtime mmap/munmap, MADV_DONTNEED at stop!)
+        if (!preview_rec_i420_slab_.resize(i420_total) || !preview_rec_i420_slab_.data() ||
+            !preview_rec_uv_slab_.resize(uv_total) || !preview_rec_uv_slab_.data()) {
+            pf.reset();
+            continue;
         }
-        const uint8_t* __restrict__ u_ptr = preview_rec_i420_.data + y_bytes;
+        cv::Mat i420_mat((eh * 3) / 2, ew, CV_8UC1, preview_rec_i420_slab_.data());
+        cv::cvtColor(bgr_even, i420_mat, cv::COLOR_BGR2YUV_I420);
+        // Release pooled preview frame slot immediately after BGR->I420 conversion!
+        pf.reset();
+
+        const uint8_t* __restrict__ u_ptr = i420_mat.data + y_bytes;
         const uint8_t* __restrict__ v_ptr = u_ptr + uv_plane_bytes;
-        uint8_t* __restrict__ uv_dst = preview_rec_uv_buf_.data();
+        uint8_t* __restrict__ uv_dst = preview_rec_uv_slab_.data();
         size_t i = 0;
 #if defined(__aarch64__)
         for (; i + 16U <= uv_plane_bytes; i += 16U) {
@@ -3003,8 +3041,12 @@ void DualCameraService::PreviewRecWriterLoop() {
         }
 
         if (fp) {
-            (void)std::fwrite(preview_rec_i420_.data, 1, y_bytes, fp);
-            (void)std::fwrite(preview_rec_uv_buf_.data(), 1, uv_total, fp);
+            (void)std::fwrite(i420_mat.data, 1, y_bytes, fp);
+            (void)std::fwrite(preview_rec_uv_slab_.data(), 1, uv_total, fp);
+            adapters::outbound::YuvFileStorage::AdviseRollingPageCache(
+                fp, synced_off, dropped_off,
+                adapters::outbound::YuvFileStorage::kDefaultRollingChunkBytes,
+                adapters::outbound::YuvFileStorage::kPreviewRollingPhaseBytes);
             std::lock_guard<std::mutex> lk(preview_rec_mtx_);
             ++preview_rec_frames_;
             preview_rec_w_ = ew;
@@ -3012,17 +3054,14 @@ void DualCameraService::PreviewRecWriterLoop() {
         }
     }
 
-    FinalizePreviewRecording();
+    FinalizePreviewRecording(dropped_off);
 }
 
-void DualCameraService::FinalizePreviewRecording() {
+void DualCameraService::FinalizePreviewRecording(int64_t dropped_off) {
     // Demote during disk page-cache drop & close so finalization never perturbs 60fps pipeline.
     (void)core::DemoteCurrentThreadPriority("CHI_PrevRec", 10, true);
 
     std::FILE* fp = nullptr;
-    std::vector<char> io_buf;
-    cv::Mat i420_buf;
-    std::vector<uint8_t> uv_buf;
     std::string closed_path;
     uint64_t rec_frames = 0;
     int rec_w = 1280;
@@ -3031,27 +3070,26 @@ void DualCameraService::FinalizePreviewRecording() {
         std::lock_guard<std::mutex> lk(preview_rec_mtx_);
         fp = preview_rec_fp_;
         preview_rec_fp_ = nullptr;
-        io_buf.swap(preview_rec_io_buf_);
-        i420_buf = preview_rec_i420_;
-        preview_rec_i420_.release();
-        uv_buf.swap(preview_rec_uv_buf_);
         closed_path = preview_rec_path_;
         rec_frames = preview_rec_frames_;
         rec_w = preview_rec_w_;
         rec_h = preview_rec_h_;
     }
 
-    // Execute DropPageCache + fclose + .meta.txt + scratch reclamation OUTSIDE preview_rec_mtx_
-    // so HTTP status polling (GetLocalPreviewStats) never stalls behind ~200ms page-cache flush!
+    // Execute tail-scoped DropPageCache + fclose + .meta.txt + MADV_DONTNEED OUTSIDE
+    // preview_rec_mtx_ so HTTP polling never stalls and stop-window never acquires mmap_lock WRITE!
     if (fp) {
-        adapters::outbound::YuvFileStorage::DropPageCache(fp);
+        const int64_t kChunk = adapters::outbound::YuvFileStorage::kDefaultRollingChunkBytes;
+        const int64_t tail_off = (dropped_off > kChunk) ? (dropped_off - kChunk) : 0;
+        adapters::outbound::YuvFileStorage::DropPageCache(fp, tail_off);
         std::fclose(fp);
         fp = nullptr;
     }
-    // Reclaim ~2.4MB recording scratch buffers AFTER fclose (setvbuf references io_buf until fclose)
-    std::vector<char>().swap(io_buf);
-    i420_buf.release();
-    std::vector<uint8_t>().swap(uv_buf);
+    // Reclaim ~2.4MB recording scratch physical pages AFTER fclose under mmap_lock READ lock
+    // (0 munmap write-lock contention against 60fps KMD/Argus threads, 0 KB residual PSS!)
+    (void)preview_rec_io_buf_.DontNeed();
+    (void)preview_rec_i420_slab_.DontNeed();
+    (void)preview_rec_uv_slab_.DontNeed();
 
     if (!closed_path.empty() && rec_frames > 0) {
         std::ofstream meta(closed_path + ".meta.txt");
@@ -3166,20 +3204,19 @@ CamResult DualCameraService::SetLocalPreviewRecording(bool enable, std::string* 
 
         {
             std::lock_guard<std::mutex> lk(preview_rec_mtx_);
-            // Pre-allocate & reuse stdio + I420 + UV recording buffers upfront so 60fps
-            // recording never triggers >64KB mmap/munmap churn or wakes kcompactd0!
+            // Pre-map & reuse TransientPageSlab stdio + I420 + UV buffers so 60fps recording
+            // incurs zero mmap/munmap write-lock churn and returns 100% RAM via MADV_DONTNEED!
             constexpr size_t kRecIoBytes = 512U * 1024U;
-            if (preview_rec_io_buf_.size() != kRecIoBytes) {
-                preview_rec_io_buf_.resize(kRecIoBytes);
-            }
             const int pre_w = (wide_profile_.width >= 16) ? (wide_profile_.width & ~1) : 1280;
             const int pre_h = (wide_profile_.height >= 16) ? (wide_profile_.height & ~1) : 720;
-            preview_rec_i420_.create((pre_h * 3) / 2, pre_w, CV_8UC1);
-            const size_t uv_pre = (static_cast<size_t>(pre_w) * static_cast<size_t>(pre_h)) / 2U;
-            if (preview_rec_uv_buf_.size() < uv_pre) {
-                preview_rec_uv_buf_.resize(uv_pre);
+            const size_t y_pre = static_cast<size_t>(pre_w) * static_cast<size_t>(pre_h);
+            const size_t uv_pre = y_pre / 2U;
+            if (preview_rec_io_buf_.resize(kRecIoBytes) && preview_rec_io_buf_.data()) {
+                (void)std::setvbuf(fp, reinterpret_cast<char*>(preview_rec_io_buf_.data()),
+                                   _IOFBF, preview_rec_io_buf_.size());
             }
-            (void)std::setvbuf(fp, preview_rec_io_buf_.data(), _IOFBF, preview_rec_io_buf_.size());
+            (void)preview_rec_i420_slab_.Reserve(y_pre + uv_pre);
+            (void)preview_rec_uv_slab_.Reserve(uv_pre);
             preview_rec_fp_ = fp;
             preview_rec_path_ = path;
             preview_rec_frames_ = 0;

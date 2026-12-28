@@ -47,6 +47,14 @@
         }                                                                      \
     } while (0)
 
+namespace cam::adapters::outbound {
+struct Nv12VideoRecorderTestPeer {
+    static std::unique_lock<std::mutex> LockIoMutex(Nv12VideoRecorder& rec) {
+        return std::unique_lock<std::mutex>(rec.mtx_);
+    }
+};
+}  // namespace cam::adapters::outbound
+
 namespace {
 
 class MockCameraSource final : public cam::ports::ICameraSource {
@@ -9052,6 +9060,560 @@ int main() {
         REQUIRE(std::filesystem::exists(raw_pfx + "_cam0_wide.nv12"));
         REQUIRE(std::filesystem::file_size(raw_pfx + "_cam0_wide.nv12") >= 1280U * 720U * 3U / 2U);
         std::filesystem::remove_all(async_dir, ec);
+    }
+
+    // 67. Item 22: Dual-cam 3A FOV-ROI luma parity & dual-recording jitter optimizations
+    {
+        // 67a. ThreeASyncController: unaligned expected_fov_scale center-FOV crop + aligned [15%..85%]
+        //      overlap sampling with physical stereo offset (scale=2.42, dx=+78.3, dy=-32.9)
+        class Item22Mock3ASource final : public cam::ports::ICameraSource {
+        public:
+            CamResult Open(const cam::domain::CameraProfile& p) override { prof_ = p; open_ = true; return CAM_RESULT_SUCCESS; }
+            CamResult ReadFrame(cam::domain::FrameBuffer&) override { return CAM_RESULT_E_NOT_READY; }
+            CamResult Close() override { open_ = false; return CAM_RESULT_SUCCESS; }
+            bool IsOpen() const override { return open_; }
+            cam::domain::CameraProfile GetActiveProfile() const override { return prof_; }
+            cam::domain::Sensor3ACapability Get3ACapability() const override {
+                cam::domain::Sensor3ACapability c{};
+                c.supports_hw_ae = true;
+                c.supports_hw_awb = true;
+                c.min_exp_ns = 100000ULL;
+                c.max_exp_ns = 16666666ULL;
+                c.min_gain = 1.0f;
+                c.max_gain = 10.625f;
+                c.min_isp_gain = 1.0f;
+                c.max_isp_gain = 8.0f;
+                return c;
+            }
+            CamResult Apply3AControl(const cam::domain::Sensor3AControl&) override { return CAM_RESULT_SUCCESS; }
+        private:
+            cam::domain::CameraProfile prof_{};
+            bool open_{false};
+        };
+
+        auto make_nv12_solid = [](int w, int h, uint8_t yv, uint8_t cb = 128, uint8_t cr = 128) {
+            cam::domain::FrameBuffer fb{};
+            fb.valid = true;
+            fb.format = cam::domain::PixelFormat::NV12;
+            fb.width = w;
+            fb.height = h;
+            fb.stride = w;
+            fb.uv_stride = w;
+            const size_t y_sz = static_cast<size_t>(w) * static_cast<size_t>(h);
+            fb.data.resize(y_sz + y_sz / 2U);
+            std::memset(fb.data.data(), yv, y_sz);
+            uint8_t* uv = fb.data.data() + y_sz;
+            for (size_t i = 0; i < y_sz / 2U; i += 2U) {
+                uv[i] = cb;
+                uv[i + 1U] = cr;
+            }
+            fb.meta.exposure_ns = 10000000ULL;
+            fb.meta.analog_gain = 2.0f;
+            fb.meta.isp_digital_gain = 1.0f;
+            return fb;
+        };
+
+        auto slave3a = std::make_shared<Item22Mock3ASource>();
+        {
+            // Wide has bright periphery (Y=215) + neutral center-FOV (1/2.45x box, Y=120); Tele has Y=120
+            const int w = 640, h = 360;
+            cam::domain::SyncedDualFrame pair{};
+            pair.request_id = 1;
+            pair.wide = make_nv12_solid(w, h, 215);
+            pair.tele = make_nv12_solid(w, h, 120);
+            const int cw = static_cast<int>(w / 2.45f);
+            const int ch = static_cast<int>(h / 2.45f);
+            const int x0 = (w - cw) / 2;
+            const int y0 = (h - ch) / 2;
+            for (int y = y0; y < y0 + ch; ++y) {
+                std::memset(pair.wide.data.data() + static_cast<size_t>(y) * w + x0, 120,
+                            static_cast<size_t>(cw));
+            }
+
+            // Default expected_fov_scale=1.0 samples Wide's full 70% FOV -> large negative y_delta
+            cam::application::ThreeASyncController ctrl_1x(slave3a, cam::domain::ThreeASyncMode::MASTER_SLAVE_ALL);
+            cam::application::ThreeASyncDecision dec_1x{};
+            REQUIRE(CAM_SUCCEEDED(ctrl_1x.ComputeMasterDecision(pair, dec_1x, nullptr)));
+            REQUIRE(dec_1x.y_delta < -40.0f);
+
+            // With expected_fov_scale=2.45, unaligned fallback scales Wide ROI to 0.70/2.45 -> matches Tele!
+            cam::application::ThreeASyncController ctrl_fov(slave3a, cam::domain::ThreeASyncMode::MASTER_SLAVE_ALL);
+            ctrl_fov.SetExpectedFovScale(2.45f);
+            REQUIRE(std::fabs(ctrl_fov.GetExpectedFovScale() - 2.45f) < 1e-3f);
+            cam::application::ThreeASyncDecision dec_fov{};
+            REQUIRE(CAM_SUCCEEDED(ctrl_fov.ComputeMasterDecision(pair, dec_fov, nullptr)));
+            REQUIRE(std::fabs(dec_fov.y_delta) <= 2.0f);
+        }
+
+        {
+            // Stereo-shifted alignment (scale=2.42, dx=+78.3, dy=-32.9) + dark outer 10%..15% Tele rim:
+            // SampleAlignedOverlapYuv must sample Tele [15%..85%] and map to the shifted Wide pixels (Y=116),
+            // ignoring both Wide's geometric center (Y=170) and Tele's outer 5% rim (Y=60).
+            const int w = 1280, h = 720;
+            cam::domain::SyncedDualFrame pair{};
+            pair.request_id = 2;
+            pair.wide = make_nv12_solid(w, h, 170);
+            pair.tele = make_nv12_solid(w, h, 60);  // dark outer rim [0..15%] and [85%..100%]
+            for (int y = (h * 15) / 100; y < (h * 85) / 100; ++y) {
+                const int x0 = (w * 15) / 100;
+                const int x1 = (w * 85) / 100;
+                std::memset(pair.tele.data.data() + static_cast<size_t>(y) * w + x0, 116,
+                            static_cast<size_t>(x1 - x0));
+            }
+            const float s = 2.42f;
+            const float dx = 78.3f;
+            const float dy = -32.9f;
+            // Forward W->T: xt = (w/2) + s*(xw - w/2) + dx  =>  c = w/2*(1-s) + dx
+            const float c = static_cast<float>(w) * 0.5f * (1.0f - s) + dx;
+            const float f = static_cast<float>(h) * 0.5f * (1.0f - s) + dy;
+            cam::domain::SpatialAlignment al{};
+            al.valid = true;
+            al.locked = true;
+            al.scale = s;
+            al.dx = dx;
+            al.dy = dy;
+            al.affine_w2t[0] = s; al.affine_w2t[1] = 0.0f; al.affine_w2t[2] = c;
+            al.affine_w2t[3] = 0.0f; al.affine_w2t[4] = s; al.affine_w2t[5] = f;
+            // Paint Wide pixels mapped from Tele [15%..85%] to Y=116
+            const int wx0 = std::max(0, static_cast<int>(std::floor(((w * 0.15f) - c) / s)) - 2);
+            const int wx1 = std::min(w, static_cast<int>(std::ceil(((w * 0.85f) - c) / s)) + 2);
+            const int wy0 = std::max(0, static_cast<int>(std::floor(((h * 0.15f) - f) / s)) - 2);
+            const int wy1 = std::min(h, static_cast<int>(std::ceil(((h * 0.85f) - f) / s)) + 2);
+            for (int y = wy0; y < wy1; ++y) {
+                std::memset(pair.wide.data.data() + static_cast<size_t>(y) * w + wx0, 116,
+                            static_cast<size_t>(wx1 - wx0));
+            }
+
+            cam::application::ThreeASyncController ctrl_al(slave3a, cam::domain::ThreeASyncMode::MASTER_SLAVE_ALL);
+            cam::application::ThreeASyncDecision dec_al{};
+            REQUIRE(CAM_SUCCEEDED(ctrl_al.ComputeMasterDecision(pair, dec_al, &al)));
+            REQUIRE(std::fabs(dec_al.y_delta) <= 2.0f);
+        }
+
+        // 67b. ColorShadingCorrector::ApplyNv12ToCopy single-pass fused NEON matches ApplyNv12PlanesInPlace
+        //      bit-for-bit on both tight-stride and padded-stride NV12, without mutating src!
+        {
+            const int w = 320, h = 180;
+            const std::string lut_tmp = "/tmp/cam_test_item22_lsc.txt";
+            cam::application::ColorShadingCorrector lsc(lut_tmp);
+            // Build synthetic pink-corner calibration frame
+            auto cal_fb = make_nv12_solid(w, h, 160, 128, 128);
+            uint8_t* uv = cal_fb.data.data() + static_cast<size_t>(w) * h;
+            for (int hy = 0; hy < h / 2; ++hy) {
+                const float dy = (static_cast<float>(hy) / static_cast<float>(h / 2) - 0.5f) * 2.0f;
+                for (int hx = 0; hx < w / 2; ++hx) {
+                    const float dx = (static_cast<float>(hx) / static_cast<float>(w / 2) - 0.5f) * 2.0f;
+                    const float r2 = std::min(1.0f, dx * dx + dy * dy);
+                    uv[static_cast<size_t>(hy) * w + hx * 2] = static_cast<uint8_t>(128 + static_cast<int>(10.0f * r2));
+                    uv[static_cast<size_t>(hy) * w + hx * 2 + 1] = static_cast<uint8_t>(128 + static_cast<int>(24.0f * r2));
+                }
+            }
+            REQUIRE(CAM_SUCCEEDED(lsc.CalibrateFromNv12Frames({cal_fb})));
+            lsc.SetToneParams(4.5f, 1.08f, false);
+            lsc.SetChromaSmoothEnabled(true);
+
+            // Create gradient NV12 frame with both tight and padded stride variants
+            auto tight_src = make_nv12_solid(w, h, 128);
+            for (int y = 0; y < h; ++y) {
+                for (int x = 0; x < w; ++x) {
+                    tight_src.data[static_cast<size_t>(y) * w + x] =
+                        static_cast<uint8_t>(30 + ((x * 3 + y * 5) % 190));
+                }
+            }
+            uint8_t* tuv = tight_src.data.data() + static_cast<size_t>(w) * h;
+            for (int hy = 0; hy < h / 2; ++hy) {
+                for (int hx = 0; hx < w / 2; ++hx) {
+                    tuv[static_cast<size_t>(hy) * w + hx * 2] = static_cast<uint8_t>(110 + (hx % 36));
+                    tuv[static_cast<size_t>(hy) * w + hx * 2 + 1] = static_cast<uint8_t>(112 + (hy % 40));
+                }
+            }
+            const std::vector<uint8_t> orig_copy = tight_src.data;
+
+            // Reference: ApplyNv12PlanesInPlace
+            auto ref_fb = tight_src;
+            REQUIRE(CAM_SUCCEEDED(lsc.ApplyNv12PlanesInPlace(
+                ref_fb.data.data(), w,
+                ref_fb.data.data() + static_cast<size_t>(w) * h, w,
+                w, h, false, 0.0f, 0.0f, 1.0f, 1.0f, true, 1.0f)));
+
+            // Tight-stride single-pass ApplyNv12ToCopy
+            cam::domain::FrameBuffer copy_tight{};
+            REQUIRE(CAM_SUCCEEDED(lsc.ApplyNv12ToCopy(tight_src, copy_tight)));
+            REQUIRE(tight_src.data == orig_copy);  // Zero source mutation!
+            REQUIRE(copy_tight.data == ref_fb.data);
+
+            // Padded-stride (stride=384 > width=320) external-pointer single-pass ApplyNv12ToCopy
+            const int pad_stride = 384;
+            std::vector<uint8_t> pad_y(static_cast<size_t>(pad_stride) * h, 0xA5);
+            std::vector<uint8_t> pad_uv(static_cast<size_t>(pad_stride) * (h / 2), 0x5A);
+            for (int y = 0; y < h; ++y) {
+                std::memcpy(pad_y.data() + static_cast<size_t>(y) * pad_stride,
+                            orig_copy.data() + static_cast<size_t>(y) * w, w);
+            }
+            for (int hy = 0; hy < h / 2; ++hy) {
+                std::memcpy(pad_uv.data() + static_cast<size_t>(hy) * pad_stride,
+                            orig_copy.data() + static_cast<size_t>(w) * h + static_cast<size_t>(hy) * w, w);
+            }
+            cam::domain::FrameBuffer pad_src{};
+            pad_src.valid = true;
+            pad_src.format = cam::domain::PixelFormat::NV12;
+            pad_src.width = w;
+            pad_src.height = h;
+            pad_src.stride = pad_stride;
+            pad_src.uv_stride = pad_stride;
+            pad_src.ext_y_ptr = pad_y.data();
+            pad_src.ext_uv_ptr = pad_uv.data();
+            pad_src.meta = tight_src.meta;
+
+            cam::domain::FrameBuffer copy_pad{};
+            REQUIRE(CAM_SUCCEEDED(lsc.ApplyNv12ToCopy(pad_src, copy_pad)));
+            REQUIRE(copy_pad.data == ref_fb.data);
+
+            // ApplyNv12ToBuffer into TransientPageSlab must be bit-exact with ApplyNv12ToCopy
+            // and reclaim 100% of resident pages via MADV_DONTNEED (zero munmap write-lock).
+            cam::core::TransientPageSlab lsc_slab;
+            const size_t y_bytes = static_cast<size_t>(w) * static_cast<size_t>(h);
+            const size_t nv12_bytes = y_bytes + (y_bytes / 2U);
+            REQUIRE(lsc_slab.resize(nv12_bytes));
+            cam::domain::FrameBuffer view_fb{};
+            REQUIRE(CAM_SUCCEEDED(lsc.ApplyNv12ToBuffer(
+                pad_src, lsc_slab.data(), lsc_slab.data() + y_bytes, view_fb)));
+            REQUIRE(view_fb.HasValidPixels());
+            REQUIRE(view_fb.YPlane() == lsc_slab.data());
+            REQUIRE(view_fb.UvPlane() == lsc_slab.data() + y_bytes);
+            REQUIRE(std::memcmp(lsc_slab.data(), ref_fb.data.data(), nv12_bytes) == 0);
+            REQUIRE(lsc_slab.DontNeed());
+            REQUIRE(cam::core::TransientPageSlab::CountResidentPages(
+                        lsc_slab.data(), lsc_slab.capacity()) == 0U);
+            std::error_code lsc_ec;
+            std::filesystem::remove(lut_tmp, lsc_ec);
+        }
+
+        // 67c. YuvFileStorage::AdviseRollingPageCache two-stage rolling offset progression &
+        //      Nv12VideoRecorder split WriteWideFrame / WriteTeleFrame + atomic telemetry
+        {
+            const std::string rec_dir = "/tmp/cam_test_item22_rec";
+            std::error_code rec_ec;
+            std::filesystem::remove_all(rec_dir, rec_ec);
+            std::filesystem::create_directories(rec_dir, rec_ec);
+
+            const std::string roll_path = rec_dir + "/rolling.bin";
+            std::FILE* fp = std::fopen(roll_path.c_str(), "wb");
+            REQUIRE(fp != nullptr);
+            int64_t synced_off = 0;
+            int64_t dropped_off = 0;
+            constexpr int64_t kChunk = 64LL * 1024LL;
+            std::vector<uint8_t> blk(static_cast<size_t>(kChunk), 0x42);
+
+            // Below threshold -> no advance
+            REQUIRE(std::fwrite(blk.data(), 1, static_cast<size_t>(kChunk / 2), fp) == static_cast<size_t>(kChunk / 2));
+            cam::adapters::outbound::YuvFileStorage::AdviseRollingPageCache(fp, synced_off, dropped_off, kChunk);
+            REQUIRE(synced_off == 0 && dropped_off == 0);
+
+            // Chunk 1 reaches 64KB -> synced_off=64KB, dropped_off=0
+            REQUIRE(std::fwrite(blk.data(), 1, static_cast<size_t>(kChunk / 2), fp) == static_cast<size_t>(kChunk / 2));
+            cam::adapters::outbound::YuvFileStorage::AdviseRollingPageCache(fp, synced_off, dropped_off, kChunk);
+            REQUIRE(synced_off == kChunk && dropped_off == 0);
+
+            // Chunk 2 reaches 128KB -> evicts chunk 1 (dropped_off=64KB), kicks chunk 2 (synced_off=128KB)
+            REQUIRE(std::fwrite(blk.data(), 1, static_cast<size_t>(kChunk), fp) == static_cast<size_t>(kChunk));
+            cam::adapters::outbound::YuvFileStorage::AdviseRollingPageCache(fp, synced_off, dropped_off, kChunk);
+            REQUIRE(synced_off == 2 * kChunk && dropped_off == kChunk);
+
+            // Chunk 3 reaches 192KB -> evicts trailing 2-chunk window (dropped_off=128KB), kicks chunk 3
+            REQUIRE(std::fwrite(blk.data(), 1, static_cast<size_t>(kChunk), fp) == static_cast<size_t>(kChunk));
+            cam::adapters::outbound::YuvFileStorage::AdviseRollingPageCache(fp, synced_off, dropped_off, kChunk);
+            REQUIRE(synced_off == 3 * kChunk && dropped_off == 2 * kChunk);
+            // Tail-scoped DropPageCache from last_dropped_off - kChunk must succeed cleanly
+            cam::adapters::outbound::YuvFileStorage::DropPageCache(fp, dropped_off - kChunk);
+            std::fclose(fp);
+
+            // Staggered initial_phase_bytes (wide/tele/preview phase desynchronization)
+            static_assert(cam::adapters::outbound::YuvFileStorage::kDefaultRollingChunkBytes ==
+                              8LL * 1024LL * 1024LL,
+                          "Default rolling writeback chunk should be 8 MB");
+            static_assert(cam::adapters::outbound::YuvFileStorage::kTeleRollingPhaseBytes > 0 &&
+                              cam::adapters::outbound::YuvFileStorage::kTeleRollingPhaseBytes <
+                                  cam::adapters::outbound::YuvFileStorage::kDefaultRollingChunkBytes,
+                          "Tele phase stagger must lie strictly inside (0, chunk_bytes)");
+            static_assert(cam::adapters::outbound::YuvFileStorage::kPreviewRollingPhaseBytes >
+                              cam::adapters::outbound::YuvFileStorage::kTeleRollingPhaseBytes &&
+                              cam::adapters::outbound::YuvFileStorage::kPreviewRollingPhaseBytes <
+                                  cam::adapters::outbound::YuvFileStorage::kDefaultRollingChunkBytes,
+                          "Preview phase stagger must be distinct from Wide and Tele");
+            {
+                const std::string stag_path = rec_dir + "/staggered.bin";
+                std::FILE* sfp = std::fopen(stag_path.c_str(), "wb");
+                REQUIRE(sfp != nullptr);
+                int64_t s_sync = 0;
+                int64_t s_drop = 0;
+                constexpr int64_t kPhase = 24LL * 1024LL;
+                std::vector<uint8_t> step(static_cast<size_t>(kPhase), 0x33);
+                // First kick fires at initial_phase_bytes (24KB < 64KB)
+                REQUIRE(std::fwrite(step.data(), 1, step.size(), sfp) == step.size());
+                cam::adapters::outbound::YuvFileStorage::AdviseRollingPageCache(
+                    sfp, s_sync, s_drop, kChunk, kPhase);
+                REQUIRE(s_sync == kPhase && s_drop == 0);
+                // Next 24KB (total 48KB, delta 24KB < 64KB) does NOT fire
+                REQUIRE(std::fwrite(step.data(), 1, step.size(), sfp) == step.size());
+                cam::adapters::outbound::YuvFileStorage::AdviseRollingPageCache(
+                    sfp, s_sync, s_drop, kChunk, kPhase);
+                REQUIRE(s_sync == kPhase && s_drop == 0);
+                // Adding 40KB reaches delta 64KB -> drops [0..24KB], kicks [24KB..88KB]
+                std::vector<uint8_t> rem(40U * 1024U, 0x34);
+                REQUIRE(std::fwrite(rem.data(), 1, rem.size(), sfp) == rem.size());
+                cam::adapters::outbound::YuvFileStorage::AdviseRollingPageCache(
+                    sfp, s_sync, s_drop, kChunk, kPhase);
+                REQUIRE(s_sync == kPhase + kChunk && s_drop == kPhase);
+                cam::adapters::outbound::YuvFileStorage::DropPageCache(sfp, s_drop);
+                std::fclose(sfp);
+            }
+
+            // Split WriteWideFrame(..., false) + WriteTeleFrame(..., true, false) + AdviseRollingCache
+            // + TransientPageSlab MADV_DONTNEED cleanup across consecutive Start/Stop cycles
+            cam::adapters::outbound::Nv12VideoRecorder rec;
+            REQUIRE(rec.GetState() == cam::adapters::outbound::Nv12VideoRecorder::State::IDLE);
+            REQUIRE(CAM_SUCCEEDED(rec.Start(rec_dir, 64, 36, 60)));
+            REQUIRE(rec.IsRecording());
+            auto fw = make_nv12_solid(64, 36, 110);
+            auto ft = make_nv12_solid(64, 36, 115);
+            for (int i = 0; i < 5; ++i) {
+                REQUIRE(CAM_SUCCEEDED(rec.WriteWideFrame(fw, false)));
+                REQUIRE(CAM_SUCCEEDED(rec.WriteTeleFrame(ft, true, false)));
+                rec.AdviseRollingCache();
+            }
+            REQUIRE(rec.GetRecordedFrames() == 5U);
+            const std::string pfx = rec.GetOutputPrefix();
+            REQUIRE(CAM_SUCCEEDED(rec.Stop()));
+            REQUIRE(CAM_SUCCEEDED(rec.WaitFinalized(5000)));
+            REQUIRE(rec.GetState() == cam::adapters::outbound::Nv12VideoRecorder::State::IDLE);
+            const size_t exp_bytes = 5U * 64U * 36U * 3U / 2U;
+            REQUIRE(std::filesystem::file_size(pfx + "_cam0_wide.nv12") == exp_bytes);
+            REQUIRE(std::filesystem::file_size(pfx + "_cam1_tele.nv12") == exp_bytes);
+            // Second cycle verifies pre-mapped TransientPageSlab reuse after DontNeed()
+            REQUIRE(CAM_SUCCEEDED(rec.Start(rec_dir, 64, 36, 60)));
+            REQUIRE(CAM_SUCCEEDED(rec.WriteWideFrame(fw, false)));
+            REQUIRE(CAM_SUCCEEDED(rec.WriteTeleFrame(ft, true, false)));
+            rec.AdviseRollingCache();
+            REQUIRE(CAM_SUCCEEDED(rec.Stop()));
+            REQUIRE(CAM_SUCCEEDED(rec.WaitFinalized(5000)));
+            REQUIRE(rec.GetState() == cam::adapters::outbound::Nv12VideoRecorder::State::IDLE);
+            std::filesystem::remove_all(rec_dir, rec_ec);
+        }
+
+        // 67d. EnforceProcessNonKmdAffinity preserves {4, 5} isolation for CHI_VideoRec/CHI_PrevRec/
+        //      CHI_VidFin AND dedicated Core {1} isolation for CHI_PrevRender
+        {
+            const long ncpus = ::sysconf(_SC_NPROCESSORS_ONLN);
+            if (ncpus >= 6) {
+                std::atomic<bool> ready_v{false};
+                std::atomic<bool> ready_p{false};
+                std::atomic<bool> ready_f{false};
+                std::atomic<bool> ready_r{false};
+                std::atomic<bool> check_go{false};
+                std::atomic<bool> ok_v{false};
+                std::atomic<bool> ok_p{false};
+                std::atomic<bool> ok_f{false};
+                std::atomic<bool> ok_r{false};
+
+                auto run_bg = [](const char* name, std::atomic<bool>& ready,
+                                 std::atomic<bool>& go, std::atomic<bool>& ok) {
+                    const int bg_cores[2] = {4, 5};
+                    cam::core::PinCurrentThreadToCores(bg_cores, 2, name);
+                    ready.store(true, std::memory_order_release);
+                    while (!go.load(std::memory_order_acquire)) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    }
+                    cpu_set_t set;
+                    CPU_ZERO(&set);
+                    if (::pthread_getaffinity_np(::pthread_self(), sizeof(set), &set) == 0) {
+                        const bool only_45 = !CPU_ISSET(0, &set) && !CPU_ISSET(1, &set) &&
+                                             !CPU_ISSET(2, &set) && !CPU_ISSET(3, &set) &&
+                                             (CPU_ISSET(4, &set) || CPU_ISSET(5, &set));
+                        ok.store(only_45, std::memory_order_release);
+                    }
+                };
+
+                auto run_prev_render = [](std::atomic<bool>& ready,
+                                          std::atomic<bool>& go, std::atomic<bool>& ok) {
+                    const int pr_core[1] = {cam::core::kPreviewRenderCore};
+                    cam::core::PinCurrentThreadToCores(pr_core, 1, "CHI_PrevRender");
+                    ready.store(true, std::memory_order_release);
+                    while (!go.load(std::memory_order_acquire)) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    }
+                    cpu_set_t set;
+                    CPU_ZERO(&set);
+                    if (::pthread_getaffinity_np(::pthread_self(), sizeof(set), &set) == 0) {
+                        const bool only_c1 = !CPU_ISSET(0, &set) &&
+                                             CPU_ISSET(cam::core::kPreviewRenderCore, &set) &&
+                                             !CPU_ISSET(2, &set) && !CPU_ISSET(3, &set) &&
+                                             !CPU_ISSET(4, &set) && !CPU_ISSET(5, &set);
+                        ok.store(only_c1, std::memory_order_release);
+                    }
+                };
+
+                std::thread tv(run_bg, "CHI_VideoRec", std::ref(ready_v), std::ref(check_go), std::ref(ok_v));
+                std::thread tp(run_bg, "CHI_PrevRec", std::ref(ready_p), std::ref(check_go), std::ref(ok_p));
+                std::thread tf(run_bg, "CHI_VidFin", std::ref(ready_f), std::ref(check_go), std::ref(ok_f));
+                std::thread tr(run_prev_render, std::ref(ready_r), std::ref(check_go), std::ref(ok_r));
+                while (!ready_v.load(std::memory_order_acquire) ||
+                       !ready_p.load(std::memory_order_acquire) ||
+                       !ready_f.load(std::memory_order_acquire) ||
+                       !ready_r.load(std::memory_order_acquire)) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+                (void)cam::core::EnforceProcessNonKmdAffinity();
+                check_go.store(true, std::memory_order_release);
+                tv.join();
+                tp.join();
+                tf.join();
+                tr.join();
+                REQUIRE(ok_v.load(std::memory_order_acquire));
+                REQUIRE(ok_p.load(std::memory_order_acquire));
+                REQUIRE(ok_f.load(std::memory_order_acquire));
+                REQUIRE(ok_r.load(std::memory_order_acquire));
+            }
+        }
+
+        // 67e. Lock-free Nv12VideoRecorder::GetOutputPrefix under simulated 60ms I/O mtx_ contention
+        {
+            const std::string rec_dir = "/tmp/cam_test_item22_fix3_rec";
+            std::error_code rec_ec;
+            std::filesystem::remove_all(rec_dir, rec_ec);
+            std::filesystem::create_directories(rec_dir, rec_ec);
+
+            cam::adapters::outbound::Nv12VideoRecorder rec;
+            REQUIRE(rec.GetOutputPrefix().empty());
+            REQUIRE(CAM_SUCCEEDED(rec.Start(rec_dir, 64, 36, 60)));
+            const std::string expected_prefix = rec.GetOutputPrefix();
+            REQUIRE(!expected_prefix.empty());
+
+            std::atomic<bool> io_lock_held{false};
+            std::atomic<bool> release_io_lock{false};
+            std::thread io_stall_thr([&]() {
+                auto lk = cam::adapters::outbound::Nv12VideoRecorderTestPeer::LockIoMutex(rec);
+                io_lock_held.store(true, std::memory_order_release);
+                const auto hold_until =
+                    std::chrono::steady_clock::now() + std::chrono::milliseconds(60);
+                while (!release_io_lock.load(std::memory_order_acquire) &&
+                       std::chrono::steady_clock::now() < hold_until) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                }
+            });
+            while (!io_lock_held.load(std::memory_order_acquire)) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+
+            // Calling GetOutputPrefix() & status getters while mtx_ is held for 60ms MUST NOT block!
+            const auto t0 = std::chrono::steady_clock::now();
+            const std::string observed_prefix = rec.GetOutputPrefix();
+            const bool is_rec = rec.IsRecording();
+            const auto st = rec.GetState();
+            const uint64_t frames = rec.GetRecordedFrames();
+            const auto elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                                        std::chrono::steady_clock::now() - t0)
+                                        .count();
+            release_io_lock.store(true, std::memory_order_release);
+            io_stall_thr.join();
+
+            REQUIRE(observed_prefix == expected_prefix);
+            REQUIRE(is_rec);
+            REQUIRE(st == cam::adapters::outbound::Nv12VideoRecorder::State::RECORDING);
+            REQUIRE(frames == 0U);
+            REQUIRE(elapsed_us < 10000);  // Must finish far below the 60ms mtx_ hold window
+
+            REQUIRE(CAM_SUCCEEDED(rec.Stop()));
+            REQUIRE(CAM_SUCCEEDED(rec.WaitFinalized(5000)));
+            REQUIRE(rec.GetOutputPrefix() == expected_prefix);
+            std::filesystem::remove_all(rec_dir, rec_ec);
+        }
+
+        // 67f. DRQ_Worker* affinity excludes Core 1 (CHI_PrevRender) & Cores 2/3,
+        //      BACKGROUND jobs (ZoomSatAlign::Seq2) narrow to {4, 5}, and
+        //      EnforceProcessNonKmdAffinity preserves {0, 4, 5} for DRQ_Worker*
+        {
+            const long ncpus = ::sysconf(_SC_NPROCESSORS_ONLN);
+            if (ncpus >= 6) {
+                cam::core::DeferredRequestQueue drq("TestDRQ_Fix3", 2, 1);
+                REQUIRE(CAM_SUCCEEDED(drq.Start()));
+
+                auto check_drq_normal_mask = []() -> bool {
+                    cpu_set_t set;
+                    CPU_ZERO(&set);
+                    if (::pthread_getaffinity_np(::pthread_self(), sizeof(set), &set) != 0) {
+                        return false;
+                    }
+                    return !CPU_ISSET(cam::core::kPreviewRenderCore, &set) &&
+                           !CPU_ISSET(2, &set) && !CPU_ISSET(3, &set) &&
+                           CPU_ISSET(0, &set) && CPU_ISSET(4, &set) && CPU_ISSET(5, &set);
+                };
+
+                auto check_drq_bg_mask = []() -> bool {
+                    cpu_set_t set;
+                    CPU_ZERO(&set);
+                    if (::pthread_getaffinity_np(::pthread_self(), sizeof(set), &set) != 0) {
+                        return false;
+                    }
+                    return !CPU_ISSET(0, &set) &&
+                           !CPU_ISSET(cam::core::kPreviewRenderCore, &set) &&
+                           !CPU_ISSET(2, &set) && !CPU_ISSET(3, &set) &&
+                           CPU_ISSET(4, &set) && CPU_ISSET(5, &set);
+                };
+
+                // 1) NORMAL job runs strictly on {0, 4, 5} (never Core 1 or Cores 2/3)
+                std::atomic<bool> norm_ok{false};
+                auto f1 = std::make_shared<cam::core::CamFence>(1ULL, "fix3_norm1");
+                cam::core::DrqWorkItem item1{};
+                item1.request_id = 1;
+                item1.node_name = "Fix3Norm1";
+                item1.signal_fence = f1;
+                item1.priority = cam::core::NodePriority::NORMAL;
+                item1.work_fn = [&]() {
+                    norm_ok.store(check_drq_normal_mask(), std::memory_order_release);
+                    return CAM_RESULT_SUCCESS;
+                };
+                REQUIRE(CAM_SUCCEEDED(drq.Submit(std::move(item1))));
+                REQUIRE(CAM_SUCCEEDED(f1->Wait(2000)));
+                REQUIRE(norm_ok.load(std::memory_order_acquire));
+
+                // 2) BACKGROUND job (ZoomSatAlign::Seq2 tier) narrows strictly to {4, 5}
+                std::atomic<bool> bg_ok{false};
+                auto f2 = std::make_shared<cam::core::CamFence>(2ULL, "fix3_bg");
+                cam::core::DrqWorkItem item2{};
+                item2.request_id = 2;
+                item2.node_name = "Fix3BgOrb";
+                item2.signal_fence = f2;
+                item2.priority = cam::core::NodePriority::BACKGROUND;
+                item2.detached = true;
+                item2.work_fn = [&]() {
+                    bg_ok.store(check_drq_bg_mask(), std::memory_order_release);
+                    return CAM_RESULT_SUCCESS;
+                };
+                REQUIRE(CAM_SUCCEEDED(drq.Submit(std::move(item2))));
+                REQUIRE(CAM_SUCCEEDED(f2->Wait(2000)));
+                REQUIRE(bg_ok.load(std::memory_order_acquire));
+
+                // 3) Process-wide EnforceProcessNonKmdAffinity preserves DRQ_Worker* {0, 4, 5}
+                (void)cam::core::EnforceProcessNonKmdAffinity();
+                std::atomic<bool> post_sweep_ok{false};
+                auto f3 = std::make_shared<cam::core::CamFence>(3ULL, "fix3_norm2");
+                cam::core::DrqWorkItem item3{};
+                item3.request_id = 3;
+                item3.node_name = "Fix3Norm2";
+                item3.signal_fence = f3;
+                item3.priority = cam::core::NodePriority::NORMAL;
+                item3.work_fn = [&]() {
+                    post_sweep_ok.store(check_drq_normal_mask(), std::memory_order_release);
+                    return CAM_RESULT_SUCCESS;
+                };
+                REQUIRE(CAM_SUCCEEDED(drq.Submit(std::move(item3))));
+                REQUIRE(CAM_SUCCEEDED(f3->Wait(2000)));
+                REQUIRE(post_sweep_ok.load(std::memory_order_acquire));
+
+                REQUIRE(CAM_SUCCEEDED(drq.Stop()));
+            }
+        }
     }
 
     std::cout << "[test_camera_core] ALL TESTS PASSED!\n";

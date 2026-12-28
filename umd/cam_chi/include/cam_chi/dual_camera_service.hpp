@@ -577,7 +577,7 @@ private:
     void VideoWriterLoop();
     void PreviewRenderLoop();
     void PreviewRecWriterLoop();
-    void FinalizePreviewRecording();
+    void FinalizePreviewRecording(int64_t dropped_off);
     void JoinAllRecordingWorkers();
     CamResult RenderFullResPreviewForFrame(std::shared_ptr<domain::SyncedDualFrame> frame,
                                            float cur_zoom,
@@ -620,6 +620,7 @@ private:
     mutable std::mutex video_rec_state_mtx_;
     std::condition_variable video_rec_idle_cv_;
     std::thread video_writer_thread_;
+    core::TransientPageSlab video_rec_tele_lsc_slab_;
 
     // CamX In-Flight Request Queue (Pipeline Depth = 4)
     mutable std::mutex inflight_mtx_;
@@ -719,9 +720,9 @@ private:
     std::thread preview_rec_thread_;
     mutable std::mutex preview_rec_mtx_;
     std::FILE* preview_rec_fp_{nullptr};
-    std::vector<char> preview_rec_io_buf_;
-    cv::Mat preview_rec_i420_;
-    std::vector<uint8_t> preview_rec_uv_buf_;
+    core::TransientPageSlab preview_rec_io_buf_;
+    core::TransientPageSlab preview_rec_i420_slab_;
+    core::TransientPageSlab preview_rec_uv_slab_;
     std::string preview_rec_path_;
     uint64_t preview_rec_frames_{0};
     int preview_rec_w_{0};

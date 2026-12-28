@@ -807,6 +807,75 @@ class TestAtomicStagesOffline(unittest.TestCase):
             self.assertEqual(res_dark["verdict"], "FAIL")
             self.assertFalse(res_dark["metrics"]["checks"]["dual_pair_luma_within_thresh"])
 
+    def test_stage_iq_offline_orb_aligned_overlap_compensates_stereo_offset(self):
+        # Reproduce physical dual-cam stereo offset (scale=2.42, dx=+40, dy=-18 at 640x360):
+        # Wide has a bright block at geometric center (Y~190) and a neutral textured scene (~116)
+        # at the shifted optical axis actually imaged by Tele. Naive center_fov_roi false-fails
+        # (|d_mean_y| > 5), while ORB aligned overlap locks and PASSES; real Tele darkening FAILS.
+        w, h = 640, 360
+        rng = np.random.default_rng(42)
+        wide_bgr = np.full((h, w, 3), 116, dtype=np.uint8)
+        # Add structured high-contrast texture grid across the scene for stable ORB keypoints
+        for gy in range(16, h - 16, 20):
+            for gx in range(16, w - 16, 20):
+                val = int(rng.integers(75, 160))
+                sz = int(rng.integers(5, 10))
+                cv2.rectangle(wide_bgr, (gx, gy), (gx + sz, gy + sz), (val, val, val), -1)
+        # Forward W->T affine with physical stereo shift (dx=+70px, dy=-25px, scale=2.42x)
+        scale = 2.42
+        dx, dy = 70.0, -25.0
+        tx = w * 0.5 * (1.0 - scale) + dx
+        ty = h * 0.5 * (1.0 - scale) + dy
+        M = np.array([[scale, 0.0, tx], [0.0, scale, ty]], dtype=np.float32)
+
+        # Brighten Wide's right band x in [386..430] (inside naive center_fov_roi [228..411],
+        # outside Tele's shifted 70% ROI [198..384]) so naive center_fov_roi has |d_mean_y| > 8.
+        wide_bgr[125:235, 386:430] = (235, 235, 235)
+        tele_bgr = cv2.warpAffine(wide_bgr, M, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT)
+
+        def _bgr_to_nv12(bgr_img: np.ndarray) -> bytes:
+            i420 = cv2.cvtColor(bgr_img, cv2.COLOR_BGR2YUV_I420).reshape(-1)
+            y_sz = w * h
+            uv_sz = y_sz // 4
+            u = i420[y_sz : y_sz + uv_sz].reshape(h // 2, w // 2)
+            v = i420[y_sz + uv_sz : y_sz + 2 * uv_sz].reshape(h // 2, w // 2)
+            uv = np.empty((h // 2, w), dtype=np.uint8)
+            uv[:, 0::2] = u
+            uv[:, 1::2] = v
+            return np.concatenate([i420[:y_sz], uv.reshape(-1)]).tobytes()
+
+        with tempfile.TemporaryDirectory() as td:
+            pfx = os.path.join(td, "stereo_pair")
+            w_path = f"{pfx}_cam0_wide.nv12"
+            t_path = f"{pfx}_cam1_tele.nv12"
+            with open(w_path, "wb") as f:
+                f.write(_bgr_to_nv12(wide_bgr) * 12)
+            with open(t_path, "wb") as f:
+                f.write(_bgr_to_nv12(tele_bgr) * 12)
+            for p in (w_path, t_path):
+                with open(p + ".meta.txt", "w", encoding="utf-8") as fm:
+                    fm.write(f"width={w}\nheight={h}\nfps=60\nformat=NV12\n")
+
+            res_ok = stage_iq_offline.run(CtsContext(dual_raw_prefix=pfx))
+            validate_case_result(res_ok)
+            self.assertEqual(res_ok["verdict"], "PASS", res_ok["metrics"])
+            pd = res_ok["metrics"]["pair_color_diff"]
+            self.assertEqual(pd["alignment_mode"], "orb_aligned_overlap")
+            self.assertLessEqual(abs(pd["d_mean_y"]), 2.5)
+            self.assertIn("orb_alignment", pd)
+            self.assertGreaterEqual(pd["orb_alignment"]["inliers"], 12)
+            self.assertIn("center_fov_roi_ref", pd)
+            self.assertGreater(abs(pd["center_fov_roi_ref"]["d_mean_y"]), 5.0)
+
+            # Real Tele exposure mismatch (-16 luma) must still FAIL under ORB alignment
+            dark_tele_bgr = np.clip(tele_bgr.astype(np.int16) - 16, 0, 255).astype(np.uint8)
+            dark_tele_path = os.path.join(td, f"dark_stereo_tele_{w}x{h}_60fps.nv12")
+            with open(dark_tele_path, "wb") as f:
+                f.write(_bgr_to_nv12(dark_tele_bgr) * 12)
+            res_dark = stage_iq_offline.run(CtsContext(wide_nv12=w_path, tele_nv12=dark_tele_path))
+            self.assertEqual(res_dark["verdict"], "FAIL")
+            self.assertFalse(res_dark["metrics"]["checks"]["dual_pair_luma_within_thresh"])
+
 
 class TestCtsRunnerAndCompat(unittest.TestCase):
     def test_runner_list_and_all_dry_run_and_single_case(self):

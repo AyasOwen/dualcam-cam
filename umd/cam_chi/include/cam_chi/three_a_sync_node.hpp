@@ -75,6 +75,10 @@ public:
     domain::ThreeASyncMode GetMode() const noexcept;
     void SetMaxSlewEvPerStep(float max_ev);
     void SetInitialSensRatio(float ratio);
+    void SetExpectedFovScale(float scale) noexcept;
+    float GetExpectedFovScale() const noexcept {
+        return expected_fov_scale_.load(std::memory_order_relaxed);
+    }
     void SetInitialWbTrim(float r_trim, float b_trim);
     void SetPreferExposureOverIspGain(bool enable);
     bool IsPreferExposureOverIspGain() const noexcept {
@@ -183,6 +187,7 @@ private:
     std::atomic<domain::ThreeASyncMode> mode_;
     std::atomic<bool> prefer_exp_over_isp_gain_{true};
     std::atomic<float> slave_sat_gain_{1.00f};
+    std::atomic<float> expected_fov_scale_{1.00f};
 
     mutable std::mutex mtx_;
     bool hw_locked_{false};

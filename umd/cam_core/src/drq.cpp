@@ -519,14 +519,21 @@ void DeferredRequestQueue::EnqueueReady(const std::shared_ptr<PendingEntry>& ent
 void DeferredRequestQueue::WorkerLoop(size_t worker_idx) {
     char tname[16];
     std::snprintf(tname, sizeof(tname), "DRQ_Worker%zu", worker_idx);
-    // Isolate DRQ workers off dedicated 60fps sensor cores (Core 2=CAM0, Core 3=CAM1)
-    (void)PinCurrentThreadToNonSensorCores(tname);
+    // Isolate DRQ workers off dedicated 60fps sensor cores (Core 2=CAM0, Core 3=CAM1) AND
+    // off dedicated preview render Core 1 (CHI_PrevRender), leaving {0, 4, 5} on 6-core Orin Nano.
+    const long ncpu = ::sysconf(_SC_NPROCESSORS_ONLN);
+    if (ncpu >= 6) {
+        constexpr int kDrqCores[3] = {0, 4, 5};
+        (void)PinCurrentThreadToCores(kDrqCores, 3U, tname);
+    } else {
+        (void)PinCurrentThreadToNonSensorCores(tname);
+    }
     // Elevate DRQ workers above SCHED_OTHER CPU stress (below KMD=10 and CHI_ResultPipe=8,
-    // above CHI_PrevRender=4). Heavy BACKGROUND jobs (e.g. ZoomSatAlign::Seq2 ORB) temporarily
-    // yield out of SCHED_FIFO so they NEVER preempt nvargus-daemon or delay capture/ISP delivery!
+    // above CHI_PrevRender=4). Heavy BACKGROUND jobs (e.g. ZoomSatAlign::Seq2 ORB) dynamically
+    // check live policy and yield out of SCHED_FIFO + narrow to {4, 5} so they NEVER preempt
+    // CHI_PrevRender (Core 1), nvmap-bz/Argus (Core 0), or KMD capture (Cores 2/3)!
     constexpr int kDrqFifoPrio = kDrqWorkerFifoPrio;
-    const bool is_rt_worker =
-        (ElevateCurrentThreadPriority(tname, kDrqFifoPrio, -12) == ThreadSchedResult::kRtFifoApplied);
+    (void)ElevateCurrentThreadPriority(tname, kDrqFifoPrio, -12);
 
     while (running_.load(std::memory_order_relaxed)) {
         std::shared_ptr<PendingEntry> entry;
@@ -578,23 +585,48 @@ void DeferredRequestQueue::WorkerLoop(size_t worker_idx) {
                                 static_cast<unsigned long long>(entry->request_id),
                                 entry->last_blocker.c_str());
             struct ScopedBgSchedYield {
-                bool active{false};
-                int restore_prio{0};
-                ScopedBgSchedYield(bool enable, int prio) : active(enable), restore_prio(prio) {
-                    if (active) {
-                        struct sched_param sp{};
-                        sp.sched_priority = 0;
-                        (void)::pthread_setschedparam(::pthread_self(), SCHED_OTHER, &sp);
+                bool sched_yielded{false};
+                int saved_pol{SCHED_OTHER};
+                struct sched_param saved_sp{};
+                bool affinity_narrowed{false};
+                cpu_set_t saved_cpuset{};
+                explicit ScopedBgSchedYield(bool enable_bg, bool six_plus_cores) {
+                    if (!enable_bg) return;
+                    // Dynamically inspect live scheduling policy so threads promoted externally
+                    // (e.g. CameraRtGuard SCHED_FIFO=6) still yield cleanly for BACKGROUND ORB work.
+                    if (::pthread_getschedparam(::pthread_self(), &saved_pol, &saved_sp) == 0 &&
+                        (saved_pol == SCHED_FIFO || saved_pol == SCHED_RR)) {
+                        struct sched_param other_sp{};
+                        other_sp.sched_priority = 0;
+                        if (::pthread_setschedparam(::pthread_self(), SCHED_OTHER, &other_sp) == 0) {
+                            sched_yielded = true;
+                        }
+                    }
+                    // Narrow heavy BACKGROUND compute (ZoomSatAlign::Seq2) onto {4, 5} so Core 0
+                    // stays clear for nvmap-bz/Argus, Core 1 stays exclusive to CHI_PrevRender,
+                    // and Cores 2/3 stay isolated for CAM0/CAM1.
+                    if (six_plus_cores) {
+                        CPU_ZERO(&saved_cpuset);
+                        if (::pthread_getaffinity_np(::pthread_self(), sizeof(saved_cpuset), &saved_cpuset) == 0) {
+                            cpu_set_t bg_set;
+                            CPU_ZERO(&bg_set);
+                            CPU_SET(4, &bg_set);
+                            CPU_SET(5, &bg_set);
+                            if (::pthread_setaffinity_np(::pthread_self(), sizeof(bg_set), &bg_set) == 0) {
+                                affinity_narrowed = true;
+                            }
+                        }
                     }
                 }
                 ~ScopedBgSchedYield() {
-                    if (active) {
-                        struct sched_param sp{};
-                        sp.sched_priority = restore_prio;
-                        (void)::pthread_setschedparam(::pthread_self(), SCHED_FIFO, &sp);
+                    if (affinity_narrowed) {
+                        (void)::pthread_setaffinity_np(::pthread_self(), sizeof(saved_cpuset), &saved_cpuset);
+                    }
+                    if (sched_yielded) {
+                        (void)::pthread_setschedparam(::pthread_self(), saved_pol, &saved_sp);
                     }
                 }
-            } bg_yield(is_bg && is_rt_worker, kDrqFifoPrio);
+            } bg_yield(is_bg, ncpu >= 6);
             if (CAM_FAILED(entry->dep_error) && !entry->run_on_dep_error) {
                 res = entry->dep_error;
             } else if (entry->work_fn) {
