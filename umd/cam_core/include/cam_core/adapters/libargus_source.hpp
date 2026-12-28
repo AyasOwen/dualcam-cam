@@ -151,6 +151,7 @@ public:
     CamResult Apply3AControl(const domain::Sensor3AControl& ctrl) override;
     void SetInitial3ASeed(const domain::Sensor3AControl& seed, bool enable) override;
     CamResult SetExposureCompensation(float ev) override;
+    CamResult SetAeLock(bool locked) override;
     CamResult SetAeRegion(float norm_x, float norm_y, float box_size, float weight) override;
     CamResult ResetAeRegion() override;
     CamResult SetIspTuning(float denoise_strength, float edge_enhance_strength) override;

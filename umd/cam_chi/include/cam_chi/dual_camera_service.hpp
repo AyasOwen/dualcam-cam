@@ -66,6 +66,11 @@ struct LocalPreviewFrame {
     bool has_wide{false};
     bool has_tele{false};
     bool center_fusion{false};
+    uint64_t sof_ts_us{0};
+    domain::CameraId active_camera{domain::CameraId::WIDE};
+    domain::FrameMetadata primary_meta{};
+    float active_ev_offset{0.0f};
+    bool ae_locked{false};
     std::vector<uint8_t> bgr_data;
 };
 
@@ -404,6 +409,7 @@ class DualCameraService {
 public:
     static constexpr size_t kDefaultPipelineDepth = 4;
     using ResultCallback = std::function<void(const domain::CaptureResult&)>;
+    using PreviewFrameCallback = std::function<void(const std::shared_ptr<const LocalPreviewFrame>&)>;
 
     DualCameraService(std::shared_ptr<ports::ICameraSource> wide_source,
                       std::shared_ptr<ports::ICameraSource> tele_source,
@@ -426,6 +432,8 @@ public:
 
     // Optional external result observer (called asynchronously on CHI_ResultPipe)
     void SetResultCallback(ResultCallback cb);
+    // Optional finished 1280x720 preview observer (called asynchronously on CHI_PrevRender)
+    void SetPreviewFrameCallback(PreviewFrameCallback cb);
 
     size_t InFlightCount() const;
 
@@ -473,6 +481,12 @@ public:
     CamResult SetAeRegion(float norm_x, float norm_y, float box_size = 0.20f, float weight = 1.0f,
                           int target_cam = -1);  // -1=auto(master), 0=WIDE, 1=TELE
     CamResult ResetAeRegion();
+    CamResult SetAeLock(bool locked);
+    bool IsAeLocked() const noexcept { return ae_locked_.load(std::memory_order_acquire); }
+    CamResult SetExposureCompensation(float ev);
+    float GetExposureCompensation() const noexcept {
+        return manual_ev_offset_.load(std::memory_order_acquire);
+    }
     domain::SceneState GetSceneState() const;
 
     // Sub-Plan C: Zero-Copy ZSL + Adaptive AEB 3-Frame Mertens HDR Capture
@@ -516,8 +530,13 @@ public:
     bool IsLocalPreviewDemand() const noexcept;
     CamResult GetLatestPreviewFrame(LocalPreviewFrame& out_frame) const;
     CamResult SetLocalPreviewRecording(bool enable, std::string* out_path = nullptr);
+    CamResult SetLocalPreviewRecording(bool enable, std::string* out_path,
+                                       const std::string& output_dir_override);
     CamResult WaitLocalPreviewRecordingFinalized(uint32_t timeout_ms = 5000);
     LocalPreviewStats GetLocalPreviewStats() const;
+    uint64_t GetPreviewHandoffDroppedCount() const noexcept {
+        return preview_handoff_q_.DroppedCount();
+    }
 
     domain::OverrideSettings GetCurrentSettings() const;
     domain::SyncStats GetSyncStats() const;
@@ -610,6 +629,12 @@ private:
 
     mutable std::mutex cb_mtx_;
     ResultCallback result_cb_;
+    std::atomic<bool> has_preview_frame_cb_{false};
+    mutable std::mutex preview_cb_mtx_;
+    PreviewFrameCallback preview_frame_cb_;
+    std::atomic<bool> ae_locked_{false};
+    std::atomic<bool> has_manual_ev_{false};
+    std::atomic<float> manual_ev_offset_{0.0f};
 
     mutable std::mutex format_mtx_;
     std::mutex reconfig_mtx_;

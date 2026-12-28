@@ -1,0 +1,448 @@
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <iostream>
+#include <limits>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "cam_chi/dual_camera_service.hpp"
+#include "cam_core/adapters/opencv_frame_composer.hpp"
+#include "cam_core/adapters/txt_config_provider.hpp"
+#include "cam_core/ports/camera_ports.hpp"
+#include "cam_sdk_instance.hpp"
+
+#define REQUIRE(cond)                                                                      \
+    do {                                                                                   \
+        if (!(cond)) {                                                                     \
+            std::cerr << "[test_cam_sdk_integration] FAIL at " << __FILE__ << ":"          \
+                      << __LINE__ << ": " << #cond << "\n";                                \
+            return 1;                                                                      \
+        }                                                                                  \
+    } while (0)
+
+namespace {
+
+class MockSdkCameraSource final : public cam::ports::ICameraSource {
+public:
+    MockSdkCameraSource(cam::domain::CameraId cid, bool fail_open = false)
+        : cid_(cid), fail_open_(fail_open) {}
+
+    CamResult Open(const cam::domain::CameraProfile& p) override {
+        if (fail_open_) {
+            return CAM_RESULT_E_IO;
+        }
+        std::lock_guard<std::mutex> lk(mtx_);
+        prof_ = p;
+        const size_t y_bytes = static_cast<size_t>(p.width) * static_cast<size_t>(p.height);
+        tmpl_.valid = true;
+        tmpl_.camera_id = cid_;
+        tmpl_.format = cam::domain::PixelFormat::NV12;
+        tmpl_.width = p.width;
+        tmpl_.height = p.height;
+        tmpl_.stride = p.width;
+        tmpl_.uv_stride = p.width;
+        tmpl_.data.assign(y_bytes + y_bytes / 2U, 128U);
+        std::memset(tmpl_.data.data(), (cid_ == cam::domain::CameraId::WIDE) ? 140 : 110, y_bytes);
+        open_.store(true, std::memory_order_release);
+        return CAM_RESULT_SUCCESS;
+    }
+
+    CamResult ReadFrame(cam::domain::FrameBuffer& out) override {
+        if (!open_.load(std::memory_order_acquire)) {
+            return CAM_RESULT_E_NOT_READY;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(8));
+        std::lock_guard<std::mutex> lk(mtx_);
+        out = tmpl_;
+        out.camera_id = cid_;
+        out.seq = ++seq_;
+        out.sof_ts_us = 5000000ULL + out.seq * 16667ULL;
+        out.eof_ts_us = out.sof_ts_us + 800ULL;
+        out.meta.exposure_ns = 10000000ULL;
+        out.meta.analog_gain = 2.5f;
+        out.meta.isp_digital_gain = 1.25f;
+        out.meta.scene_lux = 320.0f;
+        out.meta.awb_gains[0] = 1.8f;
+        out.meta.awb_gains[1] = 1.0f;
+        out.meta.awb_gains[2] = 1.0f;
+        out.meta.awb_gains[3] = 1.4f;
+        out.meta.awb_cct = 5200u;
+        out.meta.awb_valid = true;
+        return CAM_RESULT_SUCCESS;
+    }
+
+    CamResult Close() override {
+        open_.store(false, std::memory_order_release);
+        return CAM_RESULT_SUCCESS;
+    }
+
+    bool IsOpen() const override { return open_.load(std::memory_order_acquire); }
+
+    cam::domain::CameraProfile GetActiveProfile() const override {
+        std::lock_guard<std::mutex> lk(mtx_);
+        return prof_;
+    }
+
+    CamResult SetExposureCompensation(float ev) override {
+        last_ev_.store(ev, std::memory_order_release);
+        ev_calls_.fetch_add(1, std::memory_order_relaxed);
+        return CAM_RESULT_SUCCESS;
+    }
+
+    CamResult SetAeLock(bool locked) override {
+        last_ae_lock_.store(locked, std::memory_order_release);
+        ae_lock_calls_.fetch_add(1, std::memory_order_relaxed);
+        return CAM_RESULT_SUCCESS;
+    }
+
+    CamResult SetAeRegion(float nx, float ny, float box, float w) override {
+        (void)nx;
+        (void)ny;
+        (void)box;
+        (void)w;
+        ae_roi_calls_.fetch_add(1, std::memory_order_relaxed);
+        return CAM_RESULT_SUCCESS;
+    }
+
+    CamResult ResetAeRegion() override {
+        ae_roi_reset_calls_.fetch_add(1, std::memory_order_relaxed);
+        return CAM_RESULT_SUCCESS;
+    }
+
+    std::atomic<float> last_ev_{0.0f};
+    std::atomic<int> ev_calls_{0};
+    std::atomic<bool> last_ae_lock_{false};
+    std::atomic<int> ae_lock_calls_{0};
+    std::atomic<int> ae_roi_calls_{0};
+    std::atomic<int> ae_roi_reset_calls_{0};
+
+private:
+    cam::domain::CameraId cid_;
+    bool fail_open_{false};
+    mutable std::mutex mtx_;
+    cam::domain::CameraProfile prof_{};
+    cam::domain::FrameBuffer tmpl_{};
+    std::atomic<bool> open_{false};
+    uint64_t seq_{0};
+};
+
+class MockKmd final : public cam::ports::IKmdControl {
+public:
+    CamResult ApplyMasks(uint32_t, uint32_t) override { return CAM_RESULT_SUCCESS; }
+};
+
+std::string FindOverrideConfigPath() {
+    if (std::filesystem::exists("config/cam_override_settings.txt")) {
+        return "config/cam_override_settings.txt";
+    }
+    if (std::filesystem::exists("../config/cam_override_settings.txt")) {
+        return "../config/cam_override_settings.txt";
+    }
+    return "config/cam_override_settings.txt";
+}
+
+}  // namespace
+
+int main() {
+    // 1. Validate DISPLAY premise hygiene helper
+    {
+        REQUIRE(!cam::sdk::CamSdkInstance::ShouldUnsetDisplay(nullptr));
+        REQUIRE(!cam::sdk::CamSdkInstance::ShouldUnsetDisplay(""));
+        REQUIRE(cam::sdk::CamSdkInstance::ShouldUnsetDisplay("localhost:10.0"));
+        REQUIRE(cam::sdk::CamSdkInstance::ShouldUnsetDisplay("192.168.1.5:0.0"));
+        REQUIRE(cam::sdk::CamSdkInstance::ShouldUnsetDisplay(":999"));
+        REQUIRE(cam::sdk::CamSdkInstance::ShouldUnsetDisplay(":bad"));
+    }
+
+    // 2. White-box SdkNv12FramePool: fixed small pool, Drop-Oldest, max_in_flight, fail-closed release
+    {
+        cam::sdk::SdkNv12FramePool pool(1280u, 720u, 2u);
+        REQUIRE(pool.MaxInFlight() == 2u);
+        REQUIRE(pool.SlotCount() == 4u);  // max_in_flight + 2
+        pool.Arm();
+
+        auto push_frame = [&](uint64_t sof_ns, uint8_t y_val) -> uint64_t {
+            auto* slot = pool.AcquireProducerSlot();
+            if (!slot) return 0ULL;
+            if (!cam::sdk::SdkNv12FramePool::EnsureCpuNv12Buffer(*slot, 1280u, 720u)) {
+                pool.AbortProducerSlot(slot);
+                return 0ULL;
+            }
+            std::memset(slot->nv12_buf.data(), y_val, 1280U * 720U);
+            slot->desc.tsc_sof_ns = sof_ns;
+            return pool.PublishProducerSlot(slot);
+        };
+
+        // Empty non-blocking borrow returns NOT_READY
+        cam_sdk_frame_t f0{};
+        REQUIRE(pool.Borrow(0u, &f0) == CAM_SDK_E_NOT_READY);
+
+        // Push 6 frames without borrowing -> 5 Drop-Oldest evictions, latest frame is #6
+        for (uint64_t i = 1; i <= 6; ++i) {
+            REQUIRE(push_frame(i * 16667000ULL, static_cast<uint8_t>(100 + i)) == i);
+        }
+        uint64_t deliv = 0, dropped = 0;
+        uint32_t infl = 0, max_infl = 0;
+        pool.SnapshotStats(deliv, dropped, infl, max_infl);
+        REQUIRE(deliv == 6ULL);
+        REQUIRE(dropped == 5ULL);
+        REQUIRE(infl == 0u);
+        REQUIRE(max_infl == 2u);
+
+        // Borrow #1 -> gets latest frame #6
+        cam_sdk_frame_t b1{};
+        REQUIRE(pool.Borrow(0u, &b1) == CAM_SDK_OK);
+        REQUIRE(b1.frame_seq == 6ULL);
+        REQUIRE(b1.y_plane != nullptr && b1.y_plane[0] == 106u);
+        REQUIRE(b1.uv_plane == b1.y_plane + 1280U * 720U);
+        REQUIRE(b1.dmabuf_fd == -1);
+
+        // Push #7 & Borrow #2 -> hits max_in_flight == 2
+        REQUIRE(push_frame(7ULL * 16667000ULL, 107u) == 7ULL);
+        cam_sdk_frame_t b2{};
+        REQUIRE(pool.Borrow(0u, &b2) == CAM_SDK_OK);
+        REQUIRE(b2.frame_seq == 7ULL);
+
+        // Push #8, #9, #10 while max_in_flight=2 borrowed -> producer NEVER blocks, drops #8 and #9
+        REQUIRE(push_frame(8ULL * 16667000ULL, 108u) == 8ULL);
+        REQUIRE(push_frame(9ULL * 16667000ULL, 109u) == 9ULL);
+        REQUIRE(push_frame(10ULL * 16667000ULL, 110u) == 10ULL);
+        // Borrow #3 must fail-closed with CAM_SDK_E_BUSY
+        cam_sdk_frame_t b3{};
+        REQUIRE(pool.Borrow(0u, &b3) == CAM_SDK_E_BUSY);
+
+        // Verify borrowed buffers b1 & b2 were NEVER overwritten by producer!
+        REQUIRE(b1.y_plane[0] == 106u);
+        REQUIRE(b2.y_plane[0] == 107u);
+
+        // Wrong struct_size on borrow/release -> ABI mismatch
+        cam_sdk_frame_t bad_sz{};
+        bad_sz.struct_size = 12u;
+        REQUIRE(pool.Borrow(0u, &bad_sz) == CAM_SDK_E_ABI_MISMATCH);
+        REQUIRE(pool.Release(&bad_sz) == CAM_SDK_E_ABI_MISMATCH);
+
+        // Release b1 -> double-release fails closed; b3 now borrows latest #10
+        REQUIRE(pool.Release(&b1) == CAM_SDK_OK);
+        REQUIRE(b1.internal_token == nullptr && b1.y_plane == nullptr);
+        REQUIRE(pool.Release(&b1) == CAM_SDK_E_INVALID_PARAM);
+
+        REQUIRE(pool.Borrow(0u, &b3) == CAM_SDK_OK);
+        REQUIRE(b3.frame_seq == 10ULL);
+        REQUIRE(b3.y_plane[0] == 110u);
+
+        REQUIRE(pool.Release(&b2) == CAM_SDK_OK);
+        REQUIRE(pool.Release(&b3) == CAM_SDK_OK);
+
+        // StopAndWake wakes a blocking consumer promptly
+        std::atomic<cam_sdk_status_t> wait_res{CAM_SDK_OK};
+        std::thread waiter([&]() {
+            cam_sdk_frame_t fw{};
+            wait_res.store(pool.Borrow(2000u, &fw), std::memory_order_release);
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        const auto t_stop = std::chrono::steady_clock::now();
+        pool.StopAndWake();
+        waiter.join();
+        const auto wake_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                 std::chrono::steady_clock::now() - t_stop)
+                                 .count();
+        REQUIRE(wake_ms < 300);
+        REQUIRE(wait_res.load(std::memory_order_acquire) == CAM_SDK_E_NOT_READY);
+    }
+
+    // 3. Full CamSdkInstance lifecycle + 1280x720 NV12 stream + metadata + controls + async stop rec
+    const std::string tmp_dir = "/tmp/cam_test_pr2_sdk_integration";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+    {
+        cam_sdk_config_t cfg{};
+        cfg.struct_size = static_cast<uint32_t>(sizeof(cam_sdk_config_t));
+        cfg.abi_version = CAM_SDK_ABI_VERSION;
+        cfg.max_in_flight = 2u;
+        cfg.capture_dir = tmp_dir.c_str();
+        cam::sdk::ResolvedSdkConfig resolved{};
+        REQUIRE(cam::sdk::CamSdkInstance::ValidateConfig(&cfg, resolved) == CAM_SDK_OK);
+        REQUIRE(resolved.width == 1280u && resolved.height == 720u && resolved.fps == 60u);
+        REQUIRE(resolved.max_in_flight == 2u);
+
+        auto w_src = std::make_shared<MockSdkCameraSource>(cam::domain::CameraId::WIDE);
+        auto t_src = std::make_shared<MockSdkCameraSource>(cam::domain::CameraId::TELE);
+        auto cfg_p = std::make_shared<cam::adapters::outbound::TxtConfigProvider>(FindOverrideConfigPath());
+        auto svc = std::make_shared<cam::application::DualCameraService>(
+            w_src, t_src, cfg_p, std::make_shared<MockKmd>(),
+            std::make_shared<cam::adapters::outbound::OpenCvFrameComposer>(72), tmp_dir, 4);
+
+        cam_sdk_status_t open_st = CAM_SDK_E_FAILED;
+        auto sdk = cam::sdk::CamSdkInstance::CreateWithService(resolved, svc, true, open_st);
+        REQUIRE(sdk != nullptr);
+        REQUIRE(open_st == CAM_SDK_OK);
+
+        std::atomic<uint64_t> notify_count{0};
+        std::atomic<uint64_t> notify_last_seq{0};
+        auto notify_cb = [](uint64_t seq, uint64_t sof_ns, void* ud) {
+            auto* arr = static_cast<std::atomic<uint64_t>*>(ud);
+            if (sof_ns > 0ULL) {
+                arr[0].fetch_add(1, std::memory_order_relaxed);
+                arr[1].store(seq, std::memory_order_release);
+            }
+        };
+        std::atomic<uint64_t> cb_state[2]{{0}, {0}};
+        REQUIRE(sdk->SetFrameNotifyCallback(notify_cb, cb_state) == CAM_SDK_OK);
+
+        REQUIRE(sdk->Start() == CAM_SDK_OK);
+        // Idempotent second Start()
+        REQUIRE(sdk->Start() == CAM_SDK_OK);
+
+        // Borrow first finished 1280x720 NV12 frame & inspect metadata
+        cam_sdk_frame_t frame{};
+        REQUIRE(sdk->BorrowFrame(2000u, &frame) == CAM_SDK_OK);
+        REQUIRE(frame.struct_size == sizeof(cam_sdk_frame_t));
+        REQUIRE(frame.frame_seq >= 1ULL);
+        REQUIRE(frame.tsc_sof_ns > 0ULL);
+        REQUIRE(frame.width == 1280u && frame.height == 720u);
+        REQUIRE(frame.y_stride == 1280u && frame.uv_stride == 1280u);
+        REQUIRE(frame.y_plane != nullptr && frame.uv_plane != nullptr);
+        REQUIRE(frame.active_sensor == CAM_SDK_SENSOR_WIDE);
+        REQUIRE(frame.ae.exposure_ns == 10000000ULL);
+        REQUIRE(std::fabs(frame.ae.analog_gain - 2.5f) < 0.01f);
+        REQUIRE(std::fabs(frame.ae.isp_digital_gain - 1.25f) < 0.01f);
+        REQUIRE(std::fabs(frame.ae.scene_lux - 320.0f) < 0.1f);
+        REQUIRE(frame.wb.valid == 1u);
+        REQUIRE(frame.wb.cct_kelvin == 5200u);
+        REQUIRE(std::fabs(frame.wb.gains[0] - 1.8f) < 0.01f);
+        REQUIRE(sdk->ReleaseFrame(&frame) == CAM_SDK_OK);
+
+        // Wait briefly to confirm notify callback fired
+        for (int i = 0; i < 30 && cb_state[0].load(std::memory_order_relaxed) == 0ULL; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        notify_count.store(cb_state[0].load());
+        notify_last_seq.store(cb_state[1].load());
+        REQUIRE(notify_count.load() >= 1ULL);
+        REQUIRE(notify_last_seq.load() >= 1ULL);
+
+        // Control contract checks
+        REQUIRE(sdk->SetZoom(std::numeric_limits<float>::quiet_NaN(), 0u) == CAM_SDK_E_INVALID_PARAM);
+        REQUIRE(sdk->SetZoom(0.5f, 0u) == CAM_SDK_E_INVALID_PARAM);
+        REQUIRE(sdk->SetZoom(2.0f, 0x80u) == CAM_SDK_E_INVALID_PARAM);
+        REQUIRE(sdk->SetZoom(2.0f, CAM_SDK_ZOOM_FLAG_NONE) == CAM_SDK_OK);
+        REQUIRE(sdk->SetZoom(1.0f, CAM_SDK_ZOOM_FLAG_LOCK_1X) == CAM_SDK_OK);
+        REQUIRE(svc->GetMainCameraSource() == cam::domain::MainCameraSource::FORCE_WIDE);
+        REQUIRE(sdk->SetZoom(1.5f, CAM_SDK_ZOOM_FLAG_NONE) == CAM_SDK_OK);
+        REQUIRE(svc->GetMainCameraSource() == cam::domain::MainCameraSource::AUTO_SAT);
+
+        REQUIRE(sdk->SetAeRoi(-0.1f, 0.5f, 0.2f, 1.0f) == CAM_SDK_E_INVALID_PARAM);
+        REQUIRE(sdk->SetAeRoi(0.4f, 0.6f, 0.2f, 1.0f) == CAM_SDK_OK);
+        REQUIRE(w_src->ae_roi_calls_.load() >= 1);
+        REQUIRE(sdk->SetAeRoi(0.5f, 0.5f, 0.0f, 1.0f) == CAM_SDK_OK);
+        REQUIRE(w_src->ae_roi_reset_calls_.load() >= 1);
+
+        REQUIRE(sdk->SetAeLock(1u) == CAM_SDK_OK);
+        REQUIRE(w_src->ae_lock_calls_.load() >= 1 && w_src->last_ae_lock_.load());
+        REQUIRE(sdk->SetEv(std::numeric_limits<float>::infinity()) == CAM_SDK_E_INVALID_PARAM);
+        REQUIRE(sdk->SetEv(10.0f) == CAM_SDK_E_INVALID_PARAM);
+        REQUIRE(sdk->SetEv(-0.75f) == CAM_SDK_OK);
+        REQUIRE(std::fabs(w_src->last_ev_.load() - (-0.75f)) < 0.01f);
+
+        // Borrow a subsequent frame after controls and verify ae_locked + ev_offset propagation
+        bool saw_controls_in_meta = false;
+        for (int attempt = 0; attempt < 25; ++attempt) {
+            cam_sdk_frame_t cf{};
+            if (sdk->BorrowFrame(200u, &cf) == CAM_SDK_OK) {
+                if (cf.ae.ae_locked == 1u && std::fabs(cf.ae.ev_offset - (-0.75f)) < 0.02f) {
+                    saw_controls_in_meta = true;
+                }
+                REQUIRE(sdk->ReleaseFrame(&cf) == CAM_SDK_OK);
+                if (saw_controls_in_meta) break;
+            }
+        }
+        REQUIRE(saw_controls_in_meta);
+        REQUIRE(sdk->SetAeLock(0u) == CAM_SDK_OK);
+
+        // Photo capture (ZSL)
+        char photo_path[512]{};
+        REQUIRE(sdk->CapturePhoto(static_cast<cam_sdk_photo_mode_t>(99), photo_path, sizeof(photo_path)) ==
+                CAM_SDK_E_INVALID_PARAM);
+        REQUIRE(sdk->CapturePhoto(CAM_SDK_PHOTO_ZSL, photo_path, sizeof(photo_path)) == CAM_SDK_OK);
+        REQUIRE(photo_path[0] != '\0');
+        REQUIRE(std::filesystem::exists(photo_path));
+
+        // Recording start + non-blocking async stop finalization
+        const std::string rec_dir = tmp_dir + "/sdk_video";
+        char rec_path[512]{};
+        REQUIRE(sdk->StartRecording(rec_dir.c_str(), rec_path, sizeof(rec_path)) == CAM_SDK_OK);
+        REQUIRE(rec_path[0] != '\0');
+
+        cam_sdk_stats_t st_rec{};
+        REQUIRE(sdk->GetStats(&st_rec) == CAM_SDK_OK);
+        REQUIRE(st_rec.rec_state == CAM_SDK_REC_RECORDING);
+        REQUIRE(st_rec.max_in_flight == 2u);
+        REQUIRE(st_rec.degraded == 0);
+        REQUIRE(st_rec.delivered_frames >= 1ULL);
+
+        std::this_thread::sleep_for(std::chrono::milliseconds(140));
+        const auto t_rec_stop = std::chrono::steady_clock::now();
+        REQUIRE(sdk->StopRecording() == CAM_SDK_OK);
+        const auto stop_rec_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                     std::chrono::steady_clock::now() - t_rec_stop)
+                                     .count();
+        REQUIRE(stop_rec_ms < 50);
+
+        bool reached_idle = false;
+        for (int i = 0; i < 100; ++i) {
+            cam_sdk_stats_t st{};
+            REQUIRE(sdk->GetStats(&st) == CAM_SDK_OK);
+            if (st.rec_state == CAM_SDK_REC_IDLE) {
+                reached_idle = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        REQUIRE(reached_idle);
+        REQUIRE(std::filesystem::exists(rec_path));
+        REQUIRE(std::filesystem::file_size(rec_path) >= 1280U * 720U * 3U / 2U);
+        REQUIRE(std::filesystem::exists(std::string(rec_path) + ".meta.txt"));
+
+        REQUIRE(sdk->Stop() == CAM_SDK_OK);
+        // Idempotent second Stop()
+        REQUIRE(sdk->Stop() == CAM_SDK_OK);
+    }
+
+    // 4. Degraded single-sensor open returns CAM_SDK_E_DEGRADED (> 0) and reports degraded == 1
+    {
+        cam_sdk_config_t cfg{};
+        cfg.struct_size = static_cast<uint32_t>(sizeof(cam_sdk_config_t));
+        cfg.abi_version = CAM_SDK_ABI_VERSION;
+        cfg.capture_dir = tmp_dir.c_str();
+        cam::sdk::ResolvedSdkConfig resolved{};
+        REQUIRE(cam::sdk::CamSdkInstance::ValidateConfig(&cfg, resolved) == CAM_SDK_OK);
+
+        auto cfg_p = std::make_shared<cam::adapters::outbound::TxtConfigProvider>(FindOverrideConfigPath());
+        // If WIDE fails to open and TELE succeeds, DualCameraService enters single-sensor DEGRADED mode.
+        auto w_bad = std::make_shared<MockSdkCameraSource>(cam::domain::CameraId::WIDE, true);
+        auto t_ok = std::make_shared<MockSdkCameraSource>(cam::domain::CameraId::TELE, false);
+        auto svc_deg = std::make_shared<cam::application::DualCameraService>(
+            w_bad, t_ok, cfg_p, std::make_shared<MockKmd>(),
+            std::make_shared<cam::adapters::outbound::OpenCvFrameComposer>(72), tmp_dir, 4);
+
+        cam_sdk_status_t deg_st = CAM_SDK_OK;
+        auto sdk_deg = cam::sdk::CamSdkInstance::CreateWithService(resolved, svc_deg, true, deg_st);
+        REQUIRE(sdk_deg != nullptr);
+        REQUIRE(deg_st == CAM_SDK_E_DEGRADED);
+        cam_sdk_stats_t st{};
+        REQUIRE(sdk_deg->GetStats(&st) == CAM_SDK_OK);
+        REQUIRE(st.degraded == 1);
+        REQUIRE(sdk_deg->Stop() == CAM_SDK_OK);
+    }
+
+    std::filesystem::remove_all(tmp_dir, ec);
+    std::cout << "[test_cam_sdk_integration] ALL SDK INTEGRATION CHECKS PASSED!\n";
+    return 0;
+}
