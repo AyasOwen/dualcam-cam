@@ -18,6 +18,8 @@ def evaluate_stress_mem(
     umd_log_audit: Optional[Dict[str, Any]] = None,
     steady_fps: Optional[float] = None,
     require_smaps_rollup: bool = False,
+    wide_lux: Optional[float] = None,
+    exposure_ms: Optional[float] = None,
 ) -> Tuple[bool, Dict[str, Any]]:
     """Pure offline evaluator for baseline -> peak -> rebound memory & stress health."""
     summary = H.summarize_memory_samples(memory_samples or [])
@@ -43,8 +45,35 @@ def evaluate_stress_mem(
     if require_smaps_rollup:
         checks["smaps_rollup_verified"] = bool(summary.get("smaps_rollup_verified", False))
 
+    exp_cap_ms = float(th.get("exposure_cap_ms", 25.0))
+    exp_capped_floor = float(th.get("exposure_capped_min_fps", 28.0))
+    min_steady_fps = float(th["min_steady_fps"])
+    exposure_capped = False
+    fps_cap_reason = ""
+    physical_max_fps: Optional[float] = None
+    effective_min_fps = min_steady_fps
+
+    if exposure_ms is not None and float(exposure_ms) > 0.0:
+        physical_max_fps = round(1000.0 / float(exposure_ms), 2)
+
     if steady_fps is not None:
-        checks["post_cooldown_fps_ge_min"] = float(steady_fps) >= float(th["min_steady_fps"])
+        fps_val = float(steady_fps)
+        if (
+            exposure_ms is not None
+            and float(exposure_ms) >= exp_cap_ms
+            and fps_val < min_steady_fps
+        ):
+            exposure_capped = True
+            phys_cap = physical_max_fps if physical_max_fps is not None else 30.0
+            effective_min_fps = round(min(exp_capped_floor, phys_cap * 0.90), 2)
+            lux_str = f"{float(wide_lux):.1f}" if wide_lux is not None else "N/A"
+            fps_cap_reason = (
+                f"exposure-capped (exposure_ms={float(exposure_ms):.2f}ms >= {exp_cap_ms:.1f}ms, "
+                f"wideLux={lux_str}, physical_max_fps={phys_cap:.1f}, steady_fps={fps_val:.1f})"
+            )
+            checks["post_cooldown_fps_ge_min"] = fps_val >= effective_min_fps
+        else:
+            checks["post_cooldown_fps_ge_min"] = fps_val >= min_steady_fps
 
     if delta_drops is not None:
         checks["zero_new_drops"] = (
@@ -59,10 +88,23 @@ def evaluate_stress_mem(
         checks["zero_umd_errors"] = int(lc.get("err", 0)) <= int(th["max_umd_errors"])
         checks["zero_req_id_neg1"] = int(lc.get("req_id_neg1", 0)) <= int(th["max_req_id_neg1"])
 
+    lighting = {
+        "wideLux": round(float(wide_lux), 1) if wide_lux is not None else None,
+        "exposure_ms": round(float(exposure_ms), 2) if exposure_ms is not None else None,
+        "physical_max_fps": physical_max_fps,
+        "exposure_capped": exposure_capped,
+        "effective_min_fps": effective_min_fps,
+        "reason": fps_cap_reason,
+    }
     metrics = {
         "memory_summary": summary,
         "memory_samples": list(memory_samples or []),
         "steady_fps": steady_fps,
+        "wideLux": lighting["wideLux"],
+        "exposure_ms": lighting["exposure_ms"],
+        "exposure_capped": exposure_capped,
+        "fps_cap_reason": fps_cap_reason,
+        "lighting": lighting,
         "delta_drops": delta_drops,
         "umd_log_audit": umd_log_audit,
         "checks": checks,
@@ -94,6 +136,13 @@ def run(ctx: H.CtsContext) -> Dict[str, Any]:
 
     http = ctx.make_http(timeout=8.0)
     memory_samples: List[Dict[str, Any]] = []
+    settle_timeout_s = round(
+        max(
+            float(th.get("zoom_settle_timeout_s", 7.5)),
+            float(th.get("zoom_hot_standby_cooldown_s", 5.5)) + 1.5,
+        ),
+        2,
+    )
     argus_guard = H.ArgusNiceGuard(process_name="nvargus-daemon", target_nice=-5)
     cam_rt_guard = H.CameraRtGuard(process_name="camera_preview_app")
 
@@ -103,7 +152,7 @@ def run(ctx: H.CtsContext) -> Dict[str, Any]:
             http.local_preview({"demand": "0"})
             http.main_cam("auto")
             http.zoom({"ratio": "1.0", "power_save": "1"})
-            H.wait_for_power_mode(http, "SINGLE_WIDE", timeout_s=4.5)
+            H.wait_for_power_mode(http, "SINGLE_WIDE", timeout_s=settle_timeout_s)
             time.sleep(0.8)
 
             st0 = http.stats()
@@ -131,7 +180,7 @@ def run(ctx: H.CtsContext) -> Dict[str, Any]:
             http.local_preview({"demand": "0"})
             http.main_cam("auto")
             http.zoom({"ratio": "1.0", "power_save": "1"})
-            H.wait_for_power_mode(http, "SINGLE_WIDE", timeout_s=5.0)
+            H.wait_for_power_mode(http, "SINGLE_WIDE", timeout_s=settle_timeout_s)
             time.sleep(1.5)
             memory_samples.append(H.sample_memory_snapshot("post_cooldown_single_wide"))
 
@@ -144,6 +193,10 @@ def run(ctx: H.CtsContext) -> Dict[str, Any]:
                 "drq_stalls": int(drq1.get("stalls", 0)) - s0,
             }
             post_fps = float(st1.get("wideFps", 0.0))
+            raw_lux = st1.get("wideLux", st0.get("wideLux"))
+            raw_exp = st1.get("wideExpMs", st0.get("wideExpMs"))
+            post_wide_lux = float(raw_lux) if raw_lux is not None else None
+            post_exposure_ms = float(raw_exp) if raw_exp is not None else None
         finally:
             try:
                 http.local_preview({"demand": "0"})
@@ -161,6 +214,8 @@ def run(ctx: H.CtsContext) -> Dict[str, Any]:
         umd_log_audit=log_audit,
         steady_fps=post_fps,
         require_smaps_rollup=is_root,
+        wide_lux=post_wide_lux,
+        exposure_ms=post_exposure_ms,
     )
     metrics["stress_cores"] = ctx.stress_cores
     metrics["power_mw"] = tm.summary()

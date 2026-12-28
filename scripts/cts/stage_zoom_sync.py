@@ -44,8 +44,16 @@ def evaluate_zoom_sync_metrics(metrics: Dict[str, Any], th: Dict[str, Any]) -> T
     return all(checks.values()), checks
 
 
+def resolve_settle_timeout_s(th: Dict[str, Any]) -> float:
+    """Compute power-mode settle timeout strictly exceeding the 5.5s hot-standby cooldown."""
+    cooldown_s = float(th.get("zoom_hot_standby_cooldown_s", 5.5))
+    configured_s = float(th.get("zoom_settle_timeout_s", 7.5))
+    return round(max(configured_s, cooldown_s + 1.5), 2)
+
+
 def run(ctx: H.CtsContext) -> Dict[str, Any]:
     th = ctx.thresholds.for_stage(CASE_NAME)
+    settle_timeout_s = resolve_settle_timeout_s(th)
     if ctx.dry_run:
         return H.make_case_result(
             case=CASE_NAME,
@@ -54,6 +62,7 @@ def run(ctx: H.CtsContext) -> Dict[str, Any]:
                 "dry_run": True,
                 "target_url": ctx.resolved_base_url(),
                 "zoom_cycles": ctx.zoom_cycles,
+                "settle_timeout_s": settle_timeout_s,
                 "planned_steps": [
                     "baseline 1.0x SINGLE_WIDE",
                     "progressive sweep 1.0x -> 2.3x -> 2.65x -> 4.0x -> 8.0x",
@@ -75,7 +84,7 @@ def run(ctx: H.CtsContext) -> Dict[str, Any]:
         try:
             http.main_cam("auto")
             http.zoom({"ratio": "1.0", "power_save": "1"})
-            H.wait_for_power_mode(http, "SINGLE_WIDE", timeout_s=4.5)
+            H.wait_for_power_mode(http, "SINGLE_WIDE", timeout_s=settle_timeout_s)
 
             st0 = http.stats()
             drq0 = http.drq_stats()
@@ -105,14 +114,14 @@ def run(ctx: H.CtsContext) -> Dict[str, Any]:
                     zoom_lats.append(round(lat_ms, 2))
                     time.sleep(0.03)
 
-            ok_tele, t_tele_ms, _ = H.wait_for_power_mode(http, "SINGLE_TELE", timeout_s=4.5)
+            ok_tele, t_tele_ms, _ = H.wait_for_power_mode(http, "SINGLE_TELE", timeout_s=settle_timeout_s)
             z_tele, _ = http.zoom()
 
             for r in dn_steps:
                 _, lat_ms = http.zoom({"ratio": f"{r:.2f}"})
                 zoom_lats.append(round(lat_ms, 2))
                 time.sleep(0.03)
-            ok_wide, t_wide_ms, _ = H.wait_for_power_mode(http, "SINGLE_WIDE", timeout_s=4.5)
+            ok_wide, t_wide_ms, _ = H.wait_for_power_mode(http, "SINGLE_WIDE", timeout_s=settle_timeout_s)
             z_wide, _ = http.zoom()
 
             # 3. Dual-cam sync & 3A-Sync matrix
@@ -148,6 +157,7 @@ def run(ctx: H.CtsContext) -> Dict[str, Any]:
     metrics: Dict[str, Any] = {
         "zoom_switch": {
             "max_zoom_tested": max_z,
+            "settle_timeout_s": settle_timeout_s,
             "zoom_http_max_ms": max(zoom_lats) if zoom_lats else 0.0,
             "modes_seen": modes_seen,
             "settled_single_tele": ok_tele,

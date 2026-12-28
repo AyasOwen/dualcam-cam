@@ -33,9 +33,15 @@ class CtsThresholds:
     # Zoom / SAT / 3A sync gates (docs/PERF_BASELINE.md Section 1 & 3)
     zoom_http_max_ms: float = 30.0
     standby_switch_max_ms: float = 250.0
+    zoom_hot_standby_cooldown_s: float = 5.5
+    zoom_settle_timeout_s: float = 7.5
     fusion_frames_expected: int = 4
     three_a_y_delta_max: float = 8.0
     three_a_chroma_delta_max: float = 5.0
+
+    # Low-light exposure-capped FPS awareness (exp >= 25ms physically caps IMX219 at <= 30-40fps)
+    exposure_cap_ms: float = 25.0
+    exposure_capped_min_fps: float = 28.0
 
     # Recording & async stop gates (PR1 --record-verify)
     max_stop_ms: float = 30.0
@@ -53,6 +59,7 @@ class CtsThresholds:
     trace_mask_zoom: str = "0x05D4"
 
     # Offline NV12 IQ gates (verify_native_iq.py & cam_iq_video_analyzer.py)
+    iq_min_pair_frames: int = 10
     iq_matched_y_diff_max: float = 5.0
     iq_cast_rg_max: float = 0.12
     iq_cast_bg_max: float = 0.12
@@ -90,6 +97,8 @@ class CtsThresholds:
             "zoom_sync": {
                 "zoom_http_max_ms": self.zoom_http_max_ms,
                 "standby_switch_max_ms": self.standby_switch_max_ms,
+                "zoom_hot_standby_cooldown_s": self.zoom_hot_standby_cooldown_s,
+                "zoom_settle_timeout_s": self.zoom_settle_timeout_s,
                 "fusion_frames_expected": self.fusion_frames_expected,
                 "min_steady_fps": self.min_steady_fps,
                 "three_a_y_delta_max": self.three_a_y_delta_max,
@@ -121,12 +130,17 @@ class CtsThresholds:
                 "ci_pss_budget_mb": self.ci_pss_budget_mb,
                 "mem_rebound_delta_max_mb": self.mem_rebound_delta_max_mb,
                 "min_steady_fps": self.min_steady_fps,
+                "exposure_cap_ms": self.exposure_cap_ms,
+                "exposure_capped_min_fps": self.exposure_capped_min_fps,
+                "zoom_hot_standby_cooldown_s": self.zoom_hot_standby_cooldown_s,
+                "zoom_settle_timeout_s": self.zoom_settle_timeout_s,
                 "max_drops": self.max_drops,
                 "max_drq_stalls": self.max_drq_stalls,
                 "max_req_id_neg1": self.max_req_id_neg1,
                 "max_umd_errors": self.max_umd_errors,
             },
             "iq_offline": {
+                "iq_min_pair_frames": self.iq_min_pair_frames,
                 "iq_matched_y_diff_max": self.iq_matched_y_diff_max,
                 "iq_cast_rg_max": self.iq_cast_rg_max,
                 "iq_cast_bg_max": self.iq_cast_bg_max,

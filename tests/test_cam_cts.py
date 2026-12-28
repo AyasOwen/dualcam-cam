@@ -84,6 +84,10 @@ class TestThresholdsAndSchema(unittest.TestCase):
         self.assertEqual(DEFAULT_THRESHOLDS.max_stop_ms, 30.0)
         self.assertEqual(DEFAULT_THRESHOLDS.single_wide_pss_max_mb, 160.0)
         self.assertEqual(DEFAULT_THRESHOLDS.zoom_http_max_ms, 30.0)
+        self.assertEqual(DEFAULT_THRESHOLDS.zoom_hot_standby_cooldown_s, 5.5)
+        self.assertGreaterEqual(DEFAULT_THRESHOLDS.zoom_settle_timeout_s, 6.5)
+        self.assertEqual(DEFAULT_THRESHOLDS.exposure_cap_ms, 25.0)
+        self.assertGreaterEqual(DEFAULT_THRESHOLDS.iq_min_pair_frames, 10)
         self.assertEqual(DEFAULT_THRESHOLDS.max_req_id_neg1, 0)
         for stage in STAGE_ORDER:
             sub = DEFAULT_THRESHOLDS.for_stage(stage)
@@ -221,6 +225,126 @@ class TestHarnessPrimitives(unittest.TestCase):
         s_ns = dbg.summarize_memory_samples(samples_nonsudo)
         self.assertFalse(s_ns["smaps_rollup_verified"])
 
+    def test_app_runtime_path_resolution_and_overrides(self):
+        with tempfile.TemporaryDirectory() as td:
+            worktree_root = os.path.join(td, "worktree")
+            default_app = os.path.join(td, "Camera")
+            env_app = os.path.join(td, "env_cam")
+            os.makedirs(os.path.join(worktree_root, "config"), exist_ok=True)
+            os.makedirs(os.path.join(worktree_root, "logs", "umd"), exist_ok=True)
+            with open(os.path.join(worktree_root, "config", "cam_override_settings.txt"), "w", encoding="utf-8") as f:
+                f.write("traceMask=0x0000;\n")
+
+            # 1. Fallback root missing -> resolves to repo/worktree root
+            p_repo = dbg.resolve_app_runtime_paths(
+                env={},
+                cmdline=[],
+                probe_proc=False,
+                fallback_root=default_app,
+                repo_root=worktree_root,
+            )
+            self.assertEqual(p_repo["cfg_file"], os.path.join(worktree_root, "config", "cam_override_settings.txt"))
+            self.assertEqual(p_repo["umd_log_dir"], os.path.join(worktree_root, "logs", "umd"))
+            self.assertEqual(p_repo["cfg_source"], "repo_root")
+
+            # 2. Default app root (/home/aa/Camera equivalent) exists -> preferred over worktree
+            os.makedirs(os.path.join(default_app, "config"), exist_ok=True)
+            os.makedirs(os.path.join(default_app, "logs", "umd"), exist_ok=True)
+            with open(os.path.join(default_app, "config", "cam_override_settings.txt"), "w", encoding="utf-8") as f:
+                f.write("traceMask=0x0000;\n")
+            p_def = dbg.resolve_app_runtime_paths(
+                env={},
+                cmdline=["/home/aa/Camera/build/bin/camera_preview_app", "--fps", "60"],
+                probe_proc=False,
+                fallback_root=default_app,
+                repo_root=worktree_root,
+            )
+            self.assertEqual(p_def["cfg_file"], os.path.join(default_app, "config", "cam_override_settings.txt"))
+            self.assertEqual(p_def["umd_log_dir"], os.path.join(default_app, "logs", "umd"))
+            self.assertEqual(p_def["cfg_source"], "default_app_root")
+            self.assertEqual(p_def["umd_log_source"], "default_app_root")
+
+            # 3. Running app --config / --log-dir overrides default app root (including relative paths + cwd)
+            p_proc = dbg.resolve_app_runtime_paths(
+                env={},
+                cmdline=[
+                    "camera_preview_app",
+                    "--config",
+                    "config/cam_override_settings.txt",
+                    "--log-dir=logs",
+                ],
+                proc_cwd=worktree_root,
+                probe_proc=False,
+                fallback_root=default_app,
+                repo_root=worktree_root,
+            )
+            self.assertEqual(p_proc["cfg_file"], os.path.join(worktree_root, "config", "cam_override_settings.txt"))
+            self.assertEqual(p_proc["umd_log_dir"], os.path.join(worktree_root, "logs", "umd"))
+            self.assertEqual(p_proc["cfg_source"], "proc:--config")
+            self.assertEqual(p_proc["umd_log_source"], "proc:--log-dir")
+
+            # 4. CAM_APP_ROOT & explicit CAM_CFG_FILE / CAM_UMD_LOG_DIR take highest precedence
+            p_env_root = dbg.resolve_app_runtime_paths(
+                env={"CAM_APP_ROOT": env_app},
+                cmdline=[],
+                probe_proc=False,
+                fallback_root=default_app,
+                repo_root=worktree_root,
+            )
+            self.assertEqual(p_env_root["cfg_file"], os.path.join(env_app, "config", "cam_override_settings.txt"))
+            self.assertEqual(p_env_root["umd_log_dir"], os.path.join(env_app, "logs", "umd"))
+            self.assertEqual(p_env_root["cfg_source"], "env:CAM_APP_ROOT")
+
+            custom_cfg = os.path.join(td, "custom.txt")
+            custom_umd = os.path.join(td, "custom_umd")
+            p_env_direct = dbg.resolve_app_runtime_paths(
+                env={"CAM_APP_ROOT": env_app, "CAM_CFG_FILE": custom_cfg, "CAM_UMD_LOG_DIR": custom_umd},
+                cmdline=[],
+                probe_proc=False,
+                fallback_root=default_app,
+                repo_root=worktree_root,
+            )
+            self.assertEqual(p_env_direct["cfg_file"], custom_cfg)
+            self.assertEqual(p_env_direct["umd_log_dir"], custom_umd)
+            self.assertEqual(p_env_direct["cfg_source"], "env:CAM_CFG_FILE")
+            self.assertEqual(p_env_direct["umd_log_source"], "env:CAM_UMD_LOG_DIR")
+
+            # 5. UmdLogWindow dynamically honors CAM_UMD_LOG_DIR
+            os.makedirs(custom_umd, exist_ok=True)
+            log_file = os.path.join(custom_umd, "cam_umd_20261228_170000.log")
+            with open(log_file, "w", encoding="utf-8") as f:
+                f.write("before line\n")
+            old_env = os.environ.get("CAM_UMD_LOG_DIR")
+            os.environ["CAM_UMD_LOG_DIR"] = custom_umd
+            try:
+                with dbg.UmdLogWindow() as lw:
+                    with open(log_file, "a", encoding="utf-8") as f:
+                        f.write("2026-12-28 17:00:01 [UMD][STATUS][INFO] hello\n")
+                self.assertEqual(lw.log_dir, custom_umd)
+                self.assertEqual(len(lw.lines), 1)
+                self.assertIn("hello", lw.lines[0])
+            finally:
+                if old_env is None:
+                    os.environ.pop("CAM_UMD_LOG_DIR", None)
+                else:
+                    os.environ["CAM_UMD_LOG_DIR"] = old_env
+
+            # 6. cam_diag.sh status honors CAM_CFG_FILE / CAM_UMD_LOG_DIR
+            with open(custom_cfg, "w", encoding="utf-8") as f:
+                f.write("traceMask=0x0000;\n")
+            sh_env = os.environ.copy()
+            sh_env["CAM_CFG_FILE"] = custom_cfg
+            sh_env["CAM_UMD_LOG_DIR"] = custom_umd
+            r_sh = subprocess.run(
+                ["bash", os.path.join(SCRIPTS_DIR, "cam_diag.sh"), "status"],
+                capture_output=True,
+                text=True,
+                env=sh_env,
+                check=True,
+            )
+            self.assertIn(f"Config file    : {custom_cfg}", r_sh.stdout)
+            self.assertIn(log_file, r_sh.stdout)
+
 
 class TestAtomicStagesOffline(unittest.TestCase):
     def test_stage_lifecycle_evaluation_pass_and_fail(self):
@@ -327,6 +451,15 @@ class TestAtomicStagesOffline(unittest.TestCase):
         self.assertFalse(ok2)
         self.assertFalse(checks2["zoom_http_non_blocking"])
 
+        # Cooldown-aware settle timeout must strictly exceed the 5.5s hot-standby cooldown
+        self.assertGreaterEqual(stage_zoom_sync.resolve_settle_timeout_s(th), 6.5)
+        self.assertGreater(
+            stage_zoom_sync.resolve_settle_timeout_s({"zoom_hot_standby_cooldown_s": 5.5, "zoom_settle_timeout_s": 4.5}),
+            5.5,
+        )
+        dry_zoom = stage_zoom_sync.run(CtsContext(dry_run=True))
+        self.assertGreaterEqual(dry_zoom["metrics"]["settle_timeout_s"], 6.5)
+
     def test_stage_recording_normalizes_pr1_report_for_all_modes(self):
         th = DEFAULT_THRESHOLDS.for_stage("recording")
         for mode in ("finished", "dual-raw", "both"):
@@ -399,6 +532,94 @@ class TestAtomicStagesOffline(unittest.TestCase):
         self.assertFalse(m_bad["checks"]["peak_pss_under_budget"])
         self.assertFalse(m_bad["checks"]["rebound_delta_within_thresh"])
 
+    def test_stage_stress_mem_exposure_capped_vs_real_failures(self):
+        th = DEFAULT_THRESHOLDS.for_stage("stress_mem")
+        mk = lambda phase, rss, pss: {
+            "phase": phase,
+            "tot_rss_mb": rss,
+            "tot_pss_mb": pss,
+            "app": {"pid": 1, "rss_mb": rss * 0.25, "pss_mb": pss * 0.25, "source": "smaps_rollup"},
+            "argus": {"pid": 2, "rss_mb": rss * 0.75, "pss_mb": pss * 0.75, "source": "smaps_rollup"},
+        }
+        good_series = [mk("base", 167.0, 146.0), mk("peak", 176.0, 153.0), mk("post", 167.0, 146.0)]
+        zero_drops = {"wide": 0, "tele": 0, "umd": 0, "drq_stalls": 0}
+        clean_log = {"counts": {"err": 0, "req_id_neg1": 0}}
+
+        # 1. Indoor dim lighting (exp=30.0ms >= 25ms) capping at 30.0fps with 0 drops & good PSS -> PASS + exposure-capped note
+        ok_dim, m_dim = stage_stress_mem.evaluate_stress_mem(
+            good_series,
+            th,
+            delta_drops=zero_drops,
+            umd_log_audit=clean_log,
+            steady_fps=30.0,
+            require_smaps_rollup=True,
+            wide_lux=296.7,
+            exposure_ms=30.0,
+        )
+        self.assertTrue(ok_dim, m_dim["checks"])
+        self.assertTrue(m_dim["exposure_capped"])
+        self.assertEqual(m_dim["wideLux"], 296.7)
+        self.assertEqual(m_dim["exposure_ms"], 30.0)
+        self.assertIn("exposure-capped", m_dim["fps_cap_reason"])
+
+        # 2. Same dim lighting BUT real drop -> MUST still FAIL
+        ok_drop, m_drop = stage_stress_mem.evaluate_stress_mem(
+            good_series,
+            th,
+            delta_drops={"wide": 1, "tele": 0, "umd": 0, "drq_stalls": 0},
+            umd_log_audit=clean_log,
+            steady_fps=30.0,
+            require_smaps_rollup=True,
+            wide_lux=296.7,
+            exposure_ms=30.0,
+        )
+        self.assertFalse(ok_drop)
+        self.assertFalse(m_drop["checks"]["zero_new_drops"])
+
+        # 3. Same dim lighting BUT high PSS -> MUST still FAIL
+        high_pss = [mk("base", 167.0, 146.0), mk("peak", 230.0, 205.0), mk("post", 167.0, 146.0)]
+        ok_pss, m_pss = stage_stress_mem.evaluate_stress_mem(
+            high_pss,
+            th,
+            delta_drops=zero_drops,
+            umd_log_audit=clean_log,
+            steady_fps=30.0,
+            require_smaps_rollup=True,
+            wide_lux=296.7,
+            exposure_ms=30.0,
+        )
+        self.assertFalse(ok_pss)
+        self.assertFalse(m_pss["checks"]["peak_pss_under_budget"])
+
+        # 4. Same dim lighting BUT severely degraded FPS (14fps << 30fps cap) -> MUST still FAIL
+        ok_low, m_low = stage_stress_mem.evaluate_stress_mem(
+            good_series,
+            th,
+            delta_drops=zero_drops,
+            umd_log_audit=clean_log,
+            steady_fps=14.0,
+            require_smaps_rollup=True,
+            wide_lux=296.7,
+            exposure_ms=30.0,
+        )
+        self.assertFalse(ok_low)
+        self.assertFalse(m_low["checks"]["post_cooldown_fps_ge_min"])
+
+        # 5. Bright lighting (exp=10.0ms < 25ms) running at 30.0fps -> NOT exposure-capped -> MUST FAIL
+        ok_bright, m_bright = stage_stress_mem.evaluate_stress_mem(
+            good_series,
+            th,
+            delta_drops=zero_drops,
+            umd_log_audit=clean_log,
+            steady_fps=30.0,
+            require_smaps_rollup=True,
+            wide_lux=1200.0,
+            exposure_ms=10.0,
+        )
+        self.assertFalse(ok_bright)
+        self.assertFalse(m_bright["exposure_capped"])
+        self.assertFalse(m_bright["checks"]["post_cooldown_fps_ge_min"])
+
     def test_stage_iq_offline_finished_and_dual_raw_nv12(self):
         w, h = 160, 90
         th = DEFAULT_THRESHOLDS.for_stage("iq_offline")
@@ -413,7 +634,7 @@ class TestAtomicStagesOffline(unittest.TestCase):
             tele_path = f"{prefix}_cam1_tele.nv12"
             for p, color in ((wide_path, (130, 130, 130)), (tele_path, (129, 131, 130))):
                 with open(p, "wb") as f:
-                    f.write(_make_nv12_bytes(w, h, color) * 4)
+                    f.write(_make_nv12_bytes(w, h, color) * 12)
                 with open(p + ".meta.txt", "w", encoding="utf-8") as fm:
                     fm.write(f"width={w}\nheight={h}\nfps=60\nformat=NV12\n")
 
@@ -426,6 +647,8 @@ class TestAtomicStagesOffline(unittest.TestCase):
             self.assertIn("dual_raw_wide", res_ok["metrics"]["streams"])
             self.assertIn("dual_raw_tele", res_ok["metrics"]["streams"])
             self.assertIsNotNone(res_ok["metrics"]["pair_color_diff"])
+            self.assertEqual(res_ok["metrics"]["pair_color_diff"]["status"], "EVALUATED")
+            self.assertFalse(res_ok["metrics"]["pair_compare_skipped"])
 
             # Defective finished stream (seam tearing) must fail
             torn_path = os.path.join(td, f"torn_{w}x{h}_60fps.nv12")
@@ -436,16 +659,67 @@ class TestAtomicStagesOffline(unittest.TestCase):
             self.assertEqual(res_torn["verdict"], "FAIL")
             self.assertFalse(res_torn["metrics"]["checks"]["finished_stream_clean"])
 
-            # Severe Tele green cast pair must fail
+            # Severe Tele green cast pair (with sufficient frames) must fail
             cast_tele = os.path.join(td, f"cast_tele_{w}x{h}_60fps.nv12")
             with open(cast_tele, "wb") as f:
-                f.write(_make_nv12_bytes(w, h, (95, 165, 90)) * 4)
+                f.write(_make_nv12_bytes(w, h, (95, 165, 90)) * 12)
             res_cast = stage_iq_offline.run(CtsContext(wide_nv12=wide_path, tele_nv12=cast_tele))
             self.assertEqual(res_cast["verdict"], "FAIL")
 
             # Missing inputs (non-dry-run) must fail closed
             res_empty = stage_iq_offline.run(CtsContext())
             self.assertEqual(res_empty["verdict"], "FAIL")
+
+    def test_stage_iq_offline_insufficient_tele_frames_skips_instead_of_false_fail(self):
+        w, h = 160, 90
+        with tempfile.TemporaryDirectory() as td:
+            fin_path = os.path.join(td, f"finished_{w}x{h}_30fps.nv12")
+            with open(fin_path, "wb") as f:
+                f.write(_make_nv12_bytes(w, h, (130, 130, 130)) * 16)
+
+            # Simulate SINGLE_WIDE artifact: 16 wide frames (Y~132) vs only 3 tele warm-up frames (Y~110)
+            pfx = os.path.join(td, "single_wide_cap")
+            w_path = f"{pfx}_cam0_wide.nv12"
+            t_path = f"{pfx}_cam1_tele.nv12"
+            with open(w_path, "wb") as f:
+                f.write(_make_nv12_bytes(w, h, (132, 132, 132)) * 16)
+            with open(t_path, "wb") as f:
+                f.write(_make_nv12_bytes(w, h, (110, 110, 110)) * 3)
+            for p in (w_path, t_path):
+                with open(p + ".meta.txt", "w", encoding="utf-8") as fm:
+                    fm.write(f"width={w}\nheight={h}\nfps=30\nformat=NV12\n")
+
+            res_skip = stage_iq_offline.run(CtsContext(finished_nv12=fin_path, dual_raw_prefix=pfx))
+            validate_case_result(res_skip)
+            self.assertEqual(res_skip["verdict"], "SKIP", res_skip["metrics"])
+            self.assertTrue(res_skip["metrics"]["pair_compare_skipped"])
+            self.assertEqual(res_skip["metrics"]["skip_reason"], "insufficient_dual_frames")
+            self.assertEqual(res_skip["metrics"]["pair_color_diff"]["status"], "SKIP")
+            self.assertEqual(res_skip["metrics"]["pair_color_diff"]["wide_frames"], 16)
+            self.assertEqual(res_skip["metrics"]["pair_color_diff"]["tele_frames"], 3)
+            self.assertNotIn("dual_pair_luma_within_thresh", res_skip["metrics"]["checks"])
+
+            # Prefix with ONLY wide stream (tele missing) also marks SKIP rather than silent PASS
+            pfx_wonly = os.path.join(td, "wide_only_cap")
+            wo_path = f"{pfx_wonly}_cam0_wide.nv12"
+            with open(wo_path, "wb") as f:
+                f.write(_make_nv12_bytes(w, h, (132, 132, 132)) * 16)
+            with open(wo_path + ".meta.txt", "w", encoding="utf-8") as fm:
+                fm.write(f"width={w}\nheight={h}\nfps=30\nformat=NV12\n")
+            res_wonly = stage_iq_offline.run(CtsContext(dual_raw_prefix=pfx_wonly))
+            validate_case_result(res_wonly)
+            self.assertEqual(res_wonly["verdict"], "SKIP", res_wonly["metrics"])
+            self.assertEqual(res_wonly["metrics"]["skip_reason"], "insufficient_dual_frames")
+
+            # Real defect in finished stream MUST STILL FAIL even when tele frames are insufficient
+            torn_fin = os.path.join(td, f"torn_fin_{w}x{h}_30fps.nv12")
+            clean_f = _make_nv12_bytes(w, h, (130, 130, 130))
+            torn_f = _make_nv12_bytes(w, h, (80, 80, 80), seam_bgr=(190, 190, 190))
+            with open(torn_fin, "wb") as f:
+                f.write(clean_f * 2 + torn_f + clean_f)
+            res_fail = stage_iq_offline.run(CtsContext(finished_nv12=torn_fin, dual_raw_prefix=pfx))
+            self.assertEqual(res_fail["verdict"], "FAIL")
+            self.assertFalse(res_fail["metrics"]["checks"]["finished_stream_clean"])
 
 
 class TestCtsRunnerAndCompat(unittest.TestCase):

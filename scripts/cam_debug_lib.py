@@ -30,11 +30,142 @@ import urllib.request
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 ROOT_DIR = os.path.abspath(os.path.join(SCRIPT_DIR, ".."))
-CFG_FILE = os.path.join(ROOT_DIR, "config", "cam_override_settings.txt")
-UMD_LOG_DIR = os.path.join(ROOT_DIR, "logs", "umd")
+DEFAULT_CAMERA_ROOT = "/home/aa/Camera"
+FALLBACK_CAMERA_ROOT = DEFAULT_CAMERA_ROOT
 TRACE_DIR = os.path.join(ROOT_DIR, "logs", "trace")
 DIAG_SH = os.path.join(SCRIPT_DIR, "cam_diag.sh")
-FALLBACK_CAMERA_ROOT = "/home/aa/Camera"
+
+
+def _read_proc_cwd(pid: int) -> str:
+    try:
+        return os.readlink(f"/proc/{pid}/cwd")
+    except OSError:
+        return ""
+
+
+def _parse_app_cmdline_paths(cmdline: list, cwd: str = "") -> tuple:
+    """Extract (--config, --log-dir) overrides from a camera_preview_app argv list."""
+    cfg_path = ""
+    log_dir = ""
+    i = 1
+    while i < len(cmdline or []):
+        arg = str(cmdline[i])
+        if arg == "--config" and i + 1 < len(cmdline):
+            cfg_path = str(cmdline[i + 1])
+            i += 2
+            continue
+        if arg.startswith("--config="):
+            cfg_path = arg.split("=", 1)[1]
+        elif arg == "--log-dir" and i + 1 < len(cmdline):
+            log_dir = str(cmdline[i + 1])
+            i += 2
+            continue
+        elif arg.startswith("--log-dir="):
+            log_dir = arg.split("=", 1)[1]
+        i += 1
+    if cfg_path and not os.path.isabs(cfg_path) and cwd:
+        cfg_path = os.path.abspath(os.path.join(cwd, cfg_path))
+    if log_dir and not os.path.isabs(log_dir) and cwd:
+        log_dir = os.path.abspath(os.path.join(cwd, log_dir))
+    return cfg_path, log_dir
+
+
+def resolve_app_runtime_paths(
+    env: dict = None,
+    cmdline: list = None,
+    proc_cwd: str = "",
+    probe_proc: bool = True,
+    fallback_root: str = FALLBACK_CAMERA_ROOT,
+    repo_root: str = ROOT_DIR,
+) -> dict:
+    """Resolve the active camera_preview_app config file and UMD log directory.
+
+    Precedence (config / UMD log dir independently):
+      1. Explicit env override: CAM_CFG_FILE / CAM_UMD_LOG_DIR
+      2. Explicit env app root: CAM_APP_ROOT
+      3. Running camera_preview_app argv: --config / --log-dir
+      4. Default app root (/home/aa/Camera) when present (matches app C++ defaults)
+      5. Local repo/worktree root fallback
+    """
+    env_map = os.environ if env is None else env
+    env_cfg = str(env_map.get("CAM_CFG_FILE", "") or "").strip()
+    env_umd = str(env_map.get("CAM_UMD_LOG_DIR", "") or "").strip()
+    env_root = str(env_map.get("CAM_APP_ROOT", "") or "").strip()
+
+    proc_cmdline = cmdline
+    cwd = proc_cwd
+    if proc_cmdline is None and probe_proc and not env_root and (not env_cfg or not env_umd):
+        pid = _find_pid("camera_preview_app", exact=True) or _find_pid("/bin/camera_preview_app", exact=False)
+        if pid:
+            proc_cmdline = _read_proc_cmdline(pid)
+            if not cwd:
+                cwd = _read_proc_cwd(pid)
+
+    proc_cfg, proc_log_dir = _parse_app_cmdline_paths(proc_cmdline or [], cwd)
+
+    fb_abs = os.path.abspath(fallback_root) if fallback_root else ""
+    repo_abs = os.path.abspath(repo_root) if repo_root else ROOT_DIR
+    fb_cfg = os.path.join(fb_abs, "config", "cam_override_settings.txt") if fb_abs else ""
+    fb_umd = os.path.join(fb_abs, "logs", "umd") if fb_abs else ""
+
+    if env_cfg:
+        cfg_file = os.path.abspath(env_cfg)
+        cfg_src = "env:CAM_CFG_FILE"
+    elif env_root:
+        cfg_file = os.path.join(os.path.abspath(env_root), "config", "cam_override_settings.txt")
+        cfg_src = "env:CAM_APP_ROOT"
+    elif proc_cfg:
+        cfg_file = os.path.abspath(proc_cfg)
+        cfg_src = "proc:--config"
+    elif fb_cfg and os.path.isfile(fb_cfg):
+        cfg_file = fb_cfg
+        cfg_src = "default_app_root"
+    else:
+        cfg_file = os.path.join(repo_abs, "config", "cam_override_settings.txt")
+        cfg_src = "repo_root"
+
+    if env_umd:
+        umd_log_dir = os.path.abspath(env_umd)
+        umd_src = "env:CAM_UMD_LOG_DIR"
+    elif env_root:
+        umd_log_dir = os.path.join(os.path.abspath(env_root), "logs", "umd")
+        umd_src = "env:CAM_APP_ROOT"
+    elif proc_log_dir:
+        norm_ld = os.path.abspath(proc_log_dir)
+        umd_log_dir = norm_ld if os.path.basename(norm_ld) == "umd" else os.path.join(norm_ld, "umd")
+        umd_src = "proc:--log-dir"
+    elif fb_umd and (os.path.isdir(fb_umd) or (fb_cfg and os.path.isfile(fb_cfg))):
+        umd_log_dir = fb_umd
+        umd_src = "default_app_root"
+    else:
+        umd_log_dir = os.path.join(repo_abs, "logs", "umd")
+        umd_src = "repo_root"
+
+    app_root = (
+        os.path.abspath(env_root)
+        if env_root
+        else (fb_abs if (cfg_src == "default_app_root" or umd_src == "default_app_root") else repo_abs)
+    )
+    return {
+        "app_root": app_root,
+        "cfg_file": cfg_file,
+        "umd_log_dir": umd_log_dir,
+        "cfg_source": cfg_src,
+        "umd_log_source": umd_src,
+    }
+
+
+def resolve_cfg_file(**kwargs) -> str:
+    return resolve_app_runtime_paths(**kwargs)["cfg_file"]
+
+
+def resolve_umd_log_dir(**kwargs) -> str:
+    return resolve_app_runtime_paths(**kwargs)["umd_log_dir"]
+
+
+_INIT_RUNTIME_PATHS = resolve_app_runtime_paths(probe_proc=False)
+CFG_FILE = _INIT_RUNTIME_PATHS["cfg_file"]
+UMD_LOG_DIR = _INIT_RUNTIME_PATHS["umd_log_dir"]
 
 
 def find_tracebox(
@@ -212,10 +343,10 @@ class MjpegStreamClient:
 class OverrideConfigGuard:
     """Context manager to patch config/cam_override_settings.txt and ALWAYS restore it."""
 
-    def __init__(self, updates: dict, http: CamHttpClient = None, cfg_path: str = CFG_FILE):
+    def __init__(self, updates: dict, http: CamHttpClient = None, cfg_path: str = None):
         self.updates = updates or {}
         self.http = http or CamHttpClient()
-        self.cfg_path = cfg_path
+        self.cfg_path = cfg_path if cfg_path else resolve_cfg_file()
         self._orig_content = None
 
     def __enter__(self):
@@ -555,8 +686,11 @@ class PerfettoSystraceSession:
                 f"{os.path.join(FALLBACK_CAMERA_ROOT, 'tools', 'tracebox')}, or PATH"
             )
             return False
+        runtime_paths = resolve_app_runtime_paths()
         env = os.environ.copy()
         env["CAM_TRACEBOX_BIN"] = tracebox_bin
+        env["CAM_CFG_FILE"] = runtime_paths["cfg_file"]
+        env["CAM_UMD_LOG_DIR"] = runtime_paths["umd_log_dir"]
         self._proc = subprocess.Popen(
             ["bash", DIAG_SH, "systrace", str(self.duration_sec), self.trace_mask],
             stdout=subprocess.PIPE,
@@ -703,8 +837,8 @@ class TegrastatsMonitor:
 class UmdLogWindow:
     """Captures only UMD log lines appended during a test window."""
 
-    def __init__(self, log_dir: str = UMD_LOG_DIR):
-        self.log_dir = log_dir
+    def __init__(self, log_dir: str = None):
+        self.log_dir = log_dir if log_dir else resolve_umd_log_dir()
         self._path = None
         self._offset = 0
         self.lines = []
@@ -766,8 +900,11 @@ def capture_perfetto_summary(duration_sec: int = 4, trace_mask: str = "0x01D4") 
                 f"{os.path.join(FALLBACK_CAMERA_ROOT, 'tools', 'tracebox')}, or PATH"
             ),
         }
+    runtime_paths = resolve_app_runtime_paths()
     env = os.environ.copy()
     env["CAM_TRACEBOX_BIN"] = tracebox_bin
+    env["CAM_CFG_FILE"] = runtime_paths["cfg_file"]
+    env["CAM_UMD_LOG_DIR"] = runtime_paths["umd_log_dir"]
     res = subprocess.run(
         ["bash", DIAG_SH, "systrace", str(duration_sec), trace_mask],
         capture_output=True,
@@ -1079,6 +1216,8 @@ def analyze_frame_intervals(
 def run_perfetto_strict_gate(trace_file: str, gap_thresh_ms: float = 22.0) -> dict:
     """Invoke cam_trace_analyzer.py --strict on a captured .pftrace/.json trace file."""
     analyzer = os.path.join(SCRIPT_DIR, "cam_trace_analyzer.py")
+    env = os.environ.copy()
+    env["CAM_UMD_LOG_DIR"] = resolve_umd_log_dir()
     res = subprocess.run(
         [
             sys.executable,
@@ -1094,6 +1233,7 @@ def run_perfetto_strict_gate(trace_file: str, gap_thresh_ms: float = 22.0) -> di
         ],
         capture_output=True,
         text=True,
+        env=env,
         timeout=60,
     )
     parsed = {}

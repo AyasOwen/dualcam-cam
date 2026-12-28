@@ -176,16 +176,18 @@ def run(ctx: H.CtsContext) -> Dict[str, Any]:
                 "drq_stalls": int(drq1.get("stalls", 0)) - s0,
             }
             cleaned_now = cleaner.cleanup_now()
+            cfg_file = H.resolve_cfg_file()
             cfg_clean = True
             cfg_issues = []
-            if os.path.isfile(H.dbg.CFG_FILE):
-                with open(H.dbg.CFG_FILE, "r", encoding="utf-8", errors="replace") as f:
+            if os.path.isfile(cfg_file):
+                with open(cfg_file, "r", encoding="utf-8", errors="replace") as f:
                     cfg_clean, cfg_issues = H.verify_override_config_clean(f.read())
             metrics["release_check"] = {
                 "demand_off": not bool(lp_final.get("localDemand", True)),
                 "recording_idle": str(lp_final.get("recordingState", "IDLE")).upper() in ("", "IDLE"),
                 "temp_files_cleaned": all(not os.path.exists(p) for p in cleaned_now),
                 "cleaned_count": len(cleaned_now),
+                "cfg_file": cfg_file,
                 "config_clean": cfg_clean,
                 "config_issues": cfg_issues,
             }

@@ -127,10 +127,14 @@ def format_human_summary(suite_report: Dict[str, Any]) -> str:
         if checks:
             passed_n = sum(1 for v in checks.values() if v)
             detail = f"checks={passed_n}/{len(checks)}"
+            if item["verdict"] == "SKIP" and item["metrics"].get("skip_reason"):
+                detail += f" ({item['metrics']['skip_reason']})"
+            elif item["metrics"].get("exposure_capped"):
+                detail += " (exposure-capped)"
         elif item["verdict"] == "DRY_RUN":
             detail = "planned"
         else:
-            detail = item["metrics"].get("error", "")
+            detail = item["metrics"].get("skip_reason") or item["metrics"].get("error", "")
         lines.append(f"  - {item['case']:<12} {item['verdict']:<7} {detail}".rstrip())
     return "\n".join(lines)
 

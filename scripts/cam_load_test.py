@@ -162,10 +162,13 @@ def execute_record_verify(args) -> tuple:
             if use_dual_raw:
                 http.zoom({"ratio": "1.0", "power_save": "0"})
                 m_resp, m_lat = http.mode("dual")
+                dual_ok, dual_wait_ms, _ = dbg.wait_for_power_mode(http, "DUAL_SYNC", timeout_s=5.0)
                 switched_dual = True
                 report["events"]["mode_dual"] = {
                     "boottime_ms": round(dbg.boottime_ms(), 3),
                     "latency_ms": round(m_lat, 2),
+                    "settled_dual_sync": dual_ok,
+                    "settle_wait_ms": dual_wait_ms,
                     "resp": m_resp,
                 }
                 argus_guard.refresh()
@@ -188,8 +191,17 @@ def execute_record_verify(args) -> tuple:
                 if not trace_sess.start():
                     report["warnings"].append(f"perfetto_start_failed: {trace_sess.error}")
                 else:
-                    # Wait briefly so tracebox arms ftrace before pre_record baseline begins
+                    # Wait briefly so tracebox arms ftrace (and cam_diag.sh finishes /reload-config)
                     time.sleep(0.5)
+
+            if use_dual_raw:
+                # cam_diag.sh /reload-config re-applies satPowerSave=1 from cam_override_settings.txt;
+                # re-pin power_save=0 so DUAL_SYNC never cools down to SINGLE_WIDE mid-recording.
+                http.zoom({"ratio": "1.0", "power_save": "0"})
+                cur_st = http.stats()
+                if str(cur_st.get("mode", "")) != "DUAL_SYNC":
+                    http.mode("dual")
+                    dbg.wait_for_power_mode(http, "DUAL_SYNC", timeout_s=4.0)
 
             pre_st = http.stats()
             pre_drq = http.drq_stats()

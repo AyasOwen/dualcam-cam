@@ -522,7 +522,25 @@ def _resolve_code_pointer(loc: str, src_index: dict) -> str:
 
 def find_matching_umd_log(trace_path: str, t0_wall_s: float = None, t1_wall_s: float = None) -> str:
     """Pick the UMD log whose time span best covers the trace (zero manual guessing)."""
-    logs = sorted(glob.glob(str(UMD_LOG_DIR / "cam_umd_*.log")), key=os.path.getmtime, reverse=True)
+    search_dirs = []
+    env_umd = os.environ.get("CAM_UMD_LOG_DIR", "").strip()
+    env_root = os.environ.get("CAM_APP_ROOT", "").strip()
+    if env_umd:
+        search_dirs.append(Path(env_umd))
+    if env_root:
+        search_dirs.append(Path(env_root) / "logs" / "umd")
+    search_dirs.append(UMD_LOG_DIR)
+    search_dirs.append(Path("/home/aa/Camera/logs/umd"))
+
+    seen = set()
+    logs = []
+    for d in search_dirs:
+        key = str(d)
+        if key in seen:
+            continue
+        seen.add(key)
+        logs.extend(glob.glob(str(d / "cam_umd_*.log")))
+    logs = sorted(set(logs), key=os.path.getmtime, reverse=True)
     if not logs:
         return ""
     if t0_wall_s is not None and t1_wall_s is not None:
