@@ -60,6 +60,8 @@ class CtsThresholds:
 
     # Offline NV12 IQ gates (verify_native_iq.py & cam_iq_video_analyzer.py)
     iq_min_pair_frames: int = 10
+    iq_dual_fov_scale: float = 2.45
+    iq_tele_center_roi_frac: float = 0.70
     iq_matched_y_diff_max: float = 5.0
     iq_cast_rg_max: float = 0.12
     iq_cast_bg_max: float = 0.12
@@ -141,6 +143,8 @@ class CtsThresholds:
             },
             "iq_offline": {
                 "iq_min_pair_frames": self.iq_min_pair_frames,
+                "iq_dual_fov_scale": self.iq_dual_fov_scale,
+                "iq_tele_center_roi_frac": self.iq_tele_center_roi_frac,
                 "iq_matched_y_diff_max": self.iq_matched_y_diff_max,
                 "iq_cast_rg_max": self.iq_cast_rg_max,
                 "iq_cast_bg_max": self.iq_cast_bg_max,

@@ -20,6 +20,54 @@ EXPECTED_PHASES = (
 )
 
 
+def extract_recorded_nv12_outputs(metrics_or_report: Dict[str, Any]) -> Dict[str, Any]:
+    """Extract finished .nv12, dual-raw prefix/paths, and cleanup targets from a recording report."""
+    src = metrics_or_report or {}
+    explicit = src.get("recorded_outputs") or {}
+    finished_nv12 = str(explicit.get("finished_nv12") or "")
+    dual_raw_prefix = str(explicit.get("dual_raw_prefix") or "")
+    wide_nv12 = str(explicit.get("wide_nv12") or "")
+    tele_nv12 = str(explicit.get("tele_nv12") or "")
+    cleanup_targets: List[str] = []
+
+    def _add_target(item: str):
+        if item and item not in cleanup_targets:
+            cleanup_targets.append(item)
+
+    for t in explicit.get("targets") or []:
+        _add_target(str(t))
+
+    for rec in src.get("recorded_files") or []:
+        p = str(rec.get("path") or "")
+        if not p:
+            continue
+        _add_target(p)
+        if p.endswith("_cam0_wide.nv12"):
+            if not wide_nv12:
+                wide_nv12 = p
+            if not dual_raw_prefix:
+                dual_raw_prefix = p[: -len("_cam0_wide.nv12")]
+        elif p.endswith("_cam1_tele.nv12"):
+            if not tele_nv12:
+                tele_nv12 = p
+            if not dual_raw_prefix:
+                dual_raw_prefix = p[: -len("_cam1_tele.nv12")]
+        elif p.endswith(".nv12") and not finished_nv12:
+            finished_nv12 = p
+
+    _add_target(finished_nv12)
+    _add_target(dual_raw_prefix)
+    _add_target(wide_nv12)
+    _add_target(tele_nv12)
+    return {
+        "finished_nv12": finished_nv12,
+        "dual_raw_prefix": dual_raw_prefix,
+        "wide_nv12": wide_nv12,
+        "tele_nv12": tele_nv12,
+        "cleanup_targets": cleanup_targets,
+    }
+
+
 def normalize_record_verify_report(
     report: Dict[str, Any],
     th: Dict[str, Any],
@@ -55,6 +103,7 @@ def normalize_record_verify_report(
             artifacts.append(p)
 
     passed = bool(checks) and all(bool(v) for v in checks.values())
+    rec_outputs = extract_recorded_nv12_outputs(report)
     metrics = {
         "record_mode": report.get("record_mode", "finished"),
         "start_latency_ms": round(start_ms, 2),
@@ -68,6 +117,7 @@ def normalize_record_verify_report(
         "delta_drops": report.get("delta_drops") or {},
         "umd_log_audit": log_audit,
         "recorded_files": report.get("recorded_files") or [],
+        "recorded_outputs": rec_outputs,
         "checks": checks,
     }
     return H.make_case_result(
@@ -132,7 +182,11 @@ def run(ctx: H.CtsContext) -> Dict[str, Any]:
         gap_thresh_ms=float(th["gap_thresh_ms"]),
         max_stop_ms=float(th["max_stop_ms"]),
         keep_recording=ctx.keep_temp,
-        output=os.path.join(ctx.output_dir, f"cts_recording_{ctx.record_mode}.json") if ctx.output_dir else "",
+        output=(
+            H.make_unique_artifact_path(ctx.output_dir, f"cts_recording_{ctx.record_mode}")
+            if ctx.output_dir
+            else ""
+        ),
         base_url=ctx.resolved_base_url(),
     )
     _, report, out_path = load_test.execute_record_verify(ns)

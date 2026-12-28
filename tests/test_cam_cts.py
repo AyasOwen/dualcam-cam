@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 import cv2
 import numpy as np
@@ -88,6 +89,8 @@ class TestThresholdsAndSchema(unittest.TestCase):
         self.assertGreaterEqual(DEFAULT_THRESHOLDS.zoom_settle_timeout_s, 6.5)
         self.assertEqual(DEFAULT_THRESHOLDS.exposure_cap_ms, 25.0)
         self.assertGreaterEqual(DEFAULT_THRESHOLDS.iq_min_pair_frames, 10)
+        self.assertAlmostEqual(DEFAULT_THRESHOLDS.iq_dual_fov_scale, 2.45, places=2)
+        self.assertAlmostEqual(DEFAULT_THRESHOLDS.iq_tele_center_roi_frac, 0.70, places=2)
         self.assertEqual(DEFAULT_THRESHOLDS.max_req_id_neg1, 0)
         for stage in STAGE_ORDER:
             sub = DEFAULT_THRESHOLDS.for_stage(stage)
@@ -344,6 +347,40 @@ class TestHarnessPrimitives(unittest.TestCase):
             )
             self.assertIn(f"Config file    : {custom_cfg}", r_sh.stdout)
             self.assertIn(log_file, r_sh.stdout)
+
+    def test_safe_json_artifact_unique_name_chown_and_tmp_fallback(self):
+        with tempfile.TemporaryDirectory() as td:
+            # 1. Unique artifact path includes timestamp + PID to avoid clobbering fixed root files
+            uniq = dbg.make_unique_artifact_path(td, "cts_recording_both")
+            self.assertTrue(os.path.basename(uniq).startswith("cts_recording_both_"))
+            self.assertIn(f"_pid{os.getpid()}.json", uniq)
+
+            # 2. Restores SUDO_UID/SUDO_GID ownership on write when running under sudo
+            chown_calls = []
+            with mock.patch.dict(os.environ, {"SUDO_UID": "1000", "SUDO_GID": "1001"}), mock.patch.object(
+                os, "chown", side_effect=lambda p, u, g: chown_calls.append((p, u, g))
+            ):
+                saved = H.save_json_artifact(uniq, {"ok": True})
+            self.assertEqual(saved, os.path.abspath(uniq))
+            self.assertTrue(os.path.isfile(saved))
+            self.assertTrue(any(p == saved and u == 1000 and g == 1001 for p, u, g in chown_calls))
+
+            # 3. PermissionError on primary target cleanly falls back to /tmp (fallback_dir)
+            fb_dir = os.path.join(td, "tmp_fallback")
+            blocked_path = os.path.join(td, "blocked_dir", "cts_recording_both.json")
+            real_atomic = dbg._atomic_write_json
+
+            def _fail_primary_only(target_path, payload):
+                if os.path.abspath(target_path) == os.path.abspath(blocked_path):
+                    raise PermissionError("simulated root-owned dir")
+                return real_atomic(target_path, payload)
+
+            with mock.patch.object(dbg, "_atomic_write_json", side_effect=_fail_primary_only):
+                fb_saved = H.save_json_artifact(blocked_path, {"fallback": 1}, fallback_dir=fb_dir)
+            self.assertTrue(fb_saved.startswith(os.path.abspath(fb_dir)))
+            self.assertIn(f"_pid{os.getpid()}.json", fb_saved)
+            with open(fb_saved, "r", encoding="utf-8") as f:
+                self.assertEqual(json.load(f), {"fallback": 1})
 
 
 class TestAtomicStagesOffline(unittest.TestCase):
@@ -721,6 +758,55 @@ class TestAtomicStagesOffline(unittest.TestCase):
             self.assertEqual(res_fail["verdict"], "FAIL")
             self.assertFalse(res_fail["metrics"]["checks"]["finished_stream_clean"])
 
+    def test_stage_iq_offline_center_fov_roi_prevents_fov_luma_false_fail(self):
+        # Wide (1.0x) has bright periphery (Y~215) + neutral center (Y~128 inside 1/2.45 FOV);
+        # Tele (2.45x) sees only the neutral center (Y~128). Center-ROI diff must PASS while
+        # full_frame_ref retains the large full-frame luma difference for reference.
+        w, h = 320, 180
+        wide_bgr = np.full((h, w, 3), (215, 215, 215), dtype=np.uint8)
+        cw, ch = int(w / 2.45), int(h / 2.45)
+        x0, y0 = (w - cw) // 2, (h - ch) // 2
+        wide_bgr[y0 : y0 + ch, x0 : x0 + cw] = (128, 128, 128)
+
+        def _bgr_to_nv12(bgr_img: np.ndarray) -> bytes:
+            i420 = cv2.cvtColor(bgr_img, cv2.COLOR_BGR2YUV_I420).reshape(-1)
+            y_sz = w * h
+            uv_sz = y_sz // 4
+            u = i420[y_sz : y_sz + uv_sz].reshape(h // 2, w // 2)
+            v = i420[y_sz + uv_sz : y_sz + 2 * uv_sz].reshape(h // 2, w // 2)
+            uv = np.empty((h // 2, w), dtype=np.uint8)
+            uv[:, 0::2] = u
+            uv[:, 1::2] = v
+            return np.concatenate([i420[:y_sz], uv.reshape(-1)]).tobytes()
+
+        with tempfile.TemporaryDirectory() as td:
+            pfx = os.path.join(td, "fov_pair")
+            w_path = f"{pfx}_cam0_wide.nv12"
+            t_path = f"{pfx}_cam1_tele.nv12"
+            with open(w_path, "wb") as f:
+                f.write(_bgr_to_nv12(wide_bgr) * 12)
+            with open(t_path, "wb") as f:
+                f.write(_make_nv12_bytes(w, h, (128, 128, 128)) * 12)
+            for p in (w_path, t_path):
+                with open(p + ".meta.txt", "w", encoding="utf-8") as fm:
+                    fm.write(f"width={w}\nheight={h}\nfps=60\nformat=NV12\n")
+
+            res_ok = stage_iq_offline.run(CtsContext(dual_raw_prefix=pfx))
+            validate_case_result(res_ok)
+            self.assertEqual(res_ok["verdict"], "PASS", res_ok["metrics"])
+            pd = res_ok["metrics"]["pair_color_diff"]
+            self.assertEqual(pd["alignment_mode"], "center_fov_roi")
+            self.assertAlmostEqual(pd["d_mean_y"], 0.0, delta=1.5)
+            self.assertLess(pd["full_frame_ref"]["d_mean_y"], -40.0)
+
+            # Real center-ROI brightness mismatch must still FAIL
+            dark_tele = os.path.join(td, f"dark_tele_{w}x{h}_60fps.nv12")
+            with open(dark_tele, "wb") as f:
+                f.write(_make_nv12_bytes(w, h, (104, 104, 104)) * 12)
+            res_dark = stage_iq_offline.run(CtsContext(wide_nv12=w_path, tele_nv12=dark_tele))
+            self.assertEqual(res_dark["verdict"], "FAIL")
+            self.assertFalse(res_dark["metrics"]["checks"]["dual_pair_luma_within_thresh"])
+
 
 class TestCtsRunnerAndCompat(unittest.TestCase):
     def test_runner_list_and_all_dry_run_and_single_case(self):
@@ -755,6 +841,10 @@ class TestCtsRunnerAndCompat(unittest.TestCase):
             for item in payload["cases"]:
                 validate_case_result(item)
                 self.assertEqual(item["verdict"], "DRY_RUN")
+            rec_dry = next(c for c in payload["cases"] if c["case"] == "recording")
+            iq_dry = next(c for c in payload["cases"] if c["case"] == "iq_offline")
+            self.assertEqual(rec_dry["metrics"]["record_mode"], "both")
+            self.assertTrue(iq_dry["metrics"].get("chained_from_recording"))
             self.assertTrue(os.path.isfile(out_all))
 
             # Single case with threshold overrides
@@ -792,6 +882,81 @@ class TestCtsRunnerAndCompat(unittest.TestCase):
                 text=True,
             )
             self.assertNotEqual(r_bad.returncode, 0)
+
+    def test_runner_chains_recording_nv12_to_iq_offline_and_cleans_after(self):
+        w, h = 160, 90
+        with tempfile.TemporaryDirectory() as td:
+            fin_path = os.path.join(td, f"preview_test_{w}x{h}_60fps.nv12")
+            pfx = os.path.join(td, "video_test")
+            wide_path = f"{pfx}_cam0_wide.nv12"
+            tele_path = f"{pfx}_cam1_tele.nv12"
+            seen_ns = {}
+
+            def _fake_execute_record_verify(ns):
+                seen_ns["keep_recording"] = ns.keep_recording
+                seen_ns["output"] = ns.output
+                seen_ns["record_mode"] = ns.record_mode
+                for p, color in (
+                    (fin_path, (130, 130, 130)),
+                    (wide_path, (130, 130, 130)),
+                    (tele_path, (129, 131, 130)),
+                ):
+                    with open(p, "wb") as f:
+                        f.write(_make_nv12_bytes(w, h, color) * 12)
+                    with open(p + ".meta.txt", "w", encoding="utf-8") as fm:
+                        fm.write(f"width={w}\nheight={h}\nfps=60\nformat=NV12\n")
+                rep = {
+                    "record_mode": ns.record_mode,
+                    "phase_windows_ms": {p: [0.0, 1000.0] for p in stage_recording.EXPECTED_PHASES},
+                    "events": {
+                        "record_start": {"latency_ms": 2.1},
+                        "record_stop": {"latency_ms": 1.8},
+                        "record_finalized": {"finished": {"ok": True, "wait_ms": 40.0, "state": "IDLE"}},
+                    },
+                    "tracks_analysis": {"max_gap_ms": 17.0, "thresh_violations": 0, "passed": True},
+                    "perfetto_strict": {"passed": True},
+                    "memory_summary": {"baseline_pss_mb": 140.0, "peak_pss_mb": 152.0, "post_pss_mb": 141.0},
+                    "delta_drops": {"wide": 0, "tele": 0, "umd": 0, "drq_stalls": 0},
+                    "umd_log_audit": {"req_id_neg1_count": 0, "err_count": 0, "gap_gt_25ms_count": 0},
+                    "recorded_files": [
+                        {"path": fin_path, "approx_frames": 12, "cleaned": False},
+                        {"path": wide_path, "approx_frames": 12, "cleaned": False},
+                        {"path": tele_path, "approx_frames": 12, "cleaned": False},
+                    ],
+                    "recorded_outputs": {
+                        "finished_nv12": fin_path,
+                        "dual_raw_prefix": pfx,
+                        "targets": [fin_path, pfx],
+                        "cleaned": False,
+                    },
+                    "checks": {"start_succeeded": True, "stop_succeeded": True},
+                }
+                saved_rep = dbg.save_json_file_safe(ns.output, rep)
+                return 0, rep, saved_rep
+
+            ctx = CtsContext(record_mode="both", keep_temp=False, output_dir=td)
+            with mock.patch.object(load_test, "execute_record_verify", side_effect=_fake_execute_record_verify):
+                suite = cts_runner.run_selected_cases(["recording", "iq_offline"], ctx)
+
+            self.assertTrue(seen_ns["keep_recording"])
+            self.assertIn(f"_pid{os.getpid()}.json", seen_ns["output"])
+            self.assertEqual(suite["verdict"], "PASS", suite)
+            iq_case = next(c for c in suite["cases"] if c["case"] == "iq_offline")
+            self.assertEqual(iq_case["verdict"], "PASS", iq_case["metrics"])
+            self.assertIn("finished", iq_case["metrics"]["streams"])
+            self.assertIn("dual_raw_wide", iq_case["metrics"]["streams"])
+            self.assertIn("dual_raw_tele", iq_case["metrics"]["streams"])
+            # All temporary .nv12 + .meta.txt files must be cleaned after the suite completes
+            for p in (fin_path, fin_path + ".meta.txt", wide_path, wide_path + ".meta.txt", tele_path, tele_path + ".meta.txt"):
+                self.assertFalse(os.path.exists(p), f"temp artifact not cleaned: {p}")
+
+            # With keep_temp=True, chained .nv12 artifacts remain preserved
+            ctx_keep = CtsContext(record_mode="both", keep_temp=True, output_dir=td)
+            with mock.patch.object(load_test, "execute_record_verify", side_effect=_fake_execute_record_verify):
+                suite_keep = cts_runner.run_selected_cases(["recording", "iq_offline"], ctx_keep)
+            self.assertEqual(suite_keep["verdict"], "PASS")
+            for p in (fin_path, wide_path, tele_path):
+                self.assertTrue(os.path.exists(p))
 
     def test_cam_load_test_backward_compatibility(self):
         self.assertIs(load_test.CpuStorm, dbg.CpuStorm)

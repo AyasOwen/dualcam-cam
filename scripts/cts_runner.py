@@ -13,6 +13,7 @@ Usage:
 """
 
 import argparse
+from dataclasses import replace
 import json
 import os
 import sys
@@ -64,8 +65,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument(
         "--record-mode",
         choices=("finished", "dual-raw", "both"),
-        default="finished",
-        help="Recording mode for stage_recording (default: finished)",
+        default=None,
+        help="Recording mode for stage_recording (default: both when chaining recording->iq_offline, else finished)",
     )
     ap.add_argument("--record-pre-sec", type=float, default=2.0, help="Pre-record baseline seconds (recording)")
     ap.add_argument("--record-duration-sec", type=float, default=4.0, help="Active record seconds (recording)")
@@ -102,12 +103,49 @@ def resolve_selected_cases(case_args: List[str], run_all: bool) -> List[str]:
 
 
 def run_selected_cases(selected: List[str], ctx: CtsContext) -> Dict[str, Any]:
+    from cts import stage_recording  # noqa: E402
+
     case_results: List[Dict[str, Any]] = []
-    for name in selected:
-        mod = get_stage(name)
-        res = mod.run(ctx)
-        validate_case_result(res)
-        case_results.append(res)
+    has_explicit_iq_inputs = any(
+        [ctx.finished_nv12, ctx.dual_raw_prefix, ctx.wide_nv12, ctx.tele_nv12]
+    )
+    chain_rec_to_iq = (
+        "recording" in selected
+        and "iq_offline" in selected
+        and selected.index("recording") < selected.index("iq_offline")
+        and not has_explicit_iq_inputs
+    )
+
+    active_ctx = replace(ctx)
+    with H.TempFileCleaner(keep=ctx.keep_temp) as deferred_cleaner:
+        for name in selected:
+            mod = get_stage(name)
+            stage_ctx = active_ctx
+            if name == "recording" and chain_rec_to_iq and not active_ctx.dry_run:
+                # Defer .nv12 cleanup until all stages (including iq_offline) finish
+                stage_ctx = replace(active_ctx, keep_temp=True)
+
+            res = mod.run(stage_ctx)
+            validate_case_result(res)
+
+            if name == "recording" and chain_rec_to_iq and not active_ctx.dry_run:
+                rec_outputs = stage_recording.extract_recorded_nv12_outputs(res.get("metrics") or {})
+                for target in rec_outputs.get("cleanup_targets") or []:
+                    deferred_cleaner.track(target)
+                if rec_outputs.get("finished_nv12"):
+                    active_ctx = replace(active_ctx, finished_nv12=rec_outputs["finished_nv12"])
+                if rec_outputs.get("dual_raw_prefix"):
+                    active_ctx = replace(active_ctx, dual_raw_prefix=rec_outputs["dual_raw_prefix"])
+                elif rec_outputs.get("wide_nv12") or rec_outputs.get("tele_nv12"):
+                    active_ctx = replace(
+                        active_ctx,
+                        wide_nv12=rec_outputs.get("wide_nv12", ""),
+                        tele_nv12=rec_outputs.get("tele_nv12", ""),
+                    )
+            elif name == "iq_offline" and chain_rec_to_iq and active_ctx.dry_run:
+                res["metrics"]["chained_from_recording"] = True
+
+            case_results.append(res)
 
     return {
         "suite": "camera_cts",
@@ -168,6 +206,21 @@ def main(argv: Optional[List[str]] = None) -> int:
     }
     thresholds = load_thresholds(json_path=args.thresholds_json or None, overrides=overrides)
 
+    has_explicit_iq_inputs = any(
+        [args.finished_nv12, args.dual_raw_prefix, args.wide_nv12, args.tele_nv12]
+    )
+    if args.record_mode is not None:
+        resolved_record_mode = args.record_mode
+    elif (
+        "recording" in selected
+        and "iq_offline" in selected
+        and selected.index("recording") < selected.index("iq_offline")
+        and not has_explicit_iq_inputs
+    ):
+        resolved_record_mode = "both"
+    else:
+        resolved_record_mode = "finished"
+
     ctx = CtsContext(
         thresholds=thresholds,
         port=args.port,
@@ -176,7 +229,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         skip_perfetto=bool(args.skip_perfetto),
         keep_temp=bool(args.keep_temp),
         stress_cores=args.stress_cores,
-        record_mode=args.record_mode,
+        record_mode=resolved_record_mode,
         record_pre_sec=args.record_pre_sec,
         record_duration_sec=args.record_duration_sec,
         record_post_sec=args.record_post_sec,
@@ -195,15 +248,16 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
 
     suite_report = run_selected_cases(selected, ctx)
+    saved_output = ""
     if args.output:
-        H.save_json_artifact(args.output, suite_report)
+        saved_output = H.save_json_artifact(args.output, suite_report)
 
     if args.json:
         print(json.dumps(suite_report, indent=2))
     else:
         print(format_human_summary(suite_report))
-        if args.output:
-            print(f"Saved: {args.output}")
+        if saved_output:
+            print(f"Saved: {saved_output}")
 
     return 0 if suite_report["verdict"] in ("PASS", "DRY_RUN", "SKIP") else 1
 

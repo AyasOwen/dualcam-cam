@@ -155,6 +155,8 @@ def execute_record_verify(args) -> tuple:
     )
 
     recorded_targets = []
+    finished_nv12_path = ""
+    dual_raw_prefix_path = ""
     switched_dual = False
 
     with argus_guard, cam_rt_guard, CpuStorm(args.stress_cores), dbg.TegrastatsMonitor(500) as tm, dbg.UmdLogWindow() as log_win:
@@ -224,6 +226,7 @@ def execute_record_verify(args) -> tuple:
                 start_latencies.append(lat_fin)
                 p = r_fin.get("recordingPath", "")
                 if p:
+                    finished_nv12_path = p
                     recorded_targets.append(p)
             if use_dual_raw:
                 r_raw, lat_raw = http.video("start")
@@ -231,6 +234,7 @@ def execute_record_verify(args) -> tuple:
                 start_latencies.append(lat_raw)
                 pfx = _extract_video_prefix(r_raw)
                 if pfx:
+                    dual_raw_prefix_path = pfx
                     recorded_targets.append(pfx)
             t_start_after = dbg.boottime_ms()
             report["events"]["record_start"] = {
@@ -337,6 +341,12 @@ def execute_record_verify(args) -> tuple:
                     pass
 
     report["recorded_files"] = _audit_recorded_files(recorded_targets, cleanup=not args.keep_recording)
+    report["recorded_outputs"] = {
+        "finished_nv12": finished_nv12_path,
+        "dual_raw_prefix": dual_raw_prefix_path,
+        "targets": list(recorded_targets),
+        "cleaned": not bool(args.keep_recording),
+    }
     report["argus_protection"] = argus_guard.summary()
     report["camera_rt_protection"] = cam_rt_guard.summary()
     report["power_mw"] = tm.summary()
@@ -385,11 +395,8 @@ def execute_record_verify(args) -> tuple:
         checks["perfetto_strict_zero_gap"] = bool(ps.get("passed", False))
     report["checks"] = checks
 
-    ts = time.strftime("%Y%m%d_%H%M%S")
-    out_path = args.output or os.path.join(dbg.TRACE_DIR, f"record_verify_{rec_mode}_{ts}.json")
-    os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
-    with open(out_path, "w", encoding="utf-8") as f:
-        json.dump(report, f, indent=2)
+    requested_out = args.output or dbg.make_unique_artifact_path(dbg.TRACE_DIR, f"record_verify_{rec_mode}")
+    out_path = dbg.save_json_file_safe(requested_out, report)
 
     ms = report["memory_summary"]
     start_ms = report.get("events", {}).get("record_start", {}).get("latency_ms", 0.0)

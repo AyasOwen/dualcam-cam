@@ -22,6 +22,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -1349,6 +1350,75 @@ def cleanup_video_files(prefix: str) -> list:
         except OSError:
             pass
     return removed
+
+
+def restore_sudo_ownership(path: str) -> bool:
+    """When running under sudo (SUDO_UID/SUDO_GID set), chown path back to the invoking user."""
+    if not path or not os.path.exists(path) or not hasattr(os, "chown"):
+        return False
+    uid_raw = os.environ.get("SUDO_UID", "").strip()
+    gid_raw = os.environ.get("SUDO_GID", "").strip()
+    if not uid_raw or not gid_raw:
+        return False
+    try:
+        uid = int(uid_raw)
+        gid = int(gid_raw)
+        if uid < 0 or gid < 0:
+            return False
+        os.chown(path, uid, gid)
+        return True
+    except (ValueError, OSError):
+        return False
+
+
+def make_unique_artifact_path(output_dir: str, stem: str, ext: str = ".json") -> str:
+    """Build a collision-free artifact path (<stem>_<YYYYMMDD_HHMMSS>_pid<pid><ext>)."""
+    ts = time.strftime("%Y%m%d_%H%M%S")
+    suffix = ext if ext.startswith(".") else f".{ext}"
+    fname = f"{stem}_{ts}_pid{os.getpid()}{suffix}"
+    return os.path.join(output_dir, fname)
+
+
+def _atomic_write_json(target_path: str, payload: dict) -> str:
+    abs_path = os.path.abspath(target_path)
+    parent = os.path.dirname(abs_path)
+    created_parent = not os.path.isdir(parent)
+    os.makedirs(parent, exist_ok=True)
+    if created_parent:
+        restore_sudo_ownership(parent)
+
+    fd, tmp_path = tempfile.mkstemp(
+        prefix=f".{os.path.basename(abs_path)}.",
+        suffix=".tmp",
+        dir=parent,
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=2)
+        os.replace(tmp_path, abs_path)
+        restore_sudo_ownership(abs_path)
+        return abs_path
+    except Exception:
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def save_json_file_safe(path: str, payload: dict, fallback_dir: str = "") -> str:
+    """Safely write JSON avoiding root-owned PermissionError, restoring sudo ownership,
+    and falling back to /tmp when the requested directory/path is not writable.
+    """
+    try:
+        return _atomic_write_json(path, payload)
+    except PermissionError:
+        fb_root = fallback_dir or os.path.join(tempfile.gettempdir(), "cam_cts_artifacts")
+        base = os.path.basename(os.path.abspath(path)) or "cts_artifact.json"
+        stem, ext = os.path.splitext(base)
+        fb_path = make_unique_artifact_path(fb_root, stem, ext or ".json")
+        return _atomic_write_json(fb_path, payload)
 
 
 def audit_recorded_files(paths_or_prefixes: list, cleanup: bool = True) -> list:

@@ -5,6 +5,7 @@ import os
 import sys
 from typing import Any, Dict, List, Tuple
 
+import cv2
 import numpy as np
 
 from cts import harness as H
@@ -29,11 +30,65 @@ def _count_nv12_frames(path: str) -> int:
     return size_b // frame_bytes if frame_bytes > 0 else 0
 
 
-def _compute_pair_frame_diff(wide_path: str, tele_path: str, frame_idx: int = 0) -> Dict[str, Any]:
-    """Compute Wide vs Tele NV12 color/luma deltas at frame_idx via cam_color_snapshot_diff."""
+def _compute_nv12_roi_color_metrics(
+    raw_nv12: np.ndarray,
+    width: int,
+    height: int,
+    roi_frac: float = 1.0,
+) -> Dict[str, Any]:
+    """Compute mean Y, R/G, B/G, Cb, Cr inside a centered ROI covering roi_frac of width/height."""
+    expected = width * height * 3 // 2
+    if raw_nv12.size != expected:
+        raise ValueError(f"NV12 buffer size {raw_nv12.size} != expected {expected} ({width}x{height})")
+    nv12 = raw_nv12.reshape((height * 3 // 2, width))
+    bgr = cv2.cvtColor(nv12, cv2.COLOR_YUV2BGR_NV12)
+    y_plane = nv12[:height, :]
+    uv = nv12[height:, :].reshape((height // 2, width // 2, 2))
+
+    frac = max(0.05, min(1.0, float(roi_frac)))
+    rw = max(2, int(round(width * frac)))
+    rh = max(2, int(round(height * frac)))
+    x0 = max(0, (width - rw) // 2)
+    y0 = max(0, (height - rh) // 2)
+    x1 = min(width, x0 + rw)
+    y1 = min(height, y0 + rh)
+
+    roi_bgr = bgr[y0:y1, x0:x1]
+    roi_y = y_plane[y0:y1, x0:x1].astype(np.float32)
+    b = float(roi_bgr[:, :, 0].astype(np.float32).mean())
+    g = float(roi_bgr[:, :, 1].astype(np.float32).mean())
+    r = float(roi_bgr[:, :, 2].astype(np.float32).mean())
+
+    uy0, uy1 = y0 // 2, max(y1 // 2, y0 // 2 + 1)
+    ux0, ux1 = x0 // 2, max(x1 // 2, x0 // 2 + 1)
+    cb = float(uv[uy0:uy1, ux0:ux1, 0].astype(np.float32).mean())
+    cr = float(uv[uy0:uy1, ux0:ux1, 1].astype(np.float32).mean())
+
+    return {
+        "mean_y": round(float(roi_y.mean()), 2),
+        "rg": round(r / max(1.0, g), 4),
+        "bg": round(b / max(1.0, g), 4),
+        "cb": round(cb, 2),
+        "cr": round(cr, 2),
+        "roi_frac": round(frac, 4),
+        "roi_box": [int(x0), int(y0), int(x1), int(y1)],
+    }
+
+
+def _compute_pair_frame_diff(
+    wide_path: str,
+    tele_path: str,
+    frame_idx: int = 0,
+    fov_scale: float = 2.45,
+    tele_roi_frac: float = 0.70,
+) -> Dict[str, Any]:
+    """Compute Wide vs Tele NV12 color/luma deltas on FOV-aligned central ROIs.
+
+    Wide is cropped to (tele_roi_frac / fov_scale) around frame center so both sensors
+    measure the same angular center FOV; full-frame mean_y/rg/bg are kept in full_frame_ref.
+    """
     if H.SCRIPTS_DIR not in sys.path:
         sys.path.insert(0, H.SCRIPTS_DIR)
-    import cam_color_snapshot_diff as color_diff  # noqa: E402
     import cam_iq_video_analyzer as iq_an  # noqa: E402
 
     ww, wh, _ = iq_an.infer_nv12_geometry(wide_path, 0, 0, 60.0)
@@ -57,23 +112,54 @@ def _compute_pair_frame_diff(wide_path: str, tele_path: str, frame_idx: int = 0)
     if w_raw.size < w_bytes or t_raw.size < t_bytes:
         raise ValueError(f"incomplete NV12 frame in pair ({wide_path}, {tele_path})")
 
-    wm = color_diff.compute_nv12_color_metrics(w_raw, ww, wh)
-    tm = color_diff.compute_nv12_color_metrics(t_raw, tw, th)
+    scale = max(1.0, float(fov_scale))
+    t_frac = max(0.10, min(1.0, float(tele_roi_frac)))
+    w_frac = max(0.05, min(1.0, t_frac / scale))
+
+    wm_roi = _compute_nv12_roi_color_metrics(w_raw, ww, wh, roi_frac=w_frac)
+    tm_roi = _compute_nv12_roi_color_metrics(t_raw, tw, th, roi_frac=t_frac)
+    wm_full = _compute_nv12_roi_color_metrics(w_raw, ww, wh, roi_frac=1.0)
+    tm_full = _compute_nv12_roi_color_metrics(t_raw, tw, th, roi_frac=1.0)
+
     return {
         "compared_frame_idx": idx,
-        "wide": wm,
-        "tele": tm,
-        "d_mean_y": round(float(tm["mean_y"]) - float(wm["mean_y"]), 3),
-        "d_rg": round(float(tm["rg"]) - float(wm["rg"]), 4),
-        "d_bg": round(float(tm["bg"]) - float(wm["bg"]), 4),
-        "d_cr": round(float(tm["cr"]) - float(wm["cr"]), 3),
-        "d_cb": round(float(tm["cb"]) - float(wm["cb"]), 3),
+        "alignment_mode": "center_fov_roi",
+        "fov_scale": round(scale, 3),
+        "wide": wm_roi,
+        "tele": tm_roi,
+        "d_mean_y": round(float(tm_roi["mean_y"]) - float(wm_roi["mean_y"]), 3),
+        "d_rg": round(float(tm_roi["rg"]) - float(wm_roi["rg"]), 4),
+        "d_bg": round(float(tm_roi["bg"]) - float(wm_roi["bg"]), 4),
+        "d_cr": round(float(tm_roi["cr"]) - float(wm_roi["cr"]), 3),
+        "d_cb": round(float(tm_roi["cb"]) - float(wm_roi["cb"]), 3),
+        "full_frame_ref": {
+            "wide_mean_y": wm_full["mean_y"],
+            "tele_mean_y": tm_full["mean_y"],
+            "d_mean_y": round(float(tm_full["mean_y"]) - float(wm_full["mean_y"]), 3),
+            "wide_rg": wm_full["rg"],
+            "tele_rg": tm_full["rg"],
+            "d_rg": round(float(tm_full["rg"]) - float(wm_full["rg"]), 4),
+            "wide_bg": wm_full["bg"],
+            "tele_bg": tm_full["bg"],
+            "d_bg": round(float(tm_full["bg"]) - float(wm_full["bg"]), 4),
+        },
     }
 
 
-def _compute_first_frame_pair_diff(wide_path: str, tele_path: str) -> Dict[str, Any]:
-    """Backward-compatible wrapper computing frame-0 Wide vs Tele NV12 color/luma deltas."""
-    return _compute_pair_frame_diff(wide_path, tele_path, frame_idx=0)
+def _compute_first_frame_pair_diff(
+    wide_path: str,
+    tele_path: str,
+    fov_scale: float = 2.45,
+    tele_roi_frac: float = 0.70,
+) -> Dict[str, Any]:
+    """Backward-compatible wrapper computing frame-0 Wide vs Tele center-FOV ROI deltas."""
+    return _compute_pair_frame_diff(
+        wide_path,
+        tele_path,
+        frame_idx=0,
+        fov_scale=fov_scale,
+        tele_roi_frac=tele_roi_frac,
+    )
 
 
 def _resolve_dual_raw_inputs(
@@ -221,7 +307,15 @@ def run_offline_nv12_analysis(
 
         if has_enough_pair_frames:
             mid_idx = min(wide_frames, tele_frames) // 2
-            pair_diff = _compute_pair_frame_diff(w_path, t_path, frame_idx=mid_idx)
+            fov_scale = float(th.get("iq_dual_fov_scale", 2.45))
+            tele_roi_frac = float(th.get("iq_tele_center_roi_frac", 0.70))
+            pair_diff = _compute_pair_frame_diff(
+                w_path,
+                t_path,
+                frame_idx=mid_idx,
+                fov_scale=fov_scale,
+                tele_roi_frac=tele_roi_frac,
+            )
             pair_diff["status"] = "EVALUATED"
             pair_diff["wide_frames"] = wide_frames
             pair_diff["tele_frames"] = tele_frames

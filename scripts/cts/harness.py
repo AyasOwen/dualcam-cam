@@ -154,6 +154,9 @@ find_tracebox = dbg.find_tracebox
 resolve_app_runtime_paths = dbg.resolve_app_runtime_paths
 resolve_cfg_file = dbg.resolve_cfg_file
 resolve_umd_log_dir = dbg.resolve_umd_log_dir
+restore_sudo_ownership = dbg.restore_sudo_ownership
+make_unique_artifact_path = dbg.make_unique_artifact_path
+save_json_file_safe = dbg.save_json_file_safe
 CamHttpClient = dbg.CamHttpClient
 MjpegStreamClient = dbg.MjpegStreamClient
 OverrideConfigGuard = dbg.OverrideConfigGuard
@@ -166,11 +169,8 @@ ArgusNiceGuard = dbg.ArgusNiceGuard
 CameraRtGuard = dbg.CameraRtGuard
 
 
-def save_json_artifact(path: str, payload: Dict[str, Any]) -> str:
-    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(payload, f, indent=2)
-    return path
+def save_json_artifact(path: str, payload: Dict[str, Any], fallback_dir: str = "") -> str:
+    return dbg.save_json_file_safe(path, payload, fallback_dir=fallback_dir)
 
 
 def utc_timestamp() -> str:
