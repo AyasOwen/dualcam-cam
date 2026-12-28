@@ -15,17 +15,23 @@ CPU stress (--stress-cores 3) + live concurrent MJPEG preview (/stream/main):
   S9  Native /capture-yuv (1280x720 NV12) + Native 60fps NV12 Video Record (auto-pruned)
   S10 Automatic cooldown to SINGLE_WIDE + Perfetto SLA + UMD Log Drop/Error Audit
 
+Also provides single-command segmented 60fps zero-drop recording verification (--record-verify):
+  Pre-record / Start(±200ms) / Sustained / Stop(±200ms) / Post-record per-frame gap analysis
+  + UMD req_id=-1 audit + PSS/RSS snapshots + start/stop latency + async finalization wait.
+  Design note: debug builds may record dual-sensor raw NV12 streams alongside or on demand with
+  the finished 1280x720 NV12 stream (--record-mode finished|dual-raw|both); all modes share the
+  same asynchronous disk-write & non-blocking finalization backend (RECORDING -> FINALIZING -> IDLE).
+
 Usage:
   python3 scripts/cam_load_test.py --stress-cores 3 --save-baseline logs/trace/load_baseline.json
   python3 scripts/cam_load_test.py --stress-cores 3 --compare logs/trace/load_baseline.json
+  sudo python3 scripts/cam_load_test.py --record-verify --record-mode finished --stress-cores 0 --budget-mb 200
 """
 
 import argparse
-import glob
 import json
-import multiprocessing
+import math
 import os
-import subprocess
 import sys
 import time
 
@@ -33,290 +39,16 @@ SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, SCRIPT_DIR)
 import cam_debug_lib as dbg  # noqa: E402
 
-
-def _cpu_burner(stop_evt):
-    x = 1.0001
-    while not stop_evt.is_set():
-        for _ in range(50000):
-            x = (x * 1.000001) + 0.000001
-            if x > 1e9:
-                x = 1.0001
-
-
-class CpuStorm:
-    def __init__(self, num_cores: int):
-        self.num_cores = max(0, num_cores)
-        self._evt = multiprocessing.Event()
-        self._procs = []
-
-    def __enter__(self):
-        for _ in range(self.num_cores):
-            p = multiprocessing.Process(target=_cpu_burner, args=(self._evt,), daemon=True)
-            p.start()
-            self._procs.append(p)
-        return self
-
-    def __exit__(self, exc_type, exc_val, exc_tb):
-        self._evt.set()
-        for p in self._procs:
-            p.join(timeout=2)
-            if p.is_alive():
-                p.terminate()
-
-
-class ArgusNiceGuard:
-    """Moderately protects nvargus-daemon (CFS nice -5 under root, auto-restored on exit).
-
-    Never touches CPU/EMC clocks, jetson_clocks, or RT priorities so normal DVFS/Power stays intact.
-    """
-
-    def __init__(self, process_name: str = "nvargus-daemon", target_nice: int = -5):
-        self.process_name = process_name
-        # Strictly clamp to moderate CFS range [-10..0]
-        self.target_nice = max(-10, min(0, int(target_nice)))
-        self.pid = 0
-        self.applied = False
-        self.restored = False
-        self.reason = ""
-        self._orig_nice = {}  # tid -> original nice
-
-    def _collect_tids(self, pid: int) -> list:
-        task_dir = f"/proc/{pid}/task"
-        try:
-            tids = [int(name) for name in os.listdir(task_dir) if name.isdigit()]
-            return tids or [pid]
-        except OSError:
-            return [pid]
-
-    def _apply_for_pid(self) -> int:
-        if self.pid <= 0:
-            self.pid = dbg._find_pid(self.process_name, exact=True)
-        if self.pid <= 0:
-            self.reason = "process-not-found"
-            return 0
-        added = 0
-        for tid in self._collect_tids(self.pid):
-            if tid in self._orig_nice:
-                continue
-            try:
-                cur_nice = os.getpriority(os.PRIO_PROCESS, tid)
-                if cur_nice > self.target_nice:
-                    os.setpriority(os.PRIO_PROCESS, tid, self.target_nice)
-                    self._orig_nice[tid] = cur_nice
-                    added += 1
-            except OSError:
-                continue
-        if len(self._orig_nice) > 0:
-            self.applied = True
-            self.reason = "applied"
-        elif not self.reason:
-            self.reason = "already-protected"
-        return added
-
-    def refresh(self) -> int:
-        """Re-scan nvargus-daemon threads (e.g. after TELE power-on spawns new ISP/capture threads)."""
-        if not hasattr(os, "geteuid") or os.geteuid() != 0:
-            return 0
-        return self._apply_for_pid()
-
-    def __enter__(self):
-        if not hasattr(os, "geteuid") or os.geteuid() != 0:
-            self.reason = "non-root"
-            return self
-        self._apply_for_pid()
-        return self
-
-    def __exit__(self, exc_type, exc_val, exc_tb):
-        restored_cnt = 0
-        for tid, orig_nice in list(self._orig_nice.items()):
-            try:
-                os.setpriority(os.PRIO_PROCESS, tid, orig_nice)
-                restored_cnt += 1
-            except OSError:
-                continue
-        self.restored = (len(self._orig_nice) == 0) or (restored_cnt > 0)
-
-    def summary(self) -> dict:
-        return {
-            "process": self.process_name,
-            "pid": self.pid,
-            "target_nice": self.target_nice,
-            "applied": self.applied,
-            "threads_adjusted": len(self._orig_nice),
-            "restored": self.restored,
-            "reason": self.reason,
-        }
-
-
-class CameraRtGuard:
-    """Opportunistically applies moderate SCHED_FIFO (<=10) to camera KMD/RT threads under sudo.
-
-    When camera_preview_app runs unprivileged (no CAP_SYS_NICE), its internal pthread_setschedparam
-    falls back to SCHED_OTHER nice -10, allowing kernel threads such as kcompactd0 / kworker to
-    preempt CAM0_Wide_KMD / CAM1_Tele_KMD on Cores 2/3 under memory pressure. Under root, this guard
-    applies the exact tiered FIFO priorities (<=10, strictly below IRQ/watchdog kernel RT threads)
-    and cleanly restores every thread on exit. Never touches CPU/EMC clocks or jetson_clocks.
-    """
-
-    DEFAULT_THREAD_PRIOS = {
-        "CAM0_Wide_KMD": 10,
-        "CAM1_Tele_KMD": 10,
-        "EglStrmComm": 9,
-        "CHI_ResultPipe": 8,
-        "CHI_ReqSubmit": 7,
-        "DRQ_Worker": 6,
-        "CHI_PrevRender": 4,
-    }
-
-    def __init__(self, process_name: str = "camera_preview_app", thread_prios: dict = None):
-        self.process_name = process_name
-        raw_map = dict(self.DEFAULT_THREAD_PRIOS if thread_prios is None else thread_prios)
-        # Strictly clamp every RT priority into moderate [1..10] range
-        self.thread_prios = {str(k): max(1, min(10, int(v))) for k, v in raw_map.items()}
-        self.pid = 0
-        self.applied = False
-        self.restored = False
-        self.reason = ""
-        self._orig_sched = {}  # tid -> (policy, prio, comm)
-
-    @staticmethod
-    def _scan_thread_comms(pid: int) -> dict:
-        out = {}
-        task_dir = f"/proc/{pid}/task"
-        try:
-            for name in os.listdir(task_dir):
-                if not name.isdigit():
-                    continue
-                tid = int(name)
-                try:
-                    with open(os.path.join(task_dir, name, "comm"), "r", encoding="utf-8", errors="replace") as f:
-                        out[tid] = f.read().strip()
-                except OSError:
-                    continue
-        except OSError:
-            pass
-        return out
-
-    def _match_thread_prio(self, comm: str):
-        prio = self.thread_prios.get(comm)
-        if prio is not None:
-            return prio
-        # Support numbered worker thread pools (DRQ_Worker0..3) and libargus EGLStream IPC relays (EglStrmComm*)
-        for prefix, p in self.thread_prios.items():
-            if prefix == "EglStrmComm" and comm.startswith(prefix):
-                return p
-            if comm.startswith(prefix) and comm[len(prefix) :].isdigit():
-                return p
-        return None
-
-    def _apply_for_pid(self) -> int:
-        if not hasattr(os, "sched_setscheduler") or not hasattr(os, "SCHED_FIFO"):
-            self.reason = "unsupported-os"
-            return 0
-        if self.pid <= 0:
-            self.pid = dbg._find_pid(self.process_name, exact=True)
-        if self.pid <= 0:
-            self.reason = "process-not-found"
-            return 0
-        added = 0
-        for tid, comm in self._scan_thread_comms(self.pid).items():
-            if tid in self._orig_sched:
-                continue
-            target_prio = self._match_thread_prio(comm)
-            if target_prio is None:
-                continue
-            try:
-                cur_pol = os.sched_getscheduler(tid)
-                cur_param = os.sched_getparam(tid)
-                cur_prio = int(cur_param.sched_priority)
-                if cur_pol == os.SCHED_FIFO and cur_prio >= target_prio:
-                    continue
-                os.sched_setscheduler(tid, os.SCHED_FIFO, os.sched_param(target_prio))
-                self._orig_sched[tid] = (cur_pol, cur_prio, comm)
-                added += 1
-            except OSError:
-                continue
-        if len(self._orig_sched) > 0:
-            self.applied = True
-            self.reason = "applied"
-        elif not self.reason:
-            self.reason = "already-protected"
-        return added
-
-    def refresh(self) -> int:
-        """Re-scan threads (e.g. after entering DUAL_SYNC spawns CAM1_Tele_KMD) and protect new ones."""
-        if not hasattr(os, "geteuid") or os.geteuid() != 0:
-            return 0
-        return self._apply_for_pid()
-
-    def __enter__(self):
-        if not hasattr(os, "geteuid") or os.geteuid() != 0:
-            self.reason = "non-root"
-            return self
-        self._apply_for_pid()
-        return self
-
-    def __exit__(self, exc_type, exc_val, exc_tb):
-        restored_cnt = 0
-        for tid, (orig_pol, orig_prio, _comm) in list(self._orig_sched.items()):
-            try:
-                os.sched_setscheduler(tid, orig_pol, os.sched_param(orig_prio))
-                restored_cnt += 1
-            except OSError:
-                continue
-        self.restored = (len(self._orig_sched) == 0) or (restored_cnt > 0)
-
-    def summary(self) -> dict:
-        return {
-            "process": self.process_name,
-            "pid": self.pid,
-            "thread_prios": dict(self.thread_prios),
-            "applied": self.applied,
-            "threads_adjusted": len(self._orig_sched),
-            "adjusted_comms": sorted({v[2] for v in self._orig_sched.values()}),
-            "restored": self.restored,
-            "reason": self.reason,
-        }
-
-
-def _run_perfetto_strict_gate(trace_file: str, gap_thresh_ms: float = 22.0) -> dict:
-    """Invoke cam_trace_analyzer.py --strict on a captured .pftrace file."""
-    analyzer = os.path.join(SCRIPT_DIR, "cam_trace_analyzer.py")
-    res = subprocess.run(
-        [
-            sys.executable,
-            analyzer,
-            "--file",
-            trace_file,
-            "--strict",
-            "--gap-thresh-ms",
-            str(gap_thresh_ms),
-            "--log",
-            "auto",
-            "--json",
-        ],
-        capture_output=True,
-        text=True,
-        timeout=60,
-    )
-    parsed = {}
-    if res.stdout.strip():
-        try:
-            parsed = json.loads(res.stdout)
-        except json.JSONDecodeError:
-            parsed = {"raw_stdout": res.stdout[-600:]}
-    strict_blk = parsed.get("strict", {}) if isinstance(parsed, dict) else {}
-    return {
-        "rc": res.returncode,
-        "passed": (res.returncode == 0 and bool(strict_blk.get("passed", False))),
-        "gap_thresh_ms": gap_thresh_ms,
-        "violation_count": strict_blk.get("violation_count", -1),
-        "max_gap_ms": strict_blk.get("max_gap_ms", 0.0),
-        "violated_tracks": strict_blk.get("violated_tracks", []),
-        "violations": strict_blk.get("violations", [])[:10],
-        "frames": parsed.get("frames", {}) if isinstance(parsed, dict) else {},
-        "stderr": (res.stderr or "")[-400:],
-    }
+# Backward-compatible re-exports of shared utilities consolidated in cam_debug_lib.py
+_cpu_burner = dbg._cpu_burner
+CpuStorm = dbg.CpuStorm
+ArgusNiceGuard = dbg.ArgusNiceGuard
+CameraRtGuard = dbg.CameraRtGuard
+_run_perfetto_strict_gate = dbg.run_perfetto_strict_gate
+_cleanup_video_files = dbg.cleanup_video_files
+_extract_video_prefix = dbg.extract_video_prefix
+_wait_recording_finalized = dbg.wait_recording_finalized
+_audit_recorded_files = dbg.audit_recorded_files
 
 
 def _check_local_preview_all_stages(stages: dict, min_fps: float = 58.0) -> tuple:
@@ -374,18 +106,324 @@ def run_stage_snapshot(http: dbg.CamHttpClient, sample_sec: float = 0.6) -> dict
     }
 
 
-def _cleanup_video_files(prefix: str):
-    if not prefix:
-        return
-    for p in glob.glob(prefix + "*"):
+def execute_record_verify(args) -> tuple:
+    """Single-command segmented 60fps zero-drop concurrent recording verification.
+
+    Returns (rc, report_dict, out_path) so both cam_load_test.py --record-verify and
+    scripts/cts/stage_recording.py share the exact same 5-phase implementation.
+
+    Verifies pre_record / start(±200ms) / sustained_record / stop(±200ms) / post_record
+    inter-frame gaps, UMD req_id=-1 & errors, PSS/RSS footprint, non-blocking start/stop
+    HTTP latency, and async finalization completion across recording modes:
+      - finished : single finished 1280x720 NV12 stream (/local-preview?record=start|stop)
+      - dual-raw : dual-sensor independent raw NV12 streams (/video?action=start|stop)
+      - both     : debug mode recording finished + dual-sensor raw concurrently
+                   (sharing the same async disk-write & non-blocking finalization backend)
+    """
+    import test_trace_perf as ttp  # noqa: E402
+
+    base_url = getattr(args, "base_url", "") or "http://127.0.0.1:8080"
+    http = dbg.CamHttpClient(base_url=base_url)
+    rec_mode = args.record_mode
+    use_finished = rec_mode in ("finished", "both")
+    use_dual_raw = rec_mode in ("dual-raw", "both")
+
+    report = {
+        "test": f"recording_60fps_concurrent_{rec_mode}",
+        "record_mode": rec_mode,
+        "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "stress_cores": args.stress_cores,
+        "ram_budget_mb": args.ram_budget_mb,
+        "http_stream_enabled": bool(args.with_http_mjpeg),
+        "trace_mask": args.record_trace_mask,
+        "memory_samples": [],
+        "events": {},
+        "stats_snapshots": {},
+        "warnings": [],
+        "checks": {},
+    }
+
+    mjpeg_ctx = dbg.MjpegStreamClient() if args.with_http_mjpeg else None
+    argus_guard = ArgusNiceGuard(process_name="nvargus-daemon", target_nice=-5)
+    cam_rt_guard = CameraRtGuard(process_name="camera_preview_app")
+
+    total_trace_sec = int(math.ceil(args.record_pre_sec + args.record_duration_sec + args.record_post_sec + 2.5))
+    trace_sess = (
+        None
+        if args.skip_perfetto
+        else dbg.PerfettoSystraceSession(duration_sec=total_trace_sec, trace_mask=args.record_trace_mask)
+    )
+
+    recorded_targets = []
+    finished_nv12_path = ""
+    dual_raw_prefix_path = ""
+    switched_dual = False
+
+    with argus_guard, cam_rt_guard, CpuStorm(args.stress_cores), dbg.TegrastatsMonitor(500) as tm, dbg.UmdLogWindow() as log_win:
         try:
-            os.remove(p)
-        except OSError:
-            pass
+            if use_dual_raw:
+                http.zoom({"ratio": "1.0", "power_save": "0"})
+                m_resp, m_lat = http.mode("dual")
+                dual_ok, dual_wait_ms, _ = dbg.wait_for_power_mode(http, "DUAL_SYNC", timeout_s=5.0)
+                switched_dual = True
+                report["events"]["mode_dual"] = {
+                    "boottime_ms": round(dbg.boottime_ms(), 3),
+                    "latency_ms": round(m_lat, 2),
+                    "settled_dual_sync": dual_ok,
+                    "settle_wait_ms": dual_wait_ms,
+                    "resp": m_resp,
+                }
+                argus_guard.refresh()
+                cam_rt_guard.refresh()
+                time.sleep(0.5)
+            if use_finished:
+                lp_on, lp_lat = http.local_preview({"demand": "1"})
+                report["events"]["local_preview_on"] = {
+                    "boottime_ms": round(dbg.boottime_ms(), 3),
+                    "latency_ms": round(lp_lat, 2),
+                    "resp": lp_on,
+                }
+                cam_rt_guard.refresh()
+                time.sleep(0.4)
+
+            if mjpeg_ctx is not None:
+                mjpeg_ctx.__enter__()
+
+            if trace_sess is not None:
+                if not trace_sess.start():
+                    report["warnings"].append(f"perfetto_start_failed: {trace_sess.error}")
+                else:
+                    # Wait briefly so tracebox arms ftrace (and cam_diag.sh finishes /reload-config)
+                    time.sleep(0.5)
+
+            if use_dual_raw:
+                # cam_diag.sh /reload-config re-applies satPowerSave=1 from cam_override_settings.txt;
+                # re-pin power_save=0 so DUAL_SYNC never cools down to SINGLE_WIDE mid-recording.
+                http.zoom({"ratio": "1.0", "power_save": "0"})
+                cur_st = http.stats()
+                if str(cur_st.get("mode", "")) != "DUAL_SYNC":
+                    http.mode("dual")
+                    dbg.wait_for_power_mode(http, "DUAL_SYNC", timeout_s=4.0)
+
+            pre_st = http.stats()
+            pre_drq = http.drq_stats()
+            report["stats_snapshots"]["pre_record"] = pre_st
+            report["memory_samples"].append(dbg.sample_memory_snapshot("pre_record_baseline"))
+            w0 = pre_st.get("wideDrops", 0)
+            t0 = pre_st.get("teleDrops", 0)
+            u0 = pre_st.get("umdDrops", 0)
+            stalls0 = pre_drq.get("stalls", 0)
+
+            time.sleep(max(0.2, args.record_pre_sec))
+
+            # --- Start recording ---
+            t_start_before = dbg.boottime_ms()
+            start_resps = {}
+            start_latencies = []
+            if use_finished:
+                r_fin, lat_fin = http.local_preview({"record": "start"})
+                start_resps["finished"] = {"latency_ms": round(lat_fin, 2), "resp": r_fin}
+                start_latencies.append(lat_fin)
+                p = r_fin.get("recordingPath", "")
+                if p:
+                    finished_nv12_path = p
+                    recorded_targets.append(p)
+            if use_dual_raw:
+                r_raw, lat_raw = http.video("start")
+                start_resps["dual_raw"] = {"latency_ms": round(lat_raw, 2), "resp": r_raw}
+                start_latencies.append(lat_raw)
+                pfx = _extract_video_prefix(r_raw)
+                if pfx:
+                    dual_raw_prefix_path = pfx
+                    recorded_targets.append(pfx)
+            t_start_after = dbg.boottime_ms()
+            report["events"]["record_start"] = {
+                "t_before_ms": round(t_start_before, 3),
+                "t_after_ms": round(t_start_after, 3),
+                "latency_ms": round(max(start_latencies) if start_latencies else 0.0, 2),
+                "streams": start_resps,
+            }
+            report["memory_samples"].append(dbg.sample_memory_snapshot("record_started"))
+
+            # --- Sustained recording ---
+            half_dur = max(0.2, args.record_duration_sec / 2.0)
+            time.sleep(half_dur)
+            report["memory_samples"].append(dbg.sample_memory_snapshot("record_mid"))
+            report["stats_snapshots"]["during_record"] = http.stats()
+            time.sleep(half_dur)
+            report["memory_samples"].append(dbg.sample_memory_snapshot("record_end"))
+
+            # --- Stop recording (verify non-blocking async stop + poll finalization) ---
+            t_stop_before = dbg.boottime_ms()
+            stop_resps = {}
+            stop_latencies = []
+            if use_finished:
+                r_fin, lat_fin = http.local_preview({"record": "stop"})
+                stop_resps["finished"] = {"latency_ms": round(lat_fin, 2), "resp": r_fin}
+                stop_latencies.append(lat_fin)
+            if use_dual_raw:
+                r_raw, lat_raw = http.video("stop")
+                stop_resps["dual_raw"] = {"latency_ms": round(lat_raw, 2), "resp": r_raw}
+                stop_latencies.append(lat_raw)
+            t_stop_after = dbg.boottime_ms()
+            report["events"]["record_stop"] = {
+                "t_before_ms": round(t_stop_before, 3),
+                "t_after_ms": round(t_stop_after, 3),
+                "latency_ms": round(max(stop_latencies) if stop_latencies else 0.0, 2),
+                "streams": stop_resps,
+            }
+
+            finalize_info = {}
+            if use_finished:
+                fin_ok, fin_ms, fin_st = _wait_recording_finalized(http, "finished", timeout_sec=5.0)
+                finalize_info["finished"] = {"ok": fin_ok, "wait_ms": fin_ms, "state": fin_st.get("recordingState", "IDLE")}
+            if use_dual_raw:
+                fin_ok, fin_ms, fin_st = _wait_recording_finalized(http, "dual-raw", timeout_sec=5.0)
+                finalize_info["dual_raw"] = {"ok": fin_ok, "wait_ms": fin_ms, "state": fin_st.get("recordingState", "IDLE")}
+            report["events"]["record_finalized"] = finalize_info
+            report["memory_samples"].append(dbg.sample_memory_snapshot("record_stopped"))
+
+            # --- Post-record recovery ---
+            time.sleep(max(0.2, args.record_post_sec))
+            post_st = http.stats()
+            post_drq = http.drq_stats()
+            report["stats_snapshots"]["post_record"] = post_st
+            report["memory_samples"].append(dbg.sample_memory_snapshot("post_record"))
+
+            report["delta_drops"] = {
+                "wide": post_st.get("wideDrops", 0) - w0,
+                "tele": post_st.get("teleDrops", 0) - t0,
+                "umd": post_st.get("umdDrops", 0) - u0,
+                "drq_stalls": post_drq.get("stalls", 0) - stalls0,
+            }
+
+            # Wait for Perfetto trace to finish cleanly
+            if trace_sess is not None:
+                tr_res = trace_sess.finish(timeout_extra=30)
+                report["trace_rc"] = tr_res.get("rc", -1)
+                report["trace_file"] = tr_res.get("trace_file", "")
+                if tr_res.get("ok") and tr_res.get("trace_file", "").endswith(".pftrace"):
+                    counters, _ = ttp.parse_pftrace_atrace(tr_res["trace_file"])
+                    phase_windows = {
+                        "pre_record": (None, t_start_before - 200.0),
+                        "start_window_pm200ms": (t_start_before - 200.0, t_start_after + 200.0),
+                        "sustained_record": (t_start_after + 200.0, t_stop_before - 200.0),
+                        "stop_window_pm200ms": (t_stop_before - 200.0, t_stop_after + 200.0),
+                        "post_record": (t_stop_after + 200.0, None),
+                    }
+                    report["phase_windows_ms"] = phase_windows
+                    report["tracks_analysis"] = dbg.analyze_recording_phase_gaps(
+                        counters,
+                        phase_windows,
+                        gap_thresh_ms=args.gap_thresh_ms,
+                    )
+                    report["perfetto_strict"] = _run_perfetto_strict_gate(
+                        tr_res["trace_file"], gap_thresh_ms=args.gap_thresh_ms
+                    )
+                else:
+                    report["perfetto_strict"] = {
+                        "rc": tr_res.get("rc", -1),
+                        "passed": False,
+                        "error": tr_res.get("error", "pftrace failed"),
+                    }
+        finally:
+            if mjpeg_ctx is not None:
+                mjpeg_ctx.__exit__(None, None, None)
+            if use_finished:
+                try:
+                    http.local_preview({"demand": "0"})
+                except Exception:
+                    pass
+            if switched_dual:
+                try:
+                    http.zoom({"ratio": "1.0", "power_save": "1"})
+                except Exception:
+                    pass
+
+    report["recorded_files"] = _audit_recorded_files(recorded_targets, cleanup=not args.keep_recording)
+    report["recorded_outputs"] = {
+        "finished_nv12": finished_nv12_path,
+        "dual_raw_prefix": dual_raw_prefix_path,
+        "targets": list(recorded_targets),
+        "cleaned": not bool(args.keep_recording),
+    }
+    report["argus_protection"] = argus_guard.summary()
+    report["camera_rt_protection"] = cam_rt_guard.summary()
+    report["power_mw"] = tm.summary()
+
+    rec_ev_lines = [
+        ln for ln in log_win.lines
+        if ("recording STARTED" in ln or "recording STOPPED" in ln or "Nv12VideoRecorder" in ln)
+    ]
+    report["umd_log_audit"] = {
+        "total_lines": len(log_win.lines),
+        "req_id_neg1_count": len(log_win.req_id_neg1()),
+        "err_count": len(log_win.errors()),
+        "warn_count": len([ln for ln in log_win.lines if "[WARN]" in ln]),
+        "gap_gt_25ms_count": len(log_win.libargus_frame_gaps()),
+        "rec_events": rec_ev_lines[:10],
+    }
+
+    report["memory_summary"] = dbg.summarize_memory_samples(report["memory_samples"])
+
+    dd = report.get("delta_drops", {"wide": 0, "tele": 0, "umd": 0, "drq_stalls": 0})
+    stop_ms = report.get("events", {}).get("record_stop", {}).get("latency_ms", 9999.0)
+    fin_all_ok = all(v.get("ok", False) for v in report.get("events", {}).get("record_finalized", {}).values())
+    rec_files = report.get("recorded_files", [])
+    checks = {
+        "start_succeeded": all(
+            v.get("resp", {}).get("result") in ("SUCCESS", "CAM_RESULT_SUCCESS")
+            for v in report.get("events", {}).get("record_start", {}).get("streams", {}).values()
+        ),
+        "stop_succeeded": all(
+            v.get("resp", {}).get("result") in ("SUCCESS", "CAM_RESULT_SUCCESS")
+            for v in report.get("events", {}).get("record_stop", {}).get("streams", {}).values()
+        ),
+        "stop_non_blocking_lt_thresh": (stop_ms < args.max_stop_ms),
+        "async_finalized_ok": fin_all_ok,
+        "recorded_files_non_empty": (bool(rec_files) and all(f.get("approx_frames", 0) > 0 for f in rec_files)),
+        "zero_new_drops": (dd["wide"] == 0 and dd["tele"] == 0 and dd["umd"] == 0 and dd["drq_stalls"] == 0),
+        "zero_umd_req_id_neg1": (report["umd_log_audit"]["req_id_neg1_count"] == 0),
+        "zero_umd_errors": (report["umd_log_audit"]["err_count"] == 0),
+        "zero_libargus_gap_gt_25ms": (report["umd_log_audit"]["gap_gt_25ms_count"] == 0),
+        "ram_pss_under_budget": (report["memory_summary"].get("peak_pss_mb", 0.0) < args.ram_budget_mb),
+    }
+    if not args.skip_perfetto:
+        ta = report.get("tracks_analysis", {})
+        ps = report.get("perfetto_strict", {})
+        checks["phase_gaps_within_thresh"] = bool(ta.get("passed", False))
+        checks["perfetto_strict_zero_gap"] = bool(ps.get("passed", False))
+    report["checks"] = checks
+
+    requested_out = args.output or dbg.make_unique_artifact_path(dbg.TRACE_DIR, f"record_verify_{rec_mode}")
+    out_path = dbg.save_json_file_safe(requested_out, report)
+
+    ms = report["memory_summary"]
+    start_ms = report.get("events", {}).get("record_start", {}).get("latency_ms", 0.0)
+    ta_max = report.get("tracks_analysis", {}).get("max_gap_ms", 0.0)
+    print(f"\n=== Segmented 60fps Recording Verify (mode={rec_mode}, stress={args.stress_cores}, budget<{args.ram_budget_mb:.0f}MB) ===")
+    print(f"Saved: {out_path}")
+    print(
+        f"Start={start_ms:.2f}ms | Stop={stop_ms:.2f}ms (thresh<{args.max_stop_ms:.1f}ms) | "
+        f"Finalize={report.get('events', {}).get('record_finalized', {})}"
+    )
+    print(
+        f"Memory: BasePSS={ms.get('baseline_pss_mb', 0):.1f}MB PeakPSS={ms.get('peak_pss_mb', 0):.1f}MB "
+        f"PostPSS={ms.get('post_pss_mb', 0):.1f}MB (dPSS={ms.get('peak_delta_pss_mb', 0):+.2f}MB)"
+    )
+    print(
+        f"Drops(W/T/U/Stall)={dd['wide']}/{dd['tele']}/{dd['umd']}/{dd['drq_stalls']} | "
+        f"ReqIdNeg1={report['umd_log_audit']['req_id_neg1_count']} | UmdErr={report['umd_log_audit']['err_count']} | "
+        f"MaxGap={ta_max:.3f}ms (thresh<={args.gap_thresh_ms:.1f}ms)"
+    )
+    print("Checks:", json.dumps(checks, indent=2))
+    rc = 0 if all(checks.values()) else 1
+    return rc, report, out_path
 
 
-def _extract_video_prefix(resp: dict) -> str:
-    return resp.get("outputPrefix") or resp.get("prefix") or ""
+def run_record_verify(args) -> int:
+    rc, _, _ = execute_record_verify(args)
+    return rc
 
 
 class _IqClipGuard:
@@ -478,7 +516,30 @@ def main():
         default="",
         help="Optional directory for anomaly keyframe PNGs (1-3 frames max, only written on IQ failure)",
     )
+    # Segmented 60fps concurrent recording verification (reuses this harness & cam_debug_lib.py)
+    ap.add_argument(
+        "--record-verify",
+        action="store_true",
+        help="Run segmented 60fps zero-drop recording verification (pre/start/sustained/stop/post gaps + req_id=-1 + PSS/RSS + start/stop latency)",
+    )
+    ap.add_argument(
+        "--record-mode",
+        choices=("finished", "dual-raw", "both"),
+        default="finished",
+        help="Recording stream mode for --record-verify: finished (1280x720 SAT stream), dual-raw (CAM0+CAM1 independent streams), or both (debug concurrent)",
+    )
+    ap.add_argument("--record-pre-sec", type=float, default=2.0, help="Pre-record baseline duration in seconds (--record-verify)")
+    ap.add_argument("--record-duration-sec", type=float, default=4.0, help="Active recording duration in seconds (--record-verify)")
+    ap.add_argument("--record-post-sec", type=float, default=2.0, help="Post-record recovery duration in seconds (--record-verify)")
+    ap.add_argument("--record-trace-mask", default="0x01D4", help="Perfetto traceMask for --record-verify (default: 0x01D4 TRACE_MASK_SKELETON)")
+    ap.add_argument("--max-stop-ms", type=float, default=30.0, help="Max allowed non-blocking stop HTTP latency in ms (--record-verify)")
+    ap.add_argument("--gap-thresh-ms", type=float, default=22.0, help="Strict per-frame gap threshold in ms (--record-verify)")
+    ap.add_argument("--keep-recording", action="store_true", help="Keep recorded NV12 files after --record-verify instead of auto-cleaning")
+    ap.add_argument("--output", default="", help="Optional JSON report output path (--record-verify)")
     args = ap.parse_args()
+
+    if args.record_verify:
+        sys.exit(run_record_verify(args))
 
     http = dbg.CamHttpClient()
     report = {
@@ -550,6 +611,7 @@ def main():
                 time.sleep(0.25)
             if args.check_video_iq and s3_prev_path:
                 _, _ = http.local_preview({"record": "stop"})
+                _wait_recording_finalized(http, "finished", timeout_sec=5.0)
                 iq_guard.add("S3_LocalPreviewSatZoom", s3_prev_path)
             s3 = run_stage_snapshot(http)
             s3["zoom_http_max_ms"] = max(zoom_lats) if zoom_lats else 0.0
@@ -588,6 +650,7 @@ def main():
             time.sleep(0.4)
             if args.check_video_iq and s5_vid_prefix:
                 _, _ = http.video("stop")
+                _wait_recording_finalized(http, "dual-raw", timeout_sec=5.0)
                 iq_guard.add("S5_ThreeASyncToggle", s5_vid_prefix)
             report["feature_checks"]["three_a_matrix"] = (
                 r3_ae.get("mode") == "MASTER_SLAVE_AE"
@@ -648,6 +711,7 @@ def main():
             time.sleep(2.5)
             s9 = run_stage_snapshot(http)
             vid_stop, _ = http.video("stop")
+            _wait_recording_finalized(http, "dual-raw", timeout_sec=5.0)
             if args.check_video_iq and vid_prefix:
                 iq_guard.add("S9_NativeVideo", vid_prefix)
             else:

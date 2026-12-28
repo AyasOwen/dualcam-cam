@@ -400,6 +400,7 @@ CamResult DualCameraService::Stop() {
     (void)SetVideoStreamEnabled(false);
     (void)SetLocalPreviewRecording(false);
     if (!running_.exchange(false)) {
+        JoinAllRecordingWorkers();
         (void)drq_.Stop();
         if (sync_engine_) (void)sync_engine_->Stop();
         return CAM_RESULT_SUCCESS;
@@ -439,6 +440,9 @@ CamResult DualCameraService::Stop() {
     if (photo_capture_) {
         (void)photo_capture_->Stop();
     }
+    // Join all async recording/finalization threads BEFORE releasing sensors/DMA-BUF rings
+    // so no queued SyncedDualFrame or member pointer can outlive Stop()/destruction.
+    JoinAllRecordingWorkers();
     {
         std::lock_guard<std::mutex> lock(inflight_mtx_);
         while (!inflight_q_.empty()) {
@@ -451,6 +455,22 @@ CamResult DualCameraService::Stop() {
     }
     UMD_LOG(UMD_LOG_STATUS, "DualCameraService stopped");
     return CAM_RESULT_SUCCESS;
+}
+
+void DualCameraService::JoinAllRecordingWorkers() {
+    {
+        std::lock_guard<std::mutex> lk(video_rec_ctrl_mtx_);
+        if (video_writer_thread_.joinable()) {
+            video_writer_thread_.join();
+        }
+    }
+    (void)video_recorder_.WaitFinalized(10000);
+    {
+        std::lock_guard<std::mutex> lk(preview_rec_ctrl_mtx_);
+        if (preview_rec_thread_.joinable()) {
+            preview_rec_thread_.join();
+        }
+    }
 }
 
 void DualCameraService::SubmitFeederLoop() {
@@ -1083,20 +1103,31 @@ CamResult DualCameraService::TriggerSnapshot(SnapshotReport& out_report) {
 
 CamResult DualCameraService::SetVideoStreamEnabled(bool enable, std::string* out_prefix) {
     CAM_TRACE_SCOPE(TRACE_MASK_PIPELINE, "CHI::SetVideoStreamEnabled");
+    std::lock_guard<std::mutex> ctrl_lk(video_rec_ctrl_mtx_);
     if (enable) {
-        if (video_recorder_.IsRecording()) {
+        const RecordingState cur = video_rec_state_.load(std::memory_order_acquire);
+        if (cur == RecordingState::RECORDING) {
             if (out_prefix) *out_prefix = video_recorder_.GetOutputPrefix();
             return CAM_RESULT_SUCCESS;
+        }
+        if (cur == RecordingState::FINALIZING || video_recorder_.IsFinalizing()) {
+            if (out_prefix) *out_prefix = video_recorder_.GetOutputPrefix();
+            return CAM_RESULT_E_BUSY;
+        }
+        if (video_writer_thread_.joinable()) {
+            video_writer_thread_.join();
         }
         CamResult r = video_recorder_.Start(
             capture_root_dir_ + "/video",
             wide_profile_.width, wide_profile_.height, wide_profile_.fps);
         if (CAM_FAILED(r)) {
-            UMD_LOG_ERR(UMD_LOG_PIPELINE, r, "failed to start VIDEO_STREAM recorder");
+            if (r != CAM_RESULT_E_BUSY) {
+                UMD_LOG_ERR(UMD_LOG_PIPELINE, r, "failed to start VIDEO_STREAM recorder");
+            }
             return r;
         }
         video_queue_.Reset();
-        video_writer_running_.store(true);
+        video_rec_state_.store(RecordingState::RECORDING, std::memory_order_release);
         video_writer_thread_ = std::thread(&DualCameraService::VideoWriterLoop, this);
         (void)pipeline_.SetStreamEnabled(domain::StreamType::VIDEO, true);
         if (out_prefix) *out_prefix = video_recorder_.GetOutputPrefix();
@@ -1104,41 +1135,85 @@ CamResult DualCameraService::SetVideoStreamEnabled(bool enable, std::string* out
     }
 
     (void)pipeline_.SetStreamEnabled(domain::StreamType::VIDEO, false);
-    if (video_writer_running_.exchange(false)) {
+    if (out_prefix) *out_prefix = video_recorder_.GetOutputPrefix();
+    const RecordingState cur = video_rec_state_.load(std::memory_order_acquire);
+    if (cur == RecordingState::RECORDING) {
+        // NON-BLOCKING: signal CHI_VideoRec to drain queue and finalize DropPageCache/fclose off caller thread.
+        video_rec_state_.store(RecordingState::FINALIZING, std::memory_order_release);
         video_queue_.Close();
+        return CAM_RESULT_SUCCESS;
+    }
+    if (cur == RecordingState::IDLE) {
         if (video_writer_thread_.joinable()) {
             video_writer_thread_.join();
         }
+        return video_recorder_.Stop();
     }
-    if (out_prefix) *out_prefix = video_recorder_.GetOutputPrefix();
-    return video_recorder_.Stop();
+    return CAM_RESULT_SUCCESS;
+}
+
+CamResult DualCameraService::WaitVideoStreamFinalized(uint32_t timeout_ms) {
+    {
+        std::unique_lock<std::mutex> lk(video_rec_state_mtx_);
+        const bool ok = video_rec_idle_cv_.wait_for(
+            lk, std::chrono::milliseconds(timeout_ms), [this]() {
+                return video_rec_state_.load(std::memory_order_acquire) != RecordingState::FINALIZING;
+            });
+        if (!ok) return CAM_RESULT_E_TIMEOUT;
+    }
+    {
+        std::lock_guard<std::mutex> ctrl_lk(video_rec_ctrl_mtx_);
+        if (video_rec_state_.load(std::memory_order_acquire) == RecordingState::IDLE &&
+            video_writer_thread_.joinable()) {
+            video_writer_thread_.join();
+        }
+    }
+    return video_recorder_.WaitFinalized(timeout_ms);
 }
 
 void DualCameraService::VideoWriterLoop() {
     // Isolate disk I/O writer off sensor cores (Core 2=CAM0, Core 3=CAM1) and demote cleanly
     // so NV12 disk writes + Tele inverse LSC NEVER preempt CHI_ResultPipe under load!
+    // Debug dual-cam raw recording shares the same async drain/DropPageCache/fclose backend
+    // semantics as the finished 1280x720 NV12 stream (non-blocking Stop -> FINALIZING -> IDLE).
     (void)core::PinCurrentThreadToNonSensorCores("CHI_VideoRec");
     (void)core::DemoteCurrentThreadPriority("CHI_VideoRec", 12, true);
     domain::FrameBuffer tele_lsc_buf;
-    while (video_writer_running_.load(std::memory_order_relaxed)) {
+    for (;;) {
         std::shared_ptr<domain::SyncedDualFrame> f;
         CamResult r = video_queue_.PopWait(f, 50);
-        if (CAM_SUCCEEDED(r) && f) {
-            CAM_TRACE_SCOPE(TRACE_MASK_PIPELINE, "VideoStream::WriteNV12");
-            const domain::FrameBuffer* tele_to_write = &f->tele;
-            if (tele_lsc_ && tele_lsc_->IsActive() &&
-                f->tele.HasValidPixels() &&
-                f->tele.format == domain::PixelFormat::NV12) {
-                // Apply CAM1 inverse LSC into reusable FrameBuffer (0 heap churn, ~2.9ms NEON)
-                // so _cam1_tele.nv12 matches corrected preview/photo color neutrality!
-                if (CAM_SUCCEEDED(tele_lsc_->ApplyNv12ToCopy(f->tele, tele_lsc_buf))) {
-                    tele_to_write = &tele_lsc_buf;
-                }
-            }
-            (void)video_recorder_.WriteFrames(f->wide, *tele_to_write);
-            f.reset();
+        if (r == CAM_RESULT_E_NOT_READY) {
+            break;  // Queue closed and completely drained
         }
+        if (!CAM_SUCCEEDED(r) || !f) {
+            if (video_rec_state_.load(std::memory_order_acquire) != RecordingState::RECORDING &&
+                video_queue_.Size() == 0U) {
+                break;
+            }
+            continue;
+        }
+        CAM_TRACE_SCOPE(TRACE_MASK_PIPELINE, "VideoStream::WriteNV12");
+        const domain::FrameBuffer* tele_to_write = &f->tele;
+        if (tele_lsc_ && tele_lsc_->IsActive() &&
+            f->tele.HasValidPixels() &&
+            f->tele.format == domain::PixelFormat::NV12) {
+            // Apply CAM1 inverse LSC into reusable FrameBuffer (0 heap churn, ~2.9ms NEON)
+            // so _cam1_tele.nv12 matches corrected preview/photo color neutrality!
+            if (CAM_SUCCEEDED(tele_lsc_->ApplyNv12ToCopy(f->tele, tele_lsc_buf))) {
+                tele_to_write = &tele_lsc_buf;
+            }
+        }
+        (void)video_recorder_.WriteFrames(f->wide, *tele_to_write);
+        f.reset();
     }
+    // Offload DropPageCache/fclose cleanly off the caller thread and await recorder idle
+    (void)video_recorder_.Stop();
+    (void)video_recorder_.WaitFinalized(10000);
+    {
+        std::lock_guard<std::mutex> lk(video_rec_state_mtx_);
+        video_rec_state_.store(RecordingState::IDLE, std::memory_order_release);
+    }
+    video_rec_idle_cv_.notify_all();
 }
 
 std::vector<core::StreamStatus> DualCameraService::GetStreamStatuses() const {
@@ -1191,7 +1266,8 @@ CamResult DualCameraService::ExecutePowerModeLocked(domain::SensorPowerMode mode
         if (photo_capture_) {
             photo_capture_->ReleaseIdleScratch();
         }
-        if (preview_frame_pool_ && !local_preview_rec_active_.load(std::memory_order_acquire)) {
+        if (preview_frame_pool_ &&
+            local_preview_rec_state_.load(std::memory_order_acquire) == RecordingState::IDLE) {
             const size_t keep_idle =
                 !HasPreviewDemand() ? 0U
                                     : (preview_subscribers_.load(std::memory_order_acquire) > 0 ? 2U : 1U);
@@ -2434,7 +2510,7 @@ bool DualCameraService::HasPreviewDemand() const noexcept {
     return preview_subscribers_.load(std::memory_order_acquire) > 0 ||
            pending_preview_snapshots_.load(std::memory_order_acquire) > 0U ||
            local_preview_demand_.load(std::memory_order_acquire) ||
-           local_preview_rec_active_.load(std::memory_order_acquire);
+           local_preview_rec_state_.load(std::memory_order_acquire) == RecordingState::RECORDING;
 }
 
 uint64_t DualCameraService::GetPreviewSkippedCount() const noexcept {
@@ -2798,7 +2874,7 @@ void DualCameraService::PreviewRenderLoop() {
             last_t_seq = pf->tele_seq;
             last_zoom = pf->zoom_ratio;
             last_sig = glare_sig;
-            if (local_preview_rec_active_.load(std::memory_order_acquire)) {
+            if (local_preview_rec_state_.load(std::memory_order_acquire) == RecordingState::RECORDING) {
                 (void)preview_rec_queue_.PushDropOldest(std::move(pf));
             }
         }
@@ -2812,10 +2888,23 @@ void DualCameraService::PreviewRecWriterLoop() {
     // so 3-core S3 rapid-zoom recording never drops mid-ramp frames.
     (void)core::DemoteCurrentThreadPriority("CHI_PrevRec", 0, false);
 
-    while (local_preview_rec_active_.load(std::memory_order_relaxed)) {
+    std::FILE* fp = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(preview_rec_mtx_);
+        fp = preview_rec_fp_;
+    }
+
+    for (;;) {
         std::shared_ptr<const LocalPreviewFrame> pf;
         CamResult r = preview_rec_queue_.PopWait(pf, 50);
+        if (r == CAM_RESULT_E_NOT_READY) {
+            break;  // Queue closed and completely drained
+        }
         if (!CAM_SUCCEEDED(r) || !pf || pf->bgr_data.empty() || pf->width <= 0 || pf->height <= 0) {
+            if (local_preview_rec_state_.load(std::memory_order_acquire) != RecordingState::RECORDING &&
+                preview_rec_queue_.Size() == 0U) {
+                break;
+            }
             continue;
         }
         const int w = (pf->width + 1) & ~1;
@@ -2854,15 +2943,96 @@ void DualCameraService::PreviewRecWriterLoop() {
             uv_dst[i * 2U + 1U] = v_ptr[i];
         }
 
-        std::lock_guard<std::mutex> lk(preview_rec_mtx_);
-        if (preview_rec_fp_) {
-            (void)std::fwrite(preview_rec_i420_.data, 1, y_bytes, preview_rec_fp_);
-            (void)std::fwrite(preview_rec_uv_buf_.data(), 1, uv_total, preview_rec_fp_);
+        if (fp) {
+            (void)std::fwrite(preview_rec_i420_.data, 1, y_bytes, fp);
+            (void)std::fwrite(preview_rec_uv_buf_.data(), 1, uv_total, fp);
+            std::lock_guard<std::mutex> lk(preview_rec_mtx_);
             ++preview_rec_frames_;
             preview_rec_w_ = ew;
             preview_rec_h_ = eh;
         }
     }
+
+    FinalizePreviewRecording();
+}
+
+void DualCameraService::FinalizePreviewRecording() {
+    // Demote during disk page-cache drop & close so finalization never perturbs 60fps pipeline.
+    (void)core::DemoteCurrentThreadPriority("CHI_PrevRec", 10, true);
+
+    std::FILE* fp = nullptr;
+    std::vector<char> io_buf;
+    cv::Mat i420_buf;
+    std::vector<uint8_t> uv_buf;
+    std::string closed_path;
+    uint64_t rec_frames = 0;
+    int rec_w = 1280;
+    int rec_h = 720;
+    {
+        std::lock_guard<std::mutex> lk(preview_rec_mtx_);
+        fp = preview_rec_fp_;
+        preview_rec_fp_ = nullptr;
+        io_buf.swap(preview_rec_io_buf_);
+        i420_buf = preview_rec_i420_;
+        preview_rec_i420_.release();
+        uv_buf.swap(preview_rec_uv_buf_);
+        closed_path = preview_rec_path_;
+        rec_frames = preview_rec_frames_;
+        rec_w = preview_rec_w_;
+        rec_h = preview_rec_h_;
+    }
+
+    // Execute DropPageCache + fclose + .meta.txt + scratch reclamation OUTSIDE preview_rec_mtx_
+    // so HTTP status polling (GetLocalPreviewStats) never stalls behind ~200ms page-cache flush!
+    if (fp) {
+        adapters::outbound::YuvFileStorage::DropPageCache(fp);
+        std::fclose(fp);
+        fp = nullptr;
+    }
+    // Reclaim ~2.4MB recording scratch buffers AFTER fclose (setvbuf references io_buf until fclose)
+    std::vector<char>().swap(io_buf);
+    i420_buf.release();
+    std::vector<uint8_t>().swap(uv_buf);
+
+    if (!closed_path.empty() && rec_frames > 0) {
+        std::ofstream meta(closed_path + ".meta.txt");
+        if (meta.is_open()) {
+            meta << "format=NV12\n"
+                 << "width=" << rec_w << "\n"
+                 << "height=" << rec_h << "\n"
+                 << "frames=" << rec_frames << "\n"
+                 << "source=SAT_LOCAL_PREVIEW\n";
+        }
+    }
+    if (!HasPreviewDemand()) {
+        preview_handoff_q_.Clear();
+        {
+            std::lock_guard<std::mutex> plock(preview_frame_mtx_);
+            if (!HasPreviewDemand()) {
+                latest_preview_frame_.reset();
+                local_preview_ts_head_ = 0U;
+                local_preview_ts_count_ = 0U;
+                local_preview_fps_ = 0.0;
+            }
+        }
+        if (!HasPreviewDemand() && preview_frame_pool_) {
+            preview_frame_pool_->ReleaseIdleBuffers();
+        }
+    } else if (preview_frame_pool_) {
+        const size_t keep_idle =
+            (preview_subscribers_.load(std::memory_order_acquire) > 0) ? 2U : 1U;
+        preview_frame_pool_->TrimIdleBuffers(keep_idle);
+    }
+    if (!closed_path.empty()) {
+        UMD_LOG(UMD_LOG_PIPELINE, "Local 1280x720 preview NV12 recording STOPPED: %s (frames=%llu)",
+                closed_path.c_str(), static_cast<unsigned long long>(rec_frames));
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(preview_rec_mtx_);
+        local_preview_rec_state_.store(RecordingState::IDLE, std::memory_order_release);
+    }
+    preview_rec_idle_cv_.notify_all();
 }
 
 CamResult DualCameraService::GetLatestPreviewFrame(LocalPreviewFrame& out_frame) const {
@@ -2900,12 +3070,24 @@ CamResult DualCameraService::GetLatestPreviewFrame(LocalPreviewFrame& out_frame)
 }
 
 CamResult DualCameraService::SetLocalPreviewRecording(bool enable, std::string* out_path) {
+    std::lock_guard<std::mutex> ctrl_lk(preview_rec_ctrl_mtx_);
     if (enable) {
-        if (local_preview_rec_active_.load(std::memory_order_acquire)) {
+        const RecordingState cur = local_preview_rec_state_.load(std::memory_order_acquire);
+        if (cur == RecordingState::RECORDING) {
             std::lock_guard<std::mutex> lk(preview_rec_mtx_);
             if (out_path) *out_path = preview_rec_path_;
             return CAM_RESULT_SUCCESS;
         }
+        if (cur == RecordingState::FINALIZING) {
+            std::lock_guard<std::mutex> lk(preview_rec_mtx_);
+            if (out_path) *out_path = preview_rec_path_;
+            return CAM_RESULT_E_BUSY;
+        }
+        // State is IDLE: reap previous finished CHI_PrevRec thread cleanly before spawning a new one.
+        if (preview_rec_thread_.joinable()) {
+            preview_rec_thread_.join();
+        }
+
         const std::string dir = capture_root_dir_ + "/video";
         std::error_code ec;
         std::filesystem::create_directories(dir, ec);
@@ -2940,7 +3122,7 @@ CamResult DualCameraService::SetLocalPreviewRecording(bool enable, std::string* 
             preview_rec_h_ = pre_h;
         }
         preview_rec_queue_.Reset();
-        local_preview_rec_active_.store(true, std::memory_order_release);
+        local_preview_rec_state_.store(RecordingState::RECORDING, std::memory_order_release);
         preview_rec_thread_ = std::thread(&DualCameraService::PreviewRecWriterLoop, this);
         preview_wake_gen_.fetch_add(1, std::memory_order_seq_cst);
         {
@@ -2952,64 +3134,40 @@ CamResult DualCameraService::SetLocalPreviewRecording(bool enable, std::string* 
         return CAM_RESULT_SUCCESS;
     }
 
-    if (local_preview_rec_active_.exchange(false, std::memory_order_acq_rel)) {
+    std::string last_path;
+    {
+        std::lock_guard<std::mutex> lk(preview_rec_mtx_);
+        last_path = preview_rec_path_;
+    }
+    const RecordingState cur = local_preview_rec_state_.load(std::memory_order_acquire);
+    if (cur == RecordingState::RECORDING) {
+        // NON-BLOCKING: transition RECORDING -> FINALIZING and wake CHI_PrevRec to drain queue,
+        // DropPageCache, fclose, write .meta.txt, and reclaim buffers asynchronously off caller thread.
+        local_preview_rec_state_.store(RecordingState::FINALIZING, std::memory_order_release);
         preview_rec_queue_.Close();
+    } else if (cur == RecordingState::IDLE) {
         if (preview_rec_thread_.joinable()) {
             preview_rec_thread_.join();
         }
     }
+    if (out_path) *out_path = last_path;
+    return CAM_RESULT_SUCCESS;
+}
 
-    std::string closed_path;
-    uint64_t rec_frames = 0;
-    int rec_w = 1280;
-    int rec_h = 720;
+CamResult DualCameraService::WaitLocalPreviewRecordingFinalized(uint32_t timeout_ms) {
     {
-        std::lock_guard<std::mutex> lk(preview_rec_mtx_);
-        if (preview_rec_fp_) {
-            adapters::outbound::YuvFileStorage::DropPageCache(preview_rec_fp_);
-            std::fclose(preview_rec_fp_);
-            preview_rec_fp_ = nullptr;
-        }
-        closed_path = preview_rec_path_;
-        rec_frames = preview_rec_frames_;
-        rec_w = preview_rec_w_;
-        rec_h = preview_rec_h_;
-        // Reclaim ~2.4MB recording scratch buffers immediately when recording stops
-        std::vector<char>().swap(preview_rec_io_buf_);
-        preview_rec_i420_.release();
-        std::vector<uint8_t>().swap(preview_rec_uv_buf_);
+        std::unique_lock<std::mutex> lk(preview_rec_mtx_);
+        const bool ok = preview_rec_idle_cv_.wait_for(
+            lk, std::chrono::milliseconds(timeout_ms), [this]() {
+                return local_preview_rec_state_.load(std::memory_order_acquire) !=
+                       RecordingState::FINALIZING;
+            });
+        if (!ok) return CAM_RESULT_E_TIMEOUT;
     }
-    if (!HasPreviewDemand()) {
-        preview_handoff_q_.Clear();
-        {
-            std::lock_guard<std::mutex> plock(preview_frame_mtx_);
-            latest_preview_frame_.reset();
-            local_preview_ts_head_ = 0U;
-            local_preview_ts_count_ = 0U;
-            local_preview_fps_ = 0.0;
-        }
-        if (preview_frame_pool_) {
-            preview_frame_pool_->ReleaseIdleBuffers();
-        }
-    } else if (preview_frame_pool_) {
-        const size_t keep_idle =
-            (preview_subscribers_.load(std::memory_order_acquire) > 0) ? 2U : 1U;
-        preview_frame_pool_->TrimIdleBuffers(keep_idle);
-    }
-    if (!closed_path.empty() && rec_frames > 0) {
-        std::ofstream meta(closed_path + ".meta.txt");
-        if (meta.is_open()) {
-            meta << "format=NV12\n"
-                 << "width=" << rec_w << "\n"
-                 << "height=" << rec_h << "\n"
-                 << "frames=" << rec_frames << "\n"
-                 << "source=SAT_LOCAL_PREVIEW\n";
-        }
-    }
-    if (out_path) *out_path = closed_path;
-    if (!closed_path.empty()) {
-        UMD_LOG(UMD_LOG_PIPELINE, "Local 1280x720 preview NV12 recording STOPPED: %s (frames=%llu)",
-                closed_path.c_str(), static_cast<unsigned long long>(rec_frames));
+    std::lock_guard<std::mutex> ctrl_lk(preview_rec_ctrl_mtx_);
+    if (local_preview_rec_state_.load(std::memory_order_acquire) == RecordingState::IDLE &&
+        preview_rec_thread_.joinable()) {
+        preview_rec_thread_.join();
     }
     return CAM_RESULT_SUCCESS;
 }
@@ -3018,7 +3176,9 @@ LocalPreviewStats DualCameraService::GetLocalPreviewStats() const {
     LocalPreviewStats st{};
     st.demand_active = HasPreviewDemand();
     st.local_demand_enabled = local_preview_demand_.load(std::memory_order_acquire);
-    st.recording_active = local_preview_rec_active_.load(std::memory_order_acquire);
+    st.recording_state = local_preview_rec_state_.load(std::memory_order_acquire);
+    st.recording_active = (st.recording_state == RecordingState::RECORDING);
+    st.recording_finalizing = (st.recording_state == RecordingState::FINALIZING);
     st.http_subscribers = preview_subscribers_.load(std::memory_order_acquire);
     st.rendered_frames = local_preview_rendered_frames_.load(std::memory_order_relaxed);
     st.skipped_frames = preview_skipped_count_.load(std::memory_order_relaxed);
@@ -3145,7 +3305,7 @@ CamResult DualCameraService::GetLatestJpeg(domain::PreviewMode mode,
         if (!out_jpeg.empty() &&
             (preview_subscribers_.load(std::memory_order_relaxed) > 0 ||
              local_preview_demand_.load(std::memory_order_relaxed) ||
-             local_preview_rec_active_.load(std::memory_order_relaxed) ||
+             (local_preview_rec_state_.load(std::memory_order_relaxed) == RecordingState::RECORDING) ||
              !on_demand_preview_enabled_.load(std::memory_order_relaxed))) {
             std::lock_guard<std::mutex> lock(jpeg_cache_mtx_);
             cached_mode_ = mode;

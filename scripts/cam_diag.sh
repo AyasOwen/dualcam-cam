@@ -10,11 +10,16 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
-CFG_FILE="${ROOT_DIR}/config/cam_override_settings.txt"
+DEFAULT_APP_ROOT="${ROOT_DIR}"
+if [[ -z "${CAM_APP_ROOT:-}" && -f "/home/aa/Camera/config/cam_override_settings.txt" ]]; then
+    DEFAULT_APP_ROOT="/home/aa/Camera"
+fi
+APP_ROOT="${CAM_APP_ROOT:-${DEFAULT_APP_ROOT}}"
+CFG_FILE="${CAM_CFG_FILE:-${APP_ROOT}/config/cam_override_settings.txt}"
 LOG_ROOT="${ROOT_DIR}/logs"
 KMD_DIR="${LOG_ROOT}/kmd"
-UMD_DIR="${LOG_ROOT}/umd"
-TRACE_DIR="${LOG_ROOT}/trace"
+UMD_DIR="${CAM_UMD_LOG_DIR:-${APP_ROOT}/logs/umd}"
+TRACE_DIR="${CAM_TRACE_DIR:-${LOG_ROOT}/trace}"
 DUMP_DIR="${ROOT_DIR}/dumps"
 PORT="${CAM_APP_PORT:-8080}"
 
