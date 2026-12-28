@@ -54,7 +54,8 @@ extern "C" {
 #define UMD_LOG_CAPTURE   (1U << 18) /* 0x40000: ZSL still capture & AEB Mertens HDR */
 #define UMD_LOG_LSC       (1U << 19) /* 0x80000: Flat-field color shading / inverse LSC */
 #define UMD_LOG_MEM       (1U << 20) /* 0x100000: Memory RSS/PSS, buffer/object pool & lazy StillStream */
-#define UMD_LOG_ALL       (0x1FFFFFU)
+#define UMD_LOG_BUFQ_DIAG (1U << 21) /* 0x200000: Per-node BufferQ/Pool avail, holder & lock-wait diagnostics (opt-in) */
+#define UMD_LOG_ALL       (0x3FFFFFU)
 #define UMD_LOG_DEFAULT   (UMD_LOG_STATUS | UMD_LOG_STREAM | UMD_LOG_CONFIG | \
                            UMD_LOG_ZOOM | UMD_LOG_SYNC | UMD_LOG_POWER | \
                            UMD_LOG_PIPELINE | UMD_LOG_HAL3 | UMD_LOG_3A_SYNC | \
@@ -85,13 +86,14 @@ extern "C" {
 #define TRACE_MASK_3A_DETAIL    (1U << 17) /* 0x00020000: 3A sub-stage spans (Overlap/AE/AWB/CCM/PostIpc, opt-in) */
 #define TRACE_MASK_SAT_DETAIL   (1U << 18) /* 0x00040000: SAT sub-stage spans (ROI/ORB/KNN/RANSAC/Commit, opt-in) */
 #define TRACE_MASK_SCENE_DETAIL (1U << 19) /* 0x00080000: Scene sub-stage spans (FastScreen/Hist/Glare/FSM, opt-in) */
+#define TRACE_MASK_BUFQ_DIAG    (1U << 20) /* 0x00100000: Per-node BufferQ/Pool avail & holder counters (opt-in) */
 #define TRACE_MASK_SKELETON     (TRACE_MASK_FRAME_PIPE | TRACE_MASK_SYNC | \
                                  TRACE_MASK_PIPELINE | TRACE_MASK_DRQ | \
                                  TRACE_MASK_HAL3) /* 0x000001D4: Lightweight 60fps skeleton */
 #define TRACE_MASK_DETAIL_ALL   (TRACE_MASK_FENCE | TRACE_MASK_DRQ_DETAIL | \
                                  TRACE_MASK_3A_DETAIL | TRACE_MASK_SAT_DETAIL | \
                                  TRACE_MASK_SCENE_DETAIL) /* 0x000F0020: Heavy opt-in details */
-#define TRACE_MASK_ALL          (0x000FFFFFU)
+#define TRACE_MASK_ALL          (0x001FFFFFU)
 #define TRACE_MASK_DEFAULT      (TRACE_MASK_NONE)
 
 /* Shared mask check helpers */
@@ -119,9 +121,10 @@ static inline const char *UmdLogGroupName(uint32_t bit)
     case UMD_LOG_SCENE:    return "SCENE";
     case UMD_LOG_GLARE:    return "GLARE";
     case UMD_LOG_CAPTURE:  return "CAPTURE";
-    case UMD_LOG_LSC:      return "LSC";
-    case UMD_LOG_MEM:      return "MEM";
-    default:               return "OTHER";
+    case UMD_LOG_LSC:       return "LSC";
+    case UMD_LOG_MEM:       return "MEM";
+    case UMD_LOG_BUFQ_DIAG: return "BUFQ_DIAG";
+    default:                return "OTHER";
     }
 }
 
@@ -148,6 +151,7 @@ static inline const char *TraceGroupName(uint32_t bit)
     case TRACE_MASK_3A_DETAIL:    return "3A_DETAIL";
     case TRACE_MASK_SAT_DETAIL:   return "SAT_DETAIL";
     case TRACE_MASK_SCENE_DETAIL: return "SCENE_DETAIL";
+    case TRACE_MASK_BUFQ_DIAG:    return "BUFQ_DIAG";
     default:                      return "TRACE";
     }
 }

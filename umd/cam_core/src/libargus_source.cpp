@@ -1,4 +1,5 @@
 #include "cam_core/adapters/libargus_source.hpp"
+#include "cam_core/bufq_diag.hpp"
 #include "cam_core/thread_affinity.hpp"
 
 #include <Argus/Argus.h>
@@ -133,6 +134,7 @@ struct LibArgusSource::Impl {
     std::vector<std::shared_ptr<NvBufSlot>> ring_pool;
     size_t ring_cursor{0};
     std::atomic<size_t> allocated_ring_slots{0};
+    std::unique_ptr<core::BufferPoolDiagTracker> ring_diag;
     // Session-persistent 3-slot StillStream DMA-BUF ring (guarded by still_mtx): eliminates
     // per-AEB createNvBuffer/NvBufSurfaceMap/UnMap/Destroy mmap_lock & nvmap-bz/kcompactd0 churn!
     static constexpr size_t kStillRingSize = 3;
@@ -823,6 +825,9 @@ CamResult LibArgusSource::Open(const domain::CameraProfile& profile) {
                 impl_->output_format = req_fmt;
                 impl_->active_ring_capacity =
                     ComputeAdaptiveRingCapacity(profile.width, profile.height, req_fmt);
+                impl_->ring_diag = std::make_unique<core::BufferPoolDiagTracker>(
+                    (profile.id == domain::CameraId::WIDE) ? "NvBufRing_WIDE" : "NvBufRing_TELE",
+                    impl_->active_ring_capacity, true);
                 impl_->seq = 0;
                 impl_->last_frame_eof_us = 0ULL;
                 impl_->has_tsc_sof = false;
@@ -861,6 +866,9 @@ CamResult LibArgusSource::Open(const domain::CameraProfile& profile) {
     impl_->profile.pixel_format = req_fmt;
     impl_->output_format = req_fmt;
     impl_->active_ring_capacity = ComputeAdaptiveRingCapacity(profile.width, profile.height, req_fmt);
+    impl_->ring_diag = std::make_unique<core::BufferPoolDiagTracker>(
+        (profile.id == domain::CameraId::WIDE) ? "NvBufRing_WIDE" : "NvBufRing_TELE",
+        impl_->active_ring_capacity, true);
     impl_->effective_fps = profile.fps;
     impl_->seq = 0;
     impl_->last_frame_eof_us = 0;
@@ -1152,6 +1160,8 @@ CamResult LibArgusSource::ReadFrame(domain::FrameBuffer& out_frame) {
 
     Argus::Status argus_status = Argus::STATUS_OK;
     const uint64_t acquire_timeout_ns = ComputeAcquireTimeoutNs(impl_->seq);
+    const bool diag_on = core::IsBufqDiagLogEnabled();
+    const uint64_t acq_t0 = diag_on ? SteadyNowUs() : 0ULL;
     Argus::UniqueObj<EGLStream::Frame> frame(
         iConsumer->acquireFrame(acquire_timeout_ns, &argus_status));
     if (!frame || argus_status != Argus::STATUS_OK) {
@@ -1165,6 +1175,22 @@ CamResult LibArgusSource::ReadFrame(domain::FrameBuffer& out_frame) {
                          "LibArgus acquireFrame failed: sensor_id=%d status=%d disconnected=%d (count=%llu)",
                          impl_->profile.sensor_id, static_cast<int>(argus_status),
                          disconnected ? 1 : 0, static_cast<unsigned long long>(err_n));
+        }
+        if (diag_on && !disconnected && impl_->ring_diag) {
+            size_t busy_slots = 0U;
+            for (const auto& s : impl_->ring_pool) {
+                if (s && s.use_count() > 1) ++busy_slots;
+            }
+            const size_t cap = impl_->active_ring_capacity;
+            const size_t avail = (cap > busy_slots) ? (cap - busy_slots) : 0U;
+            impl_->ring_diag->LogLockTimeout(
+                (impl_->profile.id == domain::CameraId::WIDE) ? "CAM0_Wide_KMD" : "CAM1_Tele_KMD",
+                "Argus::acquireFrame",
+                static_cast<uint32_t>(acquire_timeout_ns / 1000000ULL),
+                SteadyNowUs() - acq_t0,
+                "nvargus-daemon",
+                "ARGUS_ACQUIRE_TIMEOUT",
+                avail, busy_slots);
         }
         return disconnected ? CAM_RESULT_E_IO : CAM_RESULT_E_TIMEOUT;
     }
@@ -1348,6 +1374,12 @@ CamResult LibArgusSource::ReadFrame(domain::FrameBuffer& out_frame) {
                 if (!chosen) return CAM_RESULT_E_IO;
                 fresh_created = true;
                 ++impl_->ring_busy_allocs;
+                if (core::IsBufqDiagEnabled() && impl_->ring_diag) {
+                    impl_->ring_diag->LogNoBufferDrop(
+                        (impl_->profile.id == domain::CameraId::WIDE) ? "CAM0_Wide_KMD" : "CAM1_Tele_KMD",
+                        "NVBUF_RING_EXHAUSTED_OVERFLOW",
+                        0U, impl_->ring_pool.size(), impl_->ring_busy_allocs);
+                }
             }
         }
         if (!fresh_created) {
@@ -1381,6 +1413,17 @@ CamResult LibArgusSource::ReadFrame(domain::FrameBuffer& out_frame) {
                               ? "CAM0_NvBuf_Overflow"
                               : "CAM1_NvBuf_Overflow",
                           impl_->ring_busy_allocs);
+    }
+    if ((impl_->seq % 60ULL) == 0ULL && core::IsBufqDiagEnabled() && impl_->ring_diag) {
+        size_t busy_slots = 0U;
+        for (const auto& s : impl_->ring_pool) {
+            if (s && s.use_count() > 1) ++busy_slots;
+        }
+        const size_t cap = impl_->active_ring_capacity;
+        const size_t avail = (cap > busy_slots) ? (cap - busy_slots) : 0U;
+        impl_->ring_diag->LogHolderState(
+            (impl_->profile.id == domain::CameraId::WIDE) ? "CAM0_Wide_KMD" : "CAM1_Tele_KMD",
+            avail, busy_slots);
     }
     if (++impl_->perf_frames >= 120ULL) {
         const double n = static_cast<double>(impl_->perf_frames);

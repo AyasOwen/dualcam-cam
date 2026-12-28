@@ -44,9 +44,13 @@ DualCameraService::DualCameraService(
       frame_composer_(std::move(frame_composer)),
       capture_root_dir_(std::move(capture_root_dir)),
       pipeline_depth_(pipeline_depth > 0 ? pipeline_depth : kDefaultPipelineDepth),
+      inflight_q_diag_("InFlightReqQ", pipeline_depth_, false),
       preview_frame_pool_(std::make_shared<PreviewFrameBufferPool>(5U)) {
     if (three_a_sync_) {
         three_a_sync_->SetMasterSource(wide_source_);
+    }
+    if (photo_capture_) {
+        photo_capture_->SetFrameHolderDiag(&frame_holder_diag_);
     }
 }
 
@@ -265,7 +269,12 @@ CamResult DualCameraService::Initialize(const domain::CameraProfile& wide_profil
                 latest_frame_ = f;
             }
             if (HasPreviewDemand()) {
-                (void)preview_handoff_q_.PushDropOldest(f);
+                const bool handoff_dropped = preview_handoff_q_.PushDropOldest(f);
+                if (handoff_dropped && core::IsBufqDiagEnabled()) {
+                    frame_holder_diag_.LogNoBufferDrop(
+                        "StreamDispatch->PreviewHandoffQ", "PREVIEW_HANDOFF_DROP_OLDEST",
+                        0U, frame_holder_diag_.InFlight(), preview_handoff_q_.DroppedCount());
+                }
                 std::atomic_thread_fence(std::memory_order_seq_cst);
                 if (preview_render_sleeping_.load(std::memory_order_relaxed)) {
                     std::lock_guard<std::mutex> lk(preview_render_cv_mtx_);
@@ -292,7 +301,7 @@ CamResult DualCameraService::Initialize(const domain::CameraProfile& wide_profil
         false);
     video_stream->SetConsumer([this](const std::shared_ptr<domain::SyncedDualFrame>& f) -> CamResult {
         auto ptr = f;
-        return video_queue_.PushDropOldest(std::move(ptr));
+        return video_queue_.PushDropOldest(std::move(ptr), nullptr, "VideoStream");
     });
 
     (void)pipeline_.AddStream(
@@ -349,13 +358,23 @@ CamResult DualCameraService::ProcessRequest(
     entry.complete_fence = std::make_shared<core::CamFence>(req.request_id, "result_done");
 
     size_t depth_now = 0;
+    bool busy = false;
     {
         std::lock_guard<std::mutex> lock(inflight_mtx_);
         if (inflight_q_.size() >= pipeline_depth_) {
-            return CAM_RESULT_E_BUSY;
+            depth_now = inflight_q_.size();
+            busy = true;
+        } else {
+            inflight_q_.push_back(entry);
+            depth_now = inflight_q_.size();
         }
-        inflight_q_.push_back(entry);
-        depth_now = inflight_q_.size();
+    }
+    if (busy) {
+        if (core::IsBufqDiagEnabled()) {
+            inflight_q_diag_.LogNoBufferDrop(
+                "ProcessRequest", "INFLIGHT_QUEUE_FULL_BUSY", 0U, depth_now);
+        }
+        return CAM_RESULT_E_BUSY;
     }
     inflight_has_req_cv_.notify_one();
 
@@ -538,26 +557,28 @@ void DualCameraService::InitNodeFactoryAndTopology() {
     // Register all 7 CamX ICamNodes ONCE in NodeFactory (including Hal3ResultJoin!)
     node_factory_.Register("SceneAnalysis", [this](const core::NodeBuildContext& bc) {
         auto* d = static_cast<const DualCamFrameBuildData*>(bc.user_data);
-        return std::make_shared<SceneAnalysisNode>(scene_analyzer_.get(), d ? d->frame : nullptr);
+        return std::make_shared<SceneAnalysisNode>(
+            scene_analyzer_.get(), d ? d->frame : nullptr, &frame_holder_diag_);
     });
     node_factory_.Register("StreamDispatch", [this](const core::NodeBuildContext& bc) {
         auto* d = static_cast<const DualCamFrameBuildData*>(bc.user_data);
         return std::make_shared<StreamDispatchNode>(
             &pipeline_, zoom_sat_.get(), &master_frame_seq_,
             d ? d->power_mode : domain::SensorPowerMode::SINGLE_WIDE,
-            bc.sync_status, d ? d->frame : nullptr);
+            bc.sync_status, d ? d->frame : nullptr, &frame_holder_diag_);
     });
     node_factory_.Register("AeSync", [this](const core::NodeBuildContext& bc) {
         auto* d = static_cast<const DualCamFrameBuildData*>(bc.user_data);
         return std::make_shared<AeSyncNode>(
-            three_a_sync_.get(), tele_lsc_.get(), d ? d->frame : nullptr);
+            three_a_sync_.get(), tele_lsc_.get(), d ? d->frame : nullptr, &frame_holder_diag_);
     });
     node_factory_.Register("AwbSync", [this](const core::NodeBuildContext&) {
         return std::make_shared<AwbSyncNode>(three_a_sync_.get());
     });
     node_factory_.Register("ZoomSatAlign", [this](const core::NodeBuildContext& bc) {
         auto* d = static_cast<const DualCamFrameBuildData*>(bc.user_data);
-        return std::make_shared<ZoomSatAlignNode>(zoom_sat_.get(), d ? d->frame : nullptr);
+        return std::make_shared<ZoomSatAlignNode>(
+            zoom_sat_.get(), d ? d->frame : nullptr, &frame_holder_diag_);
     });
     node_factory_.Register("Slave3AIpc", [this](const core::NodeBuildContext& bc) {
         auto* d = static_cast<const DualCamFrameBuildData*>(bc.user_data);
@@ -927,6 +948,27 @@ void DualCameraService::ResultDispatchLoop() {
                 CAM_TRACE_COUNTER(TRACE_MASK_MEM, "FramePool_Hits", pstats.hits);
                 CAM_TRACE_COUNTER(TRACE_MASK_MEM, "FramePool_PooledNow", pstats.pooled_now);
             }
+            if (core::IsBufqDiagEnabled()) {
+                frame_holder_diag_.LogHolderState("CHI_ResultPipe");
+                inflight_q_diag_.LogHolderState(
+                    "CHI_ResultPipe",
+                    (pipeline_depth_ > depth_after) ? (pipeline_depth_ - depth_after) : 0U,
+                    depth_after);
+                if (preview_frame_pool_) {
+                    preview_frame_pool_->DiagTracker().LogHolderState(
+                        "CHI_ResultPipe", preview_frame_pool_->PooledCount());
+                }
+                const size_t vq_sz = video_queue_.Size();
+                video_queue_.DiagTracker().LogHolderState(
+                    "CHI_ResultPipe",
+                    (video_queue_.Capacity() > vq_sz) ? (video_queue_.Capacity() - vq_sz) : 0U,
+                    vq_sz + video_queue_.DiagTracker().InFlight());
+                const size_t pq_sz = preview_rec_queue_.Size();
+                preview_rec_queue_.DiagTracker().LogHolderState(
+                    "CHI_ResultPipe",
+                    (preview_rec_queue_.Capacity() > pq_sz) ? (preview_rec_queue_.Capacity() - pq_sz) : 0U,
+                    pq_sz + preview_rec_queue_.DiagTracker().InFlight());
+            }
         }
     }
 }
@@ -1193,7 +1235,7 @@ void DualCameraService::VideoWriterLoop() {
     domain::FrameBuffer tele_lsc_view;
     for (;;) {
         std::shared_ptr<domain::SyncedDualFrame> f;
-        CamResult r = video_queue_.PopWait(f, 50);
+        CamResult r = video_queue_.PopWait(f, 50, "CHI_VideoRec");
         if (r == CAM_RESULT_E_NOT_READY) {
             break;  // Queue closed and completely drained
         }
@@ -1204,6 +1246,8 @@ void DualCameraService::VideoWriterLoop() {
             }
             continue;
         }
+        core::BufferPoolDiagTracker::ScopedHold frame_hold(&frame_holder_diag_, "CHI_VideoRec");
+        core::BufferPoolDiagTracker::ScopedHold vq_hold(&video_queue_.DiagTracker(), "CHI_VideoRec");
         CAM_TRACE_SCOPE(TRACE_MASK_PIPELINE, "VideoStream::WriteNV12");
         bool tele_in_lsc_buf = false;
         if (tele_lsc_ && tele_lsc_->IsActive() &&
@@ -1229,10 +1273,14 @@ void DualCameraService::VideoWriterLoop() {
         (void)video_recorder_.WriteWideFrame(f->wide, false);
         if (tele_in_lsc_buf) {
             f.reset();
+            frame_hold.Reset();
+            vq_hold.Reset();
             (void)video_recorder_.WriteTeleFrame(tele_lsc_view, true, false);
         } else {
             (void)video_recorder_.WriteTeleFrame(f->tele, true, false);
             f.reset();
+            frame_hold.Reset();
+            vq_hold.Reset();
         }
         video_recorder_.AdviseRollingCache();
     }
@@ -2943,7 +2991,12 @@ void DualCameraService::PreviewRenderLoop() {
 
         std::shared_ptr<const LocalPreviewFrame> pf;
         // Move frame in so RenderFullResPreviewForFrame releases the DMA-BUF slot right after render!
-        if (CAM_SUCCEEDED(RenderFullResPreviewForFrame(std::move(frame), cur_zoom, glare_sig, &pf)) && pf) {
+        CamResult render_res = CAM_RESULT_E_NOT_READY;
+        {
+            core::BufferPoolDiagTracker::ScopedHold render_hold(&frame_holder_diag_, "CHI_PrevRender");
+            render_res = RenderFullResPreviewForFrame(std::move(frame), cur_zoom, glare_sig, &pf);
+        }
+        if (CAM_SUCCEEDED(render_res) && pf) {
             const uint64_t pulse_seq = ++lp_pulse_seq;
             {
                 CAM_TRACE_FRAME_PULSE(TRACE_MASK_FRAME_PIPE, "LocalPreview_Frame", pulse_seq);
@@ -2963,7 +3016,7 @@ void DualCameraService::PreviewRenderLoop() {
                 }
             }
             if (local_preview_rec_state_.load(std::memory_order_acquire) == RecordingState::RECORDING) {
-                (void)preview_rec_queue_.PushDropOldest(std::move(pf));
+                (void)preview_rec_queue_.PushDropOldest(std::move(pf), nullptr, "CHI_PrevRender");
             }
         }
     }
@@ -2989,7 +3042,7 @@ void DualCameraService::PreviewRecWriterLoop() {
 
     for (;;) {
         std::shared_ptr<const LocalPreviewFrame> pf;
-        CamResult r = preview_rec_queue_.PopWait(pf, 50);
+        CamResult r = preview_rec_queue_.PopWait(pf, 50, "CHI_PrevRec");
         if (r == CAM_RESULT_E_NOT_READY) {
             break;  // Queue closed and completely drained
         }
@@ -3000,6 +3053,7 @@ void DualCameraService::PreviewRecWriterLoop() {
             }
             continue;
         }
+        core::BufferPoolDiagTracker::ScopedHold pr_hold(&preview_rec_queue_.DiagTracker(), "CHI_PrevRec");
         const int w = (pf->width + 1) & ~1;
         const int h = (pf->height + 1) & ~1;
         cv::Mat bgr(pf->height, pf->width, CV_8UC3, const_cast<uint8_t*>(pf->bgr_data.data()));
@@ -3022,6 +3076,7 @@ void DualCameraService::PreviewRecWriterLoop() {
         cv::cvtColor(bgr_even, i420_mat, cv::COLOR_BGR2YUV_I420);
         // Release pooled preview frame slot immediately after BGR->I420 conversion!
         pf.reset();
+        pr_hold.Reset();
 
         const uint8_t* __restrict__ u_ptr = i420_mat.data + y_bytes;
         const uint8_t* __restrict__ v_ptr = u_ptr + uv_plane_bytes;

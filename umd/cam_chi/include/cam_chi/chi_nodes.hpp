@@ -8,6 +8,7 @@
 #include "cam_chi/scene_analyzer.hpp"
 #include "cam_chi/three_a_sync_node.hpp"
 #include "cam_chi/zoom_sat_controller.hpp"
+#include "cam_core/bufq_diag.hpp"
 #include "cam_core/cam_node.hpp"
 #include "cam_core/domain/camera_types.hpp"
 #include "cam_core/pipeline.hpp"
@@ -42,7 +43,9 @@ struct AwbSyncProperty {
  */
 class SceneAnalysisNode final : public core::ICamNode {
 public:
-    SceneAnalysisNode(SceneAnalyzer* analyzer, std::shared_ptr<domain::SyncedDualFrame> frame);
+    SceneAnalysisNode(SceneAnalyzer* analyzer,
+                      std::shared_ptr<domain::SyncedDualFrame> frame,
+                      core::BufferPoolDiagTracker* holder_diag = nullptr);
     const char* Name() const noexcept override { return "SceneAnalysis"; }
     core::NodePriority Priority() const noexcept override { return core::NodePriority::CRITICAL; }
     bool IsStateful() const noexcept override { return true; }
@@ -55,6 +58,7 @@ private:
     SceneAnalyzer* analyzer_;
     std::shared_ptr<domain::SyncedDualFrame> frame_;
     SceneFastScreenState fast_state_{};
+    core::BufferPoolDiagTracker::ScopedHold frame_hold_;
 };
 
 /**
@@ -68,7 +72,8 @@ class AeSyncNode final : public core::ICamNode {
 public:
     AeSyncNode(ThreeASyncController* ctrl,
                const ColorShadingCorrector* tele_lsc,
-               std::shared_ptr<domain::SyncedDualFrame> frame);
+               std::shared_ptr<domain::SyncedDualFrame> frame,
+               core::BufferPoolDiagTracker* holder_diag = nullptr);
     const char* Name() const noexcept override { return "AeSync"; }
     core::NodePriority Priority() const noexcept override { return core::NodePriority::NORMAL; }
     bool IsStateful() const noexcept override { return true; }
@@ -83,6 +88,7 @@ private:
     std::shared_ptr<domain::SyncedDualFrame> frame_;
     ThreeAAeStageState ae_stage_{};
     AeSyncProperty ae_prop_{};
+    core::BufferPoolDiagTracker::ScopedHold frame_hold_;
 };
 
 /**
@@ -139,7 +145,9 @@ private:
  */
 class ZoomSatAlignNode final : public core::ICamNode {
 public:
-    ZoomSatAlignNode(ZoomSatController* zoom_sat, std::shared_ptr<domain::SyncedDualFrame> frame);
+    ZoomSatAlignNode(ZoomSatController* zoom_sat,
+                     std::shared_ptr<domain::SyncedDualFrame> frame,
+                     core::BufferPoolDiagTracker* holder_diag = nullptr);
     const char* Name() const noexcept override { return "ZoomSatAlign"; }
     core::NodePriority Priority() const noexcept override { return core::NodePriority::NORMAL; }
     bool IsDetached() const noexcept override { return false; }
@@ -154,6 +162,7 @@ private:
     ZoomSatController* zoom_sat_;
     std::shared_ptr<domain::SyncedDualFrame> frame_;
     OnlineSpatialAligner::PreparedAlignJob align_job_{};
+    core::BufferPoolDiagTracker::ScopedHold frame_hold_;
 };
 
 /**
@@ -183,7 +192,8 @@ public:
                        std::atomic<uint64_t>* master_seq,
                        domain::SensorPowerMode power_mode,
                        CamResult sync_status,
-                       std::shared_ptr<domain::SyncedDualFrame> frame);
+                       std::shared_ptr<domain::SyncedDualFrame> frame,
+                       core::BufferPoolDiagTracker* holder_diag = nullptr);
     const char* Name() const noexcept override { return "StreamDispatch"; }
     core::NodePriority Priority() const noexcept override { return core::NodePriority::CRITICAL; }
     CamResult Execute(core::NodeExecContext& ctx) override;
@@ -195,6 +205,7 @@ private:
     domain::SensorPowerMode power_mode_;
     CamResult sync_status_;
     std::shared_ptr<domain::SyncedDualFrame> frame_;
+    core::BufferPoolDiagTracker::ScopedHold frame_hold_;
 };
 
 }  // namespace cam::application

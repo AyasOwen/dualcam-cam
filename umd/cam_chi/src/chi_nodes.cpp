@@ -9,8 +9,11 @@ namespace cam::application {
 // SceneAnalysisNode (Seq1: CRITICAL fast screen -> Seq2: NORMAL histogram/FSM)
 // ============================================================================
 SceneAnalysisNode::SceneAnalysisNode(SceneAnalyzer* analyzer,
-                                     std::shared_ptr<domain::SyncedDualFrame> frame)
-    : analyzer_(analyzer), frame_(std::move(frame)) {}
+                                     std::shared_ptr<domain::SyncedDualFrame> frame,
+                                     core::BufferPoolDiagTracker* holder_diag)
+    : analyzer_(analyzer),
+      frame_(std::move(frame)),
+      frame_hold_(frame_ ? holder_diag : nullptr, "SceneAnalysis") {}
 
 CamResult SceneAnalysisNode::Execute(core::NodeExecContext& ctx) {
     if (!analyzer_ || !frame_) {
@@ -59,8 +62,12 @@ CamResult SceneAnalysisNode::ExecuteSeq2(core::NodeExecContext& ctx) {
 // ============================================================================
 AeSyncNode::AeSyncNode(ThreeASyncController* ctrl,
                        const ColorShadingCorrector* tele_lsc,
-                       std::shared_ptr<domain::SyncedDualFrame> frame)
-    : ctrl_(ctrl), tele_lsc_(tele_lsc), frame_(std::move(frame)) {}
+                       std::shared_ptr<domain::SyncedDualFrame> frame,
+                       core::BufferPoolDiagTracker* holder_diag)
+    : ctrl_(ctrl),
+      tele_lsc_(tele_lsc),
+      frame_(std::move(frame)),
+      frame_hold_(frame_ ? holder_diag : nullptr, "AeSync") {}
 
 CamResult AeSyncNode::Execute(core::NodeExecContext& ctx) {
     if (!ctrl_ || !frame_ || !frame_->wide.HasValidPixels() || !frame_->tele.HasValidPixels()) {
@@ -195,13 +202,17 @@ CamResult Slave3AIpcNode::Execute(core::NodeExecContext& ctx) {
 // ZoomSatAlignNode (Seq1: NORMAL matrix ready + ROI copy -> Seq2: BACKGROUND ORB)
 // ============================================================================
 ZoomSatAlignNode::ZoomSatAlignNode(ZoomSatController* zoom_sat,
-                                   std::shared_ptr<domain::SyncedDualFrame> frame)
-    : zoom_sat_(zoom_sat), frame_(std::move(frame)) {}
+                                   std::shared_ptr<domain::SyncedDualFrame> frame,
+                                   core::BufferPoolDiagTracker* holder_diag)
+    : zoom_sat_(zoom_sat),
+      frame_(std::move(frame)),
+      frame_hold_(frame_ ? holder_diag : nullptr, "ZoomSatAlign") {}
 
 CamResult ZoomSatAlignNode::Execute(core::NodeExecContext& ctx) {
     CAM_TRACE_SCOPE(TRACE_MASK_SAT_DETAIL, "SAT::LockMatrixReady");
     if (!zoom_sat_) {
         frame_.reset();
+        frame_hold_.Reset();
         return CAM_RESULT_SCENE_NOT_MATCHED;
     }
     // 1. Publish current locked spatial alignment & fusion parameters immediately in Seq1
@@ -217,6 +228,7 @@ CamResult ZoomSatAlignNode::Execute(core::NodeExecContext& ctx) {
 
     if (!frame_ || !frame_->wide.HasValidPixels() || !frame_->tele.HasValidPixels()) {
         frame_.reset();
+        frame_hold_.Reset();
         return CAM_RESULT_SCENE_NOT_MATCHED;
     }
 
@@ -225,6 +237,7 @@ CamResult ZoomSatAlignNode::Execute(core::NodeExecContext& ctx) {
     auto local_frame = std::move(frame_);
     CamResult r = zoom_sat_->PrepareSpatialAlignSeq1(*local_frame, align_job_, false);
     local_frame.reset();
+    frame_hold_.Reset();
     return CAM_IS_DEGRADED(r) ? CAM_RESULT_SUCCESS : r;
 }
 
@@ -260,13 +273,15 @@ StreamDispatchNode::StreamDispatchNode(core::CamPipeline* pipeline,
                                        std::atomic<uint64_t>* master_seq,
                                        domain::SensorPowerMode power_mode,
                                        CamResult sync_status,
-                                       std::shared_ptr<domain::SyncedDualFrame> frame)
+                                       std::shared_ptr<domain::SyncedDualFrame> frame,
+                                       core::BufferPoolDiagTracker* holder_diag)
     : pipeline_(pipeline),
       zoom_sat_(zoom_sat),
       master_seq_(master_seq),
       power_mode_(power_mode),
       sync_status_(sync_status),
-      frame_(std::move(frame)) {}
+      frame_(std::move(frame)),
+      frame_hold_(frame_ ? holder_diag : nullptr, "StreamDispatch") {}
 
 CamResult StreamDispatchNode::Execute(core::NodeExecContext& ctx) {
     if (CAM_FAILED(sync_status_) || !frame_ || !pipeline_) return sync_status_;
