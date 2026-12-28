@@ -75,6 +75,176 @@ def _compute_nv12_roi_color_metrics(
     }
 
 
+def _try_orb_aligned_overlap_diff(
+    w_raw: np.ndarray,
+    ww: int,
+    wh: int,
+    t_raw: np.ndarray,
+    tw: int,
+    th: int,
+    fov_scale: float,
+    tele_roi_frac: float,
+) -> Dict[str, Any]:
+    """Attempt ORB partial-affine Wide->Tele alignment inside Tele's central ROI.
+
+    Matches OnlineSpatialAligner & verify_native_iq.py so physical stereo/optical-axis
+    offsets (dx, dy, rot) do not introduce artificial scene-content luma bias.
+    Returns empty dict when texture is insufficient (e.g., uniform synthetic test frames),
+    letting callers cleanly fall back to geometric center_fov_roi.
+    """
+    w_nv12 = w_raw.reshape((wh * 3 // 2, ww))
+    t_nv12 = t_raw.reshape((th * 3 // 2, tw))
+    wy = w_nv12[:wh, :]
+    ty = t_nv12[:th, :]
+
+    # Crop Wide around center to ~1.6x Tele FOV so ORB keypoints share comparable pixel scale
+    # (matching OnlineSpatialAligner's 38% tier for ~2.45x M12 Tele lenses).
+    crop_frac = max(0.25, min(1.0, 1.6 / max(1.0, float(fov_scale))))
+    cw = max(64, int(round(ww * crop_frac)))
+    ch = max(64, int(round(wh * crop_frac)))
+    cx0 = max(0, (ww - cw) // 2)
+    cy0 = max(0, (wh - ch) // 2)
+    wy_crop = wy[cy0 : cy0 + ch, cx0 : cx0 + cw]
+
+    orb = cv2.ORB_create(800)
+    kp_w, des_w = orb.detectAndCompute(wy_crop, None)
+    kp_t, des_t = orb.detectAndCompute(ty, None)
+    if des_w is None or des_t is None or len(kp_w) < 15 or len(kp_t) < 15:
+        return {}
+
+    bf = cv2.BFMatcher(cv2.NORM_HAMMING, crossCheck=False)
+    knn = bf.knnMatch(des_w, des_t, k=2)
+    pts_w = []
+    pts_t = []
+    for pair in knn:
+        if len(pair) >= 2 and pair[0].distance < 0.78 * pair[1].distance:
+            pw = kp_w[pair[0].queryIdx].pt
+            pt = kp_t[pair[0].trainIdx].pt
+            pts_w.append((pw[0] + cx0, pw[1] + cy0))
+            pts_t.append((pt[0], pt[1]))
+    if len(pts_w) < 15:
+        return {}
+
+    M, inliers = cv2.estimateAffinePartial2D(
+        np.float32(pts_w),
+        np.float32(pts_t),
+        method=cv2.RANSAC,
+        ransacReprojThreshold=8.0,
+        maxIters=400,
+        confidence=0.99,
+    )
+    if M is None or inliers is None:
+        return {}
+    n_inliers = int(inliers.sum())
+    inlier_ratio = float(n_inliers) / float(len(pts_w))
+    if n_inliers < 15 or inlier_ratio < 0.25:
+        return {}
+
+    a = float(M[0, 0])
+    b_rot = float(M[1, 0])
+    tx = float(M[0, 2])
+    ty_off = float(M[1, 2])
+    est_scale = float(np.hypot(a, b_rot))
+    est_rot = float(np.degrees(np.arctan2(b_rot, a)))
+    scale_lo = max(1.05, float(fov_scale) * 0.60)
+    scale_hi = min(9.5, float(fov_scale) * 1.60)
+    est_dx = float((a * (ww * 0.5) - b_rot * (wh * 0.5) + tx) - (tw * 0.5))
+    est_dy = float((b_rot * (ww * 0.5) + a * (wh * 0.5) + ty_off) - (th * 0.5))
+    if (
+        not (scale_lo <= est_scale <= scale_hi)
+        or abs(est_rot) > 25.0
+        or abs(est_dx) > tw * 0.50
+        or abs(est_dy) > th * 0.50
+    ):
+        return {}
+
+    t_frac = max(0.10, min(1.0, float(tele_roi_frac)))
+    rw = max(2, int(round(tw * t_frac)))
+    rh = max(2, int(round(th * t_frac)))
+    rx0 = max(0, (tw - rw) // 2)
+    ry0 = max(0, (th - rh) // 2)
+    rx1 = min(tw, rx0 + rw)
+    ry1 = min(th, ry0 + rh)
+
+    w_bgr = cv2.cvtColor(w_nv12, cv2.COLOR_YUV2BGR_NV12)
+    t_bgr = cv2.cvtColor(t_nv12, cv2.COLOR_YUV2BGR_NV12)
+    w_uv = w_nv12[wh:, :].reshape((wh // 2, ww // 2, 2))
+    t_uv = t_nv12[th:, :].reshape((th // 2, tw // 2, 2))
+    w_cb_full = cv2.resize(w_uv[:, :, 0], (ww, wh), interpolation=cv2.INTER_NEAREST)
+    w_cr_full = cv2.resize(w_uv[:, :, 1], (ww, wh), interpolation=cv2.INTER_NEAREST)
+    t_cb_full = cv2.resize(t_uv[:, :, 0], (tw, th), interpolation=cv2.INTER_NEAREST)
+    t_cr_full = cv2.resize(t_uv[:, :, 1], (tw, th), interpolation=cv2.INTER_NEAREST)
+
+    warped_wy = cv2.warpAffine(wy, M, (tw, th), flags=cv2.INTER_LINEAR)
+    warped_wbgr = cv2.warpAffine(w_bgr, M, (tw, th), flags=cv2.INTER_LINEAR)
+    warped_wcb = cv2.warpAffine(w_cb_full, M, (tw, th), flags=cv2.INTER_NEAREST)
+    warped_wcr = cv2.warpAffine(w_cr_full, M, (tw, th), flags=cv2.INTER_NEAREST)
+    valid_mask = cv2.warpAffine(np.full((wh, ww), 255, dtype=np.uint8), M, (tw, th), flags=cv2.INTER_NEAREST) > 250
+
+    roi_mask = valid_mask[ry0:ry1, rx0:rx1]
+    if int(roi_mask.sum()) < max(64, int(0.40 * rw * rh)):
+        return {}
+
+    wy_vals = warped_wy[ry0:ry1, rx0:rx1][roi_mask].astype(np.float32)
+    ty_vals = ty[ry0:ry1, rx0:rx1][roi_mask].astype(np.float32)
+    wbgr_vals = warped_wbgr[ry0:ry1, rx0:rx1][roi_mask].astype(np.float32)
+    tbgr_vals = t_bgr[ry0:ry1, rx0:rx1][roi_mask].astype(np.float32)
+    wcb_vals = warped_wcb[ry0:ry1, rx0:rx1][roi_mask].astype(np.float32)
+    wcr_vals = warped_wcr[ry0:ry1, rx0:rx1][roi_mask].astype(np.float32)
+    tcb_vals = t_cb_full[ry0:ry1, rx0:rx1][roi_mask].astype(np.float32)
+    tcr_vals = t_cr_full[ry0:ry1, rx0:rx1][roi_mask].astype(np.float32)
+
+    wb, wg, wr = float(wbgr_vals[:, 0].mean()), float(wbgr_vals[:, 1].mean()), float(wbgr_vals[:, 2].mean())
+    tb, tg, tr = float(tbgr_vals[:, 0].mean()), float(tbgr_vals[:, 1].mean()), float(tbgr_vals[:, 2].mean())
+
+    # Inverse-map the 4 corners of Tele's ROI back to Wide coordinates for diagnostic reporting
+    M_inv = cv2.invertAffineTransform(M)
+    corners_t = np.array([[rx0, ry0, 1.0], [rx1, ry0, 1.0], [rx0, ry1, 1.0], [rx1, ry1, 1.0]], dtype=np.float64)
+    corners_w = corners_t @ M_inv.T
+    wx0 = max(0, int(round(float(corners_w[:, 0].min()))))
+    wy0_b = max(0, int(round(float(corners_w[:, 1].min()))))
+    wx1 = min(ww, int(round(float(corners_w[:, 0].max()))))
+    wy1_b = min(wh, int(round(float(corners_w[:, 1].max()))))
+
+    wm_aligned = {
+        "mean_y": round(float(wy_vals.mean()), 2),
+        "rg": round(wr / max(1.0, wg), 4),
+        "bg": round(wb / max(1.0, wg), 4),
+        "cb": round(float(wcb_vals.mean()), 2),
+        "cr": round(float(wcr_vals.mean()), 2),
+        "roi_frac": round(t_frac / max(1.0, est_scale), 4),
+        "roi_box": [wx0, wy0_b, wx1, wy1_b],
+    }
+    tm_aligned = {
+        "mean_y": round(float(ty_vals.mean()), 2),
+        "rg": round(tr / max(1.0, tg), 4),
+        "bg": round(tb / max(1.0, tg), 4),
+        "cb": round(float(tcb_vals.mean()), 2),
+        "cr": round(float(tcr_vals.mean()), 2),
+        "roi_frac": round(t_frac, 4),
+        "roi_box": [int(rx0), int(ry0), int(rx1), int(ry1)],
+    }
+    return {
+        "alignment_mode": "orb_aligned_overlap",
+        "orb_alignment": {
+            "inliers": n_inliers,
+            "inlier_ratio": round(inlier_ratio, 3),
+            "scale": round(est_scale, 3),
+            "dx": round(est_dx, 2),
+            "dy": round(est_dy, 2),
+            "rot_deg": round(est_rot, 2),
+            "valid_pixels": int(roi_mask.sum()),
+        },
+        "wide": wm_aligned,
+        "tele": tm_aligned,
+        "d_mean_y": round(float(tm_aligned["mean_y"]) - float(wm_aligned["mean_y"]), 3),
+        "d_rg": round(float(tm_aligned["rg"]) - float(wm_aligned["rg"]), 4),
+        "d_bg": round(float(tm_aligned["bg"]) - float(wm_aligned["bg"]), 4),
+        "d_cr": round(float(tm_aligned["cr"]) - float(wm_aligned["cr"]), 3),
+        "d_cb": round(float(tm_aligned["cb"]) - float(wm_aligned["cb"]), 3),
+    }
+
+
 def _compute_pair_frame_diff(
     wide_path: str,
     tele_path: str,
@@ -82,10 +252,13 @@ def _compute_pair_frame_diff(
     fov_scale: float = 2.45,
     tele_roi_frac: float = 0.70,
 ) -> Dict[str, Any]:
-    """Compute Wide vs Tele NV12 color/luma deltas on FOV-aligned central ROIs.
+    """Compute Wide vs Tele NV12 color/luma deltas on physically aligned central ROIs.
 
-    Wide is cropped to (tele_roi_frac / fov_scale) around frame center so both sensors
-    measure the same angular center FOV; full-frame mean_y/rg/bg are kept in full_frame_ref.
+    First attempts ORB partial-affine alignment (matching OnlineSpatialAligner &
+    verify_native_iq.py) to compensate for physical stereo/optical-axis offsets (dx, dy, rot).
+    Falls back cleanly to geometric center-FOV ROI (tele_roi_frac / fov_scale) when texture
+    is insufficient (e.g., uniform synthetic frames); geometric center & full-frame metrics
+    are always preserved as reference fields.
     """
     if H.SCRIPTS_DIR not in sys.path:
         sys.path.insert(0, H.SCRIPTS_DIR)
@@ -121,6 +294,42 @@ def _compute_pair_frame_diff(
     wm_full = _compute_nv12_roi_color_metrics(w_raw, ww, wh, roi_frac=1.0)
     tm_full = _compute_nv12_roi_color_metrics(t_raw, tw, th, roi_frac=1.0)
 
+    orb_res = _try_orb_aligned_overlap_diff(w_raw, ww, wh, t_raw, tw, th, scale, t_frac)
+    full_ref = {
+        "wide_mean_y": wm_full["mean_y"],
+        "tele_mean_y": tm_full["mean_y"],
+        "d_mean_y": round(float(tm_full["mean_y"]) - float(wm_full["mean_y"]), 3),
+        "wide_rg": wm_full["rg"],
+        "tele_rg": tm_full["rg"],
+        "d_rg": round(float(tm_full["rg"]) - float(wm_full["rg"]), 4),
+        "wide_bg": wm_full["bg"],
+        "tele_bg": tm_full["bg"],
+        "d_bg": round(float(tm_full["bg"]) - float(wm_full["bg"]), 4),
+    }
+
+    if orb_res:
+        return {
+            "compared_frame_idx": idx,
+            "alignment_mode": orb_res["alignment_mode"],
+            "fov_scale": round(scale, 3),
+            "orb_alignment": orb_res["orb_alignment"],
+            "wide": orb_res["wide"],
+            "tele": orb_res["tele"],
+            "d_mean_y": orb_res["d_mean_y"],
+            "d_rg": orb_res["d_rg"],
+            "d_bg": orb_res["d_bg"],
+            "d_cr": orb_res["d_cr"],
+            "d_cb": orb_res["d_cb"],
+            "center_fov_roi_ref": {
+                "wide_mean_y": wm_roi["mean_y"],
+                "tele_mean_y": tm_roi["mean_y"],
+                "d_mean_y": round(float(tm_roi["mean_y"]) - float(wm_roi["mean_y"]), 3),
+                "wide_roi_box": wm_roi["roi_box"],
+                "tele_roi_box": tm_roi["roi_box"],
+            },
+            "full_frame_ref": full_ref,
+        }
+
     return {
         "compared_frame_idx": idx,
         "alignment_mode": "center_fov_roi",
@@ -132,17 +341,7 @@ def _compute_pair_frame_diff(
         "d_bg": round(float(tm_roi["bg"]) - float(wm_roi["bg"]), 4),
         "d_cr": round(float(tm_roi["cr"]) - float(wm_roi["cr"]), 3),
         "d_cb": round(float(tm_roi["cb"]) - float(wm_roi["cb"]), 3),
-        "full_frame_ref": {
-            "wide_mean_y": wm_full["mean_y"],
-            "tele_mean_y": tm_full["mean_y"],
-            "d_mean_y": round(float(tm_full["mean_y"]) - float(wm_full["mean_y"]), 3),
-            "wide_rg": wm_full["rg"],
-            "tele_rg": tm_full["rg"],
-            "d_rg": round(float(tm_full["rg"]) - float(wm_full["rg"]), 4),
-            "wide_bg": wm_full["bg"],
-            "tele_bg": tm_full["bg"],
-            "d_bg": round(float(tm_full["bg"]) - float(wm_full["bg"]), 4),
-        },
+        "full_frame_ref": full_ref,
     }
 
 

@@ -199,12 +199,52 @@ void YuvFileStorage::DropPageCache(std::FILE* fp) noexcept {
 #endif
 }
 
+void YuvFileStorage::AdviseRollingPageCache(std::FILE* fp,
+                                            int64_t& last_synced_off,
+                                            int64_t& last_dropped_off,
+                                            int64_t chunk_bytes) noexcept {
+    if (!fp || chunk_bytes <= 0) return;
+#if defined(__linux__)
+    const off_t cur_pos = ::ftello(fp);
+    if (cur_pos <= 0) return;
+    const int64_t cur_off = static_cast<int64_t>(cur_pos);
+    if (cur_off - last_synced_off < chunk_bytes) {
+        return;
+    }
+    (void)std::fflush(fp);
+    const int fd = ::fileno(fp);
+    if (fd < 0) return;
+    if (last_synced_off > last_dropped_off) {
+        (void)::posix_fadvise(fd,
+                              static_cast<off_t>(last_dropped_off),
+                              static_cast<off_t>(last_synced_off - last_dropped_off),
+                              POSIX_FADV_DONTNEED);
+        last_dropped_off = last_synced_off;
+    }
+    const int64_t write_len = cur_off - last_synced_off;
+    if (write_len > 0) {
+        // Strictly asynchronous non-blocking writeback kick (never WAIT_BEFORE/WAIT_AFTER).
+        (void)::sync_file_range(fd,
+                                static_cast<off64_t>(last_synced_off),
+                                static_cast<off64_t>(write_len),
+                                SYNC_FILE_RANGE_WRITE);
+        last_synced_off = cur_off;
+    }
+#else
+    (void)last_synced_off;
+    (void)last_dropped_off;
+    (void)chunk_bytes;
+#endif
+}
+
 Nv12VideoRecorder::~Nv12VideoRecorder() {
     (void)Stop();
     std::thread to_join;
     {
         std::unique_lock<std::mutex> lock(mtx_);
-        idle_cv_.wait(lock, [this]() { return state_ != State::FINALIZING; });
+        idle_cv_.wait(lock, [this]() {
+            return state_.load(std::memory_order_acquire) != State::FINALIZING;
+        });
         if (finalize_thread_.joinable()) {
             to_join = std::move(finalize_thread_);
         }
@@ -219,10 +259,11 @@ CamResult Nv12VideoRecorder::Start(const std::string& output_dir,
     std::thread prev_thread;
     {
         std::lock_guard<std::mutex> lock(mtx_);
-        if (state_ == State::RECORDING) {
+        const State cur = state_.load(std::memory_order_acquire);
+        if (cur == State::RECORDING) {
             return CAM_RESULT_SUCCESS;
         }
-        if (state_ == State::FINALIZING) {
+        if (cur == State::FINALIZING) {
             return CAM_RESULT_E_BUSY;
         }
         if (finalize_thread_.joinable()) {
@@ -253,10 +294,11 @@ CamResult Nv12VideoRecorder::Start(const std::string& output_dir,
     }
 
     std::lock_guard<std::mutex> lock(mtx_);
-    if (state_ != State::IDLE) {
+    const State cur = state_.load(std::memory_order_acquire);
+    if (cur != State::IDLE) {
         std::fclose(wfp);
         std::fclose(tfp);
-        return (state_ == State::FINALIZING) ? CAM_RESULT_E_BUSY : CAM_RESULT_SUCCESS;
+        return (cur == State::FINALIZING) ? CAM_RESULT_E_BUSY : CAM_RESULT_SUCCESS;
     }
     // Reuse pre-allocated 512KB stdio buffers across recordings (eliminates runtime mmap/munmap!)
     constexpr size_t kIoBufBytes = 512U * 1024U;
@@ -266,9 +308,13 @@ CamResult Nv12VideoRecorder::Start(const std::string& output_dir,
     (void)std::setvbuf(tfp, tele_io_buf_.data(), _IOFBF, tele_io_buf_.size());
     wide_fp_ = wfp;
     tele_fp_ = tfp;
+    wide_synced_off_ = 0;
+    wide_dropped_off_ = 0;
+    tele_synced_off_ = 0;
+    tele_dropped_off_ = 0;
     prefix_ = new_prefix;
-    frames_ = 0;
-    state_ = State::RECORDING;
+    frames_.store(0, std::memory_order_relaxed);
+    state_.store(State::RECORDING, std::memory_order_release);
     UMD_LOG(UMD_LOG_PIPELINE, "Nv12VideoRecorder STARTED: %s_{cam0_wide,cam1_tele}.nv12",
             prefix_.c_str());
     return CAM_RESULT_SUCCESS;
@@ -278,18 +324,50 @@ CamResult Nv12VideoRecorder::WriteDualFrame(const domain::SyncedDualFrame& frame
     return WriteFrames(frame.wide, frame.tele);
 }
 
-CamResult Nv12VideoRecorder::WriteFrames(const domain::FrameBuffer& wide,
-                                         const domain::FrameBuffer& tele) {
+CamResult Nv12VideoRecorder::WriteWideFrame(const domain::FrameBuffer& wide) {
     std::lock_guard<std::mutex> lock(mtx_);
-    if (state_ != State::RECORDING || (!wide_fp_ && !tele_fp_)) return CAM_RESULT_E_NOT_READY;
-
+    if (state_.load(std::memory_order_acquire) != State::RECORDING || (!wide_fp_ && !tele_fp_)) {
+        return CAM_RESULT_E_NOT_READY;
+    }
     if (wide_fp_ && wide.HasValidPixels()) {
         (void)WriteFramePixels(wide_fp_, wide);
+        YuvFileStorage::AdviseRollingPageCache(wide_fp_, wide_synced_off_, wide_dropped_off_);
+    }
+    return CAM_RESULT_SUCCESS;
+}
+
+CamResult Nv12VideoRecorder::WriteTeleFrame(const domain::FrameBuffer& tele,
+                                            bool advance_frame_count) {
+    std::lock_guard<std::mutex> lock(mtx_);
+    if (state_.load(std::memory_order_acquire) != State::RECORDING || (!wide_fp_ && !tele_fp_)) {
+        return CAM_RESULT_E_NOT_READY;
     }
     if (tele_fp_ && tele.HasValidPixels()) {
         (void)WriteFramePixels(tele_fp_, tele);
+        YuvFileStorage::AdviseRollingPageCache(tele_fp_, tele_synced_off_, tele_dropped_off_);
     }
-    ++frames_;
+    if (advance_frame_count) {
+        frames_.fetch_add(1, std::memory_order_relaxed);
+    }
+    return CAM_RESULT_SUCCESS;
+}
+
+CamResult Nv12VideoRecorder::WriteFrames(const domain::FrameBuffer& wide,
+                                         const domain::FrameBuffer& tele) {
+    std::lock_guard<std::mutex> lock(mtx_);
+    if (state_.load(std::memory_order_acquire) != State::RECORDING || (!wide_fp_ && !tele_fp_)) {
+        return CAM_RESULT_E_NOT_READY;
+    }
+
+    if (wide_fp_ && wide.HasValidPixels()) {
+        (void)WriteFramePixels(wide_fp_, wide);
+        YuvFileStorage::AdviseRollingPageCache(wide_fp_, wide_synced_off_, wide_dropped_off_);
+    }
+    if (tele_fp_ && tele.HasValidPixels()) {
+        (void)WriteFramePixels(tele_fp_, tele);
+        YuvFileStorage::AdviseRollingPageCache(tele_fp_, tele_synced_off_, tele_dropped_off_);
+    }
+    frames_.fetch_add(1, std::memory_order_relaxed);
     return CAM_RESULT_SUCCESS;
 }
 
@@ -297,11 +375,12 @@ CamResult Nv12VideoRecorder::Stop() {
     std::thread prev_thread;
     {
         std::lock_guard<std::mutex> lock(mtx_);
-        if (state_ == State::FINALIZING) {
+        const State cur = state_.load(std::memory_order_acquire);
+        if (cur == State::FINALIZING) {
             return CAM_RESULT_SUCCESS;
         }
-        if (state_ == State::IDLE || (!wide_fp_ && !tele_fp_)) {
-            if (state_ == State::IDLE && finalize_thread_.joinable()) {
+        if (cur == State::IDLE || (!wide_fp_ && !tele_fp_)) {
+            if (cur == State::IDLE && finalize_thread_.joinable()) {
                 prev_thread = std::move(finalize_thread_);
             }
         } else {
@@ -312,18 +391,23 @@ CamResult Nv12VideoRecorder::Stop() {
             std::FILE* tfp = tele_fp_;
             wide_fp_ = nullptr;
             tele_fp_ = nullptr;
+            wide_synced_off_ = 0;
+            wide_dropped_off_ = 0;
+            tele_synced_off_ = 0;
+            tele_dropped_off_ = 0;
             // Move stdio buffers into background thread so setvbuf storage stays valid until fclose!
             std::vector<char> wbuf;
             std::vector<char> tbuf;
             wbuf.swap(wide_io_buf_);
             tbuf.swap(tele_io_buf_);
             const std::string pfx = prefix_;
-            const uint64_t fcnt = frames_;
-            state_ = State::FINALIZING;
+            const uint64_t fcnt = frames_.load(std::memory_order_relaxed);
+            state_.store(State::FINALIZING, std::memory_order_release);
 
             finalize_thread_ = std::thread(
                 [this, wfp, tfp, wbuf = std::move(wbuf), tbuf = std::move(tbuf), pfx, fcnt]() mutable {
-                    (void)core::PinCurrentThreadToNonSensorCores("CHI_VidFin");
+                    constexpr int kBgCores[2] = {4, 5};
+                    (void)core::PinCurrentThreadToCores(kBgCores, 2U, "CHI_VidFin");
                     (void)core::DemoteCurrentThreadPriority("CHI_VidFin", 10, true);
                     if (wfp) {
                         YuvFileStorage::DropPageCache(wfp);
@@ -339,7 +423,7 @@ CamResult Nv12VideoRecorder::Stop() {
                             pfx.c_str(), static_cast<unsigned long long>(fcnt));
                     {
                         std::lock_guard<std::mutex> lk(mtx_);
-                        state_ = State::IDLE;
+                        state_.store(State::IDLE, std::memory_order_release);
                     }
                     idle_cv_.notify_all();
                 });
@@ -357,9 +441,9 @@ CamResult Nv12VideoRecorder::WaitFinalized(uint32_t timeout_ms) {
         std::unique_lock<std::mutex> lock(mtx_);
         const bool ok = idle_cv_.wait_for(
             lock, std::chrono::milliseconds(timeout_ms),
-            [this]() { return state_ != State::FINALIZING; });
+            [this]() { return state_.load(std::memory_order_acquire) != State::FINALIZING; });
         if (!ok) return CAM_RESULT_E_TIMEOUT;
-        if (state_ == State::IDLE && finalize_thread_.joinable()) {
+        if (state_.load(std::memory_order_acquire) == State::IDLE && finalize_thread_.joinable()) {
             to_join = std::move(finalize_thread_);
         }
     }
@@ -370,18 +454,15 @@ CamResult Nv12VideoRecorder::WaitFinalized(uint32_t timeout_ms) {
 }
 
 Nv12VideoRecorder::State Nv12VideoRecorder::GetState() const {
-    std::lock_guard<std::mutex> lock(mtx_);
-    return state_;
+    return state_.load(std::memory_order_acquire);
 }
 
 bool Nv12VideoRecorder::IsRecording() const {
-    std::lock_guard<std::mutex> lock(mtx_);
-    return state_ == State::RECORDING;
+    return state_.load(std::memory_order_acquire) == State::RECORDING;
 }
 
 bool Nv12VideoRecorder::IsFinalizing() const {
-    std::lock_guard<std::mutex> lock(mtx_);
-    return state_ == State::FINALIZING;
+    return state_.load(std::memory_order_acquire) == State::FINALIZING;
 }
 
 std::string Nv12VideoRecorder::GetOutputPrefix() const {
@@ -390,8 +471,7 @@ std::string Nv12VideoRecorder::GetOutputPrefix() const {
 }
 
 uint64_t Nv12VideoRecorder::GetRecordedFrames() const {
-    std::lock_guard<std::mutex> lock(mtx_);
-    return frames_;
+    return frames_.load(std::memory_order_relaxed);
 }
 
 }  // namespace cam::adapters::outbound

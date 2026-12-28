@@ -115,6 +115,7 @@ CamResult DualCameraService::ReloadConfig(domain::OverrideSettings* out_applied)
         three_a_sync_->SetMaxSlewEvPerStep(loaded.three_a_slew_ev_per_step);
         three_a_sync_->SetPreferExposureOverIspGain(loaded.three_a_prefer_exp_over_isp_gain);
         three_a_sync_->SetSlaveSaturationGain(loaded.tele_hw_ccm_sat_gain);
+        three_a_sync_->SetExpectedFovScale(loaded.sat_default_scale);
         if (loaded.three_a_initial_sens_ratio >= 0.25f) {
             three_a_sync_->SetInitialSensRatio(loaded.three_a_initial_sens_ratio);
         }
@@ -1178,12 +1179,13 @@ CamResult DualCameraService::WaitVideoStreamFinalized(uint32_t timeout_ms) {
 }
 
 void DualCameraService::VideoWriterLoop() {
-    // Isolate disk I/O writer off sensor cores (Core 2=CAM0, Core 3=CAM1) and demote cleanly
-    // so NV12 disk writes + Tele inverse LSC NEVER preempt CHI_ResultPipe under load!
-    // Debug dual-cam raw recording shares the same async drain/DropPageCache/fclose backend
-    // semantics as the finished 1280x720 NV12 stream (non-blocking Stop -> FINALIZING -> IDLE).
-    (void)core::PinCurrentThreadToNonSensorCores("CHI_VideoRec");
-    (void)core::DemoteCurrentThreadPriority("CHI_VideoRec", 12, true);
+    // Isolate heavy disk I/O + Tele LSC onto background cores {4, 5} so Cores 2/3 stay
+    // exclusive to CAM0/CAM1 and Cores 0/1 stay clear for nvmap-bz / nvargus-daemon / DRQ!
+    // Use moderate SCHED_OTHER nice +5 (below SCHED_FIFO 4..10, nvargus-daemon -5, and
+    // CHI_PrevRec 0) to avoid SCHED_BATCH +12 runnable starvation under 3-core stress.
+    constexpr int kRecBgCores[2] = {4, 5};
+    (void)core::PinCurrentThreadToCores(kRecBgCores, 2U, "CHI_VideoRec");
+    (void)core::DemoteCurrentThreadPriority("CHI_VideoRec", 5, false);
     domain::FrameBuffer tele_lsc_buf;
     for (;;) {
         std::shared_ptr<domain::SyncedDualFrame> f;
@@ -1199,18 +1201,26 @@ void DualCameraService::VideoWriterLoop() {
             continue;
         }
         CAM_TRACE_SCOPE(TRACE_MASK_PIPELINE, "VideoStream::WriteNV12");
-        const domain::FrameBuffer* tele_to_write = &f->tele;
+        bool tele_in_lsc_buf = false;
         if (tele_lsc_ && tele_lsc_->IsActive() &&
             f->tele.HasValidPixels() &&
             f->tele.format == domain::PixelFormat::NV12) {
-            // Apply CAM1 inverse LSC into reusable FrameBuffer (0 heap churn, ~2.9ms NEON)
+            // Single-pass fused NEON inverse LSC into reusable FrameBuffer (0 memcpy, 0 heap churn)
             // so _cam1_tele.nv12 matches corrected preview/photo color neutrality!
             if (CAM_SUCCEEDED(tele_lsc_->ApplyNv12ToCopy(f->tele, tele_lsc_buf))) {
-                tele_to_write = &tele_lsc_buf;
+                tele_in_lsc_buf = true;
             }
         }
-        (void)video_recorder_.WriteFrames(f->wide, *tele_to_write);
-        f.reset();
+        // Write Wide first and release the SyncedDualFrame (Wide + Tele DMA-BUF ring slots)
+        // immediately BEFORE writing Tele to disk when Tele is already in tele_lsc_buf!
+        (void)video_recorder_.WriteWideFrame(f->wide);
+        if (tele_in_lsc_buf) {
+            f.reset();
+            (void)video_recorder_.WriteTeleFrame(tele_lsc_buf, true);
+        } else {
+            (void)video_recorder_.WriteTeleFrame(f->tele, true);
+            f.reset();
+        }
     }
     // Offload DropPageCache/fclose cleanly off the caller thread and await recorder idle
     (void)video_recorder_.Stop();
@@ -2941,13 +2951,18 @@ void DualCameraService::PreviewRenderLoop() {
 }
 
 void DualCameraService::PreviewRecWriterLoop() {
-    (void)core::PinCurrentThreadToNonSensorCores("CHI_PrevRec");
+    // Isolate BGR->NV12 conversion & disk writes onto background cores {4, 5} so Cores 0/1
+    // stay clear for nvargus-daemon / nvmap-bz / DRQ and Cores 2/3 stay exclusive to CAM0/CAM1.
+    constexpr int kRecBgCores[2] = {4, 5};
+    (void)core::PinCurrentThreadToCores(kRecBgCores, 2U, "CHI_PrevRec");
     // Stay strictly below SCHED_FIFO camera threads (4..10) & nvargus-daemon (nice -5),
     // while running at neutral SCHED_OTHER nice 0 (no +1 CFS weight penalty vs nice 0 CPU stress)
     // so 3-core S3 rapid-zoom recording never drops mid-ramp frames.
     (void)core::DemoteCurrentThreadPriority("CHI_PrevRec", 0, false);
 
     std::FILE* fp = nullptr;
+    int64_t synced_off = 0;
+    int64_t dropped_off = 0;
     {
         std::lock_guard<std::mutex> lk(preview_rec_mtx_);
         fp = preview_rec_fp_;
@@ -3005,6 +3020,7 @@ void DualCameraService::PreviewRecWriterLoop() {
         if (fp) {
             (void)std::fwrite(preview_rec_i420_.data, 1, y_bytes, fp);
             (void)std::fwrite(preview_rec_uv_buf_.data(), 1, uv_total, fp);
+            adapters::outbound::YuvFileStorage::AdviseRollingPageCache(fp, synced_off, dropped_off);
             std::lock_guard<std::mutex> lk(preview_rec_mtx_);
             ++preview_rec_frames_;
             preview_rec_w_ = ew;

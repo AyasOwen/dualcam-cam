@@ -43,9 +43,12 @@ bool IsKmdSensorThreadName(const char* comm) noexcept {
            (std::strcmp(comm, "CAM1_Tele_KMD") == 0);
 }
 
-bool IsPhotoWorkerThreadName(const char* comm) noexcept {
+bool IsBackgroundWorkerThreadName(const char* comm) noexcept {
     if (!comm) return false;
-    return (std::strcmp(comm, "CHI_PhotoWorker") == 0);
+    return (std::strcmp(comm, "CHI_PhotoWorker") == 0) ||
+           (std::strcmp(comm, "CHI_VideoRec") == 0) ||
+           (std::strcmp(comm, "CHI_PrevRec") == 0) ||
+           (std::strcmp(comm, "CHI_VidFin") == 0);
 }
 
 void ElevateTidModerateRt(pid_t tid, int fifo_prio, int fallback_nice) noexcept {
@@ -267,7 +270,7 @@ size_t EnforceProcessNonKmdAffinity() noexcept {
         }
         const pid_t tid = static_cast<pid_t>(tid_l);
         const cpu_set_t* target_set =
-            (has_photo_cpuset && IsPhotoWorkerThreadName(comm)) ? &photo_cpuset : &cpuset;
+            (has_photo_cpuset && IsBackgroundWorkerThreadName(comm)) ? &photo_cpuset : &cpuset;
         if (::sched_setaffinity(tid, sizeof(*target_set), target_set) == 0) {
             ++pinned;
         }

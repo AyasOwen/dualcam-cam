@@ -1324,13 +1324,30 @@ CamResult ColorShadingCorrector::ApplyNv12PlanesInPlace(uint8_t* y_data, int y_s
                                                         float uw, float vh,
                                                         bool apply_chroma_smooth,
                                                         float lsc_strength) const {
+    return ApplyNv12PlanesInternal(y_data, y_stride, uv_data, uv_stride,
+                                   y_data, y_stride, uv_data, uv_stride,
+                                   width, height, is_nv21, u0, v0, uw, vh,
+                                   apply_chroma_smooth, lsc_strength);
+}
+
+CamResult ColorShadingCorrector::ApplyNv12PlanesInternal(const uint8_t* src_y, int src_y_stride,
+                                                         const uint8_t* src_uv, int src_uv_stride,
+                                                         uint8_t* dst_y, int dst_y_stride,
+                                                         uint8_t* dst_uv, int dst_uv_stride,
+                                                         int width, int height,
+                                                         bool is_nv21,
+                                                         float u0, float v0,
+                                                         float uw, float vh,
+                                                         bool apply_chroma_smooth,
+                                                         float lsc_strength) const {
     auto snap = AcquireActiveLut();
     if (!snap) {
         return CAM_RESULT_SCENE_NOT_MATCHED;
     }
-    if (!y_data || !uv_data || width < 2 || height < 2 ||
+    if (!src_y || !src_uv || !dst_y || !dst_uv || width < 2 || height < 2 ||
         (width & 1) != 0 || (height & 1) != 0 ||
-        y_stride < width || uv_stride < width) {
+        src_y_stride < width || src_uv_stride < width ||
+        dst_y_stride < width || dst_uv_stride < width) {
         return CAM_RESULT_E_INVALID_PARAM;
     }
 
@@ -1517,22 +1534,25 @@ CamResult ColorShadingCorrector::ApplyNv12PlanesInPlace(uint8_t* y_data, int y_s
             gb_row = cur_gb;
         }
 
-        uint8_t* __restrict__ py0 = y_data + static_cast<size_t>(hy * 2) * static_cast<size_t>(y_stride);
-        uint8_t* __restrict__ py1 = y_data + static_cast<size_t>(hy * 2 + 1) * static_cast<size_t>(y_stride);
-        uint8_t* __restrict__ puv = uv_data + static_cast<size_t>(hy) * static_cast<size_t>(uv_stride);
+        const uint8_t* sy0 = src_y + static_cast<size_t>(hy * 2) * static_cast<size_t>(src_y_stride);
+        const uint8_t* sy1 = src_y + static_cast<size_t>(hy * 2 + 1) * static_cast<size_t>(src_y_stride);
+        const uint8_t* suv = src_uv + static_cast<size_t>(hy) * static_cast<size_t>(src_uv_stride);
+        uint8_t* dy0 = dst_y + static_cast<size_t>(hy * 2) * static_cast<size_t>(dst_y_stride);
+        uint8_t* dy1 = dst_y + static_cast<size_t>(hy * 2 + 1) * static_cast<size_t>(dst_y_stride);
+        uint8_t* duv = dst_uv + static_cast<size_t>(hy) * static_cast<size_t>(dst_uv_stride);
         int hx = 0;
 
 #if defined(__aarch64__)
         for (; hx + 8 <= hw; hx += 8) {
             const int px = hx * 2;
-            const uint8x16_t vy0 = vld1q_u8(py0 + px);
-            const uint8x16_t vy1 = vld1q_u8(py1 + px);
+            const uint8x16_t vy0 = vld1q_u8(sy0 + px);
+            const uint8x16_t vy1 = vld1q_u8(sy1 + px);
             // 2x2 average Y for each of the 8 chroma blocks
             const uint8x16_t vy_v = vrhaddq_u8(vy0, vy1);
             const uint8x8x2_t vy_uzp = vuzp_u8(vget_low_u8(vy_v), vget_high_u8(vy_v));
             const uint8x8_t y_avg8 = vrhadd_u8(vy_uzp.val[0], vy_uzp.val[1]);
 
-            const uint8x8x2_t uv_in = vld2_u8(puv + px);
+            const uint8x8x2_t uv_in = vld2_u8(suv + px);
             const uint8x8_t u8 = is_nv21 ? uv_in.val[1] : uv_in.val[0];
             const uint8x8_t v8 = is_nv21 ? uv_in.val[0] : uv_in.val[1];
 
@@ -1626,8 +1646,8 @@ CamResult ColorShadingCorrector::ApplyNv12PlanesInPlace(uint8_t* y_data, int y_s
             const uint8x8_t y0_hi = vqmovun_s16(vaddq_s16(vreinterpretq_s16_u16(vmovl_u8(vget_high_u8(vy0))), dy_hi));
             const uint8x8_t y1_lo = vqmovun_s16(vaddq_s16(vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(vy1))), dy_lo));
             const uint8x8_t y1_hi = vqmovun_s16(vaddq_s16(vreinterpretq_s16_u16(vmovl_u8(vget_high_u8(vy1))), dy_hi));
-            vst1q_u8(py0 + px, vcombine_u8(y0_lo, y0_hi));
-            vst1q_u8(py1 + px, vcombine_u8(y1_lo, y1_hi));
+            vst1q_u8(dy0 + px, vcombine_u8(y0_lo, y0_hi));
+            vst1q_u8(dy1 + px, vcombine_u8(y1_lo, y1_hi));
 
             const int16x8_t cb_sum = vsubq_s16(vmulq_s16(nb_s, v_112),
                                                vmlaq_s16(vmulq_s16(nr_s, v_38), ng_s, v_74));
@@ -1638,17 +1658,17 @@ CamResult ColorShadingCorrector::ApplyNv12PlanesInPlace(uint8_t* y_data, int y_s
             uint8x8x2_t uv_out;
             uv_out.val[0] = is_nv21 ? out_v : out_u;
             uv_out.val[1] = is_nv21 ? out_u : out_v;
-            vst2_u8(puv + px, uv_out);
+            vst2_u8(duv + px, uv_out);
         }
 #endif
         for (; hx < hw; ++hx) {
             const uint32_t gr_q8 = gr_row[hx];
             const uint32_t gb_q8 = gb_row[hx];
             const int px = hx * 2;
-            const int cb = static_cast<int>(puv[is_nv21 ? (px + 1) : px]) - 128;
-            const int cr = static_cast<int>(puv[is_nv21 ? px : (px + 1)]) - 128;
-            const int y_avg = (static_cast<int>(py0[px]) + static_cast<int>(py0[px + 1]) +
-                               static_cast<int>(py1[px]) + static_cast<int>(py1[px + 1]) + 2) >> 2;
+            const int cb = static_cast<int>(suv[is_nv21 ? (px + 1) : px]) - 128;
+            const int cr = static_cast<int>(suv[is_nv21 ? px : (px + 1)]) - 128;
+            const int y_avg = (static_cast<int>(sy0[px]) + static_cast<int>(sy0[px + 1]) +
+                               static_cast<int>(sy1[px]) + static_cast<int>(sy1[px + 1]) + 2) >> 2;
             const int c_y = std::max(0, y_avg - 16);
             const int y_sc = 298 * c_y + 128;
             const int r_in = ClampU8((y_sc + 409 * cr) >> 8);
@@ -1688,14 +1708,14 @@ CamResult ColorShadingCorrector::ApplyNv12PlanesInPlace(uint8_t* y_data, int y_s
             }
             const int y_new = 16 + ((66 * nr + 129 * ng + 25 * nb + 128) >> 8);
             const int dy = y_new - y_avg;
-            py0[px]     = static_cast<uint8_t>(ClampU8(static_cast<int>(py0[px]) + dy));
-            py0[px + 1] = static_cast<uint8_t>(ClampU8(static_cast<int>(py0[px + 1]) + dy));
-            py1[px]     = static_cast<uint8_t>(ClampU8(static_cast<int>(py1[px]) + dy));
-            py1[px + 1] = static_cast<uint8_t>(ClampU8(static_cast<int>(py1[px + 1]) + dy));
+            dy0[px]     = static_cast<uint8_t>(ClampU8(static_cast<int>(sy0[px]) + dy));
+            dy0[px + 1] = static_cast<uint8_t>(ClampU8(static_cast<int>(sy0[px + 1]) + dy));
+            dy1[px]     = static_cast<uint8_t>(ClampU8(static_cast<int>(sy1[px]) + dy));
+            dy1[px + 1] = static_cast<uint8_t>(ClampU8(static_cast<int>(sy1[px + 1]) + dy));
             const uint8_t u_out = static_cast<uint8_t>(ClampU8(128 + ((-38 * nr - 74 * ng + 112 * nb + 128) >> 8)));
             const uint8_t v_out = static_cast<uint8_t>(ClampU8(128 + ((112 * nr - 94 * ng - 18 * nb + 128) >> 8)));
-            puv[is_nv21 ? (px + 1) : px] = u_out;
-            puv[is_nv21 ? px : (px + 1)] = v_out;
+            duv[is_nv21 ? (px + 1) : px] = u_out;
+            duv[is_nv21 ? px : (px + 1)] = v_out;
         }
     }
 
@@ -1703,7 +1723,7 @@ CamResult ColorShadingCorrector::ApplyNv12PlanesInPlace(uint8_t* y_data, int y_s
         thread_local std::vector<uint8_t> uv_h;
         uv_h.resize(static_cast<size_t>(width) * static_cast<size_t>(hh));
         for (int hy = 0; hy < hh; ++hy) {
-            const uint8_t* src_r = uv_data + static_cast<size_t>(hy) * static_cast<size_t>(uv_stride);
+            const uint8_t* src_r = dst_uv + static_cast<size_t>(hy) * static_cast<size_t>(dst_uv_stride);
             uint8_t* tmp_r = uv_h.data() + static_cast<size_t>(hy) * static_cast<size_t>(width);
             tmp_r[0] = src_r[0];
             tmp_r[1] = src_r[1];
@@ -1720,7 +1740,7 @@ CamResult ColorShadingCorrector::ApplyNv12PlanesInPlace(uint8_t* y_data, int y_s
             const uint8_t* r0 = uv_h.data() + static_cast<size_t>(hy - 1) * static_cast<size_t>(width);
             const uint8_t* r1 = uv_h.data() + static_cast<size_t>(hy) * static_cast<size_t>(width);
             const uint8_t* r2 = uv_h.data() + static_cast<size_t>(hy + 1) * static_cast<size_t>(width);
-            uint8_t* out_r = uv_data + static_cast<size_t>(hy) * static_cast<size_t>(uv_stride);
+            uint8_t* out_r = dst_uv + static_cast<size_t>(hy) * static_cast<size_t>(dst_uv_stride);
             int px = 0;
 #if defined(__aarch64__)
             for (; px + 16 <= width; px += 16) {
@@ -1782,27 +1802,11 @@ CamResult ColorShadingCorrector::ApplyNv12ToCopy(const domain::FrameBuffer& src,
     uint8_t* dst_y = dst.data.data();
     uint8_t* dst_uv = dst.data.data() + y_bytes;
 
-    if (ys == w) {
-        std::memcpy(dst_y, src_y, y_bytes);
-    } else {
-        for (int r = 0; r < h; ++r) {
-            std::memcpy(dst_y + static_cast<size_t>(r) * static_cast<size_t>(w),
-                        src_y + static_cast<size_t>(r) * static_cast<size_t>(ys),
-                        static_cast<size_t>(w));
-        }
-    }
-    const int hh = h / 2;
-    if (uvs == w) {
-        std::memcpy(dst_uv, src_uv, uv_bytes);
-    } else {
-        for (int r = 0; r < hh; ++r) {
-            std::memcpy(dst_uv + static_cast<size_t>(r) * static_cast<size_t>(w),
-                        src_uv + static_cast<size_t>(r) * static_cast<size_t>(uvs),
-                        static_cast<size_t>(w));
-        }
-    }
+    // Single-pass fused read-src -> write-dst NEON LSC transform (eliminates redundant 1.38MB
+    // memcpy read+write pass on every 60fps dual-raw recording frame, cutting DRAM BW in half!).
     const float lsc_strength = ComputeIspLscStrength(src.meta.isp_digital_gain);
-    return ApplyNv12PlanesInPlace(dst_y, w, dst_uv, w, w, h, false, 0.0f, 0.0f, 1.0f, 1.0f, true, lsc_strength);
+    return ApplyNv12PlanesInternal(src_y, ys, src_uv, uvs, dst_y, w, dst_uv, w,
+                                   w, h, false, 0.0f, 0.0f, 1.0f, 1.0f, true, lsc_strength);
 }
 
 void ColorShadingCorrector::BuildShadowToeLut(uint8_t out_lut[256], float eff_strength) noexcept {

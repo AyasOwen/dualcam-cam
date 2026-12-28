@@ -150,6 +150,16 @@ private:
 
     static void BuildDerivedTables(LutData& d) noexcept;
     static void SmoothGrid(float* grid, int w, int h, int iterations);
+    CamResult ApplyNv12PlanesInternal(const uint8_t* src_y, int src_y_stride,
+                                      const uint8_t* src_uv, int src_uv_stride,
+                                      uint8_t* dst_y, int dst_y_stride,
+                                      uint8_t* dst_uv, int dst_uv_stride,
+                                      int width, int height,
+                                      bool is_nv21,
+                                      float u0, float v0,
+                                      float uw, float vh,
+                                      bool apply_chroma_smooth,
+                                      float lsc_strength) const;
 
     std::string lut_path_;
     std::atomic<bool> enabled_{true};
