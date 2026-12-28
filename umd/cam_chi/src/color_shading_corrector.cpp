@@ -1809,6 +1809,51 @@ CamResult ColorShadingCorrector::ApplyNv12ToCopy(const domain::FrameBuffer& src,
                                    w, h, false, 0.0f, 0.0f, 1.0f, 1.0f, true, lsc_strength);
 }
 
+CamResult ColorShadingCorrector::ApplyNv12ToBuffer(const domain::FrameBuffer& src,
+                                                   uint8_t* dst_y,
+                                                   uint8_t* dst_uv,
+                                                   domain::FrameBuffer& dst_view) const {
+    auto snap = AcquireActiveLut();
+    if (!snap) {
+        return CAM_RESULT_SCENE_NOT_MATCHED;
+    }
+    if (!src.HasValidPixels() || src.format != domain::PixelFormat::NV12 || !dst_y || !dst_uv) {
+        return CAM_RESULT_E_INVALID_PARAM;
+    }
+
+    CAM_TRACE_SCOPE(TRACE_MASK_LSC, "LSC::ApplyNv12Copy");
+    const int w = src.width;
+    const int h = src.height;
+    const int ys = src.YStride();
+    const int uvs = src.UvStride();
+    const uint8_t* src_y = src.YPlane();
+    const uint8_t* src_uv = src.UvPlane();
+    if (!src_y || !src_uv) return CAM_RESULT_E_NOT_READY;
+
+    dst_view.valid = true;
+    dst_view.camera_id = src.camera_id;
+    dst_view.seq = src.seq;
+    dst_view.sof_ts_us = src.sof_ts_us;
+    dst_view.eof_ts_us = src.eof_ts_us;
+    dst_view.format = domain::PixelFormat::NV12;
+    dst_view.width = w;
+    dst_view.height = h;
+    dst_view.stride = w;
+    dst_view.uv_stride = w;
+    dst_view.channels = 1;
+    dst_view.dmabuf_fd = -1;
+    dst_view.ext_y_ptr = dst_y;
+    dst_view.ext_uv_ptr = dst_uv;
+    dst_view.ext_v_ptr = nullptr;
+    dst_view.native_owner.reset();
+    dst_view.data.clear();
+    dst_view.meta = src.meta;
+
+    const float lsc_strength = ComputeIspLscStrength(src.meta.isp_digital_gain);
+    return ApplyNv12PlanesInternal(src_y, ys, src_uv, uvs, dst_y, w, dst_uv, w,
+                                   w, h, false, 0.0f, 0.0f, 1.0f, 1.0f, true, lsc_strength);
+}
+
 void ColorShadingCorrector::BuildShadowToeLut(uint8_t out_lut[256], float eff_strength) noexcept {
     const float s = ClampF(eff_strength, 0.0f, 1.0f);
     if (s <= 0.005f) {

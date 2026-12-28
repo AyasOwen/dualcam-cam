@@ -121,6 +121,13 @@ public:
     // preserves dst.data capacity across calls for zero per-frame heap churn!)
     CamResult ApplyNv12ToCopy(const domain::FrameBuffer& src, domain::FrameBuffer& dst) const;
 
+    // Produce an inverse-LSC corrected native NV12 view into caller-owned tight planar storage
+    // (e.g. TransientPageSlab with MADV_DONTNEED reclamation, avoiding munmap write-lock stalls on stop).
+    CamResult ApplyNv12ToBuffer(const domain::FrameBuffer& src,
+                                uint8_t* dst_y,
+                                uint8_t* dst_uv,
+                                domain::FrameBuffer& dst_view) const;
+
     // Midtone-preserving shadow-toe LUT (256 bytes, <0.12ms on 640x360, 0MB RAM):
     // Deepens washed-out shadows (v < 128) while keeping v >= 128 EXACTLY unchanged
     // so 3A-Sync midtone exposure loop never fights shadow contrast restoration!

@@ -188,37 +188,53 @@ CamResult YuvFileStorage::SaveBytes(const std::vector<uint8_t>& bytes,
     return written == bytes.size() ? CAM_RESULT_SUCCESS : CAM_RESULT_E_IO;
 }
 
-void YuvFileStorage::DropPageCache(std::FILE* fp) noexcept {
+void YuvFileStorage::DropPageCache(std::FILE* fp, int64_t start_off) noexcept {
     if (!fp) return;
     (void)std::fflush(fp);
 #if defined(__linux__)
     const int fd = ::fileno(fp);
     if (fd >= 0) {
-        (void)::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+        const off_t off = (start_off > 0) ? static_cast<off_t>(start_off) : static_cast<off_t>(0);
+        (void)::posix_fadvise(fd, off, 0, POSIX_FADV_DONTNEED);
     }
+#else
+    (void)start_off;
 #endif
 }
 
 void YuvFileStorage::AdviseRollingPageCache(std::FILE* fp,
                                             int64_t& last_synced_off,
                                             int64_t& last_dropped_off,
-                                            int64_t chunk_bytes) noexcept {
+                                            int64_t chunk_bytes,
+                                            int64_t initial_phase_bytes) noexcept {
     if (!fp || chunk_bytes <= 0) return;
 #if defined(__linux__)
     const off_t cur_pos = ::ftello(fp);
     if (cur_pos <= 0) return;
     const int64_t cur_off = static_cast<int64_t>(cur_pos);
-    if (cur_off - last_synced_off < chunk_bytes) {
+    const int64_t threshold =
+        (last_synced_off == 0 && initial_phase_bytes > 0 && initial_phase_bytes < chunk_bytes)
+            ? initial_phase_bytes
+            : chunk_bytes;
+    if (cur_off - last_synced_off < threshold) {
         return;
     }
     (void)std::fflush(fp);
     const int fd = ::fileno(fp);
     if (fd < 0) return;
     if (last_synced_off > last_dropped_off) {
-        (void)::posix_fadvise(fd,
-                              static_cast<off_t>(last_dropped_off),
-                              static_cast<off_t>(last_synced_off - last_dropped_off),
-                              POSIX_FADV_DONTNEED);
+        // Re-sweep trailing 2-chunk window [max(0, last_dropped_off - chunk_bytes) .. last_synced_off]
+        // so any page still under NVMe writeback on the prior pass gets cleanly evicted on the next
+        // pass without ever scanning from offset 0 or blocking.
+        const int64_t evict_start =
+            (last_dropped_off > chunk_bytes) ? (last_dropped_off - chunk_bytes) : 0;
+        const int64_t evict_len = last_synced_off - evict_start;
+        if (evict_len > 0) {
+            (void)::posix_fadvise(fd,
+                                  static_cast<off_t>(evict_start),
+                                  static_cast<off_t>(evict_len),
+                                  POSIX_FADV_DONTNEED);
+        }
         last_dropped_off = last_synced_off;
     }
     const int64_t write_len = cur_off - last_synced_off;
@@ -234,6 +250,7 @@ void YuvFileStorage::AdviseRollingPageCache(std::FILE* fp,
     (void)last_synced_off;
     (void)last_dropped_off;
     (void)chunk_bytes;
+    (void)initial_phase_bytes;
 #endif
 }
 
@@ -300,12 +317,14 @@ CamResult Nv12VideoRecorder::Start(const std::string& output_dir,
         std::fclose(tfp);
         return (cur == State::FINALIZING) ? CAM_RESULT_E_BUSY : CAM_RESULT_SUCCESS;
     }
-    // Reuse pre-allocated 512KB stdio buffers across recordings (eliminates runtime mmap/munmap!)
+    // Reuse pre-mapped 512KB TransientPageSlab stdio buffers across recordings (0 runtime mmap/munmap!)
     constexpr size_t kIoBufBytes = 512U * 1024U;
-    if (wide_io_buf_.size() != kIoBufBytes) wide_io_buf_.resize(kIoBufBytes);
-    if (tele_io_buf_.size() != kIoBufBytes) tele_io_buf_.resize(kIoBufBytes);
-    (void)std::setvbuf(wfp, wide_io_buf_.data(), _IOFBF, wide_io_buf_.size());
-    (void)std::setvbuf(tfp, tele_io_buf_.data(), _IOFBF, tele_io_buf_.size());
+    if (wide_io_buf_.resize(kIoBufBytes) && wide_io_buf_.data()) {
+        (void)std::setvbuf(wfp, reinterpret_cast<char*>(wide_io_buf_.data()), _IOFBF, wide_io_buf_.size());
+    }
+    if (tele_io_buf_.resize(kIoBufBytes) && tele_io_buf_.data()) {
+        (void)std::setvbuf(tfp, reinterpret_cast<char*>(tele_io_buf_.data()), _IOFBF, tele_io_buf_.size());
+    }
     wide_fp_ = wfp;
     tele_fp_ = tfp;
     wide_synced_off_ = 0;
@@ -324,32 +343,60 @@ CamResult Nv12VideoRecorder::WriteDualFrame(const domain::SyncedDualFrame& frame
     return WriteFrames(frame.wide, frame.tele);
 }
 
-CamResult Nv12VideoRecorder::WriteWideFrame(const domain::FrameBuffer& wide) {
+CamResult Nv12VideoRecorder::WriteWideFrame(const domain::FrameBuffer& wide, bool advise_cache) {
     std::lock_guard<std::mutex> lock(mtx_);
     if (state_.load(std::memory_order_acquire) != State::RECORDING || (!wide_fp_ && !tele_fp_)) {
         return CAM_RESULT_E_NOT_READY;
     }
     if (wide_fp_ && wide.HasValidPixels()) {
         (void)WriteFramePixels(wide_fp_, wide);
-        YuvFileStorage::AdviseRollingPageCache(wide_fp_, wide_synced_off_, wide_dropped_off_);
+        if (advise_cache) {
+            YuvFileStorage::AdviseRollingPageCache(
+                wide_fp_, wide_synced_off_, wide_dropped_off_,
+                YuvFileStorage::kDefaultRollingChunkBytes, 0);
+        }
     }
     return CAM_RESULT_SUCCESS;
 }
 
 CamResult Nv12VideoRecorder::WriteTeleFrame(const domain::FrameBuffer& tele,
-                                            bool advance_frame_count) {
+                                            bool advance_frame_count,
+                                            bool advise_cache) {
     std::lock_guard<std::mutex> lock(mtx_);
     if (state_.load(std::memory_order_acquire) != State::RECORDING || (!wide_fp_ && !tele_fp_)) {
         return CAM_RESULT_E_NOT_READY;
     }
     if (tele_fp_ && tele.HasValidPixels()) {
         (void)WriteFramePixels(tele_fp_, tele);
-        YuvFileStorage::AdviseRollingPageCache(tele_fp_, tele_synced_off_, tele_dropped_off_);
+        if (advise_cache) {
+            YuvFileStorage::AdviseRollingPageCache(
+                tele_fp_, tele_synced_off_, tele_dropped_off_,
+                YuvFileStorage::kDefaultRollingChunkBytes,
+                YuvFileStorage::kTeleRollingPhaseBytes);
+        }
     }
     if (advance_frame_count) {
         frames_.fetch_add(1, std::memory_order_relaxed);
     }
     return CAM_RESULT_SUCCESS;
+}
+
+void Nv12VideoRecorder::AdviseRollingCache() {
+    std::lock_guard<std::mutex> lock(mtx_);
+    if (state_.load(std::memory_order_acquire) != State::RECORDING) {
+        return;
+    }
+    if (wide_fp_) {
+        YuvFileStorage::AdviseRollingPageCache(
+            wide_fp_, wide_synced_off_, wide_dropped_off_,
+            YuvFileStorage::kDefaultRollingChunkBytes, 0);
+    }
+    if (tele_fp_) {
+        YuvFileStorage::AdviseRollingPageCache(
+            tele_fp_, tele_synced_off_, tele_dropped_off_,
+            YuvFileStorage::kDefaultRollingChunkBytes,
+            YuvFileStorage::kTeleRollingPhaseBytes);
+    }
 }
 
 CamResult Nv12VideoRecorder::WriteFrames(const domain::FrameBuffer& wide,
@@ -361,11 +408,16 @@ CamResult Nv12VideoRecorder::WriteFrames(const domain::FrameBuffer& wide,
 
     if (wide_fp_ && wide.HasValidPixels()) {
         (void)WriteFramePixels(wide_fp_, wide);
-        YuvFileStorage::AdviseRollingPageCache(wide_fp_, wide_synced_off_, wide_dropped_off_);
+        YuvFileStorage::AdviseRollingPageCache(
+            wide_fp_, wide_synced_off_, wide_dropped_off_,
+            YuvFileStorage::kDefaultRollingChunkBytes, 0);
     }
     if (tele_fp_ && tele.HasValidPixels()) {
         (void)WriteFramePixels(tele_fp_, tele);
-        YuvFileStorage::AdviseRollingPageCache(tele_fp_, tele_synced_off_, tele_dropped_off_);
+        YuvFileStorage::AdviseRollingPageCache(
+            tele_fp_, tele_synced_off_, tele_dropped_off_,
+            YuvFileStorage::kDefaultRollingChunkBytes,
+            YuvFileStorage::kTeleRollingPhaseBytes);
     }
     frames_.fetch_add(1, std::memory_order_relaxed);
     return CAM_RESULT_SUCCESS;
@@ -389,36 +441,39 @@ CamResult Nv12VideoRecorder::Stop() {
             }
             std::FILE* wfp = wide_fp_;
             std::FILE* tfp = tele_fp_;
+            const int64_t kChunk = YuvFileStorage::kDefaultRollingChunkBytes;
+            const int64_t wide_tail_off =
+                (wide_dropped_off_ > kChunk) ? (wide_dropped_off_ - kChunk) : 0;
+            const int64_t tele_tail_off =
+                (tele_dropped_off_ > kChunk) ? (tele_dropped_off_ - kChunk) : 0;
             wide_fp_ = nullptr;
             tele_fp_ = nullptr;
             wide_synced_off_ = 0;
             wide_dropped_off_ = 0;
             tele_synced_off_ = 0;
             tele_dropped_off_ = 0;
-            // Move stdio buffers into background thread so setvbuf storage stays valid until fclose!
-            std::vector<char> wbuf;
-            std::vector<char> tbuf;
-            wbuf.swap(wide_io_buf_);
-            tbuf.swap(tele_io_buf_);
             const std::string pfx = prefix_;
             const uint64_t fcnt = frames_.load(std::memory_order_relaxed);
             state_.store(State::FINALIZING, std::memory_order_release);
 
+            // Start() returns E_BUSY while FINALIZING and joins finalize_thread_ before reusing
+            // wide_io_buf_/tele_io_buf_, so CHI_VidFin holds exclusive ownership until IDLE.
             finalize_thread_ = std::thread(
-                [this, wfp, tfp, wbuf = std::move(wbuf), tbuf = std::move(tbuf), pfx, fcnt]() mutable {
+                [this, wfp, tfp, wide_tail_off, tele_tail_off, pfx, fcnt]() mutable {
                     constexpr int kBgCores[2] = {4, 5};
                     (void)core::PinCurrentThreadToCores(kBgCores, 2U, "CHI_VidFin");
                     (void)core::DemoteCurrentThreadPriority("CHI_VidFin", 10, true);
                     if (wfp) {
-                        YuvFileStorage::DropPageCache(wfp);
+                        YuvFileStorage::DropPageCache(wfp, wide_tail_off);
                         std::fclose(wfp);
                     }
                     if (tfp) {
-                        YuvFileStorage::DropPageCache(tfp);
+                        YuvFileStorage::DropPageCache(tfp, tele_tail_off);
                         std::fclose(tfp);
                     }
-                    std::vector<char>().swap(wbuf);
-                    std::vector<char>().swap(tbuf);
+                    // Return physical pages under mmap_lock READ lock (0 munmap write-lock stall, 0 PSS)
+                    (void)wide_io_buf_.DontNeed();
+                    (void)tele_io_buf_.DontNeed();
                     UMD_LOG(UMD_LOG_PIPELINE, "Nv12VideoRecorder STOPPED: %s (frames=%llu)",
                             pfx.c_str(), static_cast<unsigned long long>(fcnt));
                     {

@@ -18,6 +18,10 @@ inline constexpr int kReqSubmitFifoPrio = 7;
 inline constexpr int kDrqWorkerFifoPrio = 6;
 inline constexpr int kPreviewRenderFifoPrio = 4;
 inline constexpr int kPhotoWorkerNice = 5;
+// Dedicated non-sensor core for CHI_PrevRender on 6-core Orin Nano:
+// Core 1 has the lowest nvmap-bz / SCF / kworker load, keeping Core 0 clear for nvmap-bz
+// (~51% wakeups) & Argus IPC and Cores 4/5 clear for CHI_VideoRec/CHI_PrevRec/CHI_VidFin/NVMe IRQ.
+inline constexpr int kPreviewRenderCore = 1;
 
 enum class ThreadSchedResult {
     kRtFifoApplied = 0,
@@ -66,8 +70,8 @@ bool DemoteCurrentThreadPriority(const char* thread_name,
 bool IsEglStreamCommThreadName(const char* comm) noexcept;
 
 // Sweep /proc/self/task and pin every non-KMD thread (skipping CAM0_Wide_KMD and CAM1_Tele_KMD,
-// preserving CHI_PhotoWorker isolation on {4, 5}) to non-sensor cores {0, 1, 4, 5}, while
-// elevating EglStrmComm* IPC threads to moderate RT FIFO (9) / nice -15 fallback.
+// preserving CHI_PrevRender isolation on {1} and background worker isolation on {4, 5}) to
+// non-sensor cores {0, 1, 4, 5}, while elevating EglStrmComm* IPC threads to moderate RT FIFO (9).
 size_t EnforceProcessNonKmdAffinity() noexcept;
 
 // Opportunistically boost all threads of a co-operating camera daemon (e.g. "nvargus-daemon")

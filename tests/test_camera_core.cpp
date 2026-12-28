@@ -9260,6 +9260,23 @@ int main() {
             cam::domain::FrameBuffer copy_pad{};
             REQUIRE(CAM_SUCCEEDED(lsc.ApplyNv12ToCopy(pad_src, copy_pad)));
             REQUIRE(copy_pad.data == ref_fb.data);
+
+            // ApplyNv12ToBuffer into TransientPageSlab must be bit-exact with ApplyNv12ToCopy
+            // and reclaim 100% of resident pages via MADV_DONTNEED (zero munmap write-lock).
+            cam::core::TransientPageSlab lsc_slab;
+            const size_t y_bytes = static_cast<size_t>(w) * static_cast<size_t>(h);
+            const size_t nv12_bytes = y_bytes + (y_bytes / 2U);
+            REQUIRE(lsc_slab.resize(nv12_bytes));
+            cam::domain::FrameBuffer view_fb{};
+            REQUIRE(CAM_SUCCEEDED(lsc.ApplyNv12ToBuffer(
+                pad_src, lsc_slab.data(), lsc_slab.data() + y_bytes, view_fb)));
+            REQUIRE(view_fb.HasValidPixels());
+            REQUIRE(view_fb.YPlane() == lsc_slab.data());
+            REQUIRE(view_fb.UvPlane() == lsc_slab.data() + y_bytes);
+            REQUIRE(std::memcmp(lsc_slab.data(), ref_fb.data.data(), nv12_bytes) == 0);
+            REQUIRE(lsc_slab.DontNeed());
+            REQUIRE(cam::core::TransientPageSlab::CountResidentPages(
+                        lsc_slab.data(), lsc_slab.capacity()) == 0U);
             std::error_code lsc_ec;
             std::filesystem::remove(lut_tmp, lsc_ec);
         }
@@ -9295,13 +9312,57 @@ int main() {
             cam::adapters::outbound::YuvFileStorage::AdviseRollingPageCache(fp, synced_off, dropped_off, kChunk);
             REQUIRE(synced_off == 2 * kChunk && dropped_off == kChunk);
 
-            // Chunk 3 reaches 192KB -> evicts chunk 2 (dropped_off=128KB), kicks chunk 3 (synced_off=192KB)
+            // Chunk 3 reaches 192KB -> evicts trailing 2-chunk window (dropped_off=128KB), kicks chunk 3
             REQUIRE(std::fwrite(blk.data(), 1, static_cast<size_t>(kChunk), fp) == static_cast<size_t>(kChunk));
             cam::adapters::outbound::YuvFileStorage::AdviseRollingPageCache(fp, synced_off, dropped_off, kChunk);
             REQUIRE(synced_off == 3 * kChunk && dropped_off == 2 * kChunk);
+            // Tail-scoped DropPageCache from last_dropped_off - kChunk must succeed cleanly
+            cam::adapters::outbound::YuvFileStorage::DropPageCache(fp, dropped_off - kChunk);
             std::fclose(fp);
 
-            // Split WriteWideFrame + WriteTeleFrame + atomic state/frame telemetry
+            // Staggered initial_phase_bytes (wide/tele/preview phase desynchronization)
+            static_assert(cam::adapters::outbound::YuvFileStorage::kDefaultRollingChunkBytes ==
+                              8LL * 1024LL * 1024LL,
+                          "Default rolling writeback chunk should be 8 MB");
+            static_assert(cam::adapters::outbound::YuvFileStorage::kTeleRollingPhaseBytes > 0 &&
+                              cam::adapters::outbound::YuvFileStorage::kTeleRollingPhaseBytes <
+                                  cam::adapters::outbound::YuvFileStorage::kDefaultRollingChunkBytes,
+                          "Tele phase stagger must lie strictly inside (0, chunk_bytes)");
+            static_assert(cam::adapters::outbound::YuvFileStorage::kPreviewRollingPhaseBytes >
+                              cam::adapters::outbound::YuvFileStorage::kTeleRollingPhaseBytes &&
+                              cam::adapters::outbound::YuvFileStorage::kPreviewRollingPhaseBytes <
+                                  cam::adapters::outbound::YuvFileStorage::kDefaultRollingChunkBytes,
+                          "Preview phase stagger must be distinct from Wide and Tele");
+            {
+                const std::string stag_path = rec_dir + "/staggered.bin";
+                std::FILE* sfp = std::fopen(stag_path.c_str(), "wb");
+                REQUIRE(sfp != nullptr);
+                int64_t s_sync = 0;
+                int64_t s_drop = 0;
+                constexpr int64_t kPhase = 24LL * 1024LL;
+                std::vector<uint8_t> step(static_cast<size_t>(kPhase), 0x33);
+                // First kick fires at initial_phase_bytes (24KB < 64KB)
+                REQUIRE(std::fwrite(step.data(), 1, step.size(), sfp) == step.size());
+                cam::adapters::outbound::YuvFileStorage::AdviseRollingPageCache(
+                    sfp, s_sync, s_drop, kChunk, kPhase);
+                REQUIRE(s_sync == kPhase && s_drop == 0);
+                // Next 24KB (total 48KB, delta 24KB < 64KB) does NOT fire
+                REQUIRE(std::fwrite(step.data(), 1, step.size(), sfp) == step.size());
+                cam::adapters::outbound::YuvFileStorage::AdviseRollingPageCache(
+                    sfp, s_sync, s_drop, kChunk, kPhase);
+                REQUIRE(s_sync == kPhase && s_drop == 0);
+                // Adding 40KB reaches delta 64KB -> drops [0..24KB], kicks [24KB..88KB]
+                std::vector<uint8_t> rem(40U * 1024U, 0x34);
+                REQUIRE(std::fwrite(rem.data(), 1, rem.size(), sfp) == rem.size());
+                cam::adapters::outbound::YuvFileStorage::AdviseRollingPageCache(
+                    sfp, s_sync, s_drop, kChunk, kPhase);
+                REQUIRE(s_sync == kPhase + kChunk && s_drop == kPhase);
+                cam::adapters::outbound::YuvFileStorage::DropPageCache(sfp, s_drop);
+                std::fclose(sfp);
+            }
+
+            // Split WriteWideFrame(..., false) + WriteTeleFrame(..., true, false) + AdviseRollingCache
+            // + TransientPageSlab MADV_DONTNEED cleanup across consecutive Start/Stop cycles
             cam::adapters::outbound::Nv12VideoRecorder rec;
             REQUIRE(rec.GetState() == cam::adapters::outbound::Nv12VideoRecorder::State::IDLE);
             REQUIRE(CAM_SUCCEEDED(rec.Start(rec_dir, 64, 36, 60)));
@@ -9309,8 +9370,9 @@ int main() {
             auto fw = make_nv12_solid(64, 36, 110);
             auto ft = make_nv12_solid(64, 36, 115);
             for (int i = 0; i < 5; ++i) {
-                REQUIRE(CAM_SUCCEEDED(rec.WriteWideFrame(fw)));
-                REQUIRE(CAM_SUCCEEDED(rec.WriteTeleFrame(ft, true)));
+                REQUIRE(CAM_SUCCEEDED(rec.WriteWideFrame(fw, false)));
+                REQUIRE(CAM_SUCCEEDED(rec.WriteTeleFrame(ft, true, false)));
+                rec.AdviseRollingCache();
             }
             REQUIRE(rec.GetRecordedFrames() == 5U);
             const std::string pfx = rec.GetOutputPrefix();
@@ -9320,18 +9382,31 @@ int main() {
             const size_t exp_bytes = 5U * 64U * 36U * 3U / 2U;
             REQUIRE(std::filesystem::file_size(pfx + "_cam0_wide.nv12") == exp_bytes);
             REQUIRE(std::filesystem::file_size(pfx + "_cam1_tele.nv12") == exp_bytes);
+            // Second cycle verifies pre-mapped TransientPageSlab reuse after DontNeed()
+            REQUIRE(CAM_SUCCEEDED(rec.Start(rec_dir, 64, 36, 60)));
+            REQUIRE(CAM_SUCCEEDED(rec.WriteWideFrame(fw, false)));
+            REQUIRE(CAM_SUCCEEDED(rec.WriteTeleFrame(ft, true, false)));
+            rec.AdviseRollingCache();
+            REQUIRE(CAM_SUCCEEDED(rec.Stop()));
+            REQUIRE(CAM_SUCCEEDED(rec.WaitFinalized(5000)));
+            REQUIRE(rec.GetState() == cam::adapters::outbound::Nv12VideoRecorder::State::IDLE);
             std::filesystem::remove_all(rec_dir, rec_ec);
         }
 
-        // 67d. EnforceProcessNonKmdAffinity preserves {4, 5} core isolation for CHI_VideoRec & CHI_PrevRec
+        // 67d. EnforceProcessNonKmdAffinity preserves {4, 5} isolation for CHI_VideoRec/CHI_PrevRec/
+        //      CHI_VidFin AND dedicated Core {1} isolation for CHI_PrevRender
         {
             const long ncpus = ::sysconf(_SC_NPROCESSORS_ONLN);
             if (ncpus >= 6) {
                 std::atomic<bool> ready_v{false};
                 std::atomic<bool> ready_p{false};
+                std::atomic<bool> ready_f{false};
+                std::atomic<bool> ready_r{false};
                 std::atomic<bool> check_go{false};
                 std::atomic<bool> ok_v{false};
                 std::atomic<bool> ok_p{false};
+                std::atomic<bool> ok_f{false};
+                std::atomic<bool> ok_r{false};
 
                 auto run_bg = [](const char* name, std::atomic<bool>& ready,
                                  std::atomic<bool>& go, std::atomic<bool>& ok) {
@@ -9351,17 +9426,45 @@ int main() {
                     }
                 };
 
+                auto run_prev_render = [](std::atomic<bool>& ready,
+                                          std::atomic<bool>& go, std::atomic<bool>& ok) {
+                    const int pr_core[1] = {cam::core::kPreviewRenderCore};
+                    cam::core::PinCurrentThreadToCores(pr_core, 1, "CHI_PrevRender");
+                    ready.store(true, std::memory_order_release);
+                    while (!go.load(std::memory_order_acquire)) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    }
+                    cpu_set_t set;
+                    CPU_ZERO(&set);
+                    if (::pthread_getaffinity_np(::pthread_self(), sizeof(set), &set) == 0) {
+                        const bool only_c1 = !CPU_ISSET(0, &set) &&
+                                             CPU_ISSET(cam::core::kPreviewRenderCore, &set) &&
+                                             !CPU_ISSET(2, &set) && !CPU_ISSET(3, &set) &&
+                                             !CPU_ISSET(4, &set) && !CPU_ISSET(5, &set);
+                        ok.store(only_c1, std::memory_order_release);
+                    }
+                };
+
                 std::thread tv(run_bg, "CHI_VideoRec", std::ref(ready_v), std::ref(check_go), std::ref(ok_v));
                 std::thread tp(run_bg, "CHI_PrevRec", std::ref(ready_p), std::ref(check_go), std::ref(ok_p));
-                while (!ready_v.load(std::memory_order_acquire) || !ready_p.load(std::memory_order_acquire)) {
+                std::thread tf(run_bg, "CHI_VidFin", std::ref(ready_f), std::ref(check_go), std::ref(ok_f));
+                std::thread tr(run_prev_render, std::ref(ready_r), std::ref(check_go), std::ref(ok_r));
+                while (!ready_v.load(std::memory_order_acquire) ||
+                       !ready_p.load(std::memory_order_acquire) ||
+                       !ready_f.load(std::memory_order_acquire) ||
+                       !ready_r.load(std::memory_order_acquire)) {
                     std::this_thread::sleep_for(std::chrono::milliseconds(1));
                 }
                 (void)cam::core::EnforceProcessNonKmdAffinity();
                 check_go.store(true, std::memory_order_release);
                 tv.join();
                 tp.join();
+                tf.join();
+                tr.join();
                 REQUIRE(ok_v.load(std::memory_order_acquire));
                 REQUIRE(ok_p.load(std::memory_order_acquire));
+                REQUIRE(ok_f.load(std::memory_order_acquire));
+                REQUIRE(ok_r.load(std::memory_order_acquire));
             }
         }
     }
