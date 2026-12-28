@@ -702,14 +702,26 @@ void HttpMjpegServer::ServeCaptureYuv(int client_fd) {
 }
 
 void HttpMjpegServer::ServeVideoStream(int client_fd, const std::string& path) {
-    const bool enable = (path.find("action=start") != std::string::npos);
+    const bool has_start = (path.find("action=start") != std::string::npos);
+    const bool has_stop = (path.find("action=stop") != std::string::npos);
+    const bool is_status_only = (!has_start && !has_stop && path.find("action=status") != std::string::npos);
     std::string prefix;
-    CamResult res = service_->SetVideoStreamEnabled(enable, &prefix);
-    char body[512];
+    CamResult res = CAM_RESULT_SUCCESS;
+    if (!is_status_only) {
+        res = service_->SetVideoStreamEnabled(has_start, &prefix);
+    }
+    const auto rec_st = service_->GetVideoStreamRecordingState();
+    const char* action_str = is_status_only ? application::RecordingStateToStr(rec_st)
+                                            : (has_start ? "STARTED" : "STOPPED");
+    char body[640];
     const int blen = std::snprintf(
         body, sizeof(body),
-        "{\"result\":\"%s\",\"videoStream\":\"%s\",\"outputPrefix\":\"%s\"}\n",
-        CamResultToStr(res), enable ? "STARTED" : "STOPPED", prefix.c_str());
+        "{\"result\":\"%s\",\"videoStream\":\"%s\",\"recordingState\":\"%s\","
+        "\"finalizing\":%s,\"outputPrefix\":\"%s\"}\n",
+        CamResultToStr(res), action_str,
+        application::RecordingStateToStr(rec_st),
+        (rec_st == application::RecordingState::FINALIZING) ? "true" : "false",
+        prefix.c_str());
 
     char hdr[160];
     const int hlen = std::snprintf(
@@ -735,10 +747,11 @@ void HttpMjpegServer::ServeLocalPreview(int client_fd, const std::string& path) 
     }
     const auto st = service_->GetLocalPreviewStats();
     const std::string& rpath = rec_path.empty() ? st.recording_path : rec_path;
-    char body[768];
+    char body[896];
     const int blen = std::snprintf(
         body, sizeof(body),
         "{\"result\":\"%s\",\"demandActive\":%s,\"localDemand\":%s,\"recording\":%s,"
+        "\"recordingState\":\"%s\",\"finalizing\":%s,"
         "\"httpSubscribers\":%d,\"renderedFrames\":%llu,\"previewFps\":%.2f,"
         "\"lastRenderMs\":%.2f,\"avgRenderMs\":%.2f,\"maxRenderMs\":%.2f,"
         "\"width\":%d,\"height\":%d,\"recordingPath\":\"%s\"}\n",
@@ -746,6 +759,8 @@ void HttpMjpegServer::ServeLocalPreview(int client_fd, const std::string& path) 
         st.demand_active ? "true" : "false",
         st.local_demand_enabled ? "true" : "false",
         st.recording_active ? "true" : "false",
+        application::RecordingStateToStr(st.recording_state),
+        st.recording_finalizing ? "true" : "false",
         st.http_subscribers,
         static_cast<unsigned long long>(st.rendered_frames),
         st.preview_fps,

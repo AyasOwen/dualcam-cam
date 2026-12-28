@@ -113,6 +113,9 @@ class CamHttpClient:
     def video(self, action: str) -> tuple:
         return self.get_json(f"/video?action={action}", timeout=8.0)
 
+    def video_status(self) -> tuple:
+        return self.get_json("/video?action=status", timeout=5.0)
+
     def main_cam(self, src: str) -> tuple:
         return self.get_json(f"/main-cam?src={src}")
 
@@ -332,6 +335,234 @@ def _read_smaps_rollup_kb(pid: int) -> dict:
     except Exception:
         pass
     return out
+
+
+def boottime_ms() -> float:
+    """Return Linux CLOCK_BOOTTIME in milliseconds (aligns directly with Perfetto ftrace timestamps)."""
+    if hasattr(time, "clock_gettime") and hasattr(time, "CLOCK_BOOTTIME"):
+        return time.clock_gettime(time.CLOCK_BOOTTIME) * 1000.0
+    return time.monotonic() * 1000.0
+
+
+def sample_memory_snapshot(phase: str = "") -> dict:
+    """Zero-sleep instantaneous RSS/PSS snapshot for camera_preview_app & nvargus-daemon.
+
+    Prefers /proc/<pid>/smaps_rollup (requires root for nvargus-daemon) and records the exact
+    measurement source per process so non-sudo VmRSS inflation is never silently mislabeled.
+    """
+    app_pid = _find_pid("/bin/camera_preview_app", exact=False)
+    argus_pid = _find_pid("nvargus-daemon", exact=True)
+
+    def _read_one(pid: int) -> dict:
+        if not pid:
+            return {"pid": 0, "rss_mb": 0.0, "pss_mb": 0.0, "source": "not_running"}
+        smaps = _read_smaps_rollup_kb(pid)
+        if "Rss" in smaps or "Pss" in smaps:
+            return {
+                "pid": pid,
+                "rss_mb": round(smaps.get("Rss", 0) / 1024.0, 2),
+                "pss_mb": round(smaps.get("Pss", 0) / 1024.0, 2),
+                "source": "smaps_rollup",
+            }
+        stat = _read_proc_status_kb(pid)
+        rss_mb = round(stat.get("VmRSS", 0) / 1024.0, 2)
+        return {
+            "pid": pid,
+            "rss_mb": rss_mb,
+            "pss_mb": rss_mb,
+            "source": "status_VmRSS",
+        }
+
+    app = _read_one(app_pid)
+    argus = _read_one(argus_pid)
+    return {
+        "phase": phase,
+        "boottime_ms": round(boottime_ms(), 3),
+        "wall": time.strftime("%H:%M:%S") + f".{int((time.time() % 1.0) * 1000):03d}",
+        "app": app,
+        "argus": argus,
+        "tot_rss_mb": round(app["rss_mb"] + argus["rss_mb"], 2),
+        "tot_pss_mb": round(app["pss_mb"] + argus["pss_mb"], 2),
+    }
+
+
+def _pct_sorted(sorted_vals: list, pct: float) -> float:
+    if not sorted_vals:
+        return 0.0
+    idx = int(pct * (len(sorted_vals) - 1))
+    return sorted_vals[idx]
+
+
+def analyze_recording_phase_gaps(
+    counters: list,
+    phase_windows: dict,
+    tracks: tuple = (
+        "CAM0_Wide_Frame",
+        "CAM1_Tele_Frame",
+        "MasterCam_Frame",
+        "UMD_FrameOut",
+        "LocalPreview_Frame",
+    ),
+    gap_thresh_ms: float = 22.0,
+) -> dict:
+    """Compute per-track, per-phase frame-interval statistics from Perfetto atrace counters.
+
+    Args:
+        counters: iterable of (ts_us, name, val) tuples (from parse_pftrace_atrace / parse_json_atrace).
+        phase_windows: mapping of phase_name -> (start_ms, end_ms) in CLOCK_BOOTTIME ms
+                       (e.g. pre_record, start_window_pm200ms, sustained_record,
+                       stop_window_pm200ms, post_record).
+        tracks: counter track names whose rising pulses (val > 0) represent frame ticks.
+        gap_thresh_ms: strict inter-frame gap threshold in ms (default 22.0ms for 60fps).
+    """
+    track_set = set(tracks)
+    pulses_by_track = {t: [] for t in tracks}
+    for ts_us, name, val in counters:
+        if name in track_set and val > 0:
+            pulses_by_track[name].append((ts_us / 1000.0, int(val)))
+
+    def _summarize_pulses(pts: list, t_origin_ms: float) -> dict:
+        n = len(pts)
+        if n < 2:
+            return {
+                "frames": n,
+                "gap_count": 0,
+                "avg_ms": 0.0,
+                "fps": 0.0,
+                "p50_ms": 0.0,
+                "p95_ms": 0.0,
+                "p99_ms": 0.0,
+                "max_ms": 0.0,
+                "gt_18p5ms": 0,
+                "gt_20ms": 0,
+                "gt_22ms": 0,
+                "gt_25ms": 0,
+                "gt_thresh_ms": 0,
+                "top_gaps": [],
+            }
+        gaps = []
+        for i in range(1, n):
+            t_prev, s_prev = pts[i - 1]
+            t_cur, s_cur = pts[i]
+            g_ms = t_cur - t_prev
+            gaps.append((g_ms, t_cur, t_cur - t_origin_ms, s_prev, s_cur))
+        sorted_g = sorted(g[0] for g in gaps)
+        avg_ms = sum(sorted_g) / len(sorted_g)
+        span_s = max(1e-6, (pts[-1][0] - pts[0][0]) / 1000.0)
+        top = sorted(gaps, key=lambda x: x[0], reverse=True)[:8]
+        return {
+            "frames": n,
+            "gap_count": len(gaps),
+            "avg_ms": round(avg_ms, 3),
+            "fps": round((n - 1) / span_s, 2),
+            "p50_ms": round(_pct_sorted(sorted_g, 0.50), 3),
+            "p95_ms": round(_pct_sorted(sorted_g, 0.95), 3),
+            "p99_ms": round(_pct_sorted(sorted_g, 0.99), 3),
+            "max_ms": round(sorted_g[-1], 3),
+            "gt_18p5ms": sum(1 for v in sorted_g if v > 18.5),
+            "gt_20ms": sum(1 for v in sorted_g if v > 20.0),
+            "gt_22ms": sum(1 for v in sorted_g if v > 22.0),
+            "gt_25ms": sum(1 for v in sorted_g if v > 25.0),
+            "gt_thresh_ms": sum(1 for v in sorted_g if v > gap_thresh_ms),
+            "top_gaps": [
+                {
+                    "t_ms": round(t_cur, 3),
+                    "rel_ms": round(rel_ms, 3),
+                    "seq_prev": s_prev,
+                    "seq": s_cur,
+                    "gap_ms": round(g_ms, 3),
+                }
+                for g_ms, t_cur, rel_ms, s_prev, s_cur in top
+            ],
+        }
+
+    result = {}
+    max_gap_overall = 0.0
+    total_thresh_violations = 0
+    for track in tracks:
+        pts = pulses_by_track.get(track, [])
+        if not pts:
+            continue
+        pts.sort(key=lambda x: x[0])
+        origin = pts[0][0]
+        t_out = {"overall": _summarize_pulses(pts, origin)}
+        max_gap_overall = max(max_gap_overall, t_out["overall"]["max_ms"])
+        total_thresh_violations += t_out["overall"]["gt_thresh_ms"]
+        for pname, (w0, w1) in (phase_windows or {}).items():
+            sub = [p for p in pts if (w0 is None or p[0] >= w0) and (w1 is None or p[0] <= w1)]
+            t_out[pname] = _summarize_pulses(sub, origin)
+        result[track] = t_out
+
+    return {
+        "tracks": result,
+        "gap_thresh_ms": gap_thresh_ms,
+        "max_gap_ms": round(max_gap_overall, 3),
+        "thresh_violations": total_thresh_violations,
+        "passed": (bool(result) and total_thresh_violations == 0),
+    }
+
+
+class PerfettoSystraceSession:
+    """Async background wrapper around `cam_diag.sh systrace` spanning multi-phase tests."""
+
+    def __init__(self, duration_sec: int, trace_mask: str = "0x01D4"):
+        self.duration_sec = max(1, int(duration_sec))
+        self.trace_mask = str(trace_mask)
+        self._proc = None
+        self.trace_file = ""
+        self.rc = -1
+        self.ok = False
+        self.error = ""
+
+    def start(self) -> bool:
+        if hasattr(os, "geteuid") and os.geteuid() != 0 and not os.access("/sys/kernel/tracing/trace_marker", os.W_OK):
+            self.error = "Kernel ftrace .pftrace requires root (or writable /sys/kernel/tracing/trace_marker)"
+            return False
+        tracebox_bin = find_tracebox(ROOT_DIR)
+        if not tracebox_bin:
+            self.error = (
+                f"tracebox not found in {os.path.join(ROOT_DIR, 'tools', 'tracebox')}, "
+                f"{os.path.join(FALLBACK_CAMERA_ROOT, 'tools', 'tracebox')}, or PATH"
+            )
+            return False
+        env = os.environ.copy()
+        env["CAM_TRACEBOX_BIN"] = tracebox_bin
+        self._proc = subprocess.Popen(
+            ["bash", DIAG_SH, "systrace", str(self.duration_sec), self.trace_mask],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+        )
+        return True
+
+    def finish(self, timeout_extra: int = 30) -> dict:
+        if self._proc is None:
+            return {"ok": False, "rc": self.rc, "trace_file": "", "error": self.error}
+        try:
+            stdout, stderr = self._proc.communicate(timeout=self.duration_sec + timeout_extra)
+        except subprocess.TimeoutExpired:
+            self._proc.kill()
+            stdout, stderr = self._proc.communicate()
+            self.error = "systrace timeout"
+            self.rc = -1
+            return {"ok": False, "rc": -1, "trace_file": "", "error": self.error}
+        self.rc = self._proc.returncode
+        trace_pat = re.compile(r"(/\S+/logs/trace/\S+\.(?:pftrace|json))")
+        for line in ((stdout or "") + "\n" + (stderr or "")).splitlines():
+            m = trace_pat.search(line)
+            if m:
+                self.trace_file = m.group(1)
+        if self.rc == 0 and self.trace_file and os.path.isfile(self.trace_file) and os.path.getsize(self.trace_file) > 0:
+            self.ok = True
+        else:
+            self.error = f"systrace rc={self.rc}" + (f": {(stderr or '')[-300:]}" if stderr else "")
+        return {
+            "ok": self.ok,
+            "rc": self.rc,
+            "trace_file": self.trace_file,
+            "error": self.error,
+        }
 
 
 def sample_process_footprint(sample_sec: float = 0.5) -> dict:

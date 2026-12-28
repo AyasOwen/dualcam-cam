@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <fstream>
 
+#include "cam_core/thread_affinity.hpp"
 #include "cam_logger.hpp"
 
 namespace cam::adapters::outbound {
@@ -200,13 +201,36 @@ void YuvFileStorage::DropPageCache(std::FILE* fp) noexcept {
 
 Nv12VideoRecorder::~Nv12VideoRecorder() {
     (void)Stop();
+    std::thread to_join;
+    {
+        std::unique_lock<std::mutex> lock(mtx_);
+        idle_cv_.wait(lock, [this]() { return state_ != State::FINALIZING; });
+        if (finalize_thread_.joinable()) {
+            to_join = std::move(finalize_thread_);
+        }
+    }
+    if (to_join.joinable()) {
+        to_join.join();
+    }
 }
 
 CamResult Nv12VideoRecorder::Start(const std::string& output_dir,
                                    int width, int height, int fps) {
-    std::lock_guard<std::mutex> lock(mtx_);
-    if (wide_fp_ || tele_fp_) {
-        return CAM_RESULT_SUCCESS;
+    std::thread prev_thread;
+    {
+        std::lock_guard<std::mutex> lock(mtx_);
+        if (state_ == State::RECORDING) {
+            return CAM_RESULT_SUCCESS;
+        }
+        if (state_ == State::FINALIZING) {
+            return CAM_RESULT_E_BUSY;
+        }
+        if (finalize_thread_.joinable()) {
+            prev_thread = std::move(finalize_thread_);
+        }
+    }
+    if (prev_thread.joinable()) {
+        prev_thread.join();
     }
 
     std::error_code ec;
@@ -214,26 +238,37 @@ CamResult Nv12VideoRecorder::Start(const std::string& output_dir,
     if (ec) return CAM_RESULT_E_IO;
 
     const std::string ts = NowTimestamp();
-    prefix_ = output_dir + "/video_" + ts + "_" + std::to_string(width) + "x" +
-              std::to_string(height) + "_" + std::to_string(fps) + "fps";
+    const std::string new_prefix = output_dir + "/video_" + ts + "_" + std::to_string(width) + "x" +
+                                   std::to_string(height) + "_" + std::to_string(fps) + "fps";
 
-    const std::string wide_path = prefix_ + "_cam0_wide.nv12";
-    const std::string tele_path = prefix_ + "_cam1_tele.nv12";
+    const std::string wide_path = new_prefix + "_cam0_wide.nv12";
+    const std::string tele_path = new_prefix + "_cam1_tele.nv12";
 
-    wide_fp_ = std::fopen(wide_path.c_str(), "wb");
-    tele_fp_ = std::fopen(tele_path.c_str(), "wb");
-    if (!wide_fp_ || !tele_fp_) {
-        if (wide_fp_) { std::fclose(wide_fp_); wide_fp_ = nullptr; }
-        if (tele_fp_) { std::fclose(tele_fp_); tele_fp_ = nullptr; }
+    std::FILE* wfp = std::fopen(wide_path.c_str(), "wb");
+    std::FILE* tfp = std::fopen(tele_path.c_str(), "wb");
+    if (!wfp || !tfp) {
+        if (wfp) std::fclose(wfp);
+        if (tfp) std::fclose(tfp);
         return CAM_RESULT_E_IO;
+    }
+
+    std::lock_guard<std::mutex> lock(mtx_);
+    if (state_ != State::IDLE) {
+        std::fclose(wfp);
+        std::fclose(tfp);
+        return (state_ == State::FINALIZING) ? CAM_RESULT_E_BUSY : CAM_RESULT_SUCCESS;
     }
     // Reuse pre-allocated 512KB stdio buffers across recordings (eliminates runtime mmap/munmap!)
     constexpr size_t kIoBufBytes = 512U * 1024U;
     if (wide_io_buf_.size() != kIoBufBytes) wide_io_buf_.resize(kIoBufBytes);
     if (tele_io_buf_.size() != kIoBufBytes) tele_io_buf_.resize(kIoBufBytes);
-    (void)std::setvbuf(wide_fp_, wide_io_buf_.data(), _IOFBF, wide_io_buf_.size());
-    (void)std::setvbuf(tele_fp_, tele_io_buf_.data(), _IOFBF, tele_io_buf_.size());
+    (void)std::setvbuf(wfp, wide_io_buf_.data(), _IOFBF, wide_io_buf_.size());
+    (void)std::setvbuf(tfp, tele_io_buf_.data(), _IOFBF, tele_io_buf_.size());
+    wide_fp_ = wfp;
+    tele_fp_ = tfp;
+    prefix_ = new_prefix;
     frames_ = 0;
+    state_ = State::RECORDING;
     UMD_LOG(UMD_LOG_PIPELINE, "Nv12VideoRecorder STARTED: %s_{cam0_wide,cam1_tele}.nv12",
             prefix_.c_str());
     return CAM_RESULT_SUCCESS;
@@ -246,7 +281,7 @@ CamResult Nv12VideoRecorder::WriteDualFrame(const domain::SyncedDualFrame& frame
 CamResult Nv12VideoRecorder::WriteFrames(const domain::FrameBuffer& wide,
                                          const domain::FrameBuffer& tele) {
     std::lock_guard<std::mutex> lock(mtx_);
-    if (!wide_fp_ && !tele_fp_) return CAM_RESULT_E_NOT_READY;
+    if (state_ != State::RECORDING || (!wide_fp_ && !tele_fp_)) return CAM_RESULT_E_NOT_READY;
 
     if (wide_fp_ && wide.HasValidPixels()) {
         (void)WriteFramePixels(wide_fp_, wide);
@@ -259,27 +294,94 @@ CamResult Nv12VideoRecorder::WriteFrames(const domain::FrameBuffer& wide,
 }
 
 CamResult Nv12VideoRecorder::Stop() {
-    std::lock_guard<std::mutex> lock(mtx_);
-    if (!wide_fp_ && !tele_fp_) return CAM_RESULT_SUCCESS;
+    std::thread prev_thread;
+    {
+        std::lock_guard<std::mutex> lock(mtx_);
+        if (state_ == State::FINALIZING) {
+            return CAM_RESULT_SUCCESS;
+        }
+        if (state_ == State::IDLE || (!wide_fp_ && !tele_fp_)) {
+            if (state_ == State::IDLE && finalize_thread_.joinable()) {
+                prev_thread = std::move(finalize_thread_);
+            }
+        } else {
+            if (finalize_thread_.joinable()) {
+                prev_thread = std::move(finalize_thread_);
+            }
+            std::FILE* wfp = wide_fp_;
+            std::FILE* tfp = tele_fp_;
+            wide_fp_ = nullptr;
+            tele_fp_ = nullptr;
+            // Move stdio buffers into background thread so setvbuf storage stays valid until fclose!
+            std::vector<char> wbuf;
+            std::vector<char> tbuf;
+            wbuf.swap(wide_io_buf_);
+            tbuf.swap(tele_io_buf_);
+            const std::string pfx = prefix_;
+            const uint64_t fcnt = frames_;
+            state_ = State::FINALIZING;
 
-    if (wide_fp_) {
-        YuvFileStorage::DropPageCache(wide_fp_);
-        std::fclose(wide_fp_);
-        wide_fp_ = nullptr;
+            finalize_thread_ = std::thread(
+                [this, wfp, tfp, wbuf = std::move(wbuf), tbuf = std::move(tbuf), pfx, fcnt]() mutable {
+                    (void)core::PinCurrentThreadToNonSensorCores("CHI_VidFin");
+                    (void)core::DemoteCurrentThreadPriority("CHI_VidFin", 10, true);
+                    if (wfp) {
+                        YuvFileStorage::DropPageCache(wfp);
+                        std::fclose(wfp);
+                    }
+                    if (tfp) {
+                        YuvFileStorage::DropPageCache(tfp);
+                        std::fclose(tfp);
+                    }
+                    std::vector<char>().swap(wbuf);
+                    std::vector<char>().swap(tbuf);
+                    UMD_LOG(UMD_LOG_PIPELINE, "Nv12VideoRecorder STOPPED: %s (frames=%llu)",
+                            pfx.c_str(), static_cast<unsigned long long>(fcnt));
+                    {
+                        std::lock_guard<std::mutex> lk(mtx_);
+                        state_ = State::IDLE;
+                    }
+                    idle_cv_.notify_all();
+                });
+        }
     }
-    if (tele_fp_) {
-        YuvFileStorage::DropPageCache(tele_fp_);
-        std::fclose(tele_fp_);
-        tele_fp_ = nullptr;
+    if (prev_thread.joinable()) {
+        prev_thread.join();
     }
-    UMD_LOG(UMD_LOG_PIPELINE, "Nv12VideoRecorder STOPPED: %s (frames=%llu)",
-            prefix_.c_str(), static_cast<unsigned long long>(frames_));
     return CAM_RESULT_SUCCESS;
+}
+
+CamResult Nv12VideoRecorder::WaitFinalized(uint32_t timeout_ms) {
+    std::thread to_join;
+    {
+        std::unique_lock<std::mutex> lock(mtx_);
+        const bool ok = idle_cv_.wait_for(
+            lock, std::chrono::milliseconds(timeout_ms),
+            [this]() { return state_ != State::FINALIZING; });
+        if (!ok) return CAM_RESULT_E_TIMEOUT;
+        if (state_ == State::IDLE && finalize_thread_.joinable()) {
+            to_join = std::move(finalize_thread_);
+        }
+    }
+    if (to_join.joinable()) {
+        to_join.join();
+    }
+    return CAM_RESULT_SUCCESS;
+}
+
+Nv12VideoRecorder::State Nv12VideoRecorder::GetState() const {
+    std::lock_guard<std::mutex> lock(mtx_);
+    return state_;
 }
 
 bool Nv12VideoRecorder::IsRecording() const {
     std::lock_guard<std::mutex> lock(mtx_);
-    return (wide_fp_ != nullptr || tele_fp_ != nullptr);
+    return state_ == State::RECORDING;
+}
+
+bool Nv12VideoRecorder::IsFinalizing() const {
+    std::lock_guard<std::mutex> lock(mtx_);
+    return state_ == State::FINALIZING;
 }
 
 std::string Nv12VideoRecorder::GetOutputPrefix() const {

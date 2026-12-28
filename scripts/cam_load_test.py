@@ -15,14 +15,23 @@ CPU stress (--stress-cores 3) + live concurrent MJPEG preview (/stream/main):
   S9  Native /capture-yuv (1280x720 NV12) + Native 60fps NV12 Video Record (auto-pruned)
   S10 Automatic cooldown to SINGLE_WIDE + Perfetto SLA + UMD Log Drop/Error Audit
 
+Also provides single-command segmented 60fps zero-drop recording verification (--record-verify):
+  Pre-record / Start(±200ms) / Sustained / Stop(±200ms) / Post-record per-frame gap analysis
+  + UMD req_id=-1 audit + PSS/RSS snapshots + start/stop latency + async finalization wait.
+  Design note: debug builds may record dual-sensor raw NV12 streams alongside or on demand with
+  the finished 1280x720 NV12 stream (--record-mode finished|dual-raw|both); all modes share the
+  same asynchronous disk-write & non-blocking finalization backend (RECORDING -> FINALIZING -> IDLE).
+
 Usage:
   python3 scripts/cam_load_test.py --stress-cores 3 --save-baseline logs/trace/load_baseline.json
   python3 scripts/cam_load_test.py --stress-cores 3 --compare logs/trace/load_baseline.json
+  sudo python3 scripts/cam_load_test.py --record-verify --record-mode finished --stress-cores 0 --budget-mb 200
 """
 
 import argparse
 import glob
 import json
+import math
 import multiprocessing
 import os
 import subprocess
@@ -388,6 +397,374 @@ def _extract_video_prefix(resp: dict) -> str:
     return resp.get("outputPrefix") or resp.get("prefix") or ""
 
 
+def _wait_recording_finalized(http: dbg.CamHttpClient, mode: str, timeout_sec: float = 5.0) -> tuple:
+    """Poll recording state until async DropPageCache/fclose finalization reaches IDLE."""
+    t0 = time.monotonic()
+    deadline = t0 + max(0.2, timeout_sec)
+    last_resp = {}
+    while time.monotonic() < deadline:
+        try:
+            if mode == "finished":
+                resp, _ = http.local_preview()
+                last_resp = resp
+                state = str(resp.get("recordingState", "")).upper()
+                finalizing = bool(resp.get("finalizing", False))
+                recording = bool(resp.get("recording", False))
+                if not finalizing and not recording and state in ("", "IDLE"):
+                    return True, round((time.monotonic() - t0) * 1000.0, 2), last_resp
+            else:
+                resp, _ = http.video_status()
+                last_resp = resp
+                state = str(resp.get("recordingState", "")).upper()
+                finalizing = bool(resp.get("finalizing", False))
+                if not finalizing and state in ("", "IDLE"):
+                    return True, round((time.monotonic() - t0) * 1000.0, 2), last_resp
+        except Exception:
+            pass
+        time.sleep(0.025)
+    return False, round((time.monotonic() - t0) * 1000.0, 2), last_resp
+
+
+def _audit_recorded_files(paths_or_prefixes: list, cleanup: bool = True) -> list:
+    """Measure size & approximate 1280x720 NV12 frame count for recorded artifacts and optionally clean."""
+    frame_bytes_720p = 1280 * 720 * 3 // 2
+    out = []
+    for item in paths_or_prefixes:
+        if not item:
+            continue
+        if item.endswith(".nv12"):
+            candidates = [item]
+            meta_exists = os.path.isfile(item + ".meta.txt")
+        else:
+            candidates = sorted(glob.glob(item + "*.nv12"))
+            meta_exists = False
+        for p in candidates:
+            size_b = os.path.getsize(p) if os.path.isfile(p) else 0
+            out.append(
+                {
+                    "path": p,
+                    "exists": os.path.isfile(p),
+                    "size_mb": round(size_b / (1024.0 * 1024.0), 2),
+                    "approx_frames": size_b // frame_bytes_720p if size_b > 0 else 0,
+                    "meta_exists": meta_exists if p.endswith(".nv12") and item.endswith(".nv12") else None,
+                    "cleaned": False,
+                }
+            )
+        if cleanup:
+            _cleanup_video_files(item)
+            for rec in out:
+                if rec["path"].startswith(item) and not os.path.exists(rec["path"]):
+                    rec["cleaned"] = True
+    return out
+
+
+def run_record_verify(args) -> int:
+    """Single-command segmented 60fps zero-drop concurrent recording verification.
+
+    Verifies pre_record / start(±200ms) / sustained_record / stop(±200ms) / post_record
+    inter-frame gaps, UMD req_id=-1 & errors, PSS/RSS footprint, non-blocking start/stop
+    HTTP latency, and async finalization completion across recording modes:
+      - finished : single finished 1280x720 NV12 stream (/local-preview?record=start|stop)
+      - dual-raw : dual-sensor independent raw NV12 streams (/video?action=start|stop)
+      - both     : debug mode recording finished + dual-sensor raw concurrently
+                   (sharing the same async disk-write & non-blocking finalization backend)
+    """
+    import test_trace_perf as ttp  # noqa: E402
+
+    http = dbg.CamHttpClient()
+    rec_mode = args.record_mode
+    use_finished = rec_mode in ("finished", "both")
+    use_dual_raw = rec_mode in ("dual-raw", "both")
+
+    report = {
+        "test": f"recording_60fps_concurrent_{rec_mode}",
+        "record_mode": rec_mode,
+        "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "stress_cores": args.stress_cores,
+        "ram_budget_mb": args.ram_budget_mb,
+        "http_stream_enabled": bool(args.with_http_mjpeg),
+        "trace_mask": args.record_trace_mask,
+        "memory_samples": [],
+        "events": {},
+        "stats_snapshots": {},
+        "warnings": [],
+        "checks": {},
+    }
+
+    mjpeg_ctx = dbg.MjpegStreamClient() if args.with_http_mjpeg else None
+    argus_guard = ArgusNiceGuard(process_name="nvargus-daemon", target_nice=-5)
+    cam_rt_guard = CameraRtGuard(process_name="camera_preview_app")
+
+    total_trace_sec = int(math.ceil(args.record_pre_sec + args.record_duration_sec + args.record_post_sec + 2.5))
+    trace_sess = (
+        None
+        if args.skip_perfetto
+        else dbg.PerfettoSystraceSession(duration_sec=total_trace_sec, trace_mask=args.record_trace_mask)
+    )
+
+    recorded_targets = []
+    switched_dual = False
+
+    with argus_guard, cam_rt_guard, CpuStorm(args.stress_cores), dbg.TegrastatsMonitor(500) as tm, dbg.UmdLogWindow() as log_win:
+        try:
+            if use_dual_raw:
+                http.zoom({"ratio": "1.0", "power_save": "0"})
+                m_resp, m_lat = http.mode("dual")
+                switched_dual = True
+                report["events"]["mode_dual"] = {
+                    "boottime_ms": round(dbg.boottime_ms(), 3),
+                    "latency_ms": round(m_lat, 2),
+                    "resp": m_resp,
+                }
+                argus_guard.refresh()
+                cam_rt_guard.refresh()
+                time.sleep(0.5)
+            if use_finished:
+                lp_on, lp_lat = http.local_preview({"demand": "1"})
+                report["events"]["local_preview_on"] = {
+                    "boottime_ms": round(dbg.boottime_ms(), 3),
+                    "latency_ms": round(lp_lat, 2),
+                    "resp": lp_on,
+                }
+                cam_rt_guard.refresh()
+                time.sleep(0.4)
+
+            if mjpeg_ctx is not None:
+                mjpeg_ctx.__enter__()
+
+            if trace_sess is not None:
+                if not trace_sess.start():
+                    report["warnings"].append(f"perfetto_start_failed: {trace_sess.error}")
+                else:
+                    # Wait briefly so tracebox arms ftrace before pre_record baseline begins
+                    time.sleep(0.5)
+
+            pre_st = http.stats()
+            pre_drq = http.drq_stats()
+            report["stats_snapshots"]["pre_record"] = pre_st
+            report["memory_samples"].append(dbg.sample_memory_snapshot("pre_record_baseline"))
+            w0 = pre_st.get("wideDrops", 0)
+            t0 = pre_st.get("teleDrops", 0)
+            u0 = pre_st.get("umdDrops", 0)
+            stalls0 = pre_drq.get("stalls", 0)
+
+            time.sleep(max(0.2, args.record_pre_sec))
+
+            # --- Start recording ---
+            t_start_before = dbg.boottime_ms()
+            start_resps = {}
+            start_latencies = []
+            if use_finished:
+                r_fin, lat_fin = http.local_preview({"record": "start"})
+                start_resps["finished"] = {"latency_ms": round(lat_fin, 2), "resp": r_fin}
+                start_latencies.append(lat_fin)
+                p = r_fin.get("recordingPath", "")
+                if p:
+                    recorded_targets.append(p)
+            if use_dual_raw:
+                r_raw, lat_raw = http.video("start")
+                start_resps["dual_raw"] = {"latency_ms": round(lat_raw, 2), "resp": r_raw}
+                start_latencies.append(lat_raw)
+                pfx = _extract_video_prefix(r_raw)
+                if pfx:
+                    recorded_targets.append(pfx)
+            t_start_after = dbg.boottime_ms()
+            report["events"]["record_start"] = {
+                "t_before_ms": round(t_start_before, 3),
+                "t_after_ms": round(t_start_after, 3),
+                "latency_ms": round(max(start_latencies) if start_latencies else 0.0, 2),
+                "streams": start_resps,
+            }
+            report["memory_samples"].append(dbg.sample_memory_snapshot("record_started"))
+
+            # --- Sustained recording ---
+            half_dur = max(0.2, args.record_duration_sec / 2.0)
+            time.sleep(half_dur)
+            report["memory_samples"].append(dbg.sample_memory_snapshot("record_mid"))
+            report["stats_snapshots"]["during_record"] = http.stats()
+            time.sleep(half_dur)
+            report["memory_samples"].append(dbg.sample_memory_snapshot("record_end"))
+
+            # --- Stop recording (verify non-blocking async stop + poll finalization) ---
+            t_stop_before = dbg.boottime_ms()
+            stop_resps = {}
+            stop_latencies = []
+            if use_finished:
+                r_fin, lat_fin = http.local_preview({"record": "stop"})
+                stop_resps["finished"] = {"latency_ms": round(lat_fin, 2), "resp": r_fin}
+                stop_latencies.append(lat_fin)
+            if use_dual_raw:
+                r_raw, lat_raw = http.video("stop")
+                stop_resps["dual_raw"] = {"latency_ms": round(lat_raw, 2), "resp": r_raw}
+                stop_latencies.append(lat_raw)
+            t_stop_after = dbg.boottime_ms()
+            report["events"]["record_stop"] = {
+                "t_before_ms": round(t_stop_before, 3),
+                "t_after_ms": round(t_stop_after, 3),
+                "latency_ms": round(max(stop_latencies) if stop_latencies else 0.0, 2),
+                "streams": stop_resps,
+            }
+
+            finalize_info = {}
+            if use_finished:
+                fin_ok, fin_ms, fin_st = _wait_recording_finalized(http, "finished", timeout_sec=5.0)
+                finalize_info["finished"] = {"ok": fin_ok, "wait_ms": fin_ms, "state": fin_st.get("recordingState", "IDLE")}
+            if use_dual_raw:
+                fin_ok, fin_ms, fin_st = _wait_recording_finalized(http, "dual-raw", timeout_sec=5.0)
+                finalize_info["dual_raw"] = {"ok": fin_ok, "wait_ms": fin_ms, "state": fin_st.get("recordingState", "IDLE")}
+            report["events"]["record_finalized"] = finalize_info
+            report["memory_samples"].append(dbg.sample_memory_snapshot("record_stopped"))
+
+            # --- Post-record recovery ---
+            time.sleep(max(0.2, args.record_post_sec))
+            post_st = http.stats()
+            post_drq = http.drq_stats()
+            report["stats_snapshots"]["post_record"] = post_st
+            report["memory_samples"].append(dbg.sample_memory_snapshot("post_record"))
+
+            report["delta_drops"] = {
+                "wide": post_st.get("wideDrops", 0) - w0,
+                "tele": post_st.get("teleDrops", 0) - t0,
+                "umd": post_st.get("umdDrops", 0) - u0,
+                "drq_stalls": post_drq.get("stalls", 0) - stalls0,
+            }
+
+            # Wait for Perfetto trace to finish cleanly
+            if trace_sess is not None:
+                tr_res = trace_sess.finish(timeout_extra=30)
+                report["trace_rc"] = tr_res.get("rc", -1)
+                report["trace_file"] = tr_res.get("trace_file", "")
+                if tr_res.get("ok") and tr_res.get("trace_file", "").endswith(".pftrace"):
+                    counters, _ = ttp.parse_pftrace_atrace(tr_res["trace_file"])
+                    phase_windows = {
+                        "pre_record": (None, t_start_before - 200.0),
+                        "start_window_pm200ms": (t_start_before - 200.0, t_start_after + 200.0),
+                        "sustained_record": (t_start_after + 200.0, t_stop_before - 200.0),
+                        "stop_window_pm200ms": (t_stop_before - 200.0, t_stop_after + 200.0),
+                        "post_record": (t_stop_after + 200.0, None),
+                    }
+                    report["phase_windows_ms"] = phase_windows
+                    report["tracks_analysis"] = dbg.analyze_recording_phase_gaps(
+                        counters,
+                        phase_windows,
+                        gap_thresh_ms=args.gap_thresh_ms,
+                    )
+                    report["perfetto_strict"] = _run_perfetto_strict_gate(
+                        tr_res["trace_file"], gap_thresh_ms=args.gap_thresh_ms
+                    )
+                else:
+                    report["perfetto_strict"] = {
+                        "rc": tr_res.get("rc", -1),
+                        "passed": False,
+                        "error": tr_res.get("error", "pftrace failed"),
+                    }
+        finally:
+            if mjpeg_ctx is not None:
+                mjpeg_ctx.__exit__(None, None, None)
+            if use_finished:
+                try:
+                    http.local_preview({"demand": "0"})
+                except Exception:
+                    pass
+            if switched_dual:
+                try:
+                    http.zoom({"ratio": "1.0", "power_save": "1"})
+                except Exception:
+                    pass
+
+    report["recorded_files"] = _audit_recorded_files(recorded_targets, cleanup=not args.keep_recording)
+    report["argus_protection"] = argus_guard.summary()
+    report["camera_rt_protection"] = cam_rt_guard.summary()
+    report["power_mw"] = tm.summary()
+
+    rec_ev_lines = [
+        ln for ln in log_win.lines
+        if ("recording STARTED" in ln or "recording STOPPED" in ln or "Nv12VideoRecorder" in ln)
+    ]
+    report["umd_log_audit"] = {
+        "total_lines": len(log_win.lines),
+        "req_id_neg1_count": len(log_win.req_id_neg1()),
+        "err_count": len(log_win.errors()),
+        "warn_count": len([ln for ln in log_win.lines if "[WARN]" in ln]),
+        "gap_gt_25ms_count": len(log_win.libargus_frame_gaps()),
+        "rec_events": rec_ev_lines[:10],
+    }
+
+    mems = report["memory_samples"]
+    if mems:
+        base_m = mems[0]
+        post_m = mems[-1]
+        peak_rss = max(m["tot_rss_mb"] for m in mems)
+        peak_pss = max(m["tot_pss_mb"] for m in mems)
+        report["memory_summary"] = {
+            "baseline_rss_mb": base_m["tot_rss_mb"],
+            "baseline_pss_mb": base_m["tot_pss_mb"],
+            "peak_rss_mb": peak_rss,
+            "peak_pss_mb": peak_pss,
+            "post_rss_mb": post_m["tot_rss_mb"],
+            "post_pss_mb": post_m["tot_pss_mb"],
+            "peak_delta_pss_mb": round(peak_pss - base_m["tot_pss_mb"], 2),
+        }
+    else:
+        report["memory_summary"] = {}
+
+    dd = report.get("delta_drops", {"wide": 0, "tele": 0, "umd": 0, "drq_stalls": 0})
+    stop_ms = report.get("events", {}).get("record_stop", {}).get("latency_ms", 9999.0)
+    fin_all_ok = all(v.get("ok", False) for v in report.get("events", {}).get("record_finalized", {}).values())
+    rec_files = report.get("recorded_files", [])
+    checks = {
+        "start_succeeded": all(
+            v.get("resp", {}).get("result") in ("SUCCESS", "CAM_RESULT_SUCCESS")
+            for v in report.get("events", {}).get("record_start", {}).get("streams", {}).values()
+        ),
+        "stop_succeeded": all(
+            v.get("resp", {}).get("result") in ("SUCCESS", "CAM_RESULT_SUCCESS")
+            for v in report.get("events", {}).get("record_stop", {}).get("streams", {}).values()
+        ),
+        "stop_non_blocking_lt_thresh": (stop_ms < args.max_stop_ms),
+        "async_finalized_ok": fin_all_ok,
+        "recorded_files_non_empty": (bool(rec_files) and all(f.get("approx_frames", 0) > 0 for f in rec_files)),
+        "zero_new_drops": (dd["wide"] == 0 and dd["tele"] == 0 and dd["umd"] == 0 and dd["drq_stalls"] == 0),
+        "zero_umd_req_id_neg1": (report["umd_log_audit"]["req_id_neg1_count"] == 0),
+        "zero_umd_errors": (report["umd_log_audit"]["err_count"] == 0),
+        "zero_libargus_gap_gt_25ms": (report["umd_log_audit"]["gap_gt_25ms_count"] == 0),
+        "ram_pss_under_budget": (report["memory_summary"].get("peak_pss_mb", 0.0) < args.ram_budget_mb),
+    }
+    if not args.skip_perfetto:
+        ta = report.get("tracks_analysis", {})
+        ps = report.get("perfetto_strict", {})
+        checks["phase_gaps_within_thresh"] = bool(ta.get("passed", False))
+        checks["perfetto_strict_zero_gap"] = bool(ps.get("passed", False))
+    report["checks"] = checks
+
+    ts = time.strftime("%Y%m%d_%H%M%S")
+    out_path = args.output or os.path.join(dbg.TRACE_DIR, f"record_verify_{rec_mode}_{ts}.json")
+    os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+    with open(out_path, "w", encoding="utf-8") as f:
+        json.dump(report, f, indent=2)
+
+    ms = report["memory_summary"]
+    start_ms = report.get("events", {}).get("record_start", {}).get("latency_ms", 0.0)
+    ta_max = report.get("tracks_analysis", {}).get("max_gap_ms", 0.0)
+    print(f"\n=== Segmented 60fps Recording Verify (mode={rec_mode}, stress={args.stress_cores}, budget<{args.ram_budget_mb:.0f}MB) ===")
+    print(f"Saved: {out_path}")
+    print(
+        f"Start={start_ms:.2f}ms | Stop={stop_ms:.2f}ms (thresh<{args.max_stop_ms:.1f}ms) | "
+        f"Finalize={report.get('events', {}).get('record_finalized', {})}"
+    )
+    print(
+        f"Memory: BasePSS={ms.get('baseline_pss_mb', 0):.1f}MB PeakPSS={ms.get('peak_pss_mb', 0):.1f}MB "
+        f"PostPSS={ms.get('post_pss_mb', 0):.1f}MB (dPSS={ms.get('peak_delta_pss_mb', 0):+.2f}MB)"
+    )
+    print(
+        f"Drops(W/T/U/Stall)={dd['wide']}/{dd['tele']}/{dd['umd']}/{dd['drq_stalls']} | "
+        f"ReqIdNeg1={report['umd_log_audit']['req_id_neg1_count']} | UmdErr={report['umd_log_audit']['err_count']} | "
+        f"MaxGap={ta_max:.3f}ms (thresh<={args.gap_thresh_ms:.1f}ms)"
+    )
+    print("Checks:", json.dumps(checks, indent=2))
+    return 0 if all(checks.values()) else 1
+
+
 class _IqClipGuard:
     """Tracks recorded NV12 clip prefixes and auto-cleans them on exception or post-audit."""
 
@@ -478,7 +855,30 @@ def main():
         default="",
         help="Optional directory for anomaly keyframe PNGs (1-3 frames max, only written on IQ failure)",
     )
+    # Segmented 60fps concurrent recording verification (reuses this harness & cam_debug_lib.py)
+    ap.add_argument(
+        "--record-verify",
+        action="store_true",
+        help="Run segmented 60fps zero-drop recording verification (pre/start/sustained/stop/post gaps + req_id=-1 + PSS/RSS + start/stop latency)",
+    )
+    ap.add_argument(
+        "--record-mode",
+        choices=("finished", "dual-raw", "both"),
+        default="finished",
+        help="Recording stream mode for --record-verify: finished (1280x720 SAT stream), dual-raw (CAM0+CAM1 independent streams), or both (debug concurrent)",
+    )
+    ap.add_argument("--record-pre-sec", type=float, default=2.0, help="Pre-record baseline duration in seconds (--record-verify)")
+    ap.add_argument("--record-duration-sec", type=float, default=4.0, help="Active recording duration in seconds (--record-verify)")
+    ap.add_argument("--record-post-sec", type=float, default=2.0, help="Post-record recovery duration in seconds (--record-verify)")
+    ap.add_argument("--record-trace-mask", default="0x01D4", help="Perfetto traceMask for --record-verify (default: 0x01D4 TRACE_MASK_SKELETON)")
+    ap.add_argument("--max-stop-ms", type=float, default=30.0, help="Max allowed non-blocking stop HTTP latency in ms (--record-verify)")
+    ap.add_argument("--gap-thresh-ms", type=float, default=22.0, help="Strict per-frame gap threshold in ms (--record-verify)")
+    ap.add_argument("--keep-recording", action="store_true", help="Keep recorded NV12 files after --record-verify instead of auto-cleaning")
+    ap.add_argument("--output", default="", help="Optional JSON report output path (--record-verify)")
     args = ap.parse_args()
+
+    if args.record_verify:
+        sys.exit(run_record_verify(args))
 
     http = dbg.CamHttpClient()
     report = {
@@ -550,6 +950,7 @@ def main():
                 time.sleep(0.25)
             if args.check_video_iq and s3_prev_path:
                 _, _ = http.local_preview({"record": "stop"})
+                _wait_recording_finalized(http, "finished", timeout_sec=5.0)
                 iq_guard.add("S3_LocalPreviewSatZoom", s3_prev_path)
             s3 = run_stage_snapshot(http)
             s3["zoom_http_max_ms"] = max(zoom_lats) if zoom_lats else 0.0
@@ -588,6 +989,7 @@ def main():
             time.sleep(0.4)
             if args.check_video_iq and s5_vid_prefix:
                 _, _ = http.video("stop")
+                _wait_recording_finalized(http, "dual-raw", timeout_sec=5.0)
                 iq_guard.add("S5_ThreeASyncToggle", s5_vid_prefix)
             report["feature_checks"]["three_a_matrix"] = (
                 r3_ae.get("mode") == "MASTER_SLAVE_AE"
@@ -648,6 +1050,7 @@ def main():
             time.sleep(2.5)
             s9 = run_stage_snapshot(http)
             vid_stop, _ = http.video("stop")
+            _wait_recording_finalized(http, "dual-raw", timeout_sec=5.0)
             if args.check_video_iq and vid_prefix:
                 iq_guard.add("S9_NativeVideo", vid_prefix)
             else:

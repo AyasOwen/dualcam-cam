@@ -36,6 +36,7 @@
 #include "cam_core/thread_affinity.hpp"
 #include "cam_kmd_sync/frame_sync_engine.hpp"
 #include "cam_logger.hpp"
+#include "cam_sdk.h"
 
 #define REQUIRE(cond)                                                          \
     do {                                                                       \
@@ -5160,12 +5161,20 @@ int main() {
         REQUIRE(!dec_snap.empty() && dec_snap.cols == 960 && dec_snap.rows == 540);
 
         // 46c. Lossless 1280x720 NV12 recording produces valid 1280x720 NV12 frames + .meta.txt
+        //      and SetLocalPreviewRecording(false) returns asynchronously (non-blocking).
         std::string rec_path;
         REQUIRE(CAM_SUCCEEDED(svc_lp.SetLocalPreviewRecording(true, &rec_path)));
         REQUIRE(svc_lp.GetLocalPreviewStats().recording_active);
         std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        const auto lp_stop_t0 = std::chrono::steady_clock::now();
         REQUIRE(CAM_SUCCEEDED(svc_lp.SetLocalPreviewRecording(false, &rec_path)));
+        const auto lp_stop_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                    std::chrono::steady_clock::now() - lp_stop_t0)
+                                    .count();
+        REQUIRE(lp_stop_ms < 50);
         REQUIRE(!svc_lp.GetLocalPreviewStats().recording_active);
+        REQUIRE(CAM_SUCCEEDED(svc_lp.WaitLocalPreviewRecordingFinalized(5000)));
+        REQUIRE(svc_lp.GetLocalPreviewStats().recording_state == cam::application::RecordingState::IDLE);
         REQUIRE(!rec_path.empty());
         REQUIRE(std::filesystem::exists(rec_path));
         const size_t nv12_frame_bytes = 1280U * 720U * 3U / 2U;
@@ -5889,6 +5898,7 @@ int main() {
         REQUIRE(CAM_SUCCEEDED(svc_rec.SetVideoStreamEnabled(true, &vid_pfx)));
         std::this_thread::sleep_for(std::chrono::milliseconds(160));
         REQUIRE(CAM_SUCCEEDED(svc_rec.SetVideoStreamEnabled(false)));
+        REQUIRE(CAM_SUCCEEDED(svc_rec.WaitVideoStreamFinalized(5000)));
         const std::string tele_nv12_path = vid_pfx + "_cam1_tele.nv12";
         std::ifstream tif(tele_nv12_path, std::ios::binary);
         REQUIRE(tif.is_open());
@@ -5912,12 +5922,14 @@ int main() {
         REQUIRE(CAM_SUCCEEDED(svc_rec.SetLocalPreviewRecording(true, &lp_path1)));
         std::this_thread::sleep_for(std::chrono::milliseconds(140));
         REQUIRE(CAM_SUCCEEDED(svc_rec.SetLocalPreviewRecording(false)));
+        REQUIRE(CAM_SUCCEEDED(svc_rec.WaitLocalPreviewRecordingFinalized(5000)));
         REQUIRE(std::filesystem::exists(lp_path1));
         REQUIRE(std::filesystem::file_size(lp_path1) >= frame_bytes);
 
         REQUIRE(CAM_SUCCEEDED(svc_rec.SetLocalPreviewRecording(true, &lp_path2)));
         std::this_thread::sleep_for(std::chrono::milliseconds(120));
         REQUIRE(CAM_SUCCEEDED(svc_rec.SetLocalPreviewRecording(false)));
+        REQUIRE(CAM_SUCCEEDED(svc_rec.WaitLocalPreviewRecordingFinalized(5000)));
         REQUIRE(std::filesystem::exists(lp_path2));
         REQUIRE(std::filesystem::file_size(lp_path2) >= frame_bytes);
 
@@ -8879,6 +8891,167 @@ int main() {
                 REQUIRE(!s106.forced_fusion && s106.alpha <= 0.001f);
             }
         }
+    }
+
+    // 66. PR1: Pure-C11 cam_sdk.h ABI parity + Async Stop Finalization (Nv12VideoRecorder & DualCameraService)
+    {
+        // 66a. Verify cam_sdk.h enum/status numeric parity with cam_result.h & RecordingState
+        static_assert(CAM_SDK_OK == static_cast<int>(CAM_RESULT_SUCCESS), "CAM_SDK_OK mismatch");
+        static_assert(CAM_SDK_E_BUSY == static_cast<int>(CAM_RESULT_E_BUSY), "CAM_SDK_E_BUSY mismatch");
+        static_assert(CAM_SDK_E_DEGRADED == static_cast<int>(CAM_RESULT_E_DEGRADED), "CAM_SDK_E_DEGRADED mismatch");
+        static_assert(CAM_SDK_SCENE_NOT_MATCHED == static_cast<int>(CAM_RESULT_SCENE_NOT_MATCHED),
+                      "CAM_SDK_SCENE_NOT_MATCHED mismatch");
+        static_assert(CAM_SDK_REC_IDLE == static_cast<int>(cam::application::RecordingState::IDLE),
+                      "CAM_SDK_REC_IDLE mismatch");
+        static_assert(CAM_SDK_REC_RECORDING == static_cast<int>(cam::application::RecordingState::RECORDING),
+                      "CAM_SDK_REC_RECORDING mismatch");
+        static_assert(CAM_SDK_REC_FINALIZING == static_cast<int>(cam::application::RecordingState::FINALIZING),
+                      "CAM_SDK_REC_FINALIZING mismatch");
+        static_assert(CAM_SDK_ABI_VERSION == ((0u << 16) | 1u), "CAM_SDK_ABI_VERSION mismatch");
+        cam_sdk_config_t sdk_cfg{};
+        sdk_cfg.struct_size = static_cast<uint32_t>(sizeof(cam_sdk_config_t));
+        sdk_cfg.abi_version = CAM_SDK_ABI_VERSION;
+        REQUIRE(sdk_cfg.struct_size > 0U);
+        REQUIRE(sizeof(cam_sdk_frame_t) > 0U);
+        REQUIRE(sizeof(cam_sdk_stats_t) > 0U);
+
+        // 66b. Standalone Nv12VideoRecorder async Stop() returns immediately, finalizes on background
+        //      thread, supports restart after IDLE, and safely joins inside ~Nv12VideoRecorder()!
+        const std::string async_dir = "/tmp/cam_test_pr1_async_stop";
+        std::error_code ec;
+        std::filesystem::remove_all(async_dir, ec);
+        constexpr int kW = 160;
+        constexpr int kH = 90;
+        constexpr size_t kFrameBytes = static_cast<size_t>(kW) * kH * 3U / 2U;
+        cam::domain::FrameBuffer fb_w{};
+        fb_w.valid = true;
+        fb_w.format = cam::domain::PixelFormat::NV12;
+        fb_w.width = kW;
+        fb_w.height = kH;
+        fb_w.stride = kW;
+        fb_w.uv_stride = kW;
+        fb_w.data.assign(kFrameBytes, 128U);
+        cam::domain::FrameBuffer fb_t = fb_w;
+
+        std::string pfx2;
+        {
+            cam::adapters::outbound::Nv12VideoRecorder rec;
+            REQUIRE(rec.GetState() == cam::adapters::outbound::Nv12VideoRecorder::State::IDLE);
+            REQUIRE(CAM_SUCCEEDED(rec.Start(async_dir, kW, kH, 60)));
+            REQUIRE(rec.IsRecording());
+            for (int i = 0; i < 12; ++i) {
+                REQUIRE(CAM_SUCCEEDED(rec.WriteFrames(fb_w, fb_t)));
+            }
+            const std::string pfx1 = rec.GetOutputPrefix();
+            const auto t0 = std::chrono::steady_clock::now();
+            REQUIRE(CAM_SUCCEEDED(rec.Stop()));
+            const auto stop_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                     std::chrono::steady_clock::now() - t0)
+                                     .count();
+            REQUIRE(stop_ms < 50);
+            REQUIRE(!rec.IsRecording());
+            // Idempotent duplicate Stop() during FINALIZING/IDLE must succeed cleanly
+            REQUIRE(CAM_SUCCEEDED(rec.Stop()));
+            REQUIRE(CAM_SUCCEEDED(rec.WaitFinalized(5000)));
+            REQUIRE(rec.GetState() == cam::adapters::outbound::Nv12VideoRecorder::State::IDLE);
+            REQUIRE(std::filesystem::file_size(pfx1 + "_cam0_wide.nv12") == 12U * kFrameBytes);
+            REQUIRE(std::filesystem::file_size(pfx1 + "_cam1_tele.nv12") == 12U * kFrameBytes);
+
+            // Second recording left finalizing into ~Nv12VideoRecorder() must join & flush cleanly!
+            std::this_thread::sleep_for(std::chrono::milliseconds(1050));  // distinct timestamp
+            REQUIRE(CAM_SUCCEEDED(rec.Start(async_dir, kW, kH, 60)));
+            for (int i = 0; i < 6; ++i) {
+                REQUIRE(CAM_SUCCEEDED(rec.WriteFrames(fb_w, fb_t)));
+            }
+            pfx2 = rec.GetOutputPrefix();
+            REQUIRE(CAM_SUCCEEDED(rec.Stop()));
+            // Intentionally drop out of scope without calling WaitFinalized()!
+        }
+        REQUIRE(std::filesystem::file_size(pfx2 + "_cam0_wide.nv12") == 6U * kFrameBytes);
+        REQUIRE(std::filesystem::file_size(pfx2 + "_cam1_tele.nv12") == 6U * kFrameBytes);
+
+        // 66c. DualCameraService teardown right after non-blocking Stop of BOTH finished & dual-raw
+        //      streams must cleanly join all background finalizers without leak or dangling ptr!
+        class Nv12MockSource final : public cam::ports::ICameraSource {
+        public:
+            explicit Nv12MockSource(cam::domain::CameraId cid) : cid_(cid) {
+                tmpl_.valid = true;
+                tmpl_.camera_id = cid;
+                tmpl_.format = cam::domain::PixelFormat::NV12;
+                tmpl_.width = 1280;
+                tmpl_.height = 720;
+                tmpl_.stride = 1280;
+                tmpl_.uv_stride = 1280;
+                tmpl_.data.assign(1280U * 720U * 3U / 2U, 128U);
+            }
+            CamResult Open(const cam::domain::CameraProfile& p) override {
+                prof_ = p;
+                open_ = true;
+                return CAM_RESULT_SUCCESS;
+            }
+            CamResult ReadFrame(cam::domain::FrameBuffer& out) override {
+                if (!open_) return CAM_RESULT_E_NOT_READY;
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                out = tmpl_;
+                out.camera_id = cid_;
+                out.seq = ++seq_;
+                out.sof_ts_us = 3000000ULL + out.seq * 16667ULL;
+                out.eof_ts_us = out.sof_ts_us + 1000ULL;
+                return CAM_RESULT_SUCCESS;
+            }
+            CamResult Close() override { open_ = false; return CAM_RESULT_SUCCESS; }
+            bool IsOpen() const override { return open_; }
+            cam::domain::CameraProfile GetActiveProfile() const override { return prof_; }
+        private:
+            cam::domain::CameraId cid_;
+            cam::domain::FrameBuffer tmpl_{};
+            cam::domain::CameraProfile prof_{};
+            bool open_{false};
+            uint64_t seq_{0};
+        };
+
+        std::string fin_path;
+        std::string raw_pfx;
+        {
+            auto w_src = std::make_shared<Nv12MockSource>(cam::domain::CameraId::WIDE);
+            auto t_src = std::make_shared<Nv12MockSource>(cam::domain::CameraId::TELE);
+            const std::string cfg_override_path =
+                std::filesystem::exists("config/cam_override_settings.txt")
+                    ? "config/cam_override_settings.txt"
+                    : "../config/cam_override_settings.txt";
+            auto cfg_p = std::make_shared<cam::adapters::outbound::TxtConfigProvider>(cfg_override_path);
+            cam::application::DualCameraService svc_fin(
+                w_src, t_src, cfg_p, std::make_shared<MockKmdControl>(),
+                std::make_shared<MockComposer>(), async_dir, 4);
+            cam::domain::CameraProfile wp_f{cam::domain::CameraId::WIDE, 0, 1280, 720, 60, "WIDE"};
+            cam::domain::CameraProfile tp_f{cam::domain::CameraId::TELE, 1, 1280, 720, 60, "TELE"};
+            REQUIRE(CAM_SUCCEEDED(svc_fin.Initialize(wp_f, tp_f)));
+            REQUIRE(CAM_SUCCEEDED(svc_fin.Start()));
+            REQUIRE(CAM_SUCCEEDED(svc_fin.SetPowerMode(cam::domain::SensorPowerMode::DUAL_SYNC)));
+            svc_fin.SetLocalPreviewDemand(true);
+
+            REQUIRE(CAM_SUCCEEDED(svc_fin.SetLocalPreviewRecording(true, &fin_path)));
+            REQUIRE(CAM_SUCCEEDED(svc_fin.SetVideoStreamEnabled(true, &raw_pfx)));
+            std::this_thread::sleep_for(std::chrono::milliseconds(180));
+
+            const auto t_stop0 = std::chrono::steady_clock::now();
+            REQUIRE(CAM_SUCCEEDED(svc_fin.SetLocalPreviewRecording(false)));
+            REQUIRE(CAM_SUCCEEDED(svc_fin.SetVideoStreamEnabled(false)));
+            const auto both_stop_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                          std::chrono::steady_clock::now() - t_stop0)
+                                          .count();
+            REQUIRE(both_stop_ms < 50);
+            // Immediately invoke Stop() & destructor while background finalization may be in flight
+            REQUIRE(CAM_SUCCEEDED(svc_fin.Stop()));
+        }
+        REQUIRE(!fin_path.empty());
+        REQUIRE(std::filesystem::exists(fin_path));
+        REQUIRE(std::filesystem::file_size(fin_path) >= 1280U * 720U * 3U / 2U);
+        REQUIRE(std::filesystem::exists(fin_path + ".meta.txt"));
+        REQUIRE(!raw_pfx.empty());
+        REQUIRE(std::filesystem::exists(raw_pfx + "_cam0_wide.nv12"));
+        REQUIRE(std::filesystem::file_size(raw_pfx + "_cam0_wide.nv12") >= 1280U * 720U * 3U / 2U);
+        std::filesystem::remove_all(async_dir, ec);
     }
 
     std::cout << "[test_camera_core] ALL TESTS PASSED!\n";

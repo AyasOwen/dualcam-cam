@@ -24,6 +24,7 @@ sys.path.insert(0, SCRIPTS_DIR)
 import cam_color_snapshot_diff as color_diff  # noqa: E402
 import cam_debug_lib as dbg  # noqa: E402
 import cam_iq_video_analyzer as iq_analyzer  # noqa: E402
+import cam_load_test as load_test  # noqa: E402
 import cam_qa_gate as qa_gate  # noqa: E402
 
 
@@ -514,6 +515,85 @@ class TestMergeGateScript(unittest.TestCase):
             self.assertIn("NOT pushed automatically", r_ok.stdout)
             parents = self._git(repo, "rev-list", "--parents", "-n", "1", "HEAD").stdout.strip().split()
             self.assertEqual(len(parents), 3)  # HEAD + 2 parents confirms --no-ff merge
+
+
+class TestRecordVerifyHelpers(unittest.TestCase):
+    def test_analyze_recording_phase_gaps_clean_and_spike(self):
+        # Synthesize 60fps pulses spanning 1000ms..7000ms across 5 recording phases
+        period_ms = 16.667
+        counters = []
+        t_ms = 1000.0
+        for seq in range(1, 361):
+            ts_us = t_ms * 1000.0
+            counters.append((ts_us, "CAM0_Wide_Frame", seq))
+            counters.append((ts_us + 50.0, "CAM0_Wide_Frame", 0))
+            counters.append((ts_us + 400.0, "LocalPreview_Frame", seq))
+            counters.append((ts_us + 450.0, "LocalPreview_Frame", 0))
+            t_ms += period_ms
+
+        phase_windows = {
+            "pre_record": (None, 2300.0),
+            "start_window_pm200ms": (2300.0, 2700.0),
+            "sustained_record": (2700.0, 5300.0),
+            "stop_window_pm200ms": (5300.0, 5700.0),
+            "post_record": (5700.0, None),
+        }
+        clean = dbg.analyze_recording_phase_gaps(counters, phase_windows, gap_thresh_ms=22.0)
+        self.assertTrue(clean["passed"])
+        self.assertEqual(clean["thresh_violations"], 0)
+        self.assertIn("CAM0_Wide_Frame", clean["tracks"])
+        self.assertIn("LocalPreview_Frame", clean["tracks"])
+        for phase_name in phase_windows:
+            st = clean["tracks"]["LocalPreview_Frame"][phase_name]
+            self.assertGreater(st["frames"], 15)
+            self.assertEqual(st["gt_22ms"], 0)
+            self.assertAlmostEqual(st["fps"], 60.0, delta=0.5)
+
+        # Inject a 28ms stall inside stop_window_pm200ms (around t=5500ms)
+        shifted = []
+        for ts_us, name, val in counters:
+            if name == "LocalPreview_Frame" and ts_us >= 5500.0 * 1000.0:
+                ts_us += 11333.0  # 16.667 + 11.333 = 28.0ms gap
+            shifted.append((ts_us, name, val))
+        spiked = dbg.analyze_recording_phase_gaps(shifted, phase_windows, gap_thresh_ms=22.0)
+        self.assertFalse(spiked["passed"])
+        self.assertEqual(spiked["thresh_violations"], 1)
+        stop_st = spiked["tracks"]["LocalPreview_Frame"]["stop_window_pm200ms"]
+        self.assertEqual(stop_st["gt_22ms"], 1)
+        self.assertEqual(stop_st["gt_25ms"], 1)
+        self.assertAlmostEqual(stop_st["max_ms"], 28.0, delta=0.1)
+
+    def test_memory_snapshot_and_recorded_file_audit_and_cli_help(self):
+        snap = dbg.sample_memory_snapshot("pre_record_baseline")
+        self.assertEqual(snap["phase"], "pre_record_baseline")
+        self.assertIn("boottime_ms", snap)
+        self.assertIn("tot_pss_mb", snap)
+        self.assertIn("tot_rss_mb", snap)
+
+        with tempfile.TemporaryDirectory() as td:
+            nv12 = os.path.join(td, "preview_test_1280x720_60fps.nv12")
+            meta = nv12 + ".meta.txt"
+            frame_bytes = 1280 * 720 * 3 // 2
+            with open(nv12, "wb") as f:
+                f.write(b"\x80" * (frame_bytes * 3))
+            with open(meta, "w", encoding="utf-8") as f:
+                f.write("format=NV12\nframes=3\n")
+            audited = load_test._audit_recorded_files([nv12], cleanup=True)
+            self.assertEqual(len(audited), 1)
+            self.assertEqual(audited[0]["approx_frames"], 3)
+            self.assertTrue(audited[0]["meta_exists"])
+            self.assertTrue(audited[0]["cleaned"])
+            self.assertFalse(os.path.exists(nv12))
+            self.assertFalse(os.path.exists(meta))
+
+        res = subprocess.run(
+            [sys.executable, os.path.join(SCRIPTS_DIR, "cam_load_test.py"), "--help"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        for flag in ("--record-verify", "--record-mode", "--max-stop-ms", "--gap-thresh-ms"):
+            self.assertIn(flag, res.stdout)
 
 
 if __name__ == "__main__":

@@ -348,10 +348,26 @@ private:
     uint64_t misses_{0};
 };
 
+enum class RecordingState : uint8_t {
+    IDLE       = 0,
+    RECORDING  = 1,
+    FINALIZING = 2,
+};
+
+inline const char* RecordingStateToStr(RecordingState st) noexcept {
+    switch (st) {
+    case RecordingState::RECORDING:  return "RECORDING";
+    case RecordingState::FINALIZING: return "FINALIZING";
+    default:                         return "IDLE";
+    }
+}
+
 struct LocalPreviewStats {
     bool demand_active{false};
     bool local_demand_enabled{false};
     bool recording_active{false};
+    bool recording_finalizing{false};
+    RecordingState recording_state{RecordingState::IDLE};
     int http_subscribers{0};
     uint64_t rendered_frames{0};
     uint64_t skipped_frames{0};
@@ -414,8 +430,14 @@ public:
     size_t InFlightCount() const;
 
     // Multi-Stream control (Preview stays uninterrupted)
+    // Debug dual-sensor raw NV12 recording shares the same async stop/finalization contract
+    // (RECORDING -> FINALIZING -> IDLE off caller thread) as the finished 1280x720 NV12 stream.
     CamResult TriggerSnapshot(SnapshotReport& out_report);
     CamResult SetVideoStreamEnabled(bool enable, std::string* out_prefix = nullptr);
+    RecordingState GetVideoStreamRecordingState() const noexcept {
+        return video_rec_state_.load(std::memory_order_acquire);
+    }
+    CamResult WaitVideoStreamFinalized(uint32_t timeout_ms = 5000);
     std::vector<core::StreamStatus> GetStreamStatuses() const;
 
     CamResult SetPowerMode(domain::SensorPowerMode mode);
@@ -488,10 +510,13 @@ public:
     uint64_t GetPreviewSkippedCount() const noexcept;
 
     // Decoupled local 1280x720 full-resolution preview demand, direct readout & lossless NV12 recording
+    // SetLocalPreviewRecording(false) is NON-BLOCKING (transitions RECORDING -> FINALIZING and runs
+    // DropPageCache/fclose/.meta.txt/scratch reclamation asynchronously on CHI_PrevRec).
     void SetLocalPreviewDemand(bool enable) noexcept;
     bool IsLocalPreviewDemand() const noexcept;
     CamResult GetLatestPreviewFrame(LocalPreviewFrame& out_frame) const;
     CamResult SetLocalPreviewRecording(bool enable, std::string* out_path = nullptr);
+    CamResult WaitLocalPreviewRecordingFinalized(uint32_t timeout_ms = 5000);
     LocalPreviewStats GetLocalPreviewStats() const;
 
     domain::OverrideSettings GetCurrentSettings() const;
@@ -533,6 +558,8 @@ private:
     void VideoWriterLoop();
     void PreviewRenderLoop();
     void PreviewRecWriterLoop();
+    void FinalizePreviewRecording();
+    void JoinAllRecordingWorkers();
     CamResult RenderFullResPreviewForFrame(std::shared_ptr<domain::SyncedDualFrame> frame,
                                            float cur_zoom,
                                            uint64_t glare_sig,
@@ -569,7 +596,10 @@ private:
     core::CamPipeline pipeline_{"DualCamNv12Pipeline"};
     adapters::outbound::Nv12VideoRecorder video_recorder_;
     core::BufferQueue<std::shared_ptr<domain::SyncedDualFrame>> video_queue_{2, "VideoRecBufQ"};
-    std::atomic<bool> video_writer_running_{false};
+    std::atomic<RecordingState> video_rec_state_{RecordingState::IDLE};
+    std::mutex video_rec_ctrl_mtx_;
+    mutable std::mutex video_rec_state_mtx_;
+    std::condition_variable video_rec_idle_cv_;
     std::thread video_writer_thread_;
 
     // CamX In-Flight Request Queue (Pipeline Depth = 4)
@@ -654,10 +684,13 @@ private:
     mutable size_t local_preview_ts_count_{0};
     mutable double local_preview_fps_{0.0};
 
-    std::atomic<bool> local_preview_rec_active_{false};
+    std::atomic<RecordingState> local_preview_rec_state_{RecordingState::IDLE};
     // Bounded depth=3 absorbs transient CFS jitter during 60fps recording while keeping
     // preview_frame_pool_(5) zero-miss (1 latest_preview_frame_ + <=3 queued + 1 active render).
     core::BufferQueue<std::shared_ptr<const LocalPreviewFrame>> preview_rec_queue_{3, "PrevRecBufQ"};
+    // Lock order: preview_rec_ctrl_mtx_ -> preview_rec_mtx_. CHI_PrevRec NEVER acquires preview_rec_ctrl_mtx_.
+    std::mutex preview_rec_ctrl_mtx_;
+    std::condition_variable preview_rec_idle_cv_;
     std::thread preview_rec_thread_;
     mutable std::mutex preview_rec_mtx_;
     std::FILE* preview_rec_fp_{nullptr};
