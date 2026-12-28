@@ -47,6 +47,14 @@
         }                                                                      \
     } while (0)
 
+namespace cam::adapters::outbound {
+struct Nv12VideoRecorderTestPeer {
+    static std::unique_lock<std::mutex> LockIoMutex(Nv12VideoRecorder& rec) {
+        return std::unique_lock<std::mutex>(rec.mtx_);
+    }
+};
+}  // namespace cam::adapters::outbound
+
 namespace {
 
 class MockCameraSource final : public cam::ports::ICameraSource {
@@ -9465,6 +9473,145 @@ int main() {
                 REQUIRE(ok_p.load(std::memory_order_acquire));
                 REQUIRE(ok_f.load(std::memory_order_acquire));
                 REQUIRE(ok_r.load(std::memory_order_acquire));
+            }
+        }
+
+        // 67e. Lock-free Nv12VideoRecorder::GetOutputPrefix under simulated 60ms I/O mtx_ contention
+        {
+            const std::string rec_dir = "/tmp/cam_test_item22_fix3_rec";
+            std::error_code rec_ec;
+            std::filesystem::remove_all(rec_dir, rec_ec);
+            std::filesystem::create_directories(rec_dir, rec_ec);
+
+            cam::adapters::outbound::Nv12VideoRecorder rec;
+            REQUIRE(rec.GetOutputPrefix().empty());
+            REQUIRE(CAM_SUCCEEDED(rec.Start(rec_dir, 64, 36, 60)));
+            const std::string expected_prefix = rec.GetOutputPrefix();
+            REQUIRE(!expected_prefix.empty());
+
+            std::atomic<bool> io_lock_held{false};
+            std::atomic<bool> release_io_lock{false};
+            std::thread io_stall_thr([&]() {
+                auto lk = cam::adapters::outbound::Nv12VideoRecorderTestPeer::LockIoMutex(rec);
+                io_lock_held.store(true, std::memory_order_release);
+                const auto hold_until =
+                    std::chrono::steady_clock::now() + std::chrono::milliseconds(60);
+                while (!release_io_lock.load(std::memory_order_acquire) &&
+                       std::chrono::steady_clock::now() < hold_until) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                }
+            });
+            while (!io_lock_held.load(std::memory_order_acquire)) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+
+            // Calling GetOutputPrefix() & status getters while mtx_ is held for 60ms MUST NOT block!
+            const auto t0 = std::chrono::steady_clock::now();
+            const std::string observed_prefix = rec.GetOutputPrefix();
+            const bool is_rec = rec.IsRecording();
+            const auto st = rec.GetState();
+            const uint64_t frames = rec.GetRecordedFrames();
+            const auto elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                                        std::chrono::steady_clock::now() - t0)
+                                        .count();
+            release_io_lock.store(true, std::memory_order_release);
+            io_stall_thr.join();
+
+            REQUIRE(observed_prefix == expected_prefix);
+            REQUIRE(is_rec);
+            REQUIRE(st == cam::adapters::outbound::Nv12VideoRecorder::State::RECORDING);
+            REQUIRE(frames == 0U);
+            REQUIRE(elapsed_us < 10000);  // Must finish far below the 60ms mtx_ hold window
+
+            REQUIRE(CAM_SUCCEEDED(rec.Stop()));
+            REQUIRE(CAM_SUCCEEDED(rec.WaitFinalized(5000)));
+            REQUIRE(rec.GetOutputPrefix() == expected_prefix);
+            std::filesystem::remove_all(rec_dir, rec_ec);
+        }
+
+        // 67f. DRQ_Worker* affinity excludes Core 1 (CHI_PrevRender) & Cores 2/3,
+        //      BACKGROUND jobs (ZoomSatAlign::Seq2) narrow to {4, 5}, and
+        //      EnforceProcessNonKmdAffinity preserves {0, 4, 5} for DRQ_Worker*
+        {
+            const long ncpus = ::sysconf(_SC_NPROCESSORS_ONLN);
+            if (ncpus >= 6) {
+                cam::core::DeferredRequestQueue drq("TestDRQ_Fix3", 2, 1);
+                REQUIRE(CAM_SUCCEEDED(drq.Start()));
+
+                auto check_drq_normal_mask = []() -> bool {
+                    cpu_set_t set;
+                    CPU_ZERO(&set);
+                    if (::pthread_getaffinity_np(::pthread_self(), sizeof(set), &set) != 0) {
+                        return false;
+                    }
+                    return !CPU_ISSET(cam::core::kPreviewRenderCore, &set) &&
+                           !CPU_ISSET(2, &set) && !CPU_ISSET(3, &set) &&
+                           CPU_ISSET(0, &set) && CPU_ISSET(4, &set) && CPU_ISSET(5, &set);
+                };
+
+                auto check_drq_bg_mask = []() -> bool {
+                    cpu_set_t set;
+                    CPU_ZERO(&set);
+                    if (::pthread_getaffinity_np(::pthread_self(), sizeof(set), &set) != 0) {
+                        return false;
+                    }
+                    return !CPU_ISSET(0, &set) &&
+                           !CPU_ISSET(cam::core::kPreviewRenderCore, &set) &&
+                           !CPU_ISSET(2, &set) && !CPU_ISSET(3, &set) &&
+                           CPU_ISSET(4, &set) && CPU_ISSET(5, &set);
+                };
+
+                // 1) NORMAL job runs strictly on {0, 4, 5} (never Core 1 or Cores 2/3)
+                std::atomic<bool> norm_ok{false};
+                auto f1 = std::make_shared<cam::core::CamFence>(1ULL, "fix3_norm1");
+                cam::core::DrqWorkItem item1{};
+                item1.request_id = 1;
+                item1.node_name = "Fix3Norm1";
+                item1.signal_fence = f1;
+                item1.priority = cam::core::NodePriority::NORMAL;
+                item1.work_fn = [&]() {
+                    norm_ok.store(check_drq_normal_mask(), std::memory_order_release);
+                    return CAM_RESULT_SUCCESS;
+                };
+                REQUIRE(CAM_SUCCEEDED(drq.Submit(std::move(item1))));
+                REQUIRE(CAM_SUCCEEDED(f1->Wait(2000)));
+                REQUIRE(norm_ok.load(std::memory_order_acquire));
+
+                // 2) BACKGROUND job (ZoomSatAlign::Seq2 tier) narrows strictly to {4, 5}
+                std::atomic<bool> bg_ok{false};
+                auto f2 = std::make_shared<cam::core::CamFence>(2ULL, "fix3_bg");
+                cam::core::DrqWorkItem item2{};
+                item2.request_id = 2;
+                item2.node_name = "Fix3BgOrb";
+                item2.signal_fence = f2;
+                item2.priority = cam::core::NodePriority::BACKGROUND;
+                item2.detached = true;
+                item2.work_fn = [&]() {
+                    bg_ok.store(check_drq_bg_mask(), std::memory_order_release);
+                    return CAM_RESULT_SUCCESS;
+                };
+                REQUIRE(CAM_SUCCEEDED(drq.Submit(std::move(item2))));
+                REQUIRE(CAM_SUCCEEDED(f2->Wait(2000)));
+                REQUIRE(bg_ok.load(std::memory_order_acquire));
+
+                // 3) Process-wide EnforceProcessNonKmdAffinity preserves DRQ_Worker* {0, 4, 5}
+                (void)cam::core::EnforceProcessNonKmdAffinity();
+                std::atomic<bool> post_sweep_ok{false};
+                auto f3 = std::make_shared<cam::core::CamFence>(3ULL, "fix3_norm2");
+                cam::core::DrqWorkItem item3{};
+                item3.request_id = 3;
+                item3.node_name = "Fix3Norm2";
+                item3.signal_fence = f3;
+                item3.priority = cam::core::NodePriority::NORMAL;
+                item3.work_fn = [&]() {
+                    post_sweep_ok.store(check_drq_normal_mask(), std::memory_order_release);
+                    return CAM_RESULT_SUCCESS;
+                };
+                REQUIRE(CAM_SUCCEEDED(drq.Submit(std::move(item3))));
+                REQUIRE(CAM_SUCCEEDED(f3->Wait(2000)));
+                REQUIRE(post_sweep_ok.load(std::memory_order_acquire));
+
+                REQUIRE(CAM_SUCCEEDED(drq.Stop()));
             }
         }
     }

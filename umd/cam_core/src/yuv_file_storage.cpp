@@ -331,11 +331,12 @@ CamResult Nv12VideoRecorder::Start(const std::string& output_dir,
     wide_dropped_off_ = 0;
     tele_synced_off_ = 0;
     tele_dropped_off_ = 0;
-    prefix_ = new_prefix;
+    std::atomic_store_explicit(
+        &prefix_snapshot_, std::make_shared<const std::string>(new_prefix), std::memory_order_release);
     frames_.store(0, std::memory_order_relaxed);
     state_.store(State::RECORDING, std::memory_order_release);
     UMD_LOG(UMD_LOG_PIPELINE, "Nv12VideoRecorder STARTED: %s_{cam0_wide,cam1_tele}.nv12",
-            prefix_.c_str());
+            new_prefix.c_str());
     return CAM_RESULT_SUCCESS;
 }
 
@@ -452,7 +453,7 @@ CamResult Nv12VideoRecorder::Stop() {
             wide_dropped_off_ = 0;
             tele_synced_off_ = 0;
             tele_dropped_off_ = 0;
-            const std::string pfx = prefix_;
+            const std::string pfx = GetOutputPrefix();
             const uint64_t fcnt = frames_.load(std::memory_order_relaxed);
             state_.store(State::FINALIZING, std::memory_order_release);
 
@@ -521,8 +522,8 @@ bool Nv12VideoRecorder::IsFinalizing() const {
 }
 
 std::string Nv12VideoRecorder::GetOutputPrefix() const {
-    std::lock_guard<std::mutex> lock(mtx_);
-    return prefix_;
+    auto snap = std::atomic_load_explicit(&prefix_snapshot_, std::memory_order_acquire);
+    return snap ? *snap : std::string{};
 }
 
 uint64_t Nv12VideoRecorder::GetRecordedFrames() const {

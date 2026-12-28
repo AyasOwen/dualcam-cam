@@ -3,6 +3,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdio>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -94,10 +95,13 @@ public:
     State GetState() const;
     bool IsRecording() const;
     bool IsFinalizing() const;
+    // Lock-free atomic snapshot read (never blocks on mtx_ held during disk I/O).
     std::string GetOutputPrefix() const;
     uint64_t GetRecordedFrames() const;
 
 private:
+    friend struct Nv12VideoRecorderTestPeer;
+
     mutable std::mutex mtx_;
     std::condition_variable idle_cv_;
     std::thread finalize_thread_;
@@ -110,7 +114,7 @@ private:
     int64_t tele_dropped_off_{0};
     core::TransientPageSlab wide_io_buf_;
     core::TransientPageSlab tele_io_buf_;
-    std::string prefix_;
+    std::shared_ptr<const std::string> prefix_snapshot_;
     std::atomic<uint64_t> frames_{0};
 };
 

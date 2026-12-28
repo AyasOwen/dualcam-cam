@@ -70,8 +70,8 @@ bool DemoteCurrentThreadPriority(const char* thread_name,
 bool IsEglStreamCommThreadName(const char* comm) noexcept;
 
 // Sweep /proc/self/task and pin every non-KMD thread (skipping CAM0_Wide_KMD and CAM1_Tele_KMD,
-// preserving CHI_PrevRender isolation on {1} and background worker isolation on {4, 5}) to
-// non-sensor cores {0, 1, 4, 5}, while elevating EglStrmComm* IPC threads to moderate RT FIFO (9).
+// preserving CHI_PrevRender on {1}, DRQ_Worker* on {0, 4, 5}, and background workers on {4, 5})
+// to non-sensor cores {0, 1, 4, 5}, while elevating EglStrmComm* IPC threads to moderate RT FIFO (9).
 size_t EnforceProcessNonKmdAffinity() noexcept;
 
 // Opportunistically boost all threads of a co-operating camera daemon (e.g. "nvargus-daemon")

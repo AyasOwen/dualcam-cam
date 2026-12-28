@@ -56,6 +56,11 @@ bool IsPreviewRenderThreadName(const char* comm) noexcept {
     return (std::strcmp(comm, "CHI_PrevRender") == 0);
 }
 
+bool IsDrqWorkerThreadName(const char* comm) noexcept {
+    if (!comm) return false;
+    return (std::strncmp(comm, "DRQ_Worker", 10) == 0);
+}
+
 void ElevateTidModerateRt(pid_t tid, int fifo_prio, int fallback_nice) noexcept {
     const int clamped_prio = ClampModerateRtPriority(fifo_prio);
     const int cur_pol = ::sched_getscheduler(tid);
@@ -249,6 +254,9 @@ size_t EnforceProcessNonKmdAffinity() noexcept {
     constexpr int kPrevRenderCores[1] = {kPreviewRenderCore};
     cpu_set_t prev_render_cpuset;
     const bool has_prev_render_cpuset = BuildCoreSubsetCpuSet(kPrevRenderCores, 1U, prev_render_cpuset);
+    constexpr int kDrqCores[3] = {0, 4, 5};
+    cpu_set_t drq_cpuset;
+    const bool has_drq_cpuset = BuildCoreSubsetCpuSet(kDrqCores, 3U, drq_cpuset);
     DIR* dir = ::opendir("/proc/self/task");
     if (!dir) {
         return 0U;
@@ -282,6 +290,8 @@ size_t EnforceProcessNonKmdAffinity() noexcept {
             target_set = &photo_cpuset;
         } else if (has_prev_render_cpuset && IsPreviewRenderThreadName(comm)) {
             target_set = &prev_render_cpuset;
+        } else if (has_drq_cpuset && IsDrqWorkerThreadName(comm)) {
+            target_set = &drq_cpuset;
         }
         if (::sched_setaffinity(tid, sizeof(*target_set), target_set) == 0) {
             ++pinned;
