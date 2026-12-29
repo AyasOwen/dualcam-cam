@@ -128,6 +128,8 @@ def execute_record_verify(args) -> tuple:
     use_finished = rec_mode in ("finished", "both")
     use_dual_raw = rec_mode in ("dual-raw", "both")
 
+    use_trace = not bool(getattr(args, "skip_perfetto", False))
+    tracebox_cpus = str(getattr(args, "tracebox_cpus", dbg.DEFAULT_TRACEBOX_CPUS) or "").strip()
     report = {
         "test": f"recording_60fps_concurrent_{rec_mode}",
         "record_mode": rec_mode,
@@ -135,7 +137,9 @@ def execute_record_verify(args) -> tuple:
         "stress_cores": args.stress_cores,
         "ram_budget_mb": args.ram_budget_mb,
         "http_stream_enabled": bool(args.with_http_mjpeg),
-        "trace_mask": args.record_trace_mask,
+        "trace_enabled": use_trace,
+        "tracebox_cpus": tracebox_cpus if use_trace else "",
+        "trace_mask": args.record_trace_mask if use_trace else "",
         "memory_samples": [],
         "events": {},
         "stats_snapshots": {},
@@ -149,9 +153,13 @@ def execute_record_verify(args) -> tuple:
 
     total_trace_sec = int(math.ceil(args.record_pre_sec + args.record_duration_sec + args.record_post_sec + 2.5))
     trace_sess = (
-        None
-        if args.skip_perfetto
-        else dbg.PerfettoSystraceSession(duration_sec=total_trace_sec, trace_mask=args.record_trace_mask)
+        dbg.PerfettoSystraceSession(
+            duration_sec=total_trace_sec,
+            trace_mask=args.record_trace_mask,
+            tracebox_cpus=tracebox_cpus,
+        )
+        if use_trace
+        else None
     )
 
     recorded_targets = []
@@ -297,21 +305,22 @@ def execute_record_verify(args) -> tuple:
                 "drq_stalls": post_drq.get("stalls", 0) - stalls0,
             }
 
-            # Wait for Perfetto trace to finish cleanly
+            phase_windows = {
+                "pre_record": (None, t_start_before - 200.0),
+                "start_window_pm200ms": (t_start_before - 200.0, t_start_after + 200.0),
+                "sustained_record": (t_start_after + 200.0, t_stop_before - 200.0),
+                "stop_window_pm200ms": (t_stop_before - 200.0, t_stop_after + 200.0),
+                "post_record": (t_stop_after + 200.0, None),
+            }
+            report["phase_windows_ms"] = phase_windows
+
+            # Wait for Perfetto trace to finish cleanly (only when trace_sess is enabled)
             if trace_sess is not None:
                 tr_res = trace_sess.finish(timeout_extra=30)
                 report["trace_rc"] = tr_res.get("rc", -1)
                 report["trace_file"] = tr_res.get("trace_file", "")
                 if tr_res.get("ok") and tr_res.get("trace_file", "").endswith(".pftrace"):
                     counters, _ = ttp.parse_pftrace_atrace(tr_res["trace_file"])
-                    phase_windows = {
-                        "pre_record": (None, t_start_before - 200.0),
-                        "start_window_pm200ms": (t_start_before - 200.0, t_start_after + 200.0),
-                        "sustained_record": (t_start_after + 200.0, t_stop_before - 200.0),
-                        "stop_window_pm200ms": (t_stop_before - 200.0, t_stop_after + 200.0),
-                        "post_record": (t_stop_after + 200.0, None),
-                    }
-                    report["phase_windows_ms"] = phase_windows
                     report["tracks_analysis"] = dbg.analyze_recording_phase_gaps(
                         counters,
                         phase_windows,
@@ -364,6 +373,10 @@ def execute_record_verify(args) -> tuple:
         "rec_events": rec_ev_lines[:10],
     }
 
+    report["lightweight_timing"] = dbg.analyze_lightweight_frame_timestamps(
+        log_lines=log_win.lines,
+        gap_thresh_ms=args.gap_thresh_ms,
+    )
     report["memory_summary"] = dbg.summarize_memory_samples(report["memory_samples"])
 
     dd = report.get("delta_drops", {"wide": 0, "tele": 0, "umd": 0, "drq_stalls": 0})
@@ -388,11 +401,13 @@ def execute_record_verify(args) -> tuple:
         "zero_libargus_gap_gt_25ms": (report["umd_log_audit"]["gap_gt_25ms_count"] == 0),
         "ram_pss_under_budget": (report["memory_summary"].get("peak_pss_mb", 0.0) < args.ram_budget_mb),
     }
-    if not args.skip_perfetto:
+    if use_trace:
         ta = report.get("tracks_analysis", {})
         ps = report.get("perfetto_strict", {})
         checks["phase_gaps_within_thresh"] = bool(ta.get("passed", False))
         checks["perfetto_strict_zero_gap"] = bool(ps.get("passed", False))
+    else:
+        checks["frame_gaps_within_thresh"] = bool(report["lightweight_timing"].get("passed", True))
     report["checks"] = checks
 
     requested_out = args.output or dbg.make_unique_artifact_path(dbg.TRACE_DIR, f"record_verify_{rec_mode}")
@@ -400,7 +415,11 @@ def execute_record_verify(args) -> tuple:
 
     ms = report["memory_summary"]
     start_ms = report.get("events", {}).get("record_start", {}).get("latency_ms", 0.0)
-    ta_max = report.get("tracks_analysis", {}).get("max_gap_ms", 0.0)
+    ta_max = (
+        report.get("tracks_analysis", {}).get("max_gap_ms", 0.0)
+        if use_trace
+        else report.get("lightweight_timing", {}).get("max_gap_ms", 0.0)
+    )
     print(f"\n=== Segmented 60fps Recording Verify (mode={rec_mode}, stress={args.stress_cores}, budget<{args.ram_budget_mb:.0f}MB) ===")
     print(f"Saved: {out_path}")
     print(
@@ -506,6 +525,11 @@ def main():
     ap.add_argument("--save-baseline", default="", help="Optional path to save JSON baseline")
     ap.add_argument("--compare", default="", help="Optional baseline JSON to diff against")
     ap.add_argument("--skip-perfetto", action="store_true", help="Skip 4s Perfetto trace capture")
+    ap.add_argument(
+        "--tracebox-cpus",
+        default=dbg.DEFAULT_TRACEBOX_CPUS,
+        help=f"CPU affinity list for Perfetto tracebox (default: {dbg.DEFAULT_TRACEBOX_CPUS})",
+    )
     ap.add_argument(
         "--check-video-iq",
         action="store_true",
@@ -742,7 +766,11 @@ def main():
             http.local_preview({"demand": "1"})
             try:
                 time.sleep(0.25)
-                perf = dbg.capture_perfetto_summary(duration_sec=4, trace_mask="0x81D4")
+                perf = dbg.capture_perfetto_summary(
+                    duration_sec=4,
+                    trace_mask="0x81D4",
+                    tracebox_cpus=args.tracebox_cpus,
+                )
                 report["perfetto"] = perf
                 if perf.get("ok") and perf.get("rc") == 0 and perf.get("trace_file"):
                     report["perfetto_strict"] = _run_perfetto_strict_gate(perf["trace_file"], gap_thresh_ms=22.0)

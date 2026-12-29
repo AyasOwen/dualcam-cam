@@ -59,7 +59,21 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--gap-thresh-ms", type=float, default=None, help="Override gap_thresh_ms (default: 22.0)")
 
     # Execution tuning
-    ap.add_argument("--skip-perfetto", action="store_true", help="Skip Perfetto trace capture in live stages")
+    ap.add_argument(
+        "--with-trace",
+        action="store_true",
+        help="Enable optional Perfetto/tracebox diagnostic capture pinned to CPUs 0,4,5 (default: OFF)",
+    )
+    ap.add_argument(
+        "--tracebox-cpus",
+        default=H.DEFAULT_TRACEBOX_CPUS,
+        help=f"CPU affinity list for tracebox when --with-trace is set (default: {H.DEFAULT_TRACEBOX_CPUS})",
+    )
+    ap.add_argument(
+        "--skip-perfetto",
+        action="store_true",
+        help="Deprecated no-op (Perfetto/tracebox is now OFF by default; pass --with-trace to enable)",
+    )
     ap.add_argument("--keep-temp", action="store_true", help="Keep temporary recordings/artifacts instead of cleaning")
     ap.add_argument("--stress-cores", type=int, default=3, help="CPU burn cores for stress_mem/recording (default: 3)")
     ap.add_argument(
@@ -72,7 +86,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--record-duration-sec", type=float, default=4.0, help="Active record seconds (recording)")
     ap.add_argument("--record-post-sec", type=float, default=2.0, help="Post-record recovery seconds (recording)")
     ap.add_argument("--with-http-mjpeg", action="store_true", help="Enable concurrent HTTP MJPEG during recording")
-    ap.add_argument("--timing-duration-sec", type=int, default=4, help="Perfetto window seconds for timing")
+    ap.add_argument("--timing-duration-sec", type=int, default=4, help="Sampling window seconds for timing (lightweight or --with-trace)")
     ap.add_argument("--zoom-cycles", type=int, default=2, help="Rapid 1x<->8x switch cycles for zoom_sync")
     ap.add_argument("--stress-duration-sec", type=float, default=4.0, help="Active stress seconds for stress_mem")
 
@@ -152,6 +166,7 @@ def run_selected_cases(selected: List[str], ctx: CtsContext) -> Dict[str, Any]:
         "verdict": aggregate_suite_verdict(case_results),
         "timestamp": H.utc_timestamp(),
         "dry_run": bool(ctx.dry_run),
+        "with_trace": bool(ctx.with_trace),
         "cases": case_results,
     }
 
@@ -221,12 +236,14 @@ def main(argv: Optional[List[str]] = None) -> int:
     else:
         resolved_record_mode = "finished"
 
+    with_trace = bool(args.with_trace and not args.skip_perfetto)
     ctx = CtsContext(
         thresholds=thresholds,
         port=args.port,
         base_url=args.base_url,
         dry_run=bool(args.dry_run),
-        skip_perfetto=bool(args.skip_perfetto),
+        with_trace=with_trace,
+        tracebox_cpus=args.tracebox_cpus,
         keep_temp=bool(args.keep_temp),
         stress_cores=args.stress_cores,
         record_mode=resolved_record_mode,

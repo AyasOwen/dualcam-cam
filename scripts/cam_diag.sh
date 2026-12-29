@@ -182,12 +182,18 @@ capture_systrace() {
     curl --noproxy '*' -sf "http://127.0.0.1:${PORT}/reload-config" >/dev/null 2>&1 || \
         echo "[cam_diag][WARN] camera_preview_app not reachable on :${PORT}; capturing kernel trace only."
 
-    local ts out_file
+    local ts out_file tracebox_cpus
     ts="$(timestamp)"
     out_file="${TRACE_DIR}/cam_perfetto_${ts}.pftrace"
+    tracebox_cpus="${CAM_TRACEBOX_CPUS:-0,4,5}"
 
-    echo "[cam_diag] Running official Perfetto tracebox (${duration}s, config=${pbtx_tpl})..."
-    "${tracebox}" -c "${tmp_pbtx}" --txt -o "${out_file}"
+    if [[ -n "${tracebox_cpus}" ]] && command -v taskset >/dev/null 2>&1; then
+        echo "[cam_diag] Running official Perfetto tracebox (${duration}s, cpus=${tracebox_cpus}, config=${pbtx_tpl})..."
+        taskset -c "${tracebox_cpus}" "${tracebox}" -c "${tmp_pbtx}" --txt -o "${out_file}"
+    else
+        echo "[cam_diag] Running official Perfetto tracebox (${duration}s, config=${pbtx_tpl})..."
+        "${tracebox}" -c "${tmp_pbtx}" --txt -o "${out_file}"
+    fi
 
     if [[ -n "${SUDO_USER:-}" ]]; then
         chown "${SUDO_USER}:${SUDO_USER}" "${out_file}" 2>/dev/null || true

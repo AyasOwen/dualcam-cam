@@ -1039,8 +1039,477 @@ class TestCtsRunnerAndCompat(unittest.TestCase):
             text=True,
             check=True,
         )
-        for flag in ("--stress-cores", "--budget-mb", "--record-verify", "--record-mode", "--max-stop-ms"):
+        for flag in ("--stress-cores", "--budget-mb", "--record-verify", "--record-mode", "--max-stop-ms", "--tracebox-cpus"):
             self.assertIn(flag, res.stdout)
+
+
+class TestCtsTraceboxDecouplingAndAffinity(unittest.TestCase):
+    def test_default_context_and_cli_disable_tracebox_and_with_trace_passthrough(self):
+        # 1. CtsContext defaults to trace-free CTS gating with tracebox_cpus=0,4,5
+        ctx_def = CtsContext()
+        self.assertFalse(ctx_def.with_trace)
+        self.assertTrue(ctx_def.skip_perfetto)
+        self.assertEqual(ctx_def.tracebox_cpus, "0,4,5")
+
+        ctx_tr = CtsContext(with_trace=True)
+        self.assertTrue(ctx_tr.with_trace)
+        self.assertFalse(ctx_tr.skip_perfetto)
+        self.assertEqual(ctx_tr.tracebox_cpus, "0,4,5")
+
+        runner = os.path.join(SCRIPTS_DIR, "cts_runner.py")
+
+        # 2. Default CLI (--all --dry-run) keeps tracebox OFF
+        r_def = subprocess.run(
+            [sys.executable, runner, "--all", "--dry-run", "--json"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        p_def = json.loads(r_def.stdout)
+        self.assertFalse(p_def["with_trace"])
+        timing_def = next(c for c in p_def["cases"] if c["case"] == "timing")
+        rec_def = next(c for c in p_def["cases"] if c["case"] == "recording")
+        self.assertFalse(timing_def["metrics"]["with_trace"])
+        self.assertEqual(timing_def["metrics"]["trace_mode"], "lightweight")
+        self.assertEqual(timing_def["metrics"]["tracebox_cpus"], "")
+        self.assertFalse(rec_def["metrics"]["with_trace"])
+        self.assertTrue(rec_def["metrics"]["skip_perfetto"])
+        self.assertEqual(rec_def["metrics"]["tracebox_cpus"], "")
+
+        # 3. --with-trace enables Perfetto/tracebox and defaults CPU affinity to 0,4,5
+        r_tr = subprocess.run(
+            [sys.executable, runner, "--case", "timing,recording", "--with-trace", "--dry-run", "--json"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        p_tr = json.loads(r_tr.stdout)
+        self.assertTrue(p_tr["with_trace"])
+        timing_tr = next(c for c in p_tr["cases"] if c["case"] == "timing")
+        rec_tr = next(c for c in p_tr["cases"] if c["case"] == "recording")
+        self.assertTrue(timing_tr["metrics"]["with_trace"])
+        self.assertEqual(timing_tr["metrics"]["trace_mode"], "perfetto_tracebox")
+        self.assertEqual(timing_tr["metrics"]["tracebox_cpus"], "0,4,5")
+        self.assertTrue(rec_tr["metrics"]["with_trace"])
+        self.assertFalse(rec_tr["metrics"]["skip_perfetto"])
+        self.assertEqual(rec_tr["metrics"]["tracebox_cpus"], "0,4,5")
+
+        # 4. Custom --tracebox-cpus passthrough + legacy --skip-perfetto compatibility
+        r_custom = subprocess.run(
+            [
+                sys.executable,
+                runner,
+                "--case",
+                "timing",
+                "--with-trace",
+                "--tracebox-cpus",
+                "0,5",
+                "--dry-run",
+                "--json",
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        p_custom = json.loads(r_custom.stdout)
+        self.assertEqual(p_custom["cases"][0]["metrics"]["tracebox_cpus"], "0,5")
+
+        r_skip = subprocess.run(
+            [sys.executable, runner, "--case", "timing", "--with-trace", "--skip-perfetto", "--dry-run", "--json"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        p_skip = json.loads(r_skip.stdout)
+        self.assertFalse(p_skip["with_trace"])
+        self.assertFalse(p_skip["cases"][0]["metrics"]["with_trace"])
+
+    def test_tracebox_command_affinity_0_4_5_and_cam_diag_sh(self):
+        # 1. Pure command builder wraps with taskset -c 0,4,5 (avoiding C1/C2/C3)
+        self.assertEqual(dbg.DEFAULT_TRACEBOX_CPUS, "0,4,5")
+        wrapped = dbg.build_tracebox_command(
+            ["/tools/tracebox", "-c", "cfg.pbtx"],
+            cpus="0,4,5",
+            taskset_bin="/usr/bin/taskset",
+        )
+        self.assertEqual(wrapped, ["/usr/bin/taskset", "-c", "0,4,5", "/tools/tracebox", "-c", "cfg.pbtx"])
+
+        sys_cmd = dbg.build_systrace_cmd(5, "0x01D4", cpus="0,4,5", taskset_bin="taskset")
+        self.assertEqual(sys_cmd[:3], ["taskset", "-c", "0,4,5"])
+        self.assertEqual(sys_cmd[3:], ["bash", dbg.DIAG_SH, "systrace", "5", "0x01D4"])
+
+        # Empty cpus or missing taskset gracefully leaves base command intact
+        self.assertEqual(
+            dbg.build_tracebox_command(["/tools/tracebox"], cpus="", taskset_bin="/usr/bin/taskset"),
+            ["/tools/tracebox"],
+        )
+        self.assertEqual(
+            dbg.build_tracebox_command(["/tools/tracebox"], cpus="0,4,5", taskset_bin=""),
+            ["/tools/tracebox"],
+        )
+
+        # 2. PerfettoSystraceSession.start() pins subprocess.Popen to 0,4,5 and exports CAM_TRACEBOX_CPUS
+        popen_calls = []
+
+        def _fake_popen(cmd, **kwargs):
+            popen_calls.append((cmd, kwargs.get("env") or {}))
+            m = mock.MagicMock()
+            m.returncode = 0
+            return m
+
+        fake_rt = {"cfg_file": "/fake/cam_override_settings.txt", "umd_log_dir": "/fake/logs/umd"}
+        with mock.patch.object(os, "geteuid", return_value=0), mock.patch.object(
+            dbg, "find_tracebox", return_value="/fake/tools/tracebox"
+        ), mock.patch.object(dbg, "resolve_app_runtime_paths", return_value=fake_rt), mock.patch.object(
+            dbg.shutil, "which", return_value="/usr/bin/taskset"
+        ), mock.patch.object(
+            dbg.subprocess, "Popen", side_effect=_fake_popen
+        ):
+            sess = dbg.PerfettoSystraceSession(duration_sec=3, trace_mask="0x01D4")
+            self.assertTrue(sess.start())
+        self.assertEqual(len(popen_calls), 1)
+        cmd_used, env_used = popen_calls[0]
+        self.assertEqual(cmd_used[:3], ["/usr/bin/taskset", "-c", "0,4,5"])
+        self.assertEqual(cmd_used[3:], ["bash", dbg.DIAG_SH, "systrace", "3", "0x01D4"])
+        self.assertEqual(env_used.get("CAM_TRACEBOX_CPUS"), "0,4,5")
+        self.assertEqual(env_used.get("CAM_TRACEBOX_BIN"), "/fake/tools/tracebox")
+
+        # 3. capture_perfetto_summary() pins subprocess.run to 0,4,5 and exports CAM_TRACEBOX_CPUS
+        run_calls = []
+
+        def _fake_run(cmd, **kwargs):
+            run_calls.append((cmd, kwargs.get("env") or {}))
+            r = mock.MagicMock()
+            r.returncode = 1
+            r.stdout = ""
+            r.stderr = "mocked"
+            return r
+
+        with mock.patch.object(os, "geteuid", return_value=0), mock.patch.object(
+            dbg, "find_tracebox", return_value="/fake/tools/tracebox"
+        ), mock.patch.object(dbg, "resolve_app_runtime_paths", return_value=fake_rt), mock.patch.object(
+            dbg.shutil, "which", return_value="/usr/bin/taskset"
+        ), mock.patch.object(
+            dbg.subprocess, "run", side_effect=_fake_run
+        ):
+            res = dbg.capture_perfetto_summary(duration_sec=2, trace_mask="0x01D4")
+        self.assertFalse(res["ok"])
+        self.assertEqual(len(run_calls), 1)
+        rcmd, renv = run_calls[0]
+        self.assertEqual(rcmd[:3], ["/usr/bin/taskset", "-c", "0,4,5"])
+        self.assertEqual(rcmd[3:], ["bash", dbg.DIAG_SH, "systrace", "2", "0x01D4"])
+        self.assertEqual(renv.get("CAM_TRACEBOX_CPUS"), "0,4,5")
+
+        # 4. scripts/cam_diag.sh syntax check + explicit taskset -c "${tracebox_cpus}" (default 0,4,5)
+        diag_path = os.path.join(SCRIPTS_DIR, "cam_diag.sh")
+        subprocess.run(["bash", "-n", diag_path], check=True)
+        with open(diag_path, "r", encoding="utf-8") as f:
+            diag_text = f.read()
+        self.assertIn('CAM_TRACEBOX_CPUS:-0,4,5', diag_text)
+        self.assertIn('taskset -c "${tracebox_cpus}" "${tracebox}"', diag_text)
+
+    def test_lightweight_frame_timestamps_and_log_only_timing_no_false_fail(self):
+        # 1. Clean 60fps SOF log lines (no trace file) -> PASS with MaxGap/P99/~60fps
+        clean_lines = []
+        t_ns = 1_000_000_000
+        for i in range(60):
+            clean_lines.append(
+                f"2026-12-30 01:00:00 [UMD][STREAM][INFO] sensor-id=0 tsc=1 sof_ns={t_ns}"
+            )
+            t_ns += 16_667_000
+        lw_ok = dbg.analyze_lightweight_frame_timestamps(log_lines=clean_lines, gap_thresh_ms=22.0)
+        self.assertTrue(lw_ok["passed"])
+        self.assertEqual(lw_ok["gt_22ms"], 0)
+        self.assertEqual(lw_ok["thresh_violations"], 0)
+        self.assertAlmostEqual(lw_ok["max_gap_ms"], 16.667, delta=0.05)
+        self.assertAlmostEqual(lw_ok["p99_ms"], 16.667, delta=0.05)
+        self.assertAlmostEqual(lw_ok["primary_fps"], 60.0, delta=0.5)
+
+        # 2. Inject a 24.5ms SOF gap (>22ms, <25ms) -> FAIL
+        spike_lines = list(clean_lines)
+        spike_lines.append(
+            f"2026-12-30 01:00:01 [UMD][STREAM][INFO] sensor-id=0 tsc=1 sof_ns={t_ns + 7_833_000}"
+        )
+        lw_spike = dbg.analyze_lightweight_frame_timestamps(log_lines=spike_lines, gap_thresh_ms=22.0)
+        self.assertFalse(lw_spike["passed"])
+        self.assertEqual(lw_spike["gt_22ms"], 1)
+        self.assertGreater(lw_spike["max_gap_ms"], 22.0)
+
+        # 3. Logged LibArgus gap dt_ms=28.4 -> FAIL
+        gap_log = ["2026-12-30 01:00:02 [UMD][STREAM][WARN] LibArgus frame gap >25ms: sensor_id=0 dt_ms=28.40 (seq=99)"]
+        lw_gap = dbg.analyze_lightweight_frame_timestamps(log_lines=gap_log, gap_thresh_ms=22.0)
+        self.assertFalse(lw_gap["passed"])
+        self.assertEqual(lw_gap["gt_22ms"], 1)
+        self.assertAlmostEqual(lw_gap["max_gap_ms"], 28.4, delta=0.01)
+
+        # 4. Offline stage_timing with ONLY umd_log_file (no trace file) must PASS (never false FAIL/SKIP)
+        with tempfile.TemporaryDirectory() as td:
+            log_ok_path = os.path.join(td, "umd_clean.log")
+            with open(log_ok_path, "w", encoding="utf-8") as f:
+                f.write("\n".join(clean_lines) + "\n")
+            res_ok = stage_timing.run(CtsContext(umd_log_file=log_ok_path))
+            validate_case_result(res_ok)
+            self.assertEqual(res_ok["verdict"], "PASS", res_ok["metrics"]["checks"])
+            self.assertFalse(res_ok["metrics"]["trace_enabled"])
+            self.assertEqual(res_ok["metrics"]["timing_source"], "lightweight")
+            self.assertEqual(res_ok["metrics"]["gt_22ms"], 0)
+            self.assertNotIn("perfetto_strict_passed", res_ok["metrics"]["checks"])
+
+            log_bad_path = os.path.join(td, "umd_bad.log")
+            with open(log_bad_path, "w", encoding="utf-8") as f:
+                f.write("\n".join(spike_lines) + "\n")
+            res_bad = stage_timing.run(CtsContext(umd_log_file=log_bad_path))
+            self.assertEqual(res_bad["verdict"], "FAIL")
+            self.assertFalse(res_bad["metrics"]["checks"]["frame_gaps_within_thresh"])
+
+    def test_stage_timing_live_default_skips_tracebox_and_with_trace_enables_it(self):
+        class _FakeHttp:
+            def __init__(self, wide_drops=0):
+                self._n = 0
+                self._wide_drops = wide_drops
+
+            def stats(self):
+                self._n += 1
+                return {
+                    "mode": "SINGLE_WIDE",
+                    "wideFps": 60.0,
+                    "localPreviewFps": 60.0,
+                    "localPreviewFrames": self._n * 12,
+                    "localPreviewRenderMs": 1.2,
+                    "deltaMs": 0.1,
+                    "wideDrops": self._wide_drops if self._n > 2 else 0,
+                    "teleDrops": 0,
+                    "umdDrops": 0,
+                }
+
+            def drq_stats(self):
+                return {"stalls": 0}
+
+            def local_preview(self, params=None):
+                return {"localDemand": params.get("demand") == "1" if params else False}, 1.0
+
+        class _FakeLogWin:
+            def __init__(self, lines):
+                self.lines = list(lines)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        # 1. Default live timing (with_trace=False) NEVER launches tracebox and PASSES cleanly
+        clean_log_lines = [
+            "2026-12-30 01:00:00 [UMD][STREAM][INFO] sensor-id=0 tsc=1 sof_ns=1000000000",
+            "2026-12-30 01:00:00 [UMD][STREAM][INFO] sensor-id=0 tsc=1 sof_ns=1016667000",
+        ]
+        ctx_default = CtsContext(timing_duration_sec=1)
+        with mock.patch.object(CtsContext, "make_http", return_value=_FakeHttp()), mock.patch.object(
+            H, "UmdLogWindow", return_value=_FakeLogWin(clean_log_lines)
+        ), mock.patch.object(H, "capture_perfetto_summary") as m_cap, mock.patch.object(
+            H, "run_perfetto_strict_gate"
+        ) as m_strict, mock.patch.object(stage_timing.time, "sleep", return_value=None), mock.patch.object(
+            stage_timing.time, "monotonic", side_effect=[0.0, 0.5, 1.1]
+        ):
+            res_def = stage_timing.run(ctx_default)
+        validate_case_result(res_def)
+        self.assertEqual(res_def["verdict"], "PASS", res_def["metrics"]["checks"])
+        self.assertFalse(res_def["metrics"]["trace_enabled"])
+        self.assertEqual(res_def["metrics"]["timing_source"], "lightweight")
+        self.assertEqual(res_def["artifacts"], [])
+        m_cap.assert_not_called()
+        m_strict.assert_not_called()
+
+        # 2. Default live timing catches drops / req_id=-1 without tracebox
+        bad_log_lines = clean_log_lines + ["2026-12-30 01:00:01 [UMD][DRQ][ERR] req_id=-1"]
+        with mock.patch.object(CtsContext, "make_http", return_value=_FakeHttp(wide_drops=1)), mock.patch.object(
+            H, "UmdLogWindow", return_value=_FakeLogWin(bad_log_lines)
+        ), mock.patch.object(H, "capture_perfetto_summary") as m_cap2, mock.patch.object(
+            stage_timing.time, "sleep", return_value=None
+        ), mock.patch.object(stage_timing.time, "monotonic", side_effect=[0.0, 1.2]):
+            res_fail = stage_timing.run(ctx_default)
+        self.assertEqual(res_fail["verdict"], "FAIL")
+        self.assertFalse(res_fail["metrics"]["checks"]["zero_new_drops"])
+        self.assertFalse(res_fail["metrics"]["checks"]["zero_req_id_neg1"])
+        m_cap2.assert_not_called()
+
+        # 3. --with-trace enables Perfetto capture pinned to 0,4,5
+        with tempfile.TemporaryDirectory() as td:
+            fake_pf = os.path.join(td, "sample.pftrace")
+            with open(fake_pf, "wb") as f:
+                f.write(b"fake")
+            ctx_tr = CtsContext(with_trace=True, timing_duration_sec=2)
+            with mock.patch.object(CtsContext, "make_http", return_value=_FakeHttp()), mock.patch.object(
+                H, "UmdLogWindow", return_value=_FakeLogWin(clean_log_lines)
+            ), mock.patch.object(
+                H,
+                "capture_perfetto_summary",
+                return_value={"ok": True, "rc": 0, "trace_file": fake_pf, "slices": {}},
+            ) as m_cap_tr, mock.patch.object(
+                H, "parse_trace_atrace", return_value=(_make_60fps_counters(60), [])
+            ), mock.patch.object(
+                H, "run_perfetto_strict_gate", return_value={"rc": 0, "passed": True}
+            ) as m_strict_tr, mock.patch.object(stage_timing.time, "sleep", return_value=None):
+                res_tr = stage_timing.run(ctx_tr)
+            self.assertEqual(res_tr["verdict"], "PASS", res_tr["metrics"]["checks"])
+            self.assertTrue(res_tr["metrics"]["trace_enabled"])
+            self.assertEqual(res_tr["metrics"]["tracebox_cpus"], "0,4,5")
+            m_cap_tr.assert_called_once()
+            self.assertEqual(m_cap_tr.call_args.kwargs.get("tracebox_cpus"), "0,4,5")
+            m_strict_tr.assert_called_once()
+
+    def test_stage_recording_default_no_trace_and_with_trace_passthrough(self):
+        th = DEFAULT_THRESHOLDS.for_stage("recording")
+
+        # 1. No-trace lightweight recording report normalizes cleanly to PASS (no trace_file required)
+        no_trace_rep = {
+            "record_mode": "finished",
+            "trace_enabled": False,
+            "trace_file": "",
+            "phase_windows_ms": {p: [0.0, 1000.0] for p in stage_recording.EXPECTED_PHASES},
+            "events": {
+                "record_start": {"latency_ms": 2.4},
+                "record_stop": {"latency_ms": 3.1},
+                "record_finalized": {"finished": {"ok": True, "wait_ms": 42.0, "state": "IDLE"}},
+            },
+            "lightweight_timing": {
+                "max_gap_ms": 16.8,
+                "p99_ms": 16.7,
+                "gt_22ms": 0,
+                "thresh_violations": 0,
+                "passed": True,
+            },
+            "memory_summary": {"baseline_pss_mb": 140.0, "peak_pss_mb": 158.0, "post_pss_mb": 142.0},
+            "delta_drops": {"wide": 0, "tele": 0, "umd": 0, "drq_stalls": 0},
+            "umd_log_audit": {"req_id_neg1_count": 0, "err_count": 0, "gap_gt_25ms_count": 0},
+            "recorded_files": [{"path": "/tmp/a.nv12", "approx_frames": 240, "cleaned": True}],
+            "checks": {
+                "start_succeeded": True,
+                "stop_succeeded": True,
+                "stop_non_blocking_lt_thresh": True,
+                "async_finalized_ok": True,
+                "recorded_files_non_empty": True,
+                "zero_new_drops": True,
+                "zero_umd_req_id_neg1": True,
+                "zero_umd_errors": True,
+                "zero_libargus_gap_gt_25ms": True,
+                "ram_pss_under_budget": True,
+                "frame_gaps_within_thresh": True,
+            },
+        }
+        norm = stage_recording.normalize_record_verify_report(no_trace_rep, th)
+        validate_case_result(norm)
+        self.assertEqual(norm["verdict"], "PASS", norm["metrics"]["checks"])
+        self.assertFalse(norm["metrics"]["trace_enabled"])
+        self.assertEqual(norm["metrics"]["timing_source"], "lightweight")
+        self.assertIsNone(norm["metrics"]["perfetto_strict_passed"])
+        self.assertAlmostEqual(norm["metrics"]["max_gap_ms"], 16.8, places=2)
+        self.assertAlmostEqual(norm["metrics"]["p99_ms"], 16.7, places=2)
+        self.assertEqual(norm["metrics"]["gt_22ms"], 0)
+        self.assertEqual(norm["artifacts"], [])
+
+        # 2. stage_recording.run() passes skip_perfetto=True by default, and False when with_trace=True
+        captured = []
+
+        def _fake_exec(ns):
+            captured.append(ns)
+            return 0, no_trace_rep, ""
+
+        with mock.patch.object(load_test, "execute_record_verify", side_effect=_fake_exec):
+            res_def = stage_recording.run(CtsContext())
+            res_tr = stage_recording.run(CtsContext(with_trace=True))
+
+        self.assertEqual(res_def["verdict"], "PASS")
+        self.assertEqual(res_tr["verdict"], "PASS")
+        self.assertTrue(captured[0].skip_perfetto)
+        self.assertFalse(captured[0].with_trace)
+        self.assertEqual(captured[0].tracebox_cpus, "0,4,5")
+        self.assertFalse(captured[1].skip_perfetto)
+        self.assertTrue(captured[1].with_trace)
+        self.assertEqual(captured[1].tracebox_cpus, "0,4,5")
+
+        # 3. execute_record_verify with skip_perfetto=True never instantiates PerfettoSystraceSession
+        with tempfile.TemporaryDirectory() as td:
+            rec_nv12 = os.path.join(td, "preview_mock_1280x720_60fps.nv12")
+            with open(rec_nv12, "wb") as f:
+                f.write(b"\x80" * (1280 * 720 * 3 // 2 * 2))
+
+            class _FakeRecHttp:
+                def local_preview(self, params=None):
+                    if params and params.get("record") == "start":
+                        return {"result": "SUCCESS", "recordingPath": rec_nv12}, 2.0
+                    if params and params.get("record") == "stop":
+                        return {"result": "SUCCESS", "recordingState": "IDLE"}, 3.0
+                    return {"localDemand": True, "recording": False, "finalizing": False, "recordingState": "IDLE"}, 1.0
+
+                def stats(self):
+                    return {"mode": "SINGLE_WIDE", "wideDrops": 0, "teleDrops": 0, "umdDrops": 0, "wideFps": 60.0}
+
+                def drq_stats(self):
+                    return {"stalls": 0}
+
+            class _NoopCtx:
+                def __enter__(self):
+                    self.lines = []
+                    return self
+
+                def __exit__(self, *args):
+                    return False
+
+                def summary(self):
+                    return {}
+
+                def refresh(self):
+                    return 0
+
+                def req_id_neg1(self):
+                    return []
+
+                def errors(self):
+                    return []
+
+                def libargus_frame_gaps(self):
+                    return []
+
+            ns = load_test.argparse.Namespace(
+                record_mode="finished",
+                stress_cores=0,
+                ram_budget_mb=200.0,
+                with_http_mjpeg=False,
+                record_trace_mask="0x01D4",
+                record_pre_sec=0.05,
+                record_duration_sec=0.05,
+                record_post_sec=0.05,
+                skip_perfetto=True,
+                tracebox_cpus="0,4,5",
+                gap_thresh_ms=22.0,
+                max_stop_ms=30.0,
+                keep_recording=False,
+                output=os.path.join(td, "rec_out.json"),
+                base_url="http://127.0.0.1:8080",
+            )
+            fake_mem = {
+                "phase": "p",
+                "tot_rss_mb": 140.0,
+                "tot_pss_mb": 135.0,
+                "app": {"pid": 1, "rss_mb": 35.0, "pss_mb": 30.0, "source": "smaps_rollup"},
+                "argus": {"pid": 2, "rss_mb": 105.0, "pss_mb": 105.0, "source": "smaps_rollup"},
+            }
+            with mock.patch.object(dbg, "CamHttpClient", return_value=_FakeRecHttp()), mock.patch.object(
+                dbg, "PerfettoSystraceSession"
+            ) as m_sess, mock.patch.object(load_test, "ArgusNiceGuard", return_value=_NoopCtx()), mock.patch.object(
+                load_test, "CameraRtGuard", return_value=_NoopCtx()
+            ), mock.patch.object(load_test, "CpuStorm", return_value=_NoopCtx()), mock.patch.object(
+                dbg, "TegrastatsMonitor", return_value=_NoopCtx()
+            ), mock.patch.object(dbg, "UmdLogWindow", return_value=_NoopCtx()), mock.patch.object(
+                dbg, "sample_memory_snapshot", return_value=fake_mem
+            ), mock.patch.object(load_test.time, "sleep", return_value=None):
+                rc, rep, _ = load_test.execute_record_verify(ns)
+            self.assertEqual(rc, 0, rep.get("checks"))
+            self.assertFalse(rep["trace_enabled"])
+            self.assertIn("frame_gaps_within_thresh", rep["checks"])
+            self.assertNotIn("perfetto_strict_zero_gap", rep["checks"])
+            m_sess.assert_not_called()
 
 
 if __name__ == "__main__":

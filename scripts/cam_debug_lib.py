@@ -35,6 +35,9 @@ DEFAULT_CAMERA_ROOT = "/home/aa/Camera"
 FALLBACK_CAMERA_ROOT = DEFAULT_CAMERA_ROOT
 TRACE_DIR = os.path.join(ROOT_DIR, "logs", "trace")
 DIAG_SH = os.path.join(SCRIPT_DIR, "cam_diag.sh")
+# Pin optional Perfetto/tracebox onto non-render, non-sensor cores {0,4,5} on 6-core Orin Nano
+# (keeping Core 1 dedicated to CHI_PrevRender and Cores 2/3 dedicated to CAM0/1 KMD capture).
+DEFAULT_TRACEBOX_CPUS = "0,4,5"
 
 
 def _read_proc_cwd(pid: int) -> str:
@@ -194,6 +197,37 @@ def find_tracebox(
         if which_bin and os.path.isfile(which_bin) and os.access(which_bin, os.X_OK):
             return which_bin
     return ""
+
+
+def build_tracebox_command(
+    cmd: list,
+    cpus: str = DEFAULT_TRACEBOX_CPUS,
+    taskset_bin: str = None,
+) -> list:
+    """Wrap a tracebox / systrace command with `taskset -c <cpus>` (default: 0,4,5)
+    to avoid Core 1 (CHI_PrevRender) and Cores 2/3 (CAM0_Wide_KMD / CAM1_Tele_KMD).
+    """
+    argv = [str(x) for x in (cmd or [])]
+    if not argv:
+        return argv
+    cpu_list = str(cpus or "").strip()
+    if not cpu_list:
+        return argv
+    ts_bin = shutil.which("taskset") if taskset_bin is None else taskset_bin
+    if not ts_bin:
+        return argv
+    return [ts_bin, "-c", cpu_list] + argv
+
+
+def build_systrace_cmd(
+    duration_sec: int,
+    trace_mask: str = "0x01D4",
+    cpus: str = DEFAULT_TRACEBOX_CPUS,
+    taskset_bin: str = None,
+) -> list:
+    """Build the `cam_diag.sh systrace` invocation pinned to `cpus` (default: 0,4,5)."""
+    base_cmd = ["bash", DIAG_SH, "systrace", str(max(1, int(duration_sec))), str(trace_mask)]
+    return build_tracebox_command(base_cmd, cpus=cpus, taskset_bin=taskset_bin)
 
 
 class CamHttpClient:
@@ -640,6 +674,8 @@ def analyze_recording_phase_gaps(
 
     result = {}
     max_gap_overall = 0.0
+    max_p99_overall = 0.0
+    total_gt_22ms = 0
     total_thresh_violations = 0
     for track in tracks:
         pts = pulses_by_track.get(track, [])
@@ -649,6 +685,8 @@ def analyze_recording_phase_gaps(
         origin = pts[0][0]
         t_out = {"overall": _summarize_pulses(pts, origin)}
         max_gap_overall = max(max_gap_overall, t_out["overall"]["max_ms"])
+        max_p99_overall = max(max_p99_overall, t_out["overall"]["p99_ms"])
+        total_gt_22ms += t_out["overall"]["gt_22ms"]
         total_thresh_violations += t_out["overall"]["gt_thresh_ms"]
         for pname, (w0, w1) in (phase_windows or {}).items():
             sub = [p for p in pts if (w0 is None or p[0] >= w0) and (w1 is None or p[0] <= w1)]
@@ -659,6 +697,8 @@ def analyze_recording_phase_gaps(
         "tracks": result,
         "gap_thresh_ms": gap_thresh_ms,
         "max_gap_ms": round(max_gap_overall, 3),
+        "p99_ms": round(max_p99_overall, 3),
+        "gt_22ms": total_gt_22ms,
         "thresh_violations": total_thresh_violations,
         "passed": (bool(result) and total_thresh_violations == 0),
     }
@@ -667,9 +707,16 @@ def analyze_recording_phase_gaps(
 class PerfettoSystraceSession:
     """Async background wrapper around `cam_diag.sh systrace` spanning multi-phase tests."""
 
-    def __init__(self, duration_sec: int, trace_mask: str = "0x01D4"):
+    def __init__(
+        self,
+        duration_sec: int,
+        trace_mask: str = "0x01D4",
+        tracebox_cpus: str = DEFAULT_TRACEBOX_CPUS,
+    ):
         self.duration_sec = max(1, int(duration_sec))
         self.trace_mask = str(trace_mask)
+        self.tracebox_cpus = str(tracebox_cpus or "").strip()
+        self.command = []
         self._proc = None
         self.trace_file = ""
         self.rc = -1
@@ -692,8 +739,15 @@ class PerfettoSystraceSession:
         env["CAM_TRACEBOX_BIN"] = tracebox_bin
         env["CAM_CFG_FILE"] = runtime_paths["cfg_file"]
         env["CAM_UMD_LOG_DIR"] = runtime_paths["umd_log_dir"]
+        if self.tracebox_cpus:
+            env["CAM_TRACEBOX_CPUS"] = self.tracebox_cpus
+        self.command = build_systrace_cmd(
+            duration_sec=self.duration_sec,
+            trace_mask=self.trace_mask,
+            cpus=self.tracebox_cpus,
+        )
         self._proc = subprocess.Popen(
-            ["bash", DIAG_SH, "systrace", str(self.duration_sec), self.trace_mask],
+            self.command,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -880,8 +934,12 @@ class UmdLogWindow:
         return [ln for ln in self.lines if "LibArgus frame gap >25ms" in ln]
 
 
-def capture_perfetto_summary(duration_sec: int = 4, trace_mask: str = "0x01D4") -> dict:
-    """Run cam_diag.sh systrace and parse FPS & slice stats via test_trace_perf.py."""
+def capture_perfetto_summary(
+    duration_sec: int = 4,
+    trace_mask: str = "0x01D4",
+    tracebox_cpus: str = DEFAULT_TRACEBOX_CPUS,
+) -> dict:
+    """Run cam_diag.sh systrace (pinned to tracebox_cpus) and parse FPS & slice stats via test_trace_perf.py."""
     sys.path.insert(0, SCRIPT_DIR)
     import test_trace_perf as ttp  # noqa: E402
 
@@ -906,8 +964,12 @@ def capture_perfetto_summary(duration_sec: int = 4, trace_mask: str = "0x01D4") 
     env["CAM_TRACEBOX_BIN"] = tracebox_bin
     env["CAM_CFG_FILE"] = runtime_paths["cfg_file"]
     env["CAM_UMD_LOG_DIR"] = runtime_paths["umd_log_dir"]
+    cpu_list = str(tracebox_cpus or "").strip()
+    if cpu_list:
+        env["CAM_TRACEBOX_CPUS"] = cpu_list
+    cmd = build_systrace_cmd(duration_sec=duration_sec, trace_mask=trace_mask, cpus=cpu_list)
     res = subprocess.run(
-        ["bash", DIAG_SH, "systrace", str(duration_sec), trace_mask],
+        cmd,
         capture_output=True,
         text=True,
         env=env,
@@ -990,6 +1052,7 @@ def capture_perfetto_summary(duration_sec: int = 4, trace_mask: str = "0x01D4") 
         "rc": res.returncode,
         "trace_file": trace_file,
         "format": "pftrace",
+        "tracebox_cpus": cpu_list,
         "fps": fps_summary,
         "slices": slice_summary,
     }
@@ -1019,6 +1082,7 @@ _SOF_TS_RE = re.compile(
     r"(?:sensor[_-]?id\s*=\s*(\d+))?.*?\b(?:tsc_)?sof_(ns|us)\s*=\s*(\d+)\b",
     re.IGNORECASE,
 )
+_LOG_DT_MS_RE = re.compile(r"\bdt_ms\s*=\s*([0-9]+(?:\.[0-9]+)?)", re.IGNORECASE)
 
 
 def find_camera_app_pids() -> list:
@@ -1212,6 +1276,163 @@ def analyze_frame_intervals(
     gap_report["monotonic"] = mono
     gap_report["passed"] = bool(gap_report.get("passed", False) and mono["track_monotonic_ok"])
     return gap_report
+
+
+def analyze_lightweight_frame_timestamps(
+    log_lines: list = None,
+    timestamps_ms: dict = None,
+    stats_samples: list = None,
+    gap_thresh_ms: float = 22.0,
+) -> dict:
+    """Lightweight trace-free frame-interval & log-gap analyzer (Android Camera CTS style).
+
+    Evaluates MaxGap / P99 / >22ms / >gap_thresh_ms without launching Perfetto/tracebox by combining:
+      1. Explicit per-frame timestamp arrays (`timestamps_ms`: track -> [t_ms, ...])
+      2. UMD log HW TSC SOF timestamps (`sof_ns=...` / `sof_us=...`) per sensor
+      3. UMD log frame-gap warnings (`LibArgus frame gap >25ms` / `dt_ms=<float>`)
+      4. Optional live `/stats` polling snapshots (`wideFps`, `localPreviewFps`, `localPreviewFrames`)
+    """
+    series_by_track = {}
+    for name, vals in (timestamps_ms or {}).items():
+        pts = [float(v) for v in (vals or [])]
+        if pts:
+            series_by_track[str(name)] = pts
+
+    sof_by_sensor = {}
+    logged_gaps_ms = []
+    untagged_argus_gaps = 0
+    for ln in log_lines or []:
+        m_sof = _SOF_TS_RE.search(ln)
+        if m_sof:
+            sensor_key = m_sof.group(1) or "default"
+            unit = m_sof.group(2).lower()
+            raw_val = int(m_sof.group(3))
+            ts_ms = raw_val / 1e6 if unit == "ns" else raw_val / 1e3
+            sof_by_sensor.setdefault(sensor_key, []).append(ts_ms)
+        dt_matches = [float(m.group(1)) for m in _LOG_DT_MS_RE.finditer(ln)]
+        if dt_matches:
+            logged_gaps_ms.extend(dt_matches)
+        elif "LibArgus frame gap >25ms" in ln:
+            untagged_argus_gaps += 1
+
+    for sensor_key, pts in sof_by_sensor.items():
+        track_name = f"sensor_{sensor_key}_sof"
+        if track_name not in series_by_track:
+            series_by_track[track_name] = pts
+
+    track_stats = {}
+    max_gap_ms = 0.0
+    max_p99_ms = 0.0
+    total_gt_22ms = 0
+    total_gt_thresh = 0
+    best_track_fps = None
+
+    for track_name, pts in series_by_track.items():
+        n = len(pts)
+        if n < 2:
+            continue
+        gaps = [pts[i] - pts[i - 1] for i in range(1, n)]
+        pos_gaps = sorted(g for g in gaps if g >= 0.0)
+        if not pos_gaps:
+            continue
+        span_s = max(1e-6, (pts[-1] - pts[0]) / 1000.0)
+        avg_ms = sum(pos_gaps) / len(pos_gaps)
+        p50 = _pct_sorted(pos_gaps, 0.50)
+        p95 = _pct_sorted(pos_gaps, 0.95)
+        p99 = _pct_sorted(pos_gaps, 0.99)
+        tmax = pos_gaps[-1]
+        gt_22 = sum(1 for v in pos_gaps if v > 22.0)
+        gt_th = sum(1 for v in pos_gaps if v > gap_thresh_ms)
+        fps = round((n - 1) / span_s, 2)
+        track_stats[track_name] = {
+            "frames": n,
+            "gap_count": len(pos_gaps),
+            "avg_ms": round(avg_ms, 3),
+            "fps": fps,
+            "p50_ms": round(p50, 3),
+            "p95_ms": round(p95, 3),
+            "p99_ms": round(p99, 3),
+            "max_ms": round(tmax, 3),
+            "gt_18p5ms": sum(1 for v in pos_gaps if v > 18.5),
+            "gt_20ms": sum(1 for v in pos_gaps if v > 20.0),
+            "gt_22ms": gt_22,
+            "gt_25ms": sum(1 for v in pos_gaps if v > 25.0),
+            "gt_thresh_ms": gt_th,
+        }
+        max_gap_ms = max(max_gap_ms, tmax)
+        max_p99_ms = max(max_p99_ms, p99)
+        total_gt_22ms += gt_22
+        total_gt_thresh += gt_th
+        if best_track_fps is None:
+            best_track_fps = fps
+
+    logged_gt_22ms = sum(1 for v in logged_gaps_ms if v > 22.0) + untagged_argus_gaps
+    logged_gt_thresh = sum(1 for v in logged_gaps_ms if v > gap_thresh_ms) + untagged_argus_gaps
+    if logged_gaps_ms:
+        sorted_logged = sorted(logged_gaps_ms)
+        max_gap_ms = max(max_gap_ms, sorted_logged[-1])
+        if max_p99_ms == 0.0:
+            max_p99_ms = _pct_sorted(sorted_logged, 0.99)
+    total_gt_22ms += logged_gt_22ms
+    total_gt_thresh += logged_gt_thresh
+
+    stats_summary = {}
+    if stats_samples:
+        wide_fps_vals = [float(s["wideFps"]) for s in stats_samples if s.get("wideFps") is not None]
+        lp_fps_vals = [float(s["localPreviewFps"]) for s in stats_samples if s.get("localPreviewFps") is not None]
+        poll_periods_ms = []
+        for i in range(1, len(stats_samples)):
+            prev_s = stats_samples[i - 1]
+            cur_s = stats_samples[i]
+            if (
+                prev_s.get("boottime_ms") is not None
+                and cur_s.get("boottime_ms") is not None
+                and prev_s.get("localPreviewFrames") is not None
+                and cur_s.get("localPreviewFrames") is not None
+            ):
+                dt = float(cur_s["boottime_ms"]) - float(prev_s["boottime_ms"])
+                df = int(cur_s["localPreviewFrames"]) - int(prev_s["localPreviewFrames"])
+                if dt > 0.0 and df > 0:
+                    poll_periods_ms.append(dt / df)
+        sorted_pp = sorted(poll_periods_ms)
+        primary_stats_fps = None
+        if wide_fps_vals:
+            primary_stats_fps = round(wide_fps_vals[-1], 2)
+        elif lp_fps_vals:
+            primary_stats_fps = round(lp_fps_vals[-1], 2)
+        stats_summary = {
+            "samples": len(stats_samples),
+            "primary_fps": primary_stats_fps,
+            "avg_wide_fps": round(sum(wide_fps_vals) / len(wide_fps_vals), 2) if wide_fps_vals else None,
+            "min_wide_fps": round(min(wide_fps_vals), 2) if wide_fps_vals else None,
+            "avg_local_preview_fps": round(sum(lp_fps_vals) / len(lp_fps_vals), 2) if lp_fps_vals else None,
+            "poll_period_avg_ms": round(sum(sorted_pp) / len(sorted_pp), 3) if sorted_pp else 0.0,
+            "poll_period_p99_ms": round(_pct_sorted(sorted_pp, 0.99), 3) if sorted_pp else 0.0,
+            "poll_period_max_ms": round(sorted_pp[-1], 3) if sorted_pp else 0.0,
+        }
+        if max_p99_ms == 0.0 and sorted_pp:
+            max_p99_ms = stats_summary["poll_period_p99_ms"]
+        if max_gap_ms == 0.0 and sorted_pp:
+            max_gap_ms = stats_summary["poll_period_max_ms"]
+
+    primary_fps = (
+        stats_summary.get("primary_fps")
+        if stats_summary.get("primary_fps") is not None
+        else best_track_fps
+    )
+    return {
+        "source": "lightweight",
+        "gap_thresh_ms": float(gap_thresh_ms),
+        "primary_fps": primary_fps,
+        "max_gap_ms": round(max_gap_ms, 3),
+        "p99_ms": round(max_p99_ms, 3),
+        "gt_22ms": total_gt_22ms,
+        "thresh_violations": total_gt_thresh,
+        "tracks": track_stats,
+        "logged_gaps_ms": [round(v, 3) for v in logged_gaps_ms[:10]],
+        "stats_summary": stats_summary,
+        "passed": (total_gt_thresh == 0),
+    }
 
 
 def run_perfetto_strict_gate(trace_file: str, gap_thresh_ms: float = 22.0) -> dict:
