@@ -607,5 +607,70 @@ class TestRecordVerifyHelpers(unittest.TestCase):
         self.assertIn("(default: 200)", res_gate.stdout)
 
 
+class TestThresholdsSsot(unittest.TestCase):
+    def test_ssot_singleton_and_shim_reexport(self):
+        import cam_thresholds
+        import cts
+        import cts.thresholds as cts_thresholds
+
+        self.assertIs(cam_thresholds.DEFAULT_THRESHOLDS, cts.DEFAULT_THRESHOLDS)
+        self.assertIs(cam_thresholds.DEFAULT_THRESHOLDS, cts_thresholds.DEFAULT_THRESHOLDS)
+        self.assertIs(cam_thresholds.CtsThresholds, cts.CtsThresholds)
+        self.assertIs(cam_thresholds.load_thresholds, cts.load_thresholds)
+
+    def test_cam_thresholds_pure_stdlib_zero_heavy_deps(self):
+        code = (
+            "import json, sys; "
+            f"sys.path.insert(0, {SCRIPTS_DIR!r}); "
+            "import cam_thresholds; "
+            "bad = [m for m in ('cv2', 'numpy', 'cts', 'cam_debug_lib') if m in sys.modules]; "
+            "print(json.dumps({'bad': bad, 'budget': cam_thresholds.DEFAULT_THRESHOLDS.ci_pss_budget_mb}))"
+        )
+        res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
+        payload = json.loads(res.stdout.strip())
+        self.assertEqual(payload["bad"], [])
+        self.assertEqual(payload["budget"], 200.0)
+
+    def test_harness_runner_and_qa_gate_defaults_and_overrides(self):
+        import cam_thresholds
+        import cts
+        import cts_runner
+
+        th = cam_thresholds.DEFAULT_THRESHOLDS
+        ctx = cts.CtsContext()
+        self.assertEqual(ctx.port, th.default_port)
+        self.assertEqual(ctx.stress_cores, th.default_stress_cores)
+        self.assertEqual(ctx.record_mode, th.default_record_mode)
+        self.assertEqual(ctx.record_pre_sec, th.record_pre_sec)
+        self.assertEqual(ctx.record_duration_sec, th.record_duration_sec)
+        self.assertEqual(ctx.record_post_sec, th.record_post_sec)
+        self.assertEqual(ctx.timing_duration_sec, th.timing_duration_sec)
+        self.assertEqual(ctx.zoom_cycles, th.zoom_cycles)
+        self.assertEqual(ctx.stress_duration_sec, th.stress_duration_sec)
+
+        args = cts_runner.build_parser().parse_args([])
+        self.assertEqual(args.port, th.default_port)
+        self.assertEqual(args.stress_cores, th.default_stress_cores)
+        self.assertEqual(args.record_pre_sec, th.record_pre_sec)
+        self.assertEqual(args.record_duration_sec, th.record_duration_sec)
+        self.assertEqual(args.record_post_sec, th.record_post_sec)
+        self.assertEqual(args.timing_duration_sec, th.timing_duration_sec)
+        self.assertEqual(args.zoom_cycles, th.zoom_cycles)
+        self.assertEqual(args.stress_duration_sec, th.stress_duration_sec)
+
+        cmds_default = qa_gate.build_step_commands("/tmp/wt", use_sudo=False)
+        load3_def = dict(cmds_default)["load_3core"]
+        self.assertEqual(load3_def[load3_def.index("--budget-mb") + 1], f"{th.ci_pss_budget_mb:g}")
+        self.assertEqual(load3_def[load3_def.index("--stress-cores") + 1], str(th.qa_gate_load_3core))
+        niq_def = dict(cmds_default)["native_iq"]
+        self.assertEqual(niq_def[niq_def.index("--port") + 1], str(th.default_port))
+
+        cmds_override = qa_gate.build_step_commands("/tmp/wt", port=9090, budget_mb=185.0, use_sudo=False)
+        load3_ovr = dict(cmds_override)["load_3core"]
+        self.assertEqual(load3_ovr[load3_ovr.index("--budget-mb") + 1], "185")
+        niq_ovr = dict(cmds_override)["native_iq"]
+        self.assertEqual(niq_ovr[niq_ovr.index("--port") + 1], "9090")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

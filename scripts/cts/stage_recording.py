@@ -108,7 +108,7 @@ def normalize_record_verify_report(
     trace_enabled = bool(report.get("trace_enabled", bool(tf or ps)))
     timing_blk = ta if ta else lw
     metrics = {
-        "record_mode": report.get("record_mode", "finished"),
+        "record_mode": report.get("record_mode", H.DEFAULT_THRESHOLDS.default_record_mode),
         "trace_enabled": trace_enabled,
         "timing_source": "perfetto_tracebox" if ta else "lightweight",
         "start_latency_ms": round(start_ms, 2),

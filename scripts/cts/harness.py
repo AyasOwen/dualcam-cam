@@ -93,7 +93,7 @@ class CtsContext:
     """Execution context passed to every atomic CTS stage."""
 
     thresholds: CtsThresholds = field(default_factory=lambda: DEFAULT_THRESHOLDS)
-    port: int = 8080
+    port: int = DEFAULT_THRESHOLDS.default_port
     base_url: str = ""
     dry_run: bool = False
     # Android Camera CTS principle: default Pass/Fail gates run WITHOUT Perfetto/tracebox;
@@ -101,15 +101,15 @@ class CtsContext:
     with_trace: bool = False
     tracebox_cpus: str = dbg.DEFAULT_TRACEBOX_CPUS
     keep_temp: bool = False
-    stress_cores: int = 3
-    record_mode: str = "finished"
-    record_pre_sec: float = 2.0
-    record_duration_sec: float = 4.0
-    record_post_sec: float = 2.0
+    stress_cores: int = DEFAULT_THRESHOLDS.default_stress_cores
+    record_mode: str = DEFAULT_THRESHOLDS.default_record_mode
+    record_pre_sec: float = DEFAULT_THRESHOLDS.record_pre_sec
+    record_duration_sec: float = DEFAULT_THRESHOLDS.record_duration_sec
+    record_post_sec: float = DEFAULT_THRESHOLDS.record_post_sec
     with_http_mjpeg: bool = False
-    timing_duration_sec: int = 4
-    zoom_cycles: int = 2
-    stress_duration_sec: float = 4.0
+    timing_duration_sec: int = DEFAULT_THRESHOLDS.timing_duration_sec
+    zoom_cycles: int = DEFAULT_THRESHOLDS.zoom_cycles
+    stress_duration_sec: float = DEFAULT_THRESHOLDS.stress_duration_sec
     output_dir: str = dbg.TRACE_DIR
     # Offline inputs (timing / iq_offline)
     trace_file: str = ""

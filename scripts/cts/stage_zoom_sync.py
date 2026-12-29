@@ -46,9 +46,9 @@ def evaluate_zoom_sync_metrics(metrics: Dict[str, Any], th: Dict[str, Any]) -> T
 
 def resolve_settle_timeout_s(th: Dict[str, Any]) -> float:
     """Compute power-mode settle timeout strictly exceeding the 5.5s hot-standby cooldown."""
-    cooldown_s = float(th.get("zoom_hot_standby_cooldown_s", 5.5))
-    configured_s = float(th.get("zoom_settle_timeout_s", 7.5))
-    return round(max(configured_s, cooldown_s + 1.5), 2)
+    cooldown_s = float(th.get("zoom_hot_standby_cooldown_s", H.DEFAULT_THRESHOLDS.zoom_hot_standby_cooldown_s))
+    configured_s = float(th.get("zoom_settle_timeout_s", H.DEFAULT_THRESHOLDS.zoom_settle_timeout_s))
+    return round(max(configured_s, cooldown_s + H.DEFAULT_THRESHOLDS.zoom_settle_margin_s), 2)
 
 
 def run(ctx: H.CtsContext) -> Dict[str, Any]:

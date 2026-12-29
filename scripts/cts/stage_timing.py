@@ -130,10 +130,10 @@ def run(ctx: H.CtsContext) -> Dict[str, Any]:
     th = ctx.thresholds.for_stage(CASE_NAME)
     if ctx.dry_run:
         planned = [
-            "steady-state >= 58.0 fps (nominal 16.67ms period)",
-            "lightweight per-frame timestamps & log gap audit (MaxGap / P99 / >22ms <= 0)",
+            f"steady-state >= {th['min_steady_fps']:.1f} fps (nominal {th['frame_period_ms']:.2f}ms period)",
+            f"lightweight per-frame timestamps & log gap audit (MaxGap / P99 / >{th['gap_thresh_ms']:g}ms <= 0)",
             "HW TSC SOF monotonicity (tsc=1, zero tsc=0, zero timestamp/seq regressions)",
-            "UMD log zero req_id=-1, zero ERR, zero DEADLINE_EXCEEDED, zero >25ms gaps, zero drops",
+            f"UMD log zero req_id=-1, zero ERR, zero DEADLINE_EXCEEDED, zero >{th['umd_gap_warn_ms']:g}ms gaps, zero drops",
         ]
         if ctx.with_trace:
             planned.append(

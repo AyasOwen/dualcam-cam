@@ -38,6 +38,7 @@ import time
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, SCRIPT_DIR)
 import cam_debug_lib as dbg  # noqa: E402
+from cam_thresholds import DEFAULT_THRESHOLDS  # noqa: E402
 
 # Backward-compatible re-exports of shared utilities consolidated in cam_debug_lib.py
 _cpu_burner = dbg._cpu_burner
@@ -51,7 +52,7 @@ _wait_recording_finalized = dbg.wait_recording_finalized
 _audit_recorded_files = dbg.audit_recorded_files
 
 
-def _check_local_preview_all_stages(stages: dict, min_fps: float = 58.0) -> tuple:
+def _check_local_preview_all_stages(stages: dict, min_fps: float = DEFAULT_THRESHOLDS.min_steady_fps) -> tuple:
     """Verify LocalPreview stays at ~60fps with strictly advancing frame count across S2..S9."""
     active_stage_names = [
         "S2_LocalPreviewAndReload",
@@ -122,7 +123,7 @@ def execute_record_verify(args) -> tuple:
     """
     import test_trace_perf as ttp  # noqa: E402
 
-    base_url = getattr(args, "base_url", "") or "http://127.0.0.1:8080"
+    base_url = getattr(args, "base_url", "") or f"http://127.0.0.1:{DEFAULT_THRESHOLDS.default_port}"
     http = dbg.CamHttpClient(base_url=base_url)
     rec_mode = args.record_mode
     use_finished = rec_mode in ("finished", "both")
@@ -283,10 +284,10 @@ def execute_record_verify(args) -> tuple:
 
             finalize_info = {}
             if use_finished:
-                fin_ok, fin_ms, fin_st = _wait_recording_finalized(http, "finished", timeout_sec=5.0)
+                fin_ok, fin_ms, fin_st = _wait_recording_finalized(http, "finished", timeout_sec=DEFAULT_THRESHOLDS.max_finalize_wait_ms / 1000.0)
                 finalize_info["finished"] = {"ok": fin_ok, "wait_ms": fin_ms, "state": fin_st.get("recordingState", "IDLE")}
             if use_dual_raw:
-                fin_ok, fin_ms, fin_st = _wait_recording_finalized(http, "dual-raw", timeout_sec=5.0)
+                fin_ok, fin_ms, fin_st = _wait_recording_finalized(http, "dual-raw", timeout_sec=DEFAULT_THRESHOLDS.max_finalize_wait_ms / 1000.0)
                 finalize_info["dual_raw"] = {"ok": fin_ok, "wait_ms": fin_ms, "state": fin_st.get("recordingState", "IDLE")}
             report["events"]["record_finalized"] = finalize_info
             report["memory_samples"].append(dbg.sample_memory_snapshot("record_stopped"))
@@ -305,12 +306,13 @@ def execute_record_verify(args) -> tuple:
                 "drq_stalls": post_drq.get("stalls", 0) - stalls0,
             }
 
+            phase_margin_ms = DEFAULT_THRESHOLDS.record_phase_margin_ms
             phase_windows = {
-                "pre_record": (None, t_start_before - 200.0),
-                "start_window_pm200ms": (t_start_before - 200.0, t_start_after + 200.0),
-                "sustained_record": (t_start_after + 200.0, t_stop_before - 200.0),
-                "stop_window_pm200ms": (t_stop_before - 200.0, t_stop_after + 200.0),
-                "post_record": (t_stop_after + 200.0, None),
+                "pre_record": (None, t_start_before - phase_margin_ms),
+                "start_window_pm200ms": (t_start_before - phase_margin_ms, t_start_after + phase_margin_ms),
+                "sustained_record": (t_start_after + phase_margin_ms, t_stop_before - phase_margin_ms),
+                "stop_window_pm200ms": (t_stop_before - phase_margin_ms, t_stop_after + phase_margin_ms),
+                "post_record": (t_stop_after + phase_margin_ms, None),
             }
             report["phase_windows_ms"] = phase_windows
 
@@ -517,9 +519,9 @@ def _run_video_iq_audit(recorded_clips: list, keyframe_root: str) -> dict:
 
 def main():
     ap = argparse.ArgumentParser(description="10-Stage Full-Feature Camera Load Test Harness")
-    ap.add_argument("--stress-cores", type=int, default=3, help="Background CPU burn cores")
-    ap.add_argument("--ram-budget-mb", "--budget-mb", dest="ram_budget_mb", type=float, default=200.0,
-                    help="Total Camera RSS/PSS SLA in MB (default: 200)")
+    ap.add_argument("--stress-cores", type=int, default=DEFAULT_THRESHOLDS.default_stress_cores, help="Background CPU burn cores")
+    ap.add_argument("--ram-budget-mb", "--budget-mb", dest="ram_budget_mb", type=float, default=DEFAULT_THRESHOLDS.ci_pss_budget_mb,
+                    help=f"Total Camera RSS/PSS SLA in MB (default: {DEFAULT_THRESHOLDS.ci_pss_budget_mb:g})")
     ap.add_argument("--no-mjpeg", action="store_true", help="Deprecated no-op (HTTP MJPEG is now off by default)")
     ap.add_argument("--with-http-mjpeg", action="store_true", help="Enable optional concurrent HTTP /stream/main MJPEG client")
     ap.add_argument("--save-baseline", default="", help="Optional path to save JSON baseline")
@@ -549,15 +551,15 @@ def main():
     ap.add_argument(
         "--record-mode",
         choices=("finished", "dual-raw", "both"),
-        default="finished",
+        default=DEFAULT_THRESHOLDS.default_record_mode,
         help="Recording stream mode for --record-verify: finished (1280x720 SAT stream), dual-raw (CAM0+CAM1 independent streams), or both (debug concurrent)",
     )
-    ap.add_argument("--record-pre-sec", type=float, default=2.0, help="Pre-record baseline duration in seconds (--record-verify)")
-    ap.add_argument("--record-duration-sec", type=float, default=4.0, help="Active recording duration in seconds (--record-verify)")
-    ap.add_argument("--record-post-sec", type=float, default=2.0, help="Post-record recovery duration in seconds (--record-verify)")
-    ap.add_argument("--record-trace-mask", default="0x01D4", help="Perfetto traceMask for --record-verify (default: 0x01D4 TRACE_MASK_SKELETON)")
-    ap.add_argument("--max-stop-ms", type=float, default=30.0, help="Max allowed non-blocking stop HTTP latency in ms (--record-verify)")
-    ap.add_argument("--gap-thresh-ms", type=float, default=22.0, help="Strict per-frame gap threshold in ms (--record-verify)")
+    ap.add_argument("--record-pre-sec", type=float, default=DEFAULT_THRESHOLDS.record_pre_sec, help="Pre-record baseline duration in seconds (--record-verify)")
+    ap.add_argument("--record-duration-sec", type=float, default=DEFAULT_THRESHOLDS.record_duration_sec, help="Active recording duration in seconds (--record-verify)")
+    ap.add_argument("--record-post-sec", type=float, default=DEFAULT_THRESHOLDS.record_post_sec, help="Post-record recovery duration in seconds (--record-verify)")
+    ap.add_argument("--record-trace-mask", default=DEFAULT_THRESHOLDS.trace_mask_skeleton, help=f"Perfetto traceMask for --record-verify (default: {DEFAULT_THRESHOLDS.trace_mask_skeleton} TRACE_MASK_SKELETON)")
+    ap.add_argument("--max-stop-ms", type=float, default=DEFAULT_THRESHOLDS.max_stop_ms, help="Max allowed non-blocking stop HTTP latency in ms (--record-verify)")
+    ap.add_argument("--gap-thresh-ms", type=float, default=DEFAULT_THRESHOLDS.gap_thresh_ms, help="Strict per-frame gap threshold in ms (--record-verify)")
     ap.add_argument("--keep-recording", action="store_true", help="Keep recorded NV12 files after --record-verify instead of auto-cleaning")
     ap.add_argument("--output", default="", help="Optional JSON report output path (--record-verify)")
     args = ap.parse_args()
@@ -635,7 +637,7 @@ def main():
                 time.sleep(0.25)
             if args.check_video_iq and s3_prev_path:
                 _, _ = http.local_preview({"record": "stop"})
-                _wait_recording_finalized(http, "finished", timeout_sec=5.0)
+                _wait_recording_finalized(http, "finished", timeout_sec=DEFAULT_THRESHOLDS.max_finalize_wait_ms / 1000.0)
                 iq_guard.add("S3_LocalPreviewSatZoom", s3_prev_path)
             s3 = run_stage_snapshot(http)
             s3["zoom_http_max_ms"] = max(zoom_lats) if zoom_lats else 0.0
@@ -674,7 +676,7 @@ def main():
             time.sleep(0.4)
             if args.check_video_iq and s5_vid_prefix:
                 _, _ = http.video("stop")
-                _wait_recording_finalized(http, "dual-raw", timeout_sec=5.0)
+                _wait_recording_finalized(http, "dual-raw", timeout_sec=DEFAULT_THRESHOLDS.max_finalize_wait_ms / 1000.0)
                 iq_guard.add("S5_ThreeASyncToggle", s5_vid_prefix)
             report["feature_checks"]["three_a_matrix"] = (
                 r3_ae.get("mode") == "MASTER_SLAVE_AE"
@@ -735,7 +737,7 @@ def main():
             time.sleep(2.5)
             s9 = run_stage_snapshot(http)
             vid_stop, _ = http.video("stop")
-            _wait_recording_finalized(http, "dual-raw", timeout_sec=5.0)
+            _wait_recording_finalized(http, "dual-raw", timeout_sec=DEFAULT_THRESHOLDS.max_finalize_wait_ms / 1000.0)
             if args.check_video_iq and vid_prefix:
                 iq_guard.add("S9_NativeVideo", vid_prefix)
             else:
@@ -767,13 +769,13 @@ def main():
             try:
                 time.sleep(0.25)
                 perf = dbg.capture_perfetto_summary(
-                    duration_sec=4,
-                    trace_mask="0x81D4",
+                    duration_sec=DEFAULT_THRESHOLDS.timing_duration_sec,
+                    trace_mask=DEFAULT_THRESHOLDS.trace_mask_load_test,
                     tracebox_cpus=args.tracebox_cpus,
                 )
                 report["perfetto"] = perf
                 if perf.get("ok") and perf.get("rc") == 0 and perf.get("trace_file"):
-                    report["perfetto_strict"] = _run_perfetto_strict_gate(perf["trace_file"], gap_thresh_ms=22.0)
+                    report["perfetto_strict"] = _run_perfetto_strict_gate(perf["trace_file"], gap_thresh_ms=DEFAULT_THRESHOLDS.gap_thresh_ms)
                 else:
                     report["perfetto_strict"] = {
                         "rc": perf.get("rc", -1),
@@ -798,7 +800,7 @@ def main():
     report["delta_umd_drops"] = s10["umd_drops"] - u0
     report["delta_drq_stalls"] = s10["drq_stalls"] - stalls0
 
-    lp_all_ok, lp_stage_details = _check_local_preview_all_stages(report["stages"], min_fps=58.0)
+    lp_all_ok, lp_stage_details = _check_local_preview_all_stages(report["stages"], min_fps=DEFAULT_THRESHOLDS.min_steady_fps)
     report["local_preview_stage_audit"] = lp_stage_details
 
     s1_ram = s1["footprint"]["total_camera_rss_mb"]
@@ -820,10 +822,10 @@ def main():
 
     checks = {
         "single_wide_boot_and_cooldown": (s1["mode"] == "SINGLE_WIDE" and s10["mode"] == "SINGLE_WIDE"),
-        "zoom_http_non_blocking_lt_30ms": s3["zoom_http_max_ms"] < 30.0,
+        "zoom_http_non_blocking_lt_30ms": s3["zoom_http_max_ms"] < DEFAULT_THRESHOLDS.zoom_http_max_ms,
         "ram_rss_under_budget": (s1_ram < args.ram_budget_mb and s10_ram < args.ram_budget_mb),
         "ram_pss_under_budget": (s1_pss < args.ram_budget_mb and s10_pss < args.ram_budget_mb),
-        "wide_fps_near_60": (s1["wide_fps"] >= 58.0 and s10["wide_fps"] >= 58.0),
+        "wide_fps_near_60": (s1["wide_fps"] >= DEFAULT_THRESHOLDS.min_steady_fps and s10["wide_fps"] >= DEFAULT_THRESHOLDS.min_steady_fps),
         "zero_new_wide_drops": report["delta_wide_drops"] == 0,
         "zero_new_tele_drops": report["delta_tele_drops"] == 0,
         "zero_new_umd_drops": report["delta_umd_drops"] == 0,
@@ -844,7 +846,7 @@ def main():
             perf.get("ok") is True and perf.get("rc") == 0 and perf.get("format") == "pftrace"
         )
         checks["perfetto_strict_zero_gap"] = (pstrict.get("passed") is True)
-        checks["perfetto_local_preview_60fps"] = (perf.get("fps", {}).get("LocalPreview_Frame", 0.0) >= 58.0)
+        checks["perfetto_local_preview_60fps"] = (perf.get("fps", {}).get("LocalPreview_Frame", 0.0) >= DEFAULT_THRESHOLDS.min_steady_fps)
     if args.check_video_iq:
         checks["video_iq_clean"] = (report.get("video_iq", {}).get("status") == "PASS")
     report["checks"] = checks
