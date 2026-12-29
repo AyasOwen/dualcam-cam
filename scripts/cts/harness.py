@@ -93,20 +93,23 @@ class CtsContext:
     """Execution context passed to every atomic CTS stage."""
 
     thresholds: CtsThresholds = field(default_factory=lambda: DEFAULT_THRESHOLDS)
-    port: int = 8080
+    port: int = DEFAULT_THRESHOLDS.default_port
     base_url: str = ""
     dry_run: bool = False
-    skip_perfetto: bool = False
+    # Android Camera CTS principle: default Pass/Fail gates run WITHOUT Perfetto/tracebox;
+    # opt in via --with-trace for diagnostic capture (explicitly pinned to CPUs {0,4,5}).
+    with_trace: bool = False
+    tracebox_cpus: str = dbg.DEFAULT_TRACEBOX_CPUS
     keep_temp: bool = False
-    stress_cores: int = 3
-    record_mode: str = "finished"
-    record_pre_sec: float = 2.0
-    record_duration_sec: float = 4.0
-    record_post_sec: float = 2.0
+    stress_cores: int = DEFAULT_THRESHOLDS.default_stress_cores
+    record_mode: str = DEFAULT_THRESHOLDS.default_record_mode
+    record_pre_sec: float = DEFAULT_THRESHOLDS.record_pre_sec
+    record_duration_sec: float = DEFAULT_THRESHOLDS.record_duration_sec
+    record_post_sec: float = DEFAULT_THRESHOLDS.record_post_sec
     with_http_mjpeg: bool = False
-    timing_duration_sec: int = 4
-    zoom_cycles: int = 2
-    stress_duration_sec: float = 4.0
+    timing_duration_sec: int = DEFAULT_THRESHOLDS.timing_duration_sec
+    zoom_cycles: int = DEFAULT_THRESHOLDS.zoom_cycles
+    stress_duration_sec: float = DEFAULT_THRESHOLDS.stress_duration_sec
     output_dir: str = dbg.TRACE_DIR
     # Offline inputs (timing / iq_offline)
     trace_file: str = ""
@@ -116,6 +119,11 @@ class CtsContext:
     wide_nv12: str = ""
     tele_nv12: str = ""
     iq_keyframe_dir: str = ""
+
+    @property
+    def skip_perfetto(self) -> bool:
+        """Backward-compatible inverse view of with_trace (True by default)."""
+        return not bool(self.with_trace)
 
     def resolved_base_url(self) -> str:
         if self.base_url:
@@ -140,9 +148,13 @@ scan_umd_log_lines = dbg.scan_umd_log_lines
 check_tsc_sof_monotonicity = dbg.check_tsc_sof_monotonicity
 parse_trace_atrace = dbg.parse_trace_atrace
 analyze_frame_intervals = dbg.analyze_frame_intervals
+analyze_lightweight_frame_timestamps = dbg.analyze_lightweight_frame_timestamps
 analyze_recording_phase_gaps = dbg.analyze_recording_phase_gaps
 run_perfetto_strict_gate = dbg.run_perfetto_strict_gate
 capture_perfetto_summary = dbg.capture_perfetto_summary
+DEFAULT_TRACEBOX_CPUS = dbg.DEFAULT_TRACEBOX_CPUS
+build_tracebox_command = dbg.build_tracebox_command
+build_systrace_cmd = dbg.build_systrace_cmd
 verify_override_config_clean = dbg.verify_override_config_clean
 wait_for_power_mode = dbg.wait_for_power_mode
 wait_recording_finalized = dbg.wait_recording_finalized

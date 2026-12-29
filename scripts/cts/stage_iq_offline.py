@@ -25,7 +25,7 @@ def _count_nv12_frames(path: str) -> int:
         sys.path.insert(0, H.SCRIPTS_DIR)
     import cam_iq_video_analyzer as iq_an  # noqa: E402
 
-    w, h, _ = iq_an.infer_nv12_geometry(path, 0, 0, 60.0)
+    w, h, _ = iq_an.infer_nv12_geometry(path, 0, 0, H.DEFAULT_THRESHOLDS.target_fps)
     frame_bytes = w * h * 3 // 2
     return size_b // frame_bytes if frame_bytes > 0 else 0
 
@@ -249,8 +249,8 @@ def _compute_pair_frame_diff(
     wide_path: str,
     tele_path: str,
     frame_idx: int = 0,
-    fov_scale: float = 2.45,
-    tele_roi_frac: float = 0.70,
+    fov_scale: float = H.DEFAULT_THRESHOLDS.iq_dual_fov_scale,
+    tele_roi_frac: float = H.DEFAULT_THRESHOLDS.iq_tele_center_roi_frac,
 ) -> Dict[str, Any]:
     """Compute Wide vs Tele NV12 color/luma deltas on physically aligned central ROIs.
 
@@ -264,8 +264,8 @@ def _compute_pair_frame_diff(
         sys.path.insert(0, H.SCRIPTS_DIR)
     import cam_iq_video_analyzer as iq_an  # noqa: E402
 
-    ww, wh, _ = iq_an.infer_nv12_geometry(wide_path, 0, 0, 60.0)
-    tw, th, _ = iq_an.infer_nv12_geometry(tele_path, 0, 0, 60.0)
+    ww, wh, _ = iq_an.infer_nv12_geometry(wide_path, 0, 0, H.DEFAULT_THRESHOLDS.target_fps)
+    tw, th, _ = iq_an.infer_nv12_geometry(tele_path, 0, 0, H.DEFAULT_THRESHOLDS.target_fps)
     w_bytes = ww * wh * 3 // 2
     t_bytes = tw * th * 3 // 2
 
@@ -348,8 +348,8 @@ def _compute_pair_frame_diff(
 def _compute_first_frame_pair_diff(
     wide_path: str,
     tele_path: str,
-    fov_scale: float = 2.45,
-    tele_roi_frac: float = 0.70,
+    fov_scale: float = H.DEFAULT_THRESHOLDS.iq_dual_fov_scale,
+    tele_roi_frac: float = H.DEFAULT_THRESHOLDS.iq_tele_center_roi_frac,
 ) -> Dict[str, Any]:
     """Backward-compatible wrapper computing frame-0 Wide vs Tele center-FOV ROI deltas."""
     return _compute_pair_frame_diff(
@@ -437,7 +437,7 @@ def run_offline_nv12_analysis(
                     artifacts.append(item["png_path"])
 
     # 2. Dual-sensor raw (.nv12): prefix or explicit wide + tele
-    min_pair_frames = max(1, int(th.get("iq_min_pair_frames", 10)))
+    min_pair_frames = max(1, int(th.get("iq_min_pair_frames", H.DEFAULT_THRESHOLDS.iq_min_pair_frames)))
     pair_diff = None
     pair_compare_skipped = False
     skip_reason = ""
@@ -506,8 +506,8 @@ def run_offline_nv12_analysis(
 
         if has_enough_pair_frames:
             mid_idx = min(wide_frames, tele_frames) // 2
-            fov_scale = float(th.get("iq_dual_fov_scale", 2.45))
-            tele_roi_frac = float(th.get("iq_tele_center_roi_frac", 0.70))
+            fov_scale = float(th.get("iq_dual_fov_scale", H.DEFAULT_THRESHOLDS.iq_dual_fov_scale))
+            tele_roi_frac = float(th.get("iq_tele_center_roi_frac", H.DEFAULT_THRESHOLDS.iq_tele_center_roi_frac))
             pair_diff = _compute_pair_frame_diff(
                 w_path,
                 t_path,

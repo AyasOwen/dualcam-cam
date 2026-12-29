@@ -25,6 +25,7 @@ if SCRIPT_DIR not in sys.path:
 
 from cts import (  # noqa: E402
     CtsContext,
+    DEFAULT_THRESHOLDS,
     STAGE_ORDER,
     aggregate_suite_verdict,
     get_stage,
@@ -50,31 +51,45 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--output", default="", help="Optional output JSON report path")
     ap.add_argument("--output-dir", default=H.dbg.TRACE_DIR, help="Directory for stage sub-artifacts")
 
-    # Connection & threshold overrides (SSOT defaults in scripts/cts/thresholds.py)
-    ap.add_argument("--port", type=int, default=8080, help="HTTP server port (default: 8080)")
+    # Connection & threshold overrides (SSOT defaults in scripts/cam_thresholds.py)
+    ap.add_argument("--port", type=int, default=DEFAULT_THRESHOLDS.default_port, help=f"HTTP server port (default: {DEFAULT_THRESHOLDS.default_port})")
     ap.add_argument("--base-url", default="", help="Override HTTP base URL (default: http://127.0.0.1:<port>)")
     ap.add_argument("--thresholds-json", default="", help="Optional JSON file overriding CTS thresholds")
-    ap.add_argument("--budget-mb", type=float, default=None, help="Override ci_pss_budget_mb (default: 200.0)")
-    ap.add_argument("--max-stop-ms", type=float, default=None, help="Override max_stop_ms (default: 30.0)")
-    ap.add_argument("--gap-thresh-ms", type=float, default=None, help="Override gap_thresh_ms (default: 22.0)")
+    ap.add_argument("--budget-mb", type=float, default=None, help=f"Override ci_pss_budget_mb (default: {DEFAULT_THRESHOLDS.ci_pss_budget_mb})")
+    ap.add_argument("--max-stop-ms", type=float, default=None, help=f"Override max_stop_ms (default: {DEFAULT_THRESHOLDS.max_stop_ms})")
+    ap.add_argument("--gap-thresh-ms", type=float, default=None, help=f"Override gap_thresh_ms (default: {DEFAULT_THRESHOLDS.gap_thresh_ms})")
 
     # Execution tuning
-    ap.add_argument("--skip-perfetto", action="store_true", help="Skip Perfetto trace capture in live stages")
+    ap.add_argument(
+        "--with-trace",
+        action="store_true",
+        help="Enable optional Perfetto/tracebox diagnostic capture pinned to CPUs 0,4,5 (default: OFF)",
+    )
+    ap.add_argument(
+        "--tracebox-cpus",
+        default=H.DEFAULT_TRACEBOX_CPUS,
+        help=f"CPU affinity list for tracebox when --with-trace is set (default: {H.DEFAULT_TRACEBOX_CPUS})",
+    )
+    ap.add_argument(
+        "--skip-perfetto",
+        action="store_true",
+        help="Deprecated no-op (Perfetto/tracebox is now OFF by default; pass --with-trace to enable)",
+    )
     ap.add_argument("--keep-temp", action="store_true", help="Keep temporary recordings/artifacts instead of cleaning")
-    ap.add_argument("--stress-cores", type=int, default=3, help="CPU burn cores for stress_mem/recording (default: 3)")
+    ap.add_argument("--stress-cores", type=int, default=DEFAULT_THRESHOLDS.default_stress_cores, help=f"CPU burn cores for stress_mem/recording (default: {DEFAULT_THRESHOLDS.default_stress_cores})")
     ap.add_argument(
         "--record-mode",
         choices=("finished", "dual-raw", "both"),
         default=None,
         help="Recording mode for stage_recording (default: both when chaining recording->iq_offline, else finished)",
     )
-    ap.add_argument("--record-pre-sec", type=float, default=2.0, help="Pre-record baseline seconds (recording)")
-    ap.add_argument("--record-duration-sec", type=float, default=4.0, help="Active record seconds (recording)")
-    ap.add_argument("--record-post-sec", type=float, default=2.0, help="Post-record recovery seconds (recording)")
+    ap.add_argument("--record-pre-sec", type=float, default=DEFAULT_THRESHOLDS.record_pre_sec, help="Pre-record baseline seconds (recording)")
+    ap.add_argument("--record-duration-sec", type=float, default=DEFAULT_THRESHOLDS.record_duration_sec, help="Active record seconds (recording)")
+    ap.add_argument("--record-post-sec", type=float, default=DEFAULT_THRESHOLDS.record_post_sec, help="Post-record recovery seconds (recording)")
     ap.add_argument("--with-http-mjpeg", action="store_true", help="Enable concurrent HTTP MJPEG during recording")
-    ap.add_argument("--timing-duration-sec", type=int, default=4, help="Perfetto window seconds for timing")
-    ap.add_argument("--zoom-cycles", type=int, default=2, help="Rapid 1x<->8x switch cycles for zoom_sync")
-    ap.add_argument("--stress-duration-sec", type=float, default=4.0, help="Active stress seconds for stress_mem")
+    ap.add_argument("--timing-duration-sec", type=int, default=DEFAULT_THRESHOLDS.timing_duration_sec, help="Sampling window seconds for timing (lightweight or --with-trace)")
+    ap.add_argument("--zoom-cycles", type=int, default=DEFAULT_THRESHOLDS.zoom_cycles, help="Rapid 1x<->8x switch cycles for zoom_sync")
+    ap.add_argument("--stress-duration-sec", type=float, default=DEFAULT_THRESHOLDS.stress_duration_sec, help="Active stress seconds for stress_mem")
 
     # Offline inputs (timing / iq_offline)
     ap.add_argument("--trace-file", default="", help="Offline .pftrace/.json trace file for timing")
@@ -152,6 +167,7 @@ def run_selected_cases(selected: List[str], ctx: CtsContext) -> Dict[str, Any]:
         "verdict": aggregate_suite_verdict(case_results),
         "timestamp": H.utc_timestamp(),
         "dry_run": bool(ctx.dry_run),
+        "with_trace": bool(ctx.with_trace),
         "cases": case_results,
     }
 
@@ -219,14 +235,16 @@ def main(argv: Optional[List[str]] = None) -> int:
     ):
         resolved_record_mode = "both"
     else:
-        resolved_record_mode = "finished"
+        resolved_record_mode = DEFAULT_THRESHOLDS.default_record_mode
 
+    with_trace = bool(args.with_trace and not args.skip_perfetto)
     ctx = CtsContext(
         thresholds=thresholds,
         port=args.port,
         base_url=args.base_url,
         dry_run=bool(args.dry_run),
-        skip_perfetto=bool(args.skip_perfetto),
+        with_trace=with_trace,
+        tracebox_cpus=args.tracebox_cpus,
         keep_temp=bool(args.keep_temp),
         stress_cores=args.stress_cores,
         record_mode=resolved_record_mode,

@@ -45,8 +45,8 @@ def evaluate_stress_mem(
     if require_smaps_rollup:
         checks["smaps_rollup_verified"] = bool(summary.get("smaps_rollup_verified", False))
 
-    exp_cap_ms = float(th.get("exposure_cap_ms", 25.0))
-    exp_capped_floor = float(th.get("exposure_capped_min_fps", 28.0))
+    exp_cap_ms = float(th.get("exposure_cap_ms", H.DEFAULT_THRESHOLDS.exposure_cap_ms))
+    exp_capped_floor = float(th.get("exposure_capped_min_fps", H.DEFAULT_THRESHOLDS.exposure_capped_min_fps))
     min_steady_fps = float(th["min_steady_fps"])
     exposure_capped = False
     fps_cap_reason = ""
@@ -138,8 +138,8 @@ def run(ctx: H.CtsContext) -> Dict[str, Any]:
     memory_samples: List[Dict[str, Any]] = []
     settle_timeout_s = round(
         max(
-            float(th.get("zoom_settle_timeout_s", 7.5)),
-            float(th.get("zoom_hot_standby_cooldown_s", 5.5)) + 1.5,
+            float(th.get("zoom_settle_timeout_s", H.DEFAULT_THRESHOLDS.zoom_settle_timeout_s)),
+            float(th.get("zoom_hot_standby_cooldown_s", H.DEFAULT_THRESHOLDS.zoom_hot_standby_cooldown_s)) + H.DEFAULT_THRESHOLDS.zoom_settle_margin_s,
         ),
         2,
     )

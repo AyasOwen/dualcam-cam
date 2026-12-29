@@ -79,6 +79,7 @@ def normalize_record_verify_report(
     mem = report.get("memory_summary") or {}
     log_audit = report.get("umd_log_audit") or {}
     ta = report.get("tracks_analysis") or {}
+    lw = report.get("lightweight_timing") or {}
     ps = report.get("perfetto_strict") or {}
 
     stop_ms = float((events.get("record_stop") or {}).get("latency_ms", 9999.0))
@@ -104,14 +105,21 @@ def normalize_record_verify_report(
 
     passed = bool(checks) and all(bool(v) for v in checks.values())
     rec_outputs = extract_recorded_nv12_outputs(report)
+    trace_enabled = bool(report.get("trace_enabled", bool(tf or ps)))
+    timing_blk = ta if ta else lw
     metrics = {
-        "record_mode": report.get("record_mode", "finished"),
+        "record_mode": report.get("record_mode", H.DEFAULT_THRESHOLDS.default_record_mode),
+        "trace_enabled": trace_enabled,
+        "timing_source": "perfetto_tracebox" if ta else "lightweight",
         "start_latency_ms": round(start_ms, 2),
         "stop_latency_ms": round(stop_ms, 2),
         "record_finalized": events.get("record_finalized") or {},
         "phases": list(phase_windows.keys()) if phase_windows else list(EXPECTED_PHASES),
-        "max_gap_ms": ta.get("max_gap_ms", 0.0),
-        "thresh_violations": ta.get("thresh_violations", 0),
+        "max_gap_ms": timing_blk.get("max_gap_ms", 0.0),
+        "p99_ms": timing_blk.get("p99_ms", 0.0),
+        "gt_22ms": timing_blk.get("gt_22ms", 0),
+        "thresh_violations": timing_blk.get("thresh_violations", 0),
+        "lightweight_timing": lw,
         "perfetto_strict_passed": ps.get("passed") if ps else None,
         "memory_summary": mem,
         "delta_drops": report.get("delta_drops") or {},
@@ -158,6 +166,9 @@ def run(ctx: H.CtsContext) -> Dict[str, Any]:
                     "post": ctx.record_post_sec,
                 },
                 "stress_cores": ctx.stress_cores,
+                "with_trace": bool(ctx.with_trace),
+                "trace_mode": "perfetto_tracebox" if ctx.with_trace else "lightweight",
+                "tracebox_cpus": ctx.tracebox_cpus if ctx.with_trace else "",
                 "skip_perfetto": ctx.skip_perfetto,
                 "keep_recording": ctx.keep_temp,
             },
@@ -178,7 +189,9 @@ def run(ctx: H.CtsContext) -> Dict[str, Any]:
         record_pre_sec=ctx.record_pre_sec,
         record_duration_sec=ctx.record_duration_sec,
         record_post_sec=ctx.record_post_sec,
+        with_trace=bool(ctx.with_trace),
         skip_perfetto=ctx.skip_perfetto,
+        tracebox_cpus=ctx.tracebox_cpus,
         gap_thresh_ms=float(th["gap_thresh_ms"]),
         max_stop_ms=float(th["max_stop_ms"]),
         keep_recording=ctx.keep_temp,

@@ -29,6 +29,9 @@ import time
 import urllib.request
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, SCRIPT_DIR)
+from cam_thresholds import DEFAULT_THRESHOLDS  # noqa: E402
 DEFAULT_WORKTREE = os.path.abspath(os.path.join(SCRIPT_DIR, ".."))
 FALLBACK_UMD_LOG_DIR = "/home/aa/Camera/logs/umd"
 DEFAULT_HANDOFF_DIR = "/tmp/cam_handoff"
@@ -365,8 +368,8 @@ def parse_load_report_metrics(report_path: str) -> dict:
 
 def build_step_commands(
     worktree: str,
-    port: int = 8080,
-    budget_mb: float = 200.0,
+    port: int = DEFAULT_THRESHOLDS.default_port,
+    budget_mb: float = DEFAULT_THRESHOLDS.ci_pss_budget_mb,
     compare: str = "",
     skip_3core: bool = False,
     skip_5core: bool = False,
@@ -386,7 +389,7 @@ def build_step_commands(
             py,
             os.path.join(scripts_dir, "cam_load_test.py"),
             "--stress-cores",
-            "3",
+            str(DEFAULT_THRESHOLDS.qa_gate_load_3core),
             "--budget-mb",
             f"{budget_mb:g}",
             "--check-video-iq",
@@ -402,7 +405,7 @@ def build_step_commands(
             py,
             os.path.join(scripts_dir, "cam_load_test.py"),
             "--stress-cores",
-            "5",
+            str(DEFAULT_THRESHOLDS.qa_gate_load_5core),
             "--budget-mb",
             f"{budget_mb:g}",
         ]
@@ -437,7 +440,7 @@ def format_summary_lines(report: dict, report_path: str) -> list:
     log_counts = report.get("umd_log_scan", {}).get("counts", {})
     lines = [
         f"QA_GATE: {status} | report={report_path}",
-        f"Worktree: {report.get('worktree', '')} | fps={report.get('fps', 60)} budget<{report.get('budget_mb', 200)}MB | cfg_clean={report.get('config_restored_clean', False)}",
+        f"Worktree: {report.get('worktree', '')} | fps={report.get('fps', int(DEFAULT_THRESHOLDS.target_fps))} budget<{report.get('budget_mb', DEFAULT_THRESHOLDS.ci_pss_budget_mb)}MB | cfg_clean={report.get('config_restored_clean', False)}",
     ]
     for name in ("load_3core", "load_5core", "native_iq", "zoom_continuity"):
         st = steps.get(name)
@@ -526,7 +529,7 @@ def _port_open(port: int) -> bool:
         return s.connect_ex(("127.0.0.1", port)) == 0
 
 
-def _wait_http_ready(port: int, timeout_sec: float = 15.0) -> bool:
+def _wait_http_ready(port: int, timeout_sec: float = DEFAULT_THRESHOLDS.qa_gate_app_ready_timeout_s) -> bool:
     url = f"http://127.0.0.1:{port}/stats"
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     deadline = time.monotonic() + timeout_sec
@@ -554,7 +557,7 @@ def _latest_umd_log(worktree: str) -> str:
     return candidates[-1]
 
 
-def _run_step(name: str, cmd: list, cwd: str, timeout_sec: int = 300) -> dict:
+def _run_step(name: str, cmd: list, cwd: str, timeout_sec: int = DEFAULT_THRESHOLDS.qa_gate_step_timeout_s) -> dict:
     t0 = time.monotonic()
     try:
         res = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout_sec)
@@ -600,9 +603,9 @@ def _run_step(name: str, cmd: list, cwd: str, timeout_sec: int = 300) -> dict:
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="One-command Jetson Camera Full QA Gate Pipeline")
     ap.add_argument("--worktree", default=DEFAULT_WORKTREE, help="Target repo/worktree root (default: auto-detect)")
-    ap.add_argument("--fps", type=int, default=60, help="Target camera FPS (default: 60)")
-    ap.add_argument("--port", type=int, default=8080, help="HTTP server port (default: 8080)")
-    ap.add_argument("--budget-mb", type=float, default=200.0, help="RAM/PSS budget in MB (default: 200)")
+    ap.add_argument("--fps", type=int, default=int(DEFAULT_THRESHOLDS.target_fps), help=f"Target camera FPS (default: {int(DEFAULT_THRESHOLDS.target_fps)})")
+    ap.add_argument("--port", type=int, default=DEFAULT_THRESHOLDS.default_port, help=f"HTTP server port (default: {DEFAULT_THRESHOLDS.default_port})")
+    ap.add_argument("--budget-mb", type=float, default=DEFAULT_THRESHOLDS.ci_pss_budget_mb, help=f"RAM/PSS budget in MB (default: {DEFAULT_THRESHOLDS.ci_pss_budget_mb:g})")
     ap.add_argument("--compare", default="", help="Optional cam_load_test baseline JSON path")
     ap.add_argument("--skip-3core", action="store_true", help="Skip 3-core stress + video IQ audit")
     ap.add_argument("--skip-5core", action="store_true", help="Skip 5-core stress test")
@@ -671,8 +674,8 @@ def main(argv=None) -> int:
         app_log_fh = open(app_stdout_log, "w", encoding="utf-8")
         app_cmd = [app_bin, "--fps", str(args.fps), "--port", str(args.port), "--config", cfg_path]
         app_proc = subprocess.Popen(app_cmd, cwd=worktree, stdout=app_log_fh, stderr=subprocess.STDOUT)
-        if not _wait_http_ready(args.port, timeout_sec=15.0):
-            report["failures"].append("camera_preview_app failed to become ready on HTTP /stats within 15s")
+        if not _wait_http_ready(args.port, timeout_sec=DEFAULT_THRESHOLDS.qa_gate_app_ready_timeout_s):
+            report["failures"].append(f"camera_preview_app failed to become ready on HTTP /stats within {DEFAULT_THRESHOLDS.qa_gate_app_ready_timeout_s:g}s")
             raise RuntimeError("app startup timeout")
         time.sleep(1.0)
 
