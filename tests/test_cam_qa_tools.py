@@ -139,7 +139,7 @@ class TestCamQaGateHelpers(unittest.TestCase):
                 "status": "PASS",
                 "worktree": td,
                 "fps": 60,
-                "budget_mb": 250.0,
+                "budget_mb": 200.0,
                 "config_restored_clean": True,
                 "steps": {
                     "load_3core": {"passed": True, "duration_s": 42.1, "metrics": m},
@@ -160,6 +160,9 @@ class TestCamQaGateHelpers(unittest.TestCase):
         )
         names = [n for n, _ in cmds]
         self.assertEqual(names, ["load_5core", "zoom_continuity"])
+        load_5_cmd = cmds[0][1]
+        self.assertIn("--budget-mb", load_5_cmd)
+        self.assertEqual(load_5_cmd[load_5_cmd.index("--budget-mb") + 1], "200")
 
     def test_umd_lifecycle_timeline_filters_heartbeats_and_keeps_init_transitions_anomalies(self):
         lines = [
@@ -215,7 +218,7 @@ class TestCamQaGateHelpers(unittest.TestCase):
                 "status": "PASS",
                 "worktree": td,
                 "fps": 60,
-                "budget_mb": 250.0,
+                "budget_mb": 200.0,
                 "config_restored_clean": True,
                 "umd_log_file": os.path.join(td, "cam_umd_test.log"),
                 "steps": {
@@ -592,8 +595,16 @@ class TestRecordVerifyHelpers(unittest.TestCase):
             text=True,
             check=True,
         )
-        for flag in ("--record-verify", "--record-mode", "--max-stop-ms", "--gap-thresh-ms"):
+        for flag in ("--record-verify", "--record-mode", "--max-stop-ms", "--gap-thresh-ms", "(default: 200)"):
             self.assertIn(flag, res.stdout)
+
+        res_gate = subprocess.run(
+            [sys.executable, os.path.join(SCRIPTS_DIR, "cam_qa_gate.py"), "--help"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertIn("(default: 200)", res_gate.stdout)
 
 
 if __name__ == "__main__":

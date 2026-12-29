@@ -4,7 +4,7 @@ Repeatable 10-Stage Full-Feature Load Test & Footprint Regression Harness.
 
 Built on scripts/cam_debug_lib.py. Executes ALL camera features under configurable
 CPU stress (--stress-cores 3) + live concurrent MJPEG preview (/stream/main):
-  S1  Single-Wide idle baseline (60fps, <250MB RAM, 0 drops)
+  S1  Single-Wide idle baseline (60fps, <200MB RAM, 0 drops)
   S2  Concurrent MJPEG stream + /reload-config hot-reload
   S3  SAT Zoom progressive sweep (1x->12x) + rapid 12x<->1x drag
   S4  Main Camera pinning (/main-cam) & explicit /mode switches
@@ -499,8 +499,8 @@ def _run_video_iq_audit(recorded_clips: list, keyframe_root: str) -> dict:
 def main():
     ap = argparse.ArgumentParser(description="10-Stage Full-Feature Camera Load Test Harness")
     ap.add_argument("--stress-cores", type=int, default=3, help="Background CPU burn cores")
-    ap.add_argument("--ram-budget-mb", "--budget-mb", dest="ram_budget_mb", type=float, default=250.0,
-                    help="Total Camera RSS/PSS SLA (MB)")
+    ap.add_argument("--ram-budget-mb", "--budget-mb", dest="ram_budget_mb", type=float, default=200.0,
+                    help="Total Camera RSS/PSS SLA in MB (default: 200)")
     ap.add_argument("--no-mjpeg", action="store_true", help="Deprecated no-op (HTTP MJPEG is now off by default)")
     ap.add_argument("--with-http-mjpeg", action="store_true", help="Enable optional concurrent HTTP /stream/main MJPEG client")
     ap.add_argument("--save-baseline", default="", help="Optional path to save JSON baseline")

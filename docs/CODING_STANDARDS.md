@@ -8,15 +8,15 @@
 
 - **目录隔离**：所有代码、配置、脚本与文档严格限定在 `/home/aa/Camera` 内，严禁修改 `~/` 下其他目录。
 - **可逆系统安装**：内核 `.ko`、`/boot/*.dtbo`、`/boot/extlinux/extlinux.conf` 变更必须收口到 `driver/scripts/install.sh` 与 `driver/scripts/uninstall.sh`，先备份 `.orig.bak`，支持 `--check` / `--dry-run`，绝不擅自 `reboot`。
-- **分层链路**：`driver/`（`nv_imx219.ko` + DTBO，GNU Make Kbuild）→ `driver/sync/`（`libcam_kmd_sync.so`）→ `umd/cam_core/`（`libcam_core.so`）→ `umd/cam_chi/`（`libcam_chi.so`）→ `apps/preview_app/`（`camera_preview_app` 薄壳）。
+- **分层链路**：`driver/`（`nv_imx219.ko`+DTBO，GNU Make Kbuild）→ `driver/sync/`（`libcam_kmd_sync.so`）→ `umd/cam_core/`（`libcam_core.so`）→ `umd/cam_chi/`（`libcam_chi.so`）→ `cam_sdk/`（`libcam_sdk.so`，纯 C11 ABI `common/include/cam_sdk.h`、`libcam_sdk.map` 17 符号、定长零拷贝 NV12 借用池与异步 `StopRecording`）→ `apps/preview_app/`（薄壳）。
 
 ---
 
 ## 2. 六边形架构与依赖方向（只允许由外向内）
 
-1. `umd/cam_core/include/cam_core/domain/` 与 `umd/cam_chi/` **严禁 `#include` 任何 OS、socket、GStreamer、Argus 或 sysfs 头文件**。
-2. 所有硬件/外部 I/O 能力必须先在 `umd/cam_core/include/cam_core/ports/` 定义纯虚接口（`ICameraSource`、`IConfigProvider`、`IKmdControl`、`IFrameComposer`），再在 `umd/cam_core/src/` 实现。
-3. 依赖注入统一在 `apps/preview_app/src/main.cpp` 完成；UMD/App/Tests 统一通过 `cmake -G Ninja -S . -B build && cmake --build build -j4` 构建（GNU Make 仅用于 `driver/` Kbuild）。
+1. `umd/cam_core/include/cam_core/domain/` 与 `umd/cam_chi/` **严禁 `#include` OS/socket/GStreamer/Argus/sysfs 头文件**；`common/include/cam_sdk.h` 保持纯 C11（仅 `<stddef.h>`/`<stdint.h>`），由 `tests/test_cam_sdk_c11.c`（`-Werror`）与 `test_cam_sdk_integration.cpp` 守护。
+2. 硬件/外部 I/O 先在 `umd/cam_core/include/cam_core/ports/` 定义纯虚接口（`ICameraSource`/`IConfigProvider`/`IKmdControl`/`IFrameComposer`），再在 `umd/cam_core/src/` 实现。
+3. 依赖注入集中于 `apps/preview_app/src/main.cpp` 与 `cam_sdk/src/cam_sdk_instance.cpp`；UMD/SDK/App/Tests 统一 Ninja 构建（GNU Make 仅用于 `driver/` Kbuild）；6 阶段模块化 CTS 入口为 `scripts/cts_runner.py`（`scripts/cts/`）。
 4. 通用精简/反 AI-Slop 与 Self-Diff 纪律遵循 `aya-eng`；本项目热路径严禁逐像素加锁、堆分配或大结构体拷贝，场景未命中返回 `CAM_RESULT_SCENE_NOT_MATCHED`。内存度量口径与实机基线见 [docs/PERF_BASELINE.md](PERF_BASELINE.md)。
 
 ---
@@ -44,7 +44,7 @@
 ### 3.3 CamX `NodeFactory` / `PipelineTopology` 与 `DRQ 3.0` `Seq1`/`Seq2` 调度规范（3A / EIS / OIS / AI 统一契约）
 - **`NodeFactory` + `PipelineTopology` 统一入口（严禁每帧硬编码）**：所有算法与管线功能（含 `Hal3ResultJoinNode` 及未来 **`EisNode`** / **`OisNode`** / AI 节点）必须实现 `cam::core::ICamNode`（`umd/cam_core/include/cam_core/cam_node.hpp`），在初始化期一次性注册进 `NodeFactory` 并以声明式 `TopologyNodeSpec` 构建 `PipelineTopology`（`DualCameraService::InitNodeFactoryAndTopology()`，通过 `enabled_fn` 按帧裁剪双摄或限频节点）。`DualCameraService::ProcessResult()` 只允许统一调用 `pipeline_topology_.SubmitRequest(...)`，**严禁**在 `ProcessResult()` 中每帧硬编码节点编排或堆砌匿名 lambda。
 - **`PropertyBus` 与 `CheckDependenciesMet()`**：Node 间通过强类型 `PropertyId` 读写单帧瞬态（`req_props`）与跨帧 Sticky（`sticky_props`）属性；DRQ 在 `CheckDependenciesMet()` 中同时校验 `wait_fences` 与 `required_properties`。
-- **4 级共享优先级池 + 重节点 `Seq1`/`Seq2` 拆分**：DRQ 3.0 采用 4 线程共享优先级队列（`CRITICAL > NORMAL > LOW > BACKGROUND`，绑定 `{0,1,4,5}`，`max_concurrent_background = 1`，`SCHED_FIFO` + `RLIMIT_NICE` 回退）。重节点通过 `HasSeq2() = true` 拆为 `Execute()`（`Seq1`）与 `ExecuteSeq2()`（`Seq2`，优先级 `Seq2Priority()` 默认 `LowerPriority()`），`Seq1` 完成即 Signal 对应 Fence 并重入队 `Seq2` 放行同帧下游并行：
+- **4 级共享优先级池、6 核亲和隔离与重节点 `Seq1`/`Seq2` 拆分**：DRQ 3.0 采用 4 线程共享优先级队列（`CRITICAL > NORMAL > LOW > BACKGROUND`，`max_concurrent_background = 1`，`SCHED_FIFO` + `RLIMIT_NICE` 回退）。6 核亲和（`thread_affinity.hpp`/`.cpp`）：传感器 `CAM0_Wide_KMD`/`CAM1_Tele_KMD` `{2}/{3}`、`CHI_PrevRender={1}`、`DRQ_Worker0..3={0,4,5}`（`BACKGROUND` 收窄 `SCHED_OTHER+{4,5}`）、后台拍照/录影 `{4,5}`、其余非 KMD `{0,1,4,5}`。重节点通过 `HasSeq2() = true` 拆为 `Execute()`（`Seq1`）与 `ExecuteSeq2()`（`Seq2`，优先级默认 `LowerPriority()`），`Seq1` 完成即 Signal Fence 放行下游并行：
   - `SceneAnalysisNode`（`CRITICAL -> NORMAL`）：`Seq1` 32x18 快速屏检 + Overlay 快照放行 `StreamDispatch`；`Seq2` 160x90 全直方图/眩光 BFS/滞回 FSM。
   - `AeSyncNode`（`NORMAL -> LOW`）：`Seq1` 重叠区 YUV + AE 决策；`Seq2` AWB/CCM 耦合、色度闭环微调与阻尼平滑。
   - `ZoomSatAlignNode`（`NORMAL -> BACKGROUND`，`IsSeq2Detached() = true`）：`Seq1` `<0.25ms` 拷贝 36KB 灰度 ROI 后立即释放 DMA-BUF；`Seq2` 后台独立执行 ORB+KNN+RANSAC 并写入 Sticky `PropertyBus`，绝不阻塞 60Hz `Hal3ResultJoin`。
@@ -56,11 +56,11 @@
 
 ## 4. 二维正交独热位掩码与 Perfetto Trace 规范
 
-### 4.1 独热位掩码（集中于 `common/include/cam_logmask.h`）
-- 禁止在业务代码中散落自定义日志魔数；新增模块先在 `common/include/cam_logmask.h` 分配独热位并同步更新 `UmdLogGroupName()` / `TraceGroupName()`：
-  - `kmdLogMask`：`ERR | PROBE | POWER | I2C | MODE | STREAM | EXPOSURE | GAIN | SYNC`
-  - `umdLogMask`（L1 关键事件与 HAL3 周期摘要）与 `umdVerboseMask`（L2 逐帧细节，正交复用同一位表）：`STATUS | AE | STREAM | CONFIG | ZOOM | EIS | AI | PERF | SYNC | BUFQ | FENCE | POWER | PIPELINE | DRQ | HAL3 | 3A_SYNC | SCENE | GLARE | CAPTURE | LSC | MEM`
-  - `traceMask`：骨架位 `FRAME_PIPE | SYNC | PIPELINE | DRQ | HAL3`（组合宏 `TRACE_MASK_SKELETON = 0x01D4`）、常规模块位 `KMD_ENTRY | UMD_ENTRY | HTTP_IO | 3A | ZOOM | SCENE | GLARE | CAPTURE | LSC | MEM`，以及重度按需子阶段位 `FENCE | DRQ_DETAIL | 3A_DETAIL | SAT_DETAIL | SCENE_DETAIL`（组合宏 `TRACE_MASK_DETAIL_ALL = 0x000F0020`）。
+### 4.1 独热位掩码（唯一真源：`common/include/cam_logmask.h`）
+- 严禁业务代码散落日志魔数；完整位表以 `common/include/cam_logmask.h` 为唯一真源（新增位须同步 `UmdLogGroupName()` / `TraceGroupName()`）：
+  - `kmdLogMask`：`bit0..8`（`KMD_LOG_ALL=0x01FF`，默认 `0x0037`）。
+  - `umdLogMask`（L1）/ `umdVerboseMask`（L2 复用）：`bit0..21`（`UMD_LOG_ALL=0x3FFFFF`，默认 `0xDD91D` / `0`）；含按需节点级队列/池诊断位 `UMD_LOG_BUFQ_DIAG=(1U<<21)`（`0x200000`）。
+  - `traceMask`：`bit0..20`（`TRACE_MASK_ALL=0x001FFFFF`，默认 `0x0000`）：骨架 `TRACE_MASK_SKELETON=0x01D4`、重度子阶段 `TRACE_MASK_DETAIL_ALL=0x000F0020`，以及独立按需位 `TRACE_MASK_BUFQ_DIAG=(1U<<20)`（`0x100000`，不并入 `SKELETON`/`DETAIL_ALL`）。
 
 ### 4.2 外部热重载配置（`config/cam_override_settings.txt`）
 - 支持 `key=val;` 与逐行两种写法（`#` 注释、十六进制/十进制/布尔/枚举）。
@@ -69,4 +69,4 @@
 ### 4.3 离线分离落盘与正交采样契约
 - **严格分目录落盘（默认不刷终端）**：KMD -> `logs/kmd/`（`scripts/cam_diag.sh grab-kmd`），UMD -> `logs/umd/cam_umd_*.log`（10MB 轮转，仅 `--console-log` 回显），Trace -> `logs/trace/`。
 - **Perfetto 双模抓取与分级开关（防 60fps 丢帧红线）**：关键函数/异步 Span 使用 `CAM_TRACE_SCOPE` / `CAM_TRACE_ASYNC_*` / `CAM_TRACE_COUNTER`，传感器出帧统一发射 `0 -> frame_seq -> 0` 竖针脉冲，DRQ 发射 `DRQ::(Exec|SchedDelay|WaitDep)[Node::Seq;req=...;blocker=...]` 供 `scripts/cam_trace_analyzer.py` 还原阻塞链。优先 `scripts/cam_diag.sh systrace [sec] [mask]`（`tools/tracebox` + `config/perfetto_camera.pbtx` -> `.pftrace`；无 `trace_marker` 权限时自动降级 `.json`）。
-- **Trace/Log Mask 分级使用纪律**：过重的 Trace 打点或逐帧日志开销会直接触发 60fps 丢帧。常态运行保持 `traceMask=0x0000`、`umdVerboseMask=0x00000`；排障默认仅开启轻量骨架 `TRACE_MASK_SKELETON`（`0x01D4`），仅在定位特定子系统瓶颈时**单独按需点开** `TRACE_MASK_DETAIL_ALL` 中的对应子阶段位（`DRQ_DETAIL` / `3A_DETAIL` / `SAT_DETAIL` / `SCENE_DETAIL` / `FENCE`），**严禁一次性全开 `umdVerboseMask` + `traceMask`**，用完立即恢复 `config/cam_override_settings.txt`。公共 Trace/Log/热重载/内存采样统一封装于 `scripts/cam_debug_lib.py`；回归验收与基线刷新规则见 [docs/PERF_BASELINE.md](PERF_BASELINE.md)。
+- **Trace/Log Mask 分级纪律**：常态保持 `traceMask=0x0000`、`umdVerboseMask=0x00000`；排障默认仅开 `TRACE_MASK_SKELETON`（`0x01D4`），按需单独点开 `TRACE_MASK_DETAIL_ALL` 子位或 `TRACE_MASK_BUFQ_DIAG` / `UMD_LOG_BUFQ_DIAG`，**严禁一次性全开**，用完恢复 `config/cam_override_settings.txt`。公共工具见 `scripts/cam_debug_lib.py`，验收规则见 [docs/PERF_BASELINE.md](PERF_BASELINE.md)。
