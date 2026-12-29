@@ -97,7 +97,12 @@ CamResult PhotoCaptureService::Stop() {
     work_mertens_.Release();
     {
         std::lock_guard<std::mutex> lock(zsl_mtx_);
-        zsl_ring_.clear();
+        while (!zsl_ring_.empty()) {
+            zsl_ring_.pop_front();
+            if (frame_holder_diag_) {
+                frame_holder_diag_->ReleaseByTag("ZslRing");
+            }
+        }
     }
     return CAM_RESULT_SUCCESS;
 }
@@ -115,14 +120,25 @@ void PhotoCaptureService::PushZslFrame(const std::shared_ptr<domain::SyncedDualF
     if (!frame) return;
     std::lock_guard<std::mutex> lock(zsl_mtx_);
     zsl_ring_.push_back(frame);
+    if (frame_holder_diag_) {
+        frame_holder_diag_->AcquireByTag("ZslRing");
+    }
     while (zsl_ring_.size() > kZslHistoryDepth) {
         zsl_ring_.pop_front();
+        if (frame_holder_diag_) {
+            frame_holder_diag_->ReleaseByTag("ZslRing");
+        }
     }
 }
 
 void PhotoCaptureService::ClearZsl() {
     std::lock_guard<std::mutex> lock(zsl_mtx_);
-    zsl_ring_.clear();
+    while (!zsl_ring_.empty()) {
+        zsl_ring_.pop_front();
+        if (frame_holder_diag_) {
+            frame_holder_diag_->ReleaseByTag("ZslRing");
+        }
+    }
 }
 
 void PhotoCaptureService::ReleaseIdleScratch() noexcept {
@@ -644,6 +660,8 @@ CamResult PhotoCaptureService::TriggerCapture(domain::PhotoMode requested_mode,
         return CAM_RESULT_SUCCESS;
     }
 
+    const bool diag_on = core::IsBufqDiagLogEnabled();
+    const uint64_t wait_t0 = diag_on ? SteadyNowUs() : 0ULL;
     std::unique_lock<std::mutex> lock(job_mtx_);
     const bool finished = done_cv_.wait_for(lock, std::chrono::milliseconds(3000), [this, cap_id]() {
         return (!has_pending_job_ && !job_in_progress_ && last_status_.capture_id == cap_id) ||
@@ -651,6 +669,19 @@ CamResult PhotoCaptureService::TriggerCapture(domain::PhotoMode requested_mode,
     });
     out_status = last_status_;
     if (!finished) {
+        lock.unlock();
+        if (diag_on) {
+            const uint64_t waited_us = SteadyNowUs() - wait_t0;
+            if (frame_holder_diag_) {
+                frame_holder_diag_->LogLockTimeout(
+                    "PhotoCapture", "PhotoCapture::done_cv", 3000U, waited_us,
+                    "CHI_PhotoWorker", "CV_WAIT_TIMEOUT");
+            } else {
+                UMD_LOG(UMD_LOG_BUFQ_DIAG,
+                        "[BUFQ_LOCK_TIMEOUT] pool=ZslRing node=PhotoCapture lock=PhotoCapture::done_cv owner=CHI_PhotoWorker timeout_ms=3000 waited_us=%llu reason=CV_WAIT_TIMEOUT",
+                        static_cast<unsigned long long>(waited_us));
+            }
+        }
         return CAM_RESULT_E_TIMEOUT;
     }
     return out_status.status;

@@ -12,6 +12,7 @@
 #include <utility>
 #include <vector>
 
+#include "cam_core/bufq_diag.hpp"
 #include "cam_core/thread_affinity.hpp"
 #include "cam_logger.hpp"
 #include "cam_result.h"
@@ -77,6 +78,8 @@ public:
 
     CamResult Wait(uint32_t timeout_ms) {
         CAM_TRACE_SCOPE_FMT(TRACE_MASK_FENCE, "CamFence::Wait[%s]", tag_.c_str());
+        const bool diag_on = IsBufqDiagLogEnabled();
+        const uint64_t wait_t0 = diag_on ? SteadyNowUs() : 0ULL;
         std::unique_lock<std::mutex> lock(mtx_);
         if (!signaled_) {
             const bool ok = cv_.wait_for(
@@ -85,6 +88,12 @@ public:
             if (!ok) {
                 UMD_LOG(UMD_LOG_FENCE, "timeout waiting fence[%llu:%s] (%u ms)",
                         static_cast<unsigned long long>(fence_id_), tag_.c_str(), timeout_ms);
+                if (diag_on) {
+                    const uint64_t waited_us = SteadyNowUs() - wait_t0;
+                    UMD_LOG(UMD_LOG_BUFQ_DIAG,
+                            "[BUFQ_LOCK_TIMEOUT] pool=CamFence node=%s lock=CamFence::Wait owner=upstream_fence timeout_ms=%u waited_us=%llu reason=FENCE_WAIT_TIMEOUT",
+                            tag_.c_str(), timeout_ms, static_cast<unsigned long long>(waited_us));
+                }
                 return CAM_RESULT_E_TIMEOUT;
             }
         }
@@ -165,35 +174,65 @@ template <typename T>
 class BufferQueue {
 public:
     explicit BufferQueue(size_t capacity = 4, std::string name = "bufq")
-        : capacity_(capacity > 0 ? capacity : 1), name_(std::move(name)) {}
+        : capacity_(capacity > 0 ? capacity : 1),
+          name_(std::move(name)),
+          diag_(name_, capacity_, false) {}
 
-    CamResult PushDropOldest(T&& item, bool* out_dropped_oldest = nullptr) {
+    CamResult PushDropOldest(T&& item,
+                             bool* out_dropped_oldest = nullptr,
+                             const char* producer_tag = "producer") {
         bool dropped = false;
+        size_t queued_after = 0U;
+        uint64_t total_drops = 0ULL;
         {
             std::lock_guard<std::mutex> lock(mtx_);
             if (closed_) return CAM_RESULT_E_NOT_READY;
             if (queue_.size() >= capacity_) {
                 queue_.pop_front();
-                ++drop_count_;
+                total_drops = drop_count_.fetch_add(1ULL, std::memory_order_relaxed) + 1ULL;
                 dropped = true;
             }
             queue_.push_back(std::move(item));
+            queued_after = queue_.size();
         }
         if (dropped) {
             UMD_LOG(UMD_LOG_BUFQ, "[%s] consumer slow -> dropped oldest frame (total_drops=%llu)",
-                    name_.c_str(), static_cast<unsigned long long>(drop_count_.load()));
+                    name_.c_str(), static_cast<unsigned long long>(total_drops));
+            if (IsBufqDiagEnabled()) {
+                diag_.LogNoBufferDrop(
+                    producer_tag, "NO_AVAILABLE_BUFFER",
+                    (capacity_ > queued_after) ? (capacity_ - queued_after) : 0U,
+                    queued_after + diag_.InFlight(),
+                    total_drops);
+            }
         }
         if (out_dropped_oldest) *out_dropped_oldest = dropped;
         cv_.notify_one();
         return CAM_RESULT_SUCCESS;
     }
 
-    CamResult PopWait(T& out_item, uint32_t timeout_ms) {
+    CamResult PopWait(T& out_item,
+                      uint32_t timeout_ms,
+                      const char* consumer_tag = "consumer") {
+        const bool diag_on = IsBufqDiagLogEnabled();
+        const uint64_t t0 = diag_on ? BufferPoolDiagTracker::SteadyNowUs() : 0ULL;
         std::unique_lock<std::mutex> lock(mtx_);
         const bool ok = cv_.wait_for(
             lock, std::chrono::milliseconds(timeout_ms),
             [this]() { return !queue_.empty() || closed_; });
-        if (!ok) return CAM_RESULT_E_TIMEOUT;
+        if (!ok) {
+            const size_t q_sz = queue_.size();
+            lock.unlock();
+            if (diag_on) {
+                const uint64_t waited_us = BufferPoolDiagTracker::SteadyNowUs() - t0;
+                diag_.LogLockTimeout(
+                    consumer_tag, "BufferQueue::PopWait_cv", timeout_ms, waited_us,
+                    nullptr, "CV_WAIT_TIMEOUT",
+                    (capacity_ > q_sz) ? (capacity_ - q_sz) : 0U,
+                    q_sz + diag_.InFlight());
+            }
+            return CAM_RESULT_E_TIMEOUT;
+        }
         if (queue_.empty()) return CAM_RESULT_E_NOT_READY;
         out_item = std::move(queue_.front());
         queue_.pop_front();
@@ -235,10 +274,20 @@ public:
 
     uint64_t DropCount() const noexcept { return drop_count_.load(std::memory_order_relaxed); }
 
+    size_t Capacity() const noexcept { return capacity_; }
+
     size_t Size() const {
         std::lock_guard<std::mutex> lock(mtx_);
         return queue_.size();
     }
+
+    size_t Available() const {
+        std::lock_guard<std::mutex> lock(mtx_);
+        return (capacity_ > queue_.size()) ? (capacity_ - queue_.size()) : 0U;
+    }
+
+    BufferPoolDiagTracker& DiagTracker() noexcept { return diag_; }
+    const BufferPoolDiagTracker& DiagTracker() const noexcept { return diag_; }
 
 private:
     size_t capacity_;
@@ -248,6 +297,7 @@ private:
     std::deque<T> queue_;
     bool closed_{false};
     std::atomic<uint64_t> drop_count_{0};
+    BufferPoolDiagTracker diag_;
 };
 
 /**
@@ -268,7 +318,8 @@ public:
     };
 
     explicit ByteBufferPool(size_t max_buffers = 24, size_t prealloc_bytes = 0)
-        : max_buffers_(max_buffers > 0 ? max_buffers : 16) {
+        : max_buffers_(max_buffers > 0 ? max_buffers : 16),
+          diag_("ByteBufferPool", max_buffers_, true) {
         if (prealloc_bytes > 0) {
             Prewarm(max_buffers_ / 2 > 0 ? max_buffers_ / 2 : 1, prealloc_bytes);
         }
@@ -288,8 +339,11 @@ public:
         }
     }
 
-    std::vector<uint8_t> Acquire(size_t min_bytes) {
+    std::vector<uint8_t> Acquire(size_t min_bytes, const char* holder_tag = "FrameSync") {
         std::vector<uint8_t> buf;
+        bool missed = false;
+        size_t pooled_after = 0U;
+        uint64_t total_misses = 0ULL;
         {
             std::lock_guard<std::mutex> lock(mtx_);
             used_ = true;
@@ -299,7 +353,10 @@ public:
                 ++hits_;
             } else {
                 ++misses_;
+                missed = true;
+                total_misses = misses_;
             }
+            pooled_after = pool_.size();
             if (buf.capacity() < min_bytes) {
                 UnpinBufferLocked(buf);
                 buf.reserve(min_bytes);
@@ -309,11 +366,20 @@ public:
                 buf.resize(min_bytes);
             }
         }
+        if (IsBufqDiagEnabled()) {
+            diag_.AcquireByTag(holder_tag);
+            if (missed) {
+                diag_.LogNoBufferDrop(
+                    holder_tag, "POOL_MISS_OVERFLOW_ALLOC",
+                    pooled_after, diag_.InFlight(), total_misses);
+            }
+        }
         return buf;
     }
 
-    void Release(std::vector<uint8_t>&& buf) {
+    void Release(std::vector<uint8_t>&& buf, const char* holder_tag = "FrameSync") {
         if (buf.capacity() == 0) return;
+        diag_.ReleaseByTag(holder_tag);
         std::lock_guard<std::mutex> lock(mtx_);
         // Only pool buffers when this pool is actively used via Prewarm()/Acquire() and has room.
         // Otherwise unlock and free heap capacity immediately so zero-copy sources never retain
@@ -341,6 +407,9 @@ public:
         std::lock_guard<std::mutex> lock(mtx_);
         return Stats{pool_.size(), max_buffers_, hits_, misses_, returns_};
     }
+
+    BufferPoolDiagTracker& DiagTracker() noexcept { return diag_; }
+    const BufferPoolDiagTracker& DiagTracker() const noexcept { return diag_; }
 
 private:
     void PinBufferLocked(std::vector<uint8_t>& buf) noexcept {
@@ -377,6 +446,7 @@ private:
     uint64_t hits_{0};
     uint64_t misses_{0};
     uint64_t returns_{0};
+    BufferPoolDiagTracker diag_;
 };
 
 }  // namespace cam::core

@@ -9616,6 +9616,279 @@ int main() {
         }
     }
 
+    // 68. Item 24: Per-Node BufferQ/Pool Diagnostics & Independent UMD_LOG_BUFQ_DIAG / TRACE_MASK_BUFQ_DIAG
+    {
+        // 68a. Independent opt-in Mask contract & TxtConfigProvider parsing
+        REQUIRE(UMD_LOG_BUFQ_DIAG == (1U << 21));
+        REQUIRE(TRACE_MASK_BUFQ_DIAG == (1U << 20));
+        REQUIRE(std::string(UmdLogGroupName(UMD_LOG_BUFQ_DIAG)) == "BUFQ_DIAG");
+        REQUIRE(std::string(TraceGroupName(TRACE_MASK_BUFQ_DIAG)) == "BUFQ_DIAG");
+        REQUIRE((UMD_LOG_DEFAULT & UMD_LOG_BUFQ_DIAG) == 0U);
+        REQUIRE((UMD_LOG_ALL & UMD_LOG_BUFQ_DIAG) == UMD_LOG_BUFQ_DIAG);
+        REQUIRE((TRACE_MASK_SKELETON & TRACE_MASK_BUFQ_DIAG) == 0U);
+        REQUIRE((TRACE_MASK_DETAIL_ALL & TRACE_MASK_BUFQ_DIAG) == 0U);
+        REQUIRE((TRACE_MASK_ALL & TRACE_MASK_BUFQ_DIAG) == TRACE_MASK_BUFQ_DIAG);
+
+        cam::domain::OverrideSettings cfg24{};
+        REQUIRE(CAM_SUCCEEDED(cam::adapters::outbound::TxtConfigProvider::ParseContent(
+            "umdLogMask=0x200000;traceMask=0x100000;", cfg24)));
+        REQUIRE(cfg24.umd_log_mask == UMD_LOG_BUFQ_DIAG);
+        REQUIRE(cfg24.trace_mask == TRACE_MASK_BUFQ_DIAG);
+
+        auto& lm = cam::LogManager::Instance();
+        const uint32_t prev_umd = lm.GetUmdMask();
+        const uint32_t prev_trace = lm.GetTraceMask();
+        std::error_code ec;
+
+        // 68b. Mask OFF silence & zero-overhead fast path (0 [BUFQ_DIAG] log lines, 0 tracking)
+        {
+            const std::string dir_off = "/tmp/cam_test_item24_mask_off";
+            std::filesystem::remove_all(dir_off, ec);
+            REQUIRE(CAM_SUCCEEDED(lm.InitFileLogging(dir_off, false)));
+            lm.SetUmdMask(UMD_LOG_DEFAULT);
+            lm.SetTraceMask(TRACE_MASK_NONE);
+            REQUIRE(!cam::core::IsBufqDiagEnabled());
+            const std::string log_path = lm.GetUmdLogPath();
+
+            cam::core::BufferPoolDiagTracker off_tracker("TestSilentPool", 4U, false);
+            {
+                cam::core::BufferPoolDiagTracker::ScopedHold h(&off_tracker, "SceneAnalysis");
+                REQUIRE(!h.Active());
+                REQUIRE(off_tracker.InFlight() == 0U);
+                REQUIRE(off_tracker.Available() == 4U);
+                off_tracker.LogNoBufferDrop("VideoStream", "NO_AVAILABLE_BUFFER");
+                off_tracker.LogHolderState("CHI_ResultPipe");
+                off_tracker.LogLockTimeout("AeSync", "biz_mtx", 10U, 10000ULL, "Slave3AIpc");
+            }
+
+            cam::core::BufferQueue<int> q_off(2U, "SilentBufQ");
+            REQUIRE(CAM_SUCCEEDED(q_off.PushDropOldest(1, nullptr, "VideoStream")));
+            REQUIRE(CAM_SUCCEEDED(q_off.PushDropOldest(2, nullptr, "VideoStream")));
+            bool dropped = false;
+            REQUIRE(CAM_SUCCEEDED(q_off.PushDropOldest(3, &dropped, "VideoStream")));
+            REQUIRE(dropped);
+            q_off.Clear();
+            int dummy = 0;
+            REQUIRE(q_off.PopWait(dummy, 10U, "CHI_VideoRec") == CAM_RESULT_E_TIMEOUT);
+
+            cam::core::CamFence f_off(901ULL, "SilentFence");
+            REQUIRE(f_off.Wait(10U) == CAM_RESULT_E_TIMEOUT);
+
+            cam::core::DiagTimedMutex m_off("SilentLock");
+            std::atomic<bool> held{false};
+            std::atomic<bool> release{false};
+            std::thread holder_t([&]() {
+                cam::core::DiagTimedMutex::ScopedLock lk(m_off, "HolderNode", 100U);
+                held.store(true, std::memory_order_release);
+                while (!release.load(std::memory_order_acquire)) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                }
+            });
+            while (!held.load(std::memory_order_acquire)) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            {
+                cam::core::DiagTimedMutex::ScopedLock lk_to(m_off, "WaiterNode", 10U, &off_tracker);
+                REQUIRE(!lk_to.OwnsLock());
+                REQUIRE(lk_to.Status() == CAM_RESULT_E_TIMEOUT);
+            }
+            release.store(true, std::memory_order_release);
+            holder_t.join();
+
+            lm.CloseFiles();
+            std::ifstream ifs(log_path);
+            REQUIRE(ifs.good());
+            const std::string content((std::istreambuf_iterator<char>(ifs)),
+                                      std::istreambuf_iterator<char>());
+            REQUIRE(content.find("[BUFQ_DIAG]") == std::string::npos);
+            REQUIRE(content.find("[BUFQ_NO_BUFFER_DROP]") == std::string::npos);
+            REQUIRE(content.find("[BUFQ_HOLDER_STATE]") == std::string::npos);
+            REQUIRE(content.find("[BUFQ_LOCK_TIMEOUT]") == std::string::npos);
+            REQUIRE(content.find("[BUFQ_LOCK_WAIT]") == std::string::npos);
+            std::filesystem::remove_all(dir_off, ec);
+        }
+
+        // 68c. Normal borrow/release accounting, dynamic mask toggle safety & ZoomSatAlign Seq1 release
+        {
+            lm.SetUmdMask(UMD_LOG_DEFAULT | UMD_LOG_BUFQ_DIAG);
+            lm.SetTraceMask(TRACE_MASK_NONE);
+
+            cam::core::BufferPoolDiagTracker tr("NvBufRing_WIDE", 8U, true);
+            {
+                cam::core::BufferPoolDiagTracker::ScopedHold h_sc1(&tr, "SceneAnalysis");
+                cam::core::BufferPoolDiagTracker::ScopedHold h_sc2(&tr, "SceneAnalysis");
+                cam::core::BufferPoolDiagTracker::ScopedHold h_pr(&tr, "CHI_PrevRender");
+                tr.AcquireByTag("ZslRing");
+                REQUIRE(h_sc1.Active() && h_sc2.Active() && h_pr.Active());
+                REQUIRE(tr.InFlight() == 4U);
+                REQUIRE(tr.Available() == 4U);
+                REQUIRE(tr.HolderCount("SceneAnalysis") == 2U);
+                REQUIRE(tr.HolderCount("CHI_PrevRender") == 1U);
+                REQUIRE(tr.HolderCount("ZslRing") == 1U);
+
+                h_sc1.Reset();
+                h_pr.Reset();
+                REQUIRE(tr.InFlight() == 2U);
+                REQUIRE(tr.Available() == 6U);
+                REQUIRE(tr.HolderCount("SceneAnalysis") == 1U);
+                REQUIRE(tr.HolderCount("CHI_PrevRender") == 0U);
+
+                // Toggle mask OFF mid-flight: outstanding releases still drain cleanly to 0 (no leak/underflow)
+                lm.SetUmdMask(UMD_LOG_DEFAULT);
+                tr.ReleaseByTag("ZslRing");
+                tr.ReleaseByTag("ZslRing");  // Extra release must NOT underflow!
+            }
+            REQUIRE(tr.InFlight() == 0U);
+            REQUIRE(tr.Available() == 8U);
+            REQUIRE(tr.HolderCount("SceneAnalysis") == 0U);
+            REQUIRE(tr.HolderCount("ZslRing") == 0U);
+
+            // ZoomSatAlignNode::Seq1 releases its frame_hold_ immediately before Seq2 runs
+            lm.SetUmdMask(UMD_LOG_DEFAULT | UMD_LOG_BUFQ_DIAG);
+            cam::application::ZoomSatController zc_diag;
+            auto sf_diag = std::make_shared<cam::domain::SyncedDualFrame>();
+            sf_diag->wide.valid = true;
+            sf_diag->wide.width = 160;
+            sf_diag->wide.height = 90;
+            sf_diag->wide.format = cam::domain::PixelFormat::NV12;
+            sf_diag->wide.data.assign(160U * 90U * 3U / 2U, 128U);
+            sf_diag->tele = sf_diag->wide;
+            {
+                cam::application::ZoomSatAlignNode znode(&zc_diag, sf_diag, &tr);
+                REQUIRE(tr.HolderCount("ZoomSatAlign") == 1U);
+                cam::core::PropertyBus rprops, sprops;
+                cam::core::NodeExecContext nctx{};
+                nctx.request_id = 1;
+                nctx.req_props = &rprops;
+                nctx.sticky_props = &sprops;
+                (void)znode.Execute(nctx);
+                REQUIRE(tr.HolderCount("ZoomSatAlign") == 0U);  // Released in Seq1 before Seq2!
+            }
+            REQUIRE(tr.InFlight() == 0U);
+        }
+
+        // 68d & 68e. Exhaustion holder attribution ([BUFQ_NO_BUFFER_DROP]) vs Lock Timeout ([BUFQ_LOCK_TIMEOUT]/[BUFQ_LOCK_WAIT])
+        {
+            const std::string dir_on = "/tmp/cam_test_item24_mask_on";
+            std::filesystem::remove_all(dir_on, ec);
+            REQUIRE(CAM_SUCCEEDED(lm.InitFileLogging(dir_on, false)));
+            lm.SetUmdMask(UMD_LOG_DEFAULT | UMD_LOG_BUFQ_DIAG);
+            lm.SetTraceMask(TRACE_MASK_NONE);
+            const std::string log_path = lm.GetUmdLogPath();
+
+            // (1) Exhaustion attribution on BufferQueue<int>
+            cam::core::BufferQueue<int> vq(2U, "TestVideoRecBufQ");
+            {
+                cam::core::BufferPoolDiagTracker::ScopedHold busy_consumer(
+                    &vq.DiagTracker(), "CHI_VideoRec");
+                REQUIRE(CAM_SUCCEEDED(vq.PushDropOldest(10, nullptr, "VideoStream")));
+                REQUIRE(CAM_SUCCEEDED(vq.PushDropOldest(20, nullptr, "VideoStream")));
+                bool dropped = false;
+                REQUIRE(CAM_SUCCEEDED(vq.PushDropOldest(30, &dropped, "VideoStream")));
+                REQUIRE(dropped);
+                REQUIRE(vq.DiagTracker().NoBufferDropEvents() == 1U);
+            }
+
+            // (2) Exhaustion attribution on PreviewFrameBufferPool (holder overflow miss)
+            auto pfp = std::make_shared<cam::application::PreviewFrameBufferPool>(2U);
+            {
+                auto p1 = pfp->Acquire("CHI_PrevRender");
+                auto p2 = pfp->Acquire("CHI_PrevRender");
+                auto p3 = pfp->Acquire("CHI_PrevRec");  // Triggers miss with CHI_PrevRender:2
+                REQUIRE(pfp->DiagTracker().HolderCount("CHI_PrevRender") == 2U);
+                REQUIRE(pfp->DiagTracker().HolderCount("CHI_PrevRec") == 1U);
+                REQUIRE(pfp->DiagTracker().NoBufferDropEvents() >= 1U);
+                p1.reset();
+                p2.reset();
+                p3.reset();
+            }
+            REQUIRE(pfp->DiagTracker().InFlight() == 0U);
+
+            // (3) Business-logic lock timeout & contention wait (while buffer pool STILL has avail=6/8!)
+            cam::core::BufferPoolDiagTracker pipe_tr("PipelineFrame", 8U, true);
+            cam::core::BufferPoolDiagTracker::ScopedHold z1(&pipe_tr, "ZslRing");
+            cam::core::BufferPoolDiagTracker::ScopedHold z2(&pipe_tr, "ZslRing");
+            REQUIRE(pipe_tr.Available() == 6U);
+
+            cam::core::DiagTimedMutex biz_mtx("ThreeA_Ctrl_Mtx");
+            std::atomic<bool> owner_locked{false};
+            std::atomic<bool> caller_timed_out{false};
+            std::thread owner_thr([&]() {
+                cam::core::DiagTimedMutex::ScopedLock lk(biz_mtx, "Slave3AIpc", 200U, &pipe_tr);
+                owner_locked.store(true, std::memory_order_release);
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(150);
+                while (!caller_timed_out.load(std::memory_order_acquire) &&
+                       std::chrono::steady_clock::now() < deadline) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            });
+            while (!owner_locked.load(std::memory_order_acquire)) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            {
+                cam::core::DiagTimedMutex::ScopedLock lk_to(biz_mtx, "AeSync", 15U, &pipe_tr);
+                REQUIRE(!lk_to.OwnsLock());
+                REQUIRE(lk_to.Status() == CAM_RESULT_E_TIMEOUT);
+                REQUIRE(pipe_tr.LockTimeoutEvents() == 1U);
+            }
+            caller_timed_out.store(true, std::memory_order_release);
+            {
+                // Acquires after ~15ms wait -> logs [BUFQ_LOCK_WAIT]
+                cam::core::DiagTimedMutex::ScopedLock lk_wait(biz_mtx, "AwbSync", 200U, &pipe_tr, 2000ULL);
+                REQUIRE(lk_wait.OwnsLock());
+                REQUIRE(lk_wait.Status() == CAM_RESULT_SUCCESS);
+            }
+            owner_thr.join();
+
+            // (4) Empty BufferQueue PopWait CV timeout (avail=3/3 -> distinct from no-buffer drop!)
+            cam::core::BufferQueue<int> pq(3U, "TestPrevRecBufQ");
+            int popped = 0;
+            REQUIRE(pq.PopWait(popped, 15U, "CHI_PrevRec") == CAM_RESULT_E_TIMEOUT);
+            REQUIRE(pq.DiagTracker().LockTimeoutEvents() == 1U);
+            REQUIRE(pq.DiagTracker().NoBufferDropEvents() == 0U);
+
+            // (5) CamFence wait timeout
+            cam::core::CamFence f_to(902ULL, "SyncFrame_Fence");
+            REQUIRE(f_to.Wait(15U) == CAM_RESULT_E_TIMEOUT);
+
+            // (6) Explicit holder state log
+            pipe_tr.LogHolderState("CHI_ResultPipe");
+
+            lm.CloseFiles();
+            std::ifstream ifs(log_path);
+            REQUIRE(ifs.good());
+            const std::string content((std::istreambuf_iterator<char>(ifs)),
+                                      std::istreambuf_iterator<char>());
+
+            // Verify (a) NO_BUFFER_DROP with holder attribution
+            REQUIRE(content.find("[BUFQ_DIAG]") != std::string::npos);
+            REQUIRE(content.find("[BUFQ_NO_BUFFER_DROP] pool=TestVideoRecBufQ node=VideoStream avail=0/2") != std::string::npos);
+            REQUIRE(content.find("holders=[CHI_VideoRec:1]") != std::string::npos);
+            REQUIRE(content.find("reason=NO_AVAILABLE_BUFFER") != std::string::npos);
+            REQUIRE(content.find("[BUFQ_NO_BUFFER_DROP] pool=PreviewFramePool") != std::string::npos);
+            REQUIRE(content.find("CHI_PrevRender:2") != std::string::npos);
+
+            // Verify (b) HOLDER_STATE snapshot
+            REQUIRE(content.find("[BUFQ_HOLDER_STATE] pool=PipelineFrame node=CHI_ResultPipe avail=6/8 in_flight=2 holders=[ZslRing:2]") != std::string::npos);
+
+            // Verify (c) LOCK_TIMEOUT & LOCK_WAIT clearly distinguished from NO_BUFFER_DROP
+            REQUIRE(content.find("[BUFQ_LOCK_TIMEOUT] pool=PipelineFrame node=AeSync lock=ThreeA_Ctrl_Mtx owner=Slave3AIpc") != std::string::npos);
+            REQUIRE(content.find("avail=6/8 in_flight=2 holders=[ZslRing:2] reason=MUTEX_LOCK_TIMEOUT") != std::string::npos);
+            REQUIRE(content.find("[BUFQ_LOCK_WAIT] pool=PipelineFrame node=AwbSync lock=ThreeA_Ctrl_Mtx") != std::string::npos);
+            REQUIRE(content.find("[BUFQ_LOCK_TIMEOUT] pool=TestPrevRecBufQ node=CHI_PrevRec lock=BufferQueue::PopWait_cv") != std::string::npos);
+            REQUIRE(content.find("avail=3/3") != std::string::npos);
+            REQUIRE(content.find("reason=CV_WAIT_TIMEOUT") != std::string::npos);
+            REQUIRE(content.find("[BUFQ_LOCK_TIMEOUT] pool=CamFence node=SyncFrame_Fence") != std::string::npos);
+            REQUIRE(content.find("reason=FENCE_WAIT_TIMEOUT") != std::string::npos);
+
+            std::filesystem::remove_all(dir_on, ec);
+        }
+
+        lm.SetUmdMask(prev_umd);
+        lm.SetTraceMask(prev_trace);
+    }
+
     std::cout << "[test_camera_core] ALL TESTS PASSED!\n";
     return 0;
 }

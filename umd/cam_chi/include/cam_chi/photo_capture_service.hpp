@@ -14,6 +14,7 @@
 #include <opencv2/core.hpp>
 
 #include "cam_chi/color_shading_corrector.hpp"
+#include "cam_core/bufq_diag.hpp"
 #include "cam_core/domain/camera_types.hpp"
 #include "cam_core/ports/camera_ports.hpp"
 #include "cam_core/thread_affinity.hpp"
@@ -47,6 +48,9 @@ public:
     // Called from PreviewStream consumer (<3us, pure shared_ptr push, zero pixel copy)
     void PushZslFrame(const std::shared_ptr<domain::SyncedDualFrame>& frame);
     void ClearZsl();
+    void SetFrameHolderDiag(core::BufferPoolDiagTracker* diag) noexcept {
+        frame_holder_diag_ = diag;
+    }
     // Reclaim physical pages of idle HDR/encode scratch buffers via MADV_DONTNEED when no capture
     // job is active, preserving VA mappings until Stop() to prevent runtime mmap_lock write contention
     void ReleaseIdleScratch() noexcept;
@@ -122,6 +126,7 @@ private:
 
     mutable std::mutex zsl_mtx_;
     std::deque<std::shared_ptr<domain::SyncedDualFrame>> zsl_ring_;
+    core::BufferPoolDiagTracker* frame_holder_diag_{nullptr};
 
     mutable std::mutex job_mtx_;
     std::condition_variable job_cv_;

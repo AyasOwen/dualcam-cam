@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <limits>
 #include <memory>
@@ -440,6 +441,96 @@ int main() {
         REQUIRE(sdk_deg->GetStats(&st) == CAM_SDK_OK);
         REQUIRE(st.degraded == 1);
         REQUIRE(sdk_deg->Stop() == CAM_SDK_OK);
+    }
+
+    // 5. Item 24: SdkNv12FramePool per-holder attribution, lock-timeout distinction & mask-OFF silence
+    {
+        auto& lm = cam::LogManager::Instance();
+        const uint32_t prev_umd = lm.GetUmdMask();
+        const uint32_t prev_trace = lm.GetTraceMask();
+        const std::string diag_dir = "/tmp/cam_test_item24_sdk_pool";
+        std::filesystem::remove_all(diag_dir, ec);
+
+        // 5a. Mask ON: borrow/release accounting, E_BUSY holder attribution, and empty Borrow CV timeout
+        REQUIRE(CAM_SUCCEEDED(lm.InitFileLogging(diag_dir, false)));
+        lm.SetUmdMask(UMD_LOG_DEFAULT | UMD_LOG_BUFQ_DIAG);
+        lm.SetTraceMask(TRACE_MASK_NONE);
+        const std::string log_path = lm.GetUmdLogPath();
+
+        cam::sdk::SdkNv12FramePool dpool(1280u, 720u, 2u);
+        dpool.Arm();
+
+        auto push_one = [&](uint64_t sof_ns) -> uint64_t {
+            auto* s = dpool.AcquireProducerSlot();
+            if (!s) return 0ULL;
+            if (!cam::sdk::SdkNv12FramePool::EnsureCpuNv12Buffer(*s, 1280u, 720u)) {
+                dpool.AbortProducerSlot(s);
+                return 0ULL;
+            }
+            s->desc.tsc_sof_ns = sof_ns;
+            return dpool.PublishProducerSlot(s);
+        };
+
+        // Empty Borrow timeout -> [BUFQ_LOCK_TIMEOUT] with avail=2/2 (NOT buffer exhaustion!)
+        cam_sdk_frame_t f_to{};
+        REQUIRE(dpool.Borrow(15u, &f_to, "Node_Consumer") == CAM_SDK_E_TIMEOUT);
+
+        // Borrow 2 frames by distinct holders -> exhaust pool (avail=0/2)
+        REQUIRE(push_one(1000ULL) == 1ULL);
+        cam_sdk_frame_t b_ai{};
+        REQUIRE(dpool.Borrow(0u, &b_ai, "Node_AI") == CAM_SDK_OK);
+        REQUIRE(push_one(2000ULL) == 2ULL);
+        cam_sdk_frame_t b_prev{};
+        REQUIRE(dpool.Borrow(0u, &b_prev, "Node_Preview") == CAM_SDK_OK);
+        REQUIRE(dpool.DiagTracker().InFlight() == 2U);
+        REQUIRE(dpool.DiagTracker().Available() == 0U);
+        REQUIRE(dpool.DiagTracker().HolderCount("Node_AI") == 1U);
+        REQUIRE(dpool.DiagTracker().HolderCount("Node_Preview") == 1U);
+
+        // 3rd borrow fails with E_BUSY and attributes Node_AI & Node_Preview
+        cam_sdk_frame_t b_busy{};
+        REQUIRE(dpool.Borrow(0u, &b_busy, "Node_Recorder") == CAM_SDK_E_BUSY);
+
+        // Release both -> avail accurately returns to 2/2, in_flight=0
+        REQUIRE(dpool.Release(&b_ai) == CAM_SDK_OK);
+        REQUIRE(dpool.Release(&b_prev) == CAM_SDK_OK);
+        REQUIRE(dpool.DiagTracker().InFlight() == 0U);
+        REQUIRE(dpool.DiagTracker().Available() == 2U);
+
+        lm.CloseFiles();
+        {
+            std::ifstream ifs(log_path);
+            REQUIRE(ifs.good());
+            const std::string content((std::istreambuf_iterator<char>(ifs)),
+                                      std::istreambuf_iterator<char>());
+            REQUIRE(content.find("[BUFQ_LOCK_TIMEOUT] pool=SdkNv12FramePool node=Node_Consumer") != std::string::npos);
+            REQUIRE(content.find("avail=2/2 in_flight=0") != std::string::npos);
+            REQUIRE(content.find("reason=CV_WAIT_TIMEOUT") != std::string::npos);
+            REQUIRE(content.find("[BUFQ_NO_BUFFER_DROP] pool=SdkNv12FramePool node=Node_Recorder avail=0/2 in_flight=2") != std::string::npos);
+            REQUIRE(content.find("Node_AI:1") != std::string::npos);
+            REQUIRE(content.find("Node_Preview:1") != std::string::npos);
+            REQUIRE(content.find("reason=POOL_EXHAUSTED_BUSY") != std::string::npos);
+        }
+
+        // 5b. Mask OFF: zero [BUFQ_DIAG] log lines emitted
+        std::filesystem::remove_all(diag_dir, ec);
+        REQUIRE(CAM_SUCCEEDED(lm.InitFileLogging(diag_dir, false)));
+        lm.SetUmdMask(UMD_LOG_DEFAULT);
+        lm.SetTraceMask(TRACE_MASK_NONE);
+        const std::string silent_path = lm.GetUmdLogPath();
+        REQUIRE(dpool.Borrow(10u, &f_to, "Node_Consumer") == CAM_SDK_E_TIMEOUT);
+        lm.CloseFiles();
+        {
+            std::ifstream ifs(silent_path);
+            REQUIRE(ifs.good());
+            const std::string content((std::istreambuf_iterator<char>(ifs)),
+                                      std::istreambuf_iterator<char>());
+            REQUIRE(content.find("[BUFQ_DIAG]") == std::string::npos);
+        }
+
+        lm.SetUmdMask(prev_umd);
+        lm.SetTraceMask(prev_trace);
+        std::filesystem::remove_all(diag_dir, ec);
     }
 
     std::filesystem::remove_all(tmp_dir, ec);

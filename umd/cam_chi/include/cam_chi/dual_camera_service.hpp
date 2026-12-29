@@ -23,6 +23,7 @@
 #include "cam_chi/three_a_sync_node.hpp"
 #include "cam_chi/zoom_sat_controller.hpp"
 #include "cam_core/adapters/yuv_file_storage.hpp"
+#include "cam_core/bufq_diag.hpp"
 #include "cam_core/domain/camera_types.hpp"
 #include "cam_core/drq.hpp"
 #include "cam_core/pipeline.hpp"
@@ -199,14 +200,18 @@ private:
 class PreviewFrameBufferPool : public std::enable_shared_from_this<PreviewFrameBufferPool> {
 public:
     explicit PreviewFrameBufferPool(size_t max_buffers = 4U) noexcept
-        : max_buffers_(max_buffers > 0U ? max_buffers : 2U) {}
+        : max_buffers_(max_buffers > 0U ? max_buffers : 2U),
+          diag_("PreviewFramePool", max_buffers_, true) {}
 
     ~PreviewFrameBufferPool() {
         Shutdown();
     }
 
-    std::shared_ptr<LocalPreviewFrame> Acquire() {
+    std::shared_ptr<LocalPreviewFrame> Acquire(const char* holder_tag = "CHI_PrevRender") {
         LocalPreviewFrame* raw = nullptr;
+        bool missed = false;
+        size_t pooled_after = 0U;
+        uint64_t total_misses = 0ULL;
         {
             std::lock_guard<std::mutex> lk(mtx_);
             if (!free_list_.empty()) {
@@ -215,15 +220,27 @@ public:
                 ++hits_;
             } else {
                 ++misses_;
+                missed = true;
+                total_misses = misses_;
             }
+            pooled_after = free_list_.size();
         }
         if (!raw) {
             raw = new LocalPreviewFrame();
         }
+        const int diag_slot = diag_.Acquire(holder_tag);
+        if (missed && core::IsBufqDiagEnabled()) {
+            diag_.LogNoBufferDrop(
+                holder_tag, "POOL_MISS_OVERFLOW_ALLOC",
+                pooled_after, diag_.InFlight(), total_misses);
+        }
         std::weak_ptr<PreviewFrameBufferPool> weak_self = weak_from_this();
-        return std::shared_ptr<LocalPreviewFrame>(raw, [weak_self](LocalPreviewFrame* p) {
+        return std::shared_ptr<LocalPreviewFrame>(raw, [weak_self, diag_slot](LocalPreviewFrame* p) {
             if (!p) return;
             if (auto self = weak_self.lock()) {
+                if (diag_slot >= 0) {
+                    self->diag_.Release(diag_slot);
+                }
                 self->RecycleOrDestroy(p);
                 return;
             }
@@ -296,6 +313,10 @@ public:
         return misses_;
     }
 
+    size_t MaxBuffers() const noexcept { return max_buffers_; }
+    core::BufferPoolDiagTracker& DiagTracker() noexcept { return diag_; }
+    const core::BufferPoolDiagTracker& DiagTracker() const noexcept { return diag_; }
+
 private:
     void RecycleOrDestroy(LocalPreviewFrame* p) noexcept {
         std::lock_guard<std::mutex> lk(mtx_);
@@ -351,6 +372,7 @@ private:
     std::vector<std::pair<void*, size_t>> locked_regions_;
     uint64_t hits_{0};
     uint64_t misses_{0};
+    core::BufferPoolDiagTracker diag_;
 };
 
 enum class RecordingState : uint8_t {
@@ -459,6 +481,9 @@ public:
     domain::ThreeASyncStats GetThreeASyncStats() const;
     core::DrqSnapshotStats GetDrqStats() const;
     core::ByteBufferPool::Stats GetBufferPoolStats() const;
+    const core::BufferPoolDiagTracker& GetFrameHolderDiag() const noexcept {
+        return frame_holder_diag_;
+    }
     uint64_t GetJpegCacheHits() const noexcept { return jpeg_cache_hits_.load(std::memory_order_relaxed); }
 
     // Phase 5 + Sub-Plan D: Continuous SAT Zoom + Online Spatial Alignment + Anti-Ghost & S-Curve
@@ -605,6 +630,8 @@ private:
     std::shared_ptr<ports::IFrameComposer> frame_composer_;
     std::string capture_root_dir_;
     size_t pipeline_depth_;
+    core::BufferPoolDiagTracker frame_holder_diag_{"PipelineFrame", 8U, true};
+    core::BufferPoolDiagTracker inflight_q_diag_;
 
     core::DeferredRequestQueue drq_{"CamX_DRQ", 4, 1};
     core::NodeFactory node_factory_;

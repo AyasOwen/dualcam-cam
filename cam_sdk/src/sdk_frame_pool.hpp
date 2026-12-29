@@ -9,6 +9,7 @@
 #include <mutex>
 #include <vector>
 
+#include "cam_core/bufq_diag.hpp"
 #include "cam_sdk.h"
 
 namespace cam::sdk {
@@ -35,12 +36,14 @@ public:
         bool in_producer{false};
         bool is_ready{false};
         bool is_borrowed{false};
+        int diag_slot{-1};
     };
 
     SdkNv12FramePool(uint32_t width, uint32_t height, uint32_t max_in_flight)
         : width_(width),
           height_(height),
-          max_in_flight_(max_in_flight < 1u ? 1u : (max_in_flight > 4u ? 4u : max_in_flight)) {
+          max_in_flight_(max_in_flight < 1u ? 1u : (max_in_flight > 4u ? 4u : max_in_flight)),
+          diag_("SdkNv12FramePool", max_in_flight_, false) {
         const size_t slot_count = static_cast<size_t>(max_in_flight_) + 2U;
         slots_.reserve(slot_count);
         for (size_t i = 0; i < slot_count; ++i) {
@@ -107,6 +110,9 @@ public:
         if (!slot) return 0ULL;
 
         uint64_t seq = 0ULL;
+        bool evicted = false;
+        uint32_t cur_in_flight = 0U;
+        uint64_t total_drops = 0ULL;
         {
             std::lock_guard<std::mutex> lk(mtx_);
             slot->in_producer = false;
@@ -123,17 +129,29 @@ public:
             if (ready_slot_ != nullptr) {
                 ready_slot_->is_ready = false;
                 ready_slot_->native_owner.reset();
-                ++dropped_frames_;
+                total_drops = ++dropped_frames_;
+                evicted = true;
                 if (out_evicted_oldest) *out_evicted_oldest = true;
             }
             ready_slot_ = slot;
+            cur_in_flight = in_flight_;
             ++delivered_frames_;
+        }
+        if (evicted && cam::core::IsBufqDiagEnabled()) {
+            const size_t avail = (max_in_flight_ > cur_in_flight)
+                                     ? static_cast<size_t>(max_in_flight_ - cur_in_flight)
+                                     : 0U;
+            diag_.LogNoBufferDrop(
+                "SdkProducer", "DROP_OLDEST_READY_UNCONSUMED",
+                avail, cur_in_flight, total_drops);
         }
         cv_.notify_one();
         return seq;
     }
 
-    cam_sdk_status_t Borrow(uint32_t timeout_ms, cam_sdk_frame_t* out_frame) {
+    cam_sdk_status_t Borrow(uint32_t timeout_ms,
+                            cam_sdk_frame_t* out_frame,
+                            const char* holder_tag = "SdkConsumer") {
         if (!out_frame) {
             return CAM_SDK_E_INVALID_PARAM;
         }
@@ -142,8 +160,17 @@ public:
             return CAM_SDK_E_ABI_MISMATCH;
         }
 
+        const bool diag_on = cam::core::IsBufqDiagLogEnabled();
+        const uint64_t wait_t0 = diag_on ? cam::core::BufferPoolDiagTracker::SteadyNowUs() : 0ULL;
         std::unique_lock<std::mutex> lk(mtx_);
         if (in_flight_ >= max_in_flight_) {
+            const uint32_t cur_flt = in_flight_;
+            const uint64_t total_drops = dropped_frames_;
+            lk.unlock();
+            if (diag_on) {
+                diag_.LogNoBufferDrop(
+                    holder_tag, "POOL_EXHAUSTED_BUSY", 0U, cur_flt, total_drops);
+            }
             return CAM_SDK_E_BUSY;
         }
         if (ready_slot_ == nullptr) {
@@ -154,12 +181,31 @@ public:
                 lk, std::chrono::milliseconds(timeout_ms),
                 [this]() { return ready_slot_ != nullptr || stopped_; });
             if (in_flight_ >= max_in_flight_) {
+                const uint32_t cur_flt = in_flight_;
+                const uint64_t total_drops = dropped_frames_;
+                lk.unlock();
+                if (diag_on) {
+                    diag_.LogNoBufferDrop(
+                        holder_tag, "POOL_EXHAUSTED_BUSY", 0U, cur_flt, total_drops);
+                }
                 return CAM_SDK_E_BUSY;
             }
             if (ready_slot_ == nullptr) {
-                return (stopped_ || !ready_or_stopped)
-                           ? (stopped_ ? CAM_SDK_E_NOT_READY : CAM_SDK_E_TIMEOUT)
-                           : CAM_SDK_E_NOT_READY;
+                const bool timed_out = (!stopped_ && !ready_or_stopped);
+                const uint32_t cur_flt = in_flight_;
+                lk.unlock();
+                if (timed_out && diag_on) {
+                    const uint64_t waited_us =
+                        cam::core::BufferPoolDiagTracker::SteadyNowUs() - wait_t0;
+                    const size_t avail = (max_in_flight_ > cur_flt)
+                                             ? static_cast<size_t>(max_in_flight_ - cur_flt)
+                                             : 0U;
+                    diag_.LogLockTimeout(
+                        holder_tag, "SdkNv12FramePool::Borrow_cv",
+                        timeout_ms, waited_us, "SdkProducer", "CV_WAIT_TIMEOUT",
+                        avail, cur_flt);
+                }
+                return timed_out ? CAM_SDK_E_TIMEOUT : CAM_SDK_E_NOT_READY;
             }
         }
 
@@ -167,6 +213,7 @@ public:
         ready_slot_ = nullptr;
         s->is_ready = false;
         s->is_borrowed = true;
+        s->diag_slot = diag_.Acquire(holder_tag);
         ++in_flight_;
         *out_frame = s->desc;
         out_frame->struct_size = static_cast<uint32_t>(sizeof(cam_sdk_frame_t));
@@ -199,6 +246,10 @@ public:
 
         matched->is_borrowed = false;
         matched->native_owner.reset();
+        if (matched->diag_slot >= 0) {
+            diag_.Release(matched->diag_slot);
+            matched->diag_slot = -1;
+        }
         if (in_flight_ > 0u) {
             --in_flight_;
         }
@@ -243,11 +294,14 @@ public:
 
     uint32_t Width() const noexcept { return width_; }
     uint32_t Height() const noexcept { return height_; }
+    cam::core::BufferPoolDiagTracker& DiagTracker() noexcept { return diag_; }
+    const cam::core::BufferPoolDiagTracker& DiagTracker() const noexcept { return diag_; }
 
 private:
     uint32_t width_{1280u};
     uint32_t height_{720u};
     uint32_t max_in_flight_{2u};
+    cam::core::BufferPoolDiagTracker diag_;
 
     mutable std::mutex mtx_;
     std::condition_variable cv_;

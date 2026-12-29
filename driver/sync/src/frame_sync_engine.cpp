@@ -33,6 +33,9 @@ FrameSyncEngine::FrameSyncEngine(
       tele_source_(std::move(tele_source)),
       cfg_(cfg),
       buf_pool_(std::make_shared<core::ByteBufferPool>(24)),
+      wide_q_diag_("FrameSync_WideQ", cfg.queue_depth > 0 ? cfg.queue_depth : 4, false),
+      tele_q_diag_("FrameSync_TeleQ", cfg.queue_depth > 0 ? cfg.queue_depth : 4, false),
+      ready_q_diag_("FrameSync_ReadyQ", cfg.queue_depth > 0 ? cfg.queue_depth : 4, false),
       obj_pool_(std::make_shared<ObjectPool>()) {}
 
 FrameSyncEngine::~FrameSyncEngine() {
@@ -905,6 +908,8 @@ void FrameSyncEngine::OnSensorFrame(bool is_wide, std::shared_ptr<domain::FrameB
                 is_wide ? "WIDE" : "TELE");
     }
     size_t q_depth = 0;
+    bool q_dropped = false;
+    uint64_t q_total_drops = 0ULL;
     const uint64_t frame_eof_us = (frame->eof_ts_us > 0ULL) ? frame->eof_ts_us : SteadyNowUs();
     {
         std::lock_guard<std::mutex> lock(sync_mtx_);
@@ -913,11 +918,20 @@ void FrameSyncEngine::OnSensorFrame(bool is_wide, std::shared_ptr<domain::FrameB
         auto& q = is_wide ? wide_q_ : tele_q_;
         if (q.size() >= cfg_.queue_depth) {
             q.pop_front();
-            if (is_wide) ++stats_.wide_queue_drops;
-            else ++stats_.tele_queue_drops;
+            q_dropped = true;
+            if (is_wide) q_total_drops = ++stats_.wide_queue_drops;
+            else q_total_drops = ++stats_.tele_queue_drops;
         }
         q.push_back(std::move(frame));
         q_depth = q.size();
+    }
+    if (q_dropped && core::IsBufqDiagEnabled()) {
+        auto& qd = is_wide ? wide_q_diag_ : tele_q_diag_;
+        qd.LogNoBufferDrop(
+            is_wide ? "CAM0_Wide_KMD" : "CAM1_Tele_KMD",
+            "NO_AVAILABLE_BUFFER",
+            (cfg_.queue_depth > q_depth) ? (cfg_.queue_depth - q_depth) : 0U,
+            q_depth, q_total_drops);
     }
     CAM_TRACE_COUNTER(TRACE_MASK_SYNC,
                       is_wide ? "Wide_BufQ_Depth" : "Tele_BufQ_Depth",
@@ -1173,15 +1187,25 @@ void FrameSyncEngine::EvaluateSyncInstant() {
 
     if (emitted.empty()) return;
 
+    bool ready_dropped = false;
+    size_t ready_sz = 0U;
     {
         std::lock_guard<std::mutex> rl(ready_mtx_);
         for (auto& item : emitted) {
             CAM_TRACE_COUNTER(TRACE_MASK_SYNC, "Sync_Delta_us", item.second->phase_delta_us);
             if (ready_q_.size() >= cfg_.queue_depth) {
                 ready_q_.pop_front();
+                ready_dropped = true;
             }
             ready_q_.push_back(std::move(item));
         }
+        ready_sz = ready_q_.size();
+    }
+    if (ready_dropped && core::IsBufqDiagEnabled()) {
+        ready_q_diag_.LogNoBufferDrop(
+            "FrameSync::Evaluate", "NO_AVAILABLE_BUFFER",
+            (cfg_.queue_depth > ready_sz) ? (cfg_.queue_depth - ready_sz) : 0U,
+            ready_sz);
     }
     ready_cv_.notify_one();
 }
@@ -1190,13 +1214,32 @@ CamResult FrameSyncEngine::PopReadySyncedFrame(
     uint32_t timeout_ms,
     std::shared_ptr<domain::SyncedDualFrame>& out_frame) {
     // Sleeps cleanly with NO long FrameSync trace slice!
+    const bool diag_on = core::IsBufqDiagLogEnabled();
+    const uint64_t wait_t0 = diag_on ? SteadyNowUs() : 0ULL;
     std::unique_lock<std::mutex> lock(ready_mtx_);
     const bool ok = ready_cv_.wait_for(
         lock, std::chrono::milliseconds(timeout_ms),
         [this]() { return !ready_q_.empty() || !started_.load(); });
     if (!ok || ready_q_.empty()) {
-        std::lock_guard<std::mutex> sl(sync_mtx_);
-        ++stats_.sync_timeouts;
+        const size_t rq_sz = ready_q_.size();
+        lock.unlock();
+        size_t wq_sz = 0U;
+        size_t tq_sz = 0U;
+        {
+            std::lock_guard<std::mutex> sl(sync_mtx_);
+            ++stats_.sync_timeouts;
+            wq_sz = wide_q_.size();
+            tq_sz = tele_q_.size();
+        }
+        if (diag_on) {
+            const uint64_t waited_us = SteadyNowUs() - wait_t0;
+            ready_q_diag_.LogLockTimeout(
+                "CHI_ResultPipe", "FrameSync::ready_cv", timeout_ms, waited_us,
+                (wq_sz == 0U && tq_sz == 0U) ? "upstream_sensor" : "FrameSync_pairing",
+                "CV_WAIT_TIMEOUT",
+                (cfg_.queue_depth > rq_sz) ? (cfg_.queue_depth - rq_sz) : 0U,
+                rq_sz);
+        }
         return CAM_RESULT_E_TIMEOUT;
     }
     // Burst suppression: if >1 frames accumulated during a kernel VI/ISP stall, discard stale

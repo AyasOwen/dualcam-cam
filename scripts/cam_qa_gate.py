@@ -366,7 +366,7 @@ def parse_load_report_metrics(report_path: str) -> dict:
 def build_step_commands(
     worktree: str,
     port: int = 8080,
-    budget_mb: float = 250.0,
+    budget_mb: float = 200.0,
     compare: str = "",
     skip_3core: bool = False,
     skip_5core: bool = False,
@@ -437,7 +437,7 @@ def format_summary_lines(report: dict, report_path: str) -> list:
     log_counts = report.get("umd_log_scan", {}).get("counts", {})
     lines = [
         f"QA_GATE: {status} | report={report_path}",
-        f"Worktree: {report.get('worktree', '')} | fps={report.get('fps', 60)} budget<{report.get('budget_mb', 250)}MB | cfg_clean={report.get('config_restored_clean', False)}",
+        f"Worktree: {report.get('worktree', '')} | fps={report.get('fps', 60)} budget<{report.get('budget_mb', 200)}MB | cfg_clean={report.get('config_restored_clean', False)}",
     ]
     for name in ("load_3core", "load_5core", "native_iq", "zoom_continuity"):
         st = steps.get(name)
@@ -602,7 +602,7 @@ def main(argv=None) -> int:
     ap.add_argument("--worktree", default=DEFAULT_WORKTREE, help="Target repo/worktree root (default: auto-detect)")
     ap.add_argument("--fps", type=int, default=60, help="Target camera FPS (default: 60)")
     ap.add_argument("--port", type=int, default=8080, help="HTTP server port (default: 8080)")
-    ap.add_argument("--budget-mb", type=float, default=250.0, help="RAM/PSS budget in MB (default: 250)")
+    ap.add_argument("--budget-mb", type=float, default=200.0, help="RAM/PSS budget in MB (default: 200)")
     ap.add_argument("--compare", default="", help="Optional cam_load_test baseline JSON path")
     ap.add_argument("--skip-3core", action="store_true", help="Skip 3-core stress + video IQ audit")
     ap.add_argument("--skip-5core", action="store_true", help="Skip 5-core stress test")

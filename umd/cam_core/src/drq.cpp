@@ -819,6 +819,15 @@ std::vector<DrqStallInfo> DeferredRequestQueue::DumpPendingStalls(uint64_t thres
                          primary_blocker,
                          static_cast<unsigned long long>(info.waited_us),
                          dep_list.empty() ? "UNKNOWN" : dep_list.c_str());
+            if (IsBufqDiagLogEnabled()) {
+                UMD_LOG(UMD_LOG_BUFQ_DIAG,
+                        "[BUFQ_LOCK_TIMEOUT] pool=CamX_DRQ node=%s lock=WaitDep[%s] owner=%s timeout_ms=%llu waited_us=%llu reason=DRQ_DEP_WAIT_TIMEOUT",
+                        e->qualified_name.c_str(),
+                        dep_list.empty() ? "UNKNOWN" : dep_list.c_str(),
+                        primary_blocker,
+                        static_cast<unsigned long long>(threshold_us / 1000ULL),
+                        static_cast<unsigned long long>(info.waited_us));
+            }
         }
         stalls.push_back(std::move(info));
     }

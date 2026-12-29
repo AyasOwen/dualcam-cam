@@ -173,6 +173,9 @@ private:
     uint32_t mild_jitter_streak_{0};
     FrameDropDiag last_drop_diag_{};
     std::shared_ptr<core::ByteBufferPool> buf_pool_;
+    core::BufferPoolDiagTracker wide_q_diag_;
+    core::BufferPoolDiagTracker tele_q_diag_;
+    core::BufferPoolDiagTracker ready_q_diag_;
 
     struct ObjectPool {
         static constexpr size_t kMaxPooled = 16;
