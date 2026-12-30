@@ -697,7 +697,7 @@ void FrameSyncEngine::ProducerLoop(bool is_wide) {
         (void)::pthread_setaffinity_np(::pthread_self(), sizeof(cpu_set_t), &cpuset);
     }
     // Elevate 60fps KMD sensor capture threads above SCHED_OTHER CPU stress (graceful nice fallback)
-    (void)core::ElevateCurrentThreadPriority(is_wide ? "CAM0_Wide_KMD" : "CAM1_Tele_KMD", 20, -20);
+    (void)core::ElevateCurrentThreadPriority(is_wide ? "CAM0_Wide_KMD" : "CAM1_Tele_KMD", core::kKmdCaptureFifoPrio, -20);
 
     auto& running = is_wide ? wide_running_ : tele_running_;
     auto& woke_from_standby = is_wide ? wide_woke_from_standby_ : tele_woke_from_standby_;

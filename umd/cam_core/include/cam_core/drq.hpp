@@ -128,7 +128,7 @@ struct DrqWorkItem {
     std::function<CamResult()> work_fn;
     std::function<void(const DrqNodeProfile&)> on_complete;
     bool run_on_dep_error{false};
-    // CamX DRQ 2.0 extensions (trailing defaults preserve positional aggregate compatibility)
+    // CamX DRQ 3.0 extensions (trailing defaults preserve positional aggregate compatibility)
     NodePriority priority{NodePriority::NORMAL};
     std::vector<PropertyId> required_properties;
     const PropertyBus* prop_bus{nullptr};

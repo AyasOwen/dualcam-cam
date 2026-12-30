@@ -1630,7 +1630,7 @@ int main() {
         REQUIRE(CAM_SUCCEEDED(svc_p.Stop()));
     }
 
-    // 21. CamX DRQ 2.0: Priority Shared Pool, PropertyBus CheckDependenciesMet, Early-Fence Split,
+    // 21. CamX DRQ 3.0: Priority Shared Pool, PropertyBus CheckDependenciesMet, Early-Fence Split,
     //     Detached BACKGROUND Side-Branch (0 HAL3 stalls) & Single-Cam Topology Pruning
     {
         cam::core::DeferredRequestQueue drq2("CamX_DRQ2_Test", 4, 1);

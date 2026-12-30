@@ -47,7 +47,7 @@ inline const char* PropertyIdToStr(PropertyId id) noexcept {
 }
 
 /**
- * @brief Node scheduling priority for CamX DRQ 2.0 Shared Priority Thread Pool.
+ * @brief Node scheduling priority for CamX DRQ 3.0 Shared Priority Thread Pool.
  * Any idle worker pulls CRITICAL -> NORMAL -> BACKGROUND (capped at max_concurrent_background=1
  * so heavy async nodes like 20ms ORB ZoomSatAlign can NEVER starve 60fps real-time nodes).
  */
