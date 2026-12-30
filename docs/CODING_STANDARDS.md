@@ -14,32 +14,31 @@
 
 ## 2. 六边形架构与依赖方向（只允许由外向内）
 
-1. `umd/cam_core/include/cam_core/domain/` 与 `umd/cam_chi/` **严禁 `#include` OS/socket/GStreamer/Argus/sysfs 头文件**；`common/include/cam_sdk.h` 保持纯 C11（仅 `<stddef.h>`/`<stdint.h>`），由 `tests/test_cam_sdk_c11.c`（`-Werror`）与 `test_cam_sdk_integration.cpp` 守护。
-2. 硬件/外部 I/O 先在 `umd/cam_core/include/cam_core/ports/` 定义纯虚接口（`ICameraSource`/`IConfigProvider`/`IKmdControl`/`IFrameComposer`），再在 `umd/cam_core/src/` 实现。
-3. 依赖注入集中于 `apps/preview_app/src/main.cpp` 与 `cam_sdk/src/cam_sdk_instance.cpp`；UMD/SDK/App/Tests 统一 Ninja 构建（GNU Make 仅用于 `driver/` Kbuild）；6 阶段模块化 CTS 入口为 `scripts/cts_runner.py`（`scripts/cts/`）。
-4. 通用精简/反 AI-Slop 与 Self-Diff 纪律遵循 `aya-eng`；本项目热路径严禁逐像素加锁、堆分配或大结构体拷贝，场景未命中返回 `CAM_RESULT_SCENE_NOT_MATCHED`。内存度量口径与实机基线见 [docs/PERF_BASELINE.md](PERF_BASELINE.md)。
+> 通用工程纪律（依赖反转、反 AI-Slop、Fail-Closed、Self-Diff Audit）见全局 Skill [`aya-eng`](~/.gemini/config/skills/aya-eng/SKILL.md)；本文仅列本仓硬契约。
+
+1. `umd/cam_core/include/cam_core/domain/` 与 `umd/cam_chi/` **严禁 `#include` OS/socket/GStreamer/Argus/sysfs**；`common/include/cam_sdk.h` 保持纯 C11（仅 `<stddef.h>`/`<stdint.h>`），由 `tests/test_cam_sdk_c11.c`（`-Werror`）与 `test_cam_sdk_integration.cpp` 守护。
+2. 外部 I/O 抽象置于 `umd/cam_core/include/cam_core/ports/`（`ICameraSource`/`IConfigProvider`/`IKmdControl`/`IFrameComposer`），实现置于 `umd/cam_core/src/`；DI 集中于 `apps/preview_app/src/main.cpp` 与 `cam_sdk/src/cam_sdk_instance.cpp`。
+3. 构建与 CTS：UMD/SDK/App/Tests 统一 Ninja（Kbuild 仅 `driver/`）；6 阶段 CTS 入口为 `scripts/cts_runner.py`（`scripts/cts/`）。
+4. 热路径严禁逐像素加锁、堆分配或大拷贝；内存口径与实机基线见 [docs/PERF_BASELINE.md](PERF_BASELINE.md)。
 
 ---
 
 ## 3. 返回值规范（`CamResult`）
 
-所有非平凡函数统一返回 `CamResult`（`common/include/cam_result.h`），通过输出参数传值：
-- **`== CAM_RESULT_SUCCESS`**：正常推进。
-- **`< 0`（`E_FAILED` / `E_TIMEOUT` / `E_INVALID_PARAM` / `E_IO` / `E_NOT_READY` / `E_BUSY` / `E_NOT_SUPPORTED`）**：调用方必须用 `CAM_FAILED(res)` 检查并按对应 `LogMask` 打印 `CamResultToStr(res)`，决定透传或降级。
-- **`> 0`（非致命可控状态）**：
-  - `CAM_RESULT_E_DEGRADED`：局部降级但主流程继续（如单摄在线、AEB 缺帧由 ZSL 补帧、切模式宽限期单帧透传）。
-  - `CAM_RESULT_SCENE_NOT_MATCHED`：场景未命中或模块未激活，零开销跳过。
+非平凡函数返回 `CamResult`（`common/include/cam_result.h`），值经出参传递：
+- `CAM_RESULT_SUCCESS`：正常推进。
+- `< 0`（`E_FAILED` / `E_TIMEOUT` / `E_INVALID_PARAM` / `E_IO` / `E_NOT_READY` / `E_BUSY` / `E_NOT_SUPPORTED`）：须用 `CAM_FAILED(res)` 检查并按对应 `LogMask` 输出 `CamResultToStr(res)`。
+- `> 0`：`CAM_RESULT_E_DEGRADED`（局部降级继续）| `CAM_RESULT_SCENE_NOT_MATCHED`（未命中/未启用，零开销跳过）。
 
-### 3.1 高通 CamX/CHI 节点健壮性与透传兼容哲学
-- **全量拓扑、按需透传**：Pipeline DAG 保持完整结构（如单摄下的 `3ASync`/`ZoomSatAlign`，或未来未开启的 `EIS`），节点未启用或前置条件不满足时返回 `CAM_RESULT_SCENE_NOT_MATCHED`（或 `CAM_RESULT_E_DEGRADED`），**严禁阻塞或破坏下游节点执行**。
-- **返回值变更原则**：不为了新特性随意破坏既有 `CamResult` 语义；只在需要区分“可降级透传”与“硬错误中止”时收敛返回码，确保前向/后向兼容。
+### 3.1 节点透传契约
+- 保持 Pipeline DAG 完整，节点未激活或条件不满足时返回 `CAM_RESULT_SCENE_NOT_MATCHED`（或 `E_DEGRADED`），不得阻塞下游；禁止破坏既有 `CamResult` 语义。
 
-### 3.2 DRQ Dependency 与 `CamFence` 强制契约
-1. **预览关键路径隔离**：`StreamDispatch` 只允许等待纯 CPU 阶段（当前 `SceneAnalysis::Seq1`，未来 `EisWarp_Fence`），**严禁**依赖 HW IPC（`Slave3AIpc`）、重特征匹配（`ZoomSatAlign`）或传感器异步唤醒（`StandbyReady_Fence`）。
-2. **Submit-Before-Signal & 全路径必 Signal**：同一 `request_id` 的所有 DRQ 节点必须全部 `Submit()` 后再 `Signal(SyncFrame_Fence)`；无论节点成功、跳过还是失败，输出 Fence 必须被 Signal，且汇聚节点（`StreamDispatch` / `AwbSync` / `Slave3AIpc` / `Hal3ResultJoin`）必须设置 `run_on_dep_error = true`，防止 `HAL3_ResultDone_Fence` 泄漏或 `inflight_q_` 死锁。
-3. **跨请求生命周期 Fence 非阻塞观测**：传感器冷启/热切换等跨多帧操作使用独立 `StandbyReady_Fence` 在 `CHI_PowerCtrl` 后台线程执行，由 `FrameSyncEngine` 非阻塞感知；切入 `DUAL_SYNC` 时不清空活跃路队列，取消唤醒时立即 Signal 防止悬空。
-4. **低频卡死可观测（Stall Watchdog）**：`CHI_ResultPipe` 以低频（~1Hz）调用 `DRQ::DumpPendingStalls(15000us)`，仅在真实超时卡死时通过 `UMD_LOG_FENCE`/`UMD_LOG_DRQ` 输出 `blocker_dep_name` 与未就绪依赖列表（包含未 Signal Fence 与未发布的 `PropertyId`），平时零日志刷屏。
-5. **高通 CRM 丢帧短路与防爆发补帧契约**：当单帧等待超过 `3.3×` 帧周期（60fps 下 `55ms`；冷启动保护窗 `450ms`，切摄 VI 停流或 AEB 拍照窗放宽至 `110ms`），UMD 直接短路跳过整条 DRQ 管线，通过 `FrameSyncEngine::NotifyUmdFrameDrop`（仅清过期帧、保留刚到达的新帧）+ `IKmdControl::NotifyFrameDrop`（`nv_imx219.ko` `umd_drop_notify` sysfs）双向同步、日志打印 `frame=-1 [DROP]` 并跳过该 `req_id`（`CAM_RESULT_E_FRAME_DROP`），`ready_q_` 积压 `>1` 帧时自动丢弃旧帧只保留最新帧，彻底杜绝空窗后爆发式出帧。
+### 3.2 DRQ Dependency 与 `CamFence` 硬契约
+1. **预览关键路径**：`StreamDispatch` 仅等待纯 CPU 阶段（`SceneAnalysis::Seq1`、未来 `EisWarp_Fence`），禁等 `Slave3AIpc`/`ZoomSatAlign`/`StandbyReady_Fence`。
+2. **Submit-Before-Signal**：同 `req_id` 全部节点 `Submit()` 后再 `Signal(SyncFrame_Fence)`；无论成败/跳过必 Signal 输出 Fence；汇聚节点（`StreamDispatch`/`AwbSync`/`Slave3AIpc`/`Hal3ResultJoin`）须 `run_on_dep_error = true`。
+3. **跨帧异步唤醒**：`StandbyReady_Fence` 由 `CHI_PowerCtrl` 执行、`FrameSyncEngine` 非阻塞观测；切 `DUAL_SYNC` 不清活跃队列，取消时立即 Signal。
+4. **Stall Watchdog**：`CHI_ResultPipe` ~1Hz 调 `DRQ::DumpPendingStalls(15000us)`，仅超时经 `UMD_LOG_FENCE`/`UMD_LOG_DRQ` 打印 `blocker_dep_name` 与未就绪依赖（Fence/`PropertyId`）。
+5. **丢帧短路（防爆发补帧）**：单帧等待超时（60fps `55ms`；冷启 `450ms`；切摄/AEB `110ms`）即短路跳过 DRQ，双向调 `FrameSyncEngine::NotifyUmdFrameDrop` + `IKmdControl::NotifyFrameDrop`（`umd_drop_notify` sysfs），打 `frame=-1 [DROP]` 并返 `CAM_RESULT_E_FRAME_DROP`；`ready_q_` 积压 `>1` 时丢旧留新。
 
 ### 3.3 CamX `NodeFactory` / `PipelineTopology` 与 `DRQ 3.0` `Seq1`/`Seq2` 调度规范（3A / EIS / OIS / AI 统一契约）
 - **`NodeFactory` + `PipelineTopology` 统一入口（严禁每帧硬编码）**：所有算法与管线功能（含 `Hal3ResultJoinNode` 及未来 **`EisNode`** / **`OisNode`** / AI 节点）必须实现 `cam::core::ICamNode`（`umd/cam_core/include/cam_core/cam_node.hpp`），在初始化期一次性注册进 `NodeFactory` 并以声明式 `TopologyNodeSpec` 构建 `PipelineTopology`（`DualCameraService::InitNodeFactoryAndTopology()`，通过 `enabled_fn` 按帧裁剪双摄或限频节点）。`DualCameraService::ProcessResult()` 只允许统一调用 `pipeline_topology_.SubmitRequest(...)`，**严禁**在 `ProcessResult()` 中每帧硬编码节点编排或堆砌匿名 lambda。

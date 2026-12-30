@@ -935,7 +935,7 @@ void DualCameraService::ResultDispatchLoop() {
             continue;
         }
 
-        // Normal path: fire non-blocking DRQ 2.0 DAG submission (<40us)
+        // Normal path: fire non-blocking DRQ 3.0 DAG submission (<40us)
         first_frame_seen_.store(true, std::memory_order_relaxed);
         last_valid_frame_us = NowUs();
         ProcessResult(inflight, sync_res, std::move(frame_ptr));
