@@ -86,6 +86,20 @@ struct LocalPreviewFrame {
     std::shared_ptr<void> native_nv12_owner;
 };
 
+// OS/driver-free descriptor for a bounded zero-copy finished NV12 DMA-BUF output slot.
+// Concrete NvBufSurface implementation lives in cam_core/adapters/nvbuf_preview_ring.hpp.
+struct NativeNv12FrameSlot {
+    int32_t dmabuf_fd{-1};
+    uint32_t width{0};
+    uint32_t height{0};
+    uint32_t y_stride{0};
+    uint32_t uv_stride{0};
+    uint8_t* y_plane{nullptr};
+    uint8_t* uv_plane{nullptr};
+    std::shared_ptr<void> owner;
+    std::function<void()> sync_for_device;
+};
+
 /**
  * @brief Bounded lock-free double-buffer/short-queue frame handoff (Vyukov MPMC ring).
  *
@@ -286,8 +300,16 @@ public:
             while (free_list_.size() > max_keep) {
                 auto up = std::move(free_list_.back());
                 free_list_.pop_back();
-                if (up && up->bgr_data.capacity() > 0U) {
-                    UnpinAddressLocked(up->bgr_data.data());
+                if (up) {
+                    up->native_nv12_owner.reset();
+                    up->native_dmabuf_fd = -1;
+                    up->native_y_stride = 0;
+                    up->native_uv_stride = 0;
+                    up->native_y_plane = nullptr;
+                    up->native_uv_plane = nullptr;
+                    if (up->bgr_data.capacity() > 0U) {
+                        UnpinAddressLocked(up->bgr_data.data());
+                    }
                 }
                 to_free.push_back(std::move(up));
             }
@@ -330,6 +352,14 @@ public:
 
 private:
     void RecycleOrDestroy(LocalPreviewFrame* p) noexcept {
+        // Release any attached DMA-BUF slot immediately on return to pool so the bounded
+        // NvBufPreviewRing is never pinned by idle CPU preview frames.
+        p->native_nv12_owner.reset();
+        p->native_dmabuf_fd = -1;
+        p->native_y_stride = 0;
+        p->native_uv_stride = 0;
+        p->native_y_plane = nullptr;
+        p->native_uv_plane = nullptr;
         std::lock_guard<std::mutex> lk(mtx_);
         if (accepting_ && free_list_.size() < max_buffers_) {
             free_list_.emplace_back(p);
@@ -443,6 +473,8 @@ public:
     static constexpr size_t kDefaultPipelineDepth = 4;
     using ResultCallback = std::function<void(const domain::CaptureResult&)>;
     using PreviewFrameCallback = std::function<void(const std::shared_ptr<const LocalPreviewFrame>&)>;
+    using NativePreviewSlotAcquirer =
+        std::function<bool(uint32_t width, uint32_t height, NativeNv12FrameSlot& out_slot)>;
 
     DualCameraService(std::shared_ptr<ports::ICameraSource> wide_source,
                       std::shared_ptr<ports::ICameraSource> tele_source,
@@ -467,6 +499,8 @@ public:
     void SetResultCallback(ResultCallback cb);
     // Optional finished 1280x720 preview observer (called asynchronously on CHI_PrevRender)
     void SetPreviewFrameCallback(PreviewFrameCallback cb);
+    // Optional bounded DMA-BUF finished-preview slot acquirer (keeps cam_chi OS/NvBuf-free)
+    void SetNativePreviewSlotAcquirer(NativePreviewSlotAcquirer acquirer);
 
     size_t InFlightCount() const;
 
@@ -671,6 +705,7 @@ private:
     std::atomic<bool> has_preview_frame_cb_{false};
     mutable std::mutex preview_cb_mtx_;
     PreviewFrameCallback preview_frame_cb_;
+    NativePreviewSlotAcquirer native_preview_acquirer_;
     std::atomic<bool> ae_locked_{false};
     std::atomic<bool> has_manual_ev_{false};
     std::atomic<float> manual_ev_offset_{0.0f};

@@ -10,6 +10,7 @@
 #include <opencv2/core.hpp>
 
 #include "cam_chi/dual_camera_service.hpp"
+#include "cam_core/adapters/nvbuf_preview_ring.hpp"
 #include "cam_sdk.h"
 #include "sdk_frame_pool.hpp"
 
@@ -111,6 +112,7 @@ private:
 
     ResolvedSdkConfig cfg_;
     std::shared_ptr<cam::application::DualCameraService> service_;
+    std::shared_ptr<cam::adapters::outbound::NvBufPreviewRing> nvbuf_preview_ring_;
     SdkNv12FramePool pool_;
 
     std::mutex lifecycle_mtx_;

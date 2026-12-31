@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "cam_chi/dual_camera_service.hpp"
+#include "cam_core/adapters/nvbuf_preview_ring.hpp"
 #include "cam_core/adapters/opencv_frame_composer.hpp"
 #include "cam_core/adapters/txt_config_provider.hpp"
 #include "cam_core/ports/camera_ports.hpp"
@@ -685,6 +686,89 @@ int main() {
         REQUIRE(cout.y_plane != nullptr && cout.uv_plane != nullptr);
         REQUIRE(sdk_zc->ReleaseFrame(&cout) == CAM_SDK_OK);
         sdk_zc->Pool().StopAndWake();
+    }
+
+    // 7. Step 3: Bounded NvBufPreviewRing (4 slots) & end-to-end RenderFullResPreviewForFrame ->
+    //    CamSdkInstance zero-copy dmabuf_fd pass-through + safe exhaustion fallback + zero leak.
+    {
+        auto ring = std::make_shared<cam::adapters::outbound::NvBufPreviewRing>(4U);
+        REQUIRE(ring->MaxSlots() == 4U);
+        REQUIRE(ring->AllocatedCount() == 0U);
+        REQUIRE(ring->IdleCount() == 0U);
+
+        std::vector<cam::adapters::outbound::NvBufPreviewRing::AcquiredSlot> held;
+        bool alloc_ok = true;
+        for (size_t i = 0; i < 4U; ++i) {
+            cam::adapters::outbound::NvBufPreviewRing::AcquiredSlot s{};
+            if (!ring->Acquire(1280u, 720u, s)) {
+                alloc_ok = false;
+                break;
+            }
+            REQUIRE(s.dmabuf_fd >= 0);
+            REQUIRE(s.y_plane != nullptr && s.uv_plane != nullptr);
+            REQUIRE(s.y_stride >= 1280u && s.uv_stride >= 1280u);
+            held.push_back(std::move(s));
+        }
+
+        if (alloc_ok) {
+            REQUIRE(ring->AllocatedCount() == 4U);
+            REQUIRE(ring->IdleCount() == 0U);
+            // 5th acquire fails non-blocking when bounded ring is exhausted
+            cam::adapters::outbound::NvBufPreviewRing::AcquiredSlot extra{};
+            REQUIRE(!ring->Acquire(1280u, 720u, extra));
+
+            // Releasing 1 slot returns it immediately to idle list
+            held.pop_back();
+            REQUIRE(ring->IdleCount() == 1U);
+            REQUIRE(ring->AllocatedCount() == 4U);
+
+            // Odd dimensions rejected fail-closed
+            cam::adapters::outbound::NvBufPreviewRing::AcquiredSlot odd{};
+            REQUIRE(!ring->Acquire(1279u, 720u, odd));
+
+            held.clear();
+            REQUIRE(ring->IdleCount() == 4U);
+            ring->ReleaseIdle();
+            REQUIRE(ring->IdleCount() == 0U);
+            REQUIRE(ring->AllocatedCount() == 0U);
+        } else {
+            // Non-Jetson / no NvBufSurface runtime: verify clean fail-closed teardown
+            held.clear();
+            ring->Shutdown();
+            REQUIRE(ring->AllocatedCount() == 0U);
+        }
+
+        // End-to-end CamSdkInstance Start() -> BorrowFrame() -> ReleaseFrame() -> Stop()
+        if (alloc_ok) {
+            cam_sdk_config_t cfg{};
+            cfg.struct_size = static_cast<uint32_t>(sizeof(cam_sdk_config_t));
+            cfg.abi_version = CAM_SDK_ABI_VERSION;
+            cfg.max_in_flight = 2u;
+            cfg.capture_dir = tmp_dir.c_str();
+            cam::sdk::ResolvedSdkConfig resolved{};
+            REQUIRE(cam::sdk::CamSdkInstance::ValidateConfig(&cfg, resolved) == CAM_SDK_OK);
+
+            auto w_src = std::make_shared<MockSdkCameraSource>(cam::domain::CameraId::WIDE);
+            auto t_src = std::make_shared<MockSdkCameraSource>(cam::domain::CameraId::TELE);
+            auto cfg_p = std::make_shared<cam::adapters::outbound::TxtConfigProvider>(FindOverrideConfigPath());
+            auto svc_e2e = std::make_shared<cam::application::DualCameraService>(
+                w_src, t_src, cfg_p, std::make_shared<MockKmd>(),
+                std::make_shared<cam::adapters::outbound::OpenCvFrameComposer>(72), tmp_dir, 4);
+            cam_sdk_status_t st_e2e = CAM_SDK_E_FAILED;
+            auto sdk_e2e = cam::sdk::CamSdkInstance::CreateWithService(resolved, svc_e2e, true, st_e2e);
+            REQUIRE(sdk_e2e != nullptr && st_e2e == CAM_SDK_OK);
+            REQUIRE(sdk_e2e->Start() == CAM_SDK_OK);
+
+            cam_sdk_frame_t ef{};
+            REQUIRE(sdk_e2e->BorrowFrame(2000u, &ef) == CAM_SDK_OK);
+            REQUIRE(ef.dmabuf_fd >= 0);  // Real NvBufSurface DMA-BUF pass-through!
+            REQUIRE(ef.width == 1280u && ef.height == 720u);
+            REQUIRE(ef.y_stride >= 1280u && ef.uv_stride >= 1280u);
+            REQUIRE(ef.y_plane != nullptr && ef.uv_plane != nullptr);
+            REQUIRE(sdk_e2e->ReleaseFrame(&ef) == CAM_SDK_OK);
+            REQUIRE(ef.dmabuf_fd == -1);
+            REQUIRE(sdk_e2e->Stop() == CAM_SDK_OK);
+        }
     }
 
     std::filesystem::remove_all(tmp_dir, ec);

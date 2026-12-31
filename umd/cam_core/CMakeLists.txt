@@ -11,6 +11,7 @@ set(CAM_CORE_SOURCES
     src/txt_config_provider.cpp
     src/kmd_sysfs_adapter.cpp
     src/libargus_source.cpp
+    src/nvbuf_preview_ring.cpp
     src/opencv_frame_composer.cpp
     src/yuv_file_storage.cpp
     src/drq.cpp
