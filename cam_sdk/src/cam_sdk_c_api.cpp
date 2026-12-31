@@ -161,6 +161,26 @@ CAM_SDK_API cam_sdk_status_t cam_sdk_set_ae_lock(cam_sdk_handle_t* handle,
     });
 }
 
+CAM_SDK_API cam_sdk_status_t cam_sdk_set_eis_enabled(cam_sdk_handle_t* handle,
+                                                     uint8_t enabled) {
+    return GuardedCall([&]() -> cam_sdk_status_t {
+        if (!handle || !handle->impl) {
+            return CAM_SDK_E_INVALID_PARAM;
+        }
+        return handle->impl->SetEisEnabled(enabled);
+    });
+}
+
+CAM_SDK_API cam_sdk_status_t cam_sdk_get_eis_enabled(cam_sdk_handle_t* handle,
+                                                     uint8_t* out_enabled) {
+    return GuardedCall([&]() -> cam_sdk_status_t {
+        if (!handle || !handle->impl || !out_enabled) {
+            return CAM_SDK_E_INVALID_PARAM;
+        }
+        return handle->impl->GetEisEnabled(out_enabled);
+    });
+}
+
 CAM_SDK_API cam_sdk_status_t cam_sdk_set_ev(cam_sdk_handle_t* handle,
                                             float ev_offset) {
     return GuardedCall([&]() -> cam_sdk_status_t {

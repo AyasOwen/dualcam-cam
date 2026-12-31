@@ -430,6 +430,25 @@ cam_sdk_status_t CamSdkInstance::SetAeLock(uint8_t locked) {
     return MapCamResult(service_->SetAeLock(locked != 0u));
 }
 
+cam_sdk_status_t CamSdkInstance::SetEisEnabled(uint8_t enabled) {
+    if (!service_) {
+        return CAM_SDK_E_NOT_READY;
+    }
+    return MapCamResult(service_->SetEisEnabled(enabled != 0u));
+}
+
+cam_sdk_status_t CamSdkInstance::GetEisEnabled(uint8_t* out_enabled) const {
+    if (!out_enabled) {
+        return CAM_SDK_E_INVALID_PARAM;
+    }
+    if (!service_) {
+        *out_enabled = 0u;
+        return CAM_SDK_E_NOT_READY;
+    }
+    *out_enabled = service_->IsEisEnabled() ? 1u : 0u;
+    return CAM_SDK_OK;
+}
+
 cam_sdk_status_t CamSdkInstance::SetEv(float ev_offset) {
     if (!service_) {
         return CAM_SDK_E_NOT_READY;

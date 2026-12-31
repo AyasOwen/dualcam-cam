@@ -315,6 +315,7 @@ struct OverrideSettings {
     bool sat_power_save{true};
     uint32_t sat_cooldown_ms{2500};
     bool lazy_still_stream{true};
+    bool eis_enable{false};
     std::string tele_lens_profile;
     std::string tele_lsc_lut_path{"/home/aa/Camera/config/cam1_tele_lsc_lut.txt"};
     float tele_lsc_black_floor{-1.0f};

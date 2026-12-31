@@ -142,6 +142,10 @@ int main(void) {
     CHECK(cam_sdk_set_zoom(NULL, 1.0f, CAM_SDK_ZOOM_FLAG_LOCK_1X) == CAM_SDK_E_INVALID_PARAM);
     CHECK(cam_sdk_set_ae_roi(NULL, 0.5f, 0.5f, 0.2f, 1.0f) == CAM_SDK_E_INVALID_PARAM);
     CHECK(cam_sdk_set_ae_lock(NULL, 1u) == CAM_SDK_E_INVALID_PARAM);
+    uint8_t eis_on = 1u;
+    CHECK(cam_sdk_set_eis_enabled(NULL, 1u) == CAM_SDK_E_INVALID_PARAM);
+    CHECK(cam_sdk_get_eis_enabled(NULL, &eis_on) == CAM_SDK_E_INVALID_PARAM);
+    CHECK(cam_sdk_get_eis_enabled(NULL, NULL) == CAM_SDK_E_INVALID_PARAM);
     CHECK(cam_sdk_set_ev(NULL, 0.0f) == CAM_SDK_E_INVALID_PARAM);
 
     char path_buf[64];

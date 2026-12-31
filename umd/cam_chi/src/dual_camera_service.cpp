@@ -196,6 +196,11 @@ CamResult DualCameraService::ReloadConfig(domain::OverrideSettings* out_applied)
             (void)tele_source_->SetExposureCompensation(loaded.tele_standalone_ev_comp);
         }
     }
+    eis_override_enabled_.store(loaded.eis_enable, std::memory_order_release);
+    if (!loaded.eis_enable) {
+        // Hard master gate OFF: force runtime EIS state off (zero VPI context initialized).
+        eis_runtime_enabled_.store(false, std::memory_order_release);
+    }
 
     UMD_LOG(UMD_LOG_CONFIG,
             "applied overrides: kmd=0x%04x umd=0x%05x verb=0x%05x trace=0x%04x hal3EveryN=%u scene=%d hiAE=%d evalHz=%u slewEV=%.2f | lens=%s scale=%.2fx maxZ=%.1fx colorMatch=%d ispMode=%s expFirst=%d rawObAuto=%d defog=%.2f",
@@ -2140,6 +2145,20 @@ CamResult DualCameraService::ResetAeRegion() {
         if (res == CAM_RESULT_E_NOT_SUPPORTED) res = r;
     }
     return res;
+}
+
+CamResult DualCameraService::SetEisEnabled(bool enable) {
+    if (!enable) {
+        eis_runtime_enabled_.store(false, std::memory_order_release);
+        return CAM_RESULT_SUCCESS;
+    }
+    if (!eis_override_enabled_.load(std::memory_order_acquire)) {
+        // Hard master gate from cam_override_settings.txt (eisEnable=0): fail-closed, keep off.
+        eis_runtime_enabled_.store(false, std::memory_order_release);
+        return CAM_RESULT_E_NOT_SUPPORTED;
+    }
+    eis_runtime_enabled_.store(true, std::memory_order_release);
+    return CAM_RESULT_SUCCESS;
 }
 
 CamResult DualCameraService::SetAeLock(bool locked) {

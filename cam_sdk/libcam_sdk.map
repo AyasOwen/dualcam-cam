@@ -12,6 +12,8 @@
         cam_sdk_set_zoom;
         cam_sdk_set_ae_roi;
         cam_sdk_set_ae_lock;
+        cam_sdk_set_eis_enabled;
+        cam_sdk_get_eis_enabled;
         cam_sdk_set_ev;
         cam_sdk_capture_photo;
         cam_sdk_start_recording;

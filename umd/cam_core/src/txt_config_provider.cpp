@@ -169,7 +169,8 @@ CamResult TxtConfigProvider::ParseContent(const std::string& content,
                        key == "ispautodenoise" || key == "telelscchromasmooth" ||
                        key == "zoomdenoiseenable" || key == "threeasyncpreferexpoverispgain" ||
                        key == "isprawobauto" || key == "satcenterfusion" ||
-                       key == "zoomtnrenable" || key == "shadowtoeenable") {
+                       key == "zoomtnrenable" || key == "shadowtoeenable" ||
+                       key == "eisenable") {
                 bool b = false;
                 if (!ParseBool(val_str, b)) {
                     return CAM_RESULT_E_INVALID_PARAM;
@@ -206,6 +207,8 @@ CamResult TxtConfigProvider::ParseContent(const std::string& content,
                     out_settings.zoom_tnr_enable = b;
                 } else if (key == "shadowtoeenable") {
                     out_settings.shadow_toe_enable = b;
+                } else if (key == "eisenable") {
+                    out_settings.eis_enable = b;
                 }
             } else if (key == "threeaslewevperstep" || key == "ispdenoisestrength" ||
                        key == "ispedgeenhancestrength" || key == "satdefaultscale" ||

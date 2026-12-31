@@ -553,6 +553,15 @@ public:
     CamResult ResetAeRegion();
     CamResult SetAeLock(bool locked);
     bool IsAeLocked() const noexcept { return ae_locked_.load(std::memory_order_acquire); }
+    // Dual-layer EIS switch: override eisEnable=0 is the hard master gate (bypasses EIS & VPI init).
+    CamResult SetEisEnabled(bool enable);
+    bool IsEisEnabled() const noexcept {
+        return eis_override_enabled_.load(std::memory_order_acquire) &&
+               eis_runtime_enabled_.load(std::memory_order_acquire);
+    }
+    bool IsEisOverrideEnabled() const noexcept {
+        return eis_override_enabled_.load(std::memory_order_acquire);
+    }
     CamResult SetExposureCompensation(float ev);
     float GetExposureCompensation() const noexcept {
         return manual_ev_offset_.load(std::memory_order_acquire);
@@ -707,6 +716,8 @@ private:
     PreviewFrameCallback preview_frame_cb_;
     NativePreviewSlotAcquirer native_preview_acquirer_;
     std::atomic<bool> ae_locked_{false};
+    std::atomic<bool> eis_override_enabled_{false};
+    std::atomic<bool> eis_runtime_enabled_{false};
     std::atomic<bool> has_manual_ev_{false};
     std::atomic<float> manual_ev_offset_{0.0f};
 
