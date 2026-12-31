@@ -396,6 +396,11 @@ void DualCameraService::SetPreviewFrameCallback(PreviewFrameCallback cb) {
     preview_frame_cb_ = std::move(cb);
 }
 
+void DualCameraService::SetNativePreviewSlotAcquirer(NativePreviewSlotAcquirer acquirer) {
+    std::lock_guard<std::mutex> lock(preview_cb_mtx_);
+    native_preview_acquirer_ = std::move(acquirer);
+}
+
 size_t DualCameraService::InFlightCount() const {
     std::lock_guard<std::mutex> lock(inflight_mtx_);
     return inflight_q_.size();
@@ -2883,6 +2888,12 @@ CamResult DualCameraService::RenderFullResPreviewForFrame(
                                ? manual_ev_offset_.load(std::memory_order_acquire)
                                : sc_state.active_ev_offset;
     pf->ae_locked = ae_locked_.load(std::memory_order_acquire);
+    pf->native_dmabuf_fd = -1;
+    pf->native_y_stride = 0;
+    pf->native_uv_stride = 0;
+    pf->native_y_plane = nullptr;
+    pf->native_uv_plane = nullptr;
+    pf->native_nv12_owner.reset();
     // Safety fallback only if a non-NV12 path reallocated pf_canvas away from pf->bgr_data
     if (pf_canvas.data != pf->bgr_data.data()) {
         const size_t out_row_bytes = static_cast<size_t>(pf_canvas.cols) * 3U;
@@ -2899,6 +2910,56 @@ CamResult DualCameraService::RenderFullResPreviewForFrame(
                 std::memcpy(pf->bgr_data.data() + static_cast<size_t>(y) * out_row_bytes,
                             pf_canvas.ptr<uint8_t>(y), out_row_bytes);
             }
+        }
+    }
+
+    // Optional bounded DMA-BUF finished-preview pass-through (wired by libcam_sdk only).
+    // Converts BGR->NV12 directly into the Pitch-Linear NvBufSurface slot once and hands
+    // ownership through LocalPreviewFrame::native_* so downstream SDK consumers stay zero-copy.
+    NativePreviewSlotAcquirer slot_acq;
+    {
+        std::lock_guard<std::mutex> cblk(preview_cb_mtx_);
+        slot_acq = native_preview_acquirer_;
+    }
+    if (slot_acq && pf->width >= 2 && pf->height >= 2) {
+        const uint32_t ew = static_cast<uint32_t>(pf->width & ~1);
+        const uint32_t eh = static_cast<uint32_t>(pf->height & ~1);
+        NativeNv12FrameSlot nslot{};
+        if (ew > 0u && eh > 0u && slot_acq(ew, eh, nslot) &&
+            nslot.dmabuf_fd >= 0 && nslot.owner &&
+            nslot.y_plane && nslot.uv_plane &&
+            nslot.y_stride >= ew && nslot.uv_stride >= ew) {
+            thread_local cv::Mat tl_i420;
+            cv::Mat bgr_even(static_cast<int>(eh), static_cast<int>(ew), CV_8UC3, pf->bgr_data.data(),
+                             static_cast<size_t>(pf->width) * 3U);
+            cv::cvtColor(bgr_even, tl_i420, cv::COLOR_BGR2YUV_I420);
+            const uint8_t* y_src = tl_i420.data;
+            const uint8_t* u_src = y_src + static_cast<size_t>(ew) * static_cast<size_t>(eh);
+            const uint8_t* v_src = u_src + (static_cast<size_t>(ew) * static_cast<size_t>(eh)) / 4U;
+            for (uint32_t r = 0; r < eh; ++r) {
+                std::memcpy(nslot.y_plane + static_cast<size_t>(r) * nslot.y_stride,
+                            y_src + static_cast<size_t>(r) * ew, ew);
+            }
+            const uint32_t uv_h = eh / 2U;
+            const uint32_t uv_w = ew / 2U;
+            for (uint32_t r = 0; r < uv_h; ++r) {
+                const uint8_t* ur = u_src + static_cast<size_t>(r) * uv_w;
+                const uint8_t* vr = v_src + static_cast<size_t>(r) * uv_w;
+                uint8_t* dst_uv = nslot.uv_plane + static_cast<size_t>(r) * nslot.uv_stride;
+                for (uint32_t c = 0; c < uv_w; ++c) {
+                    dst_uv[c * 2U + 0U] = ur[c];
+                    dst_uv[c * 2U + 1U] = vr[c];
+                }
+            }
+            if (nslot.sync_for_device) {
+                nslot.sync_for_device();
+            }
+            pf->native_dmabuf_fd = nslot.dmabuf_fd;
+            pf->native_y_stride = nslot.y_stride;
+            pf->native_uv_stride = nslot.uv_stride;
+            pf->native_y_plane = nslot.y_plane;
+            pf->native_uv_plane = nslot.uv_plane;
+            pf->native_nv12_owner = std::move(nslot.owner);
         }
     }
 

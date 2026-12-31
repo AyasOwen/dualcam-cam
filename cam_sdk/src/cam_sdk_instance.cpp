@@ -268,6 +268,7 @@ CamSdkInstance::CamSdkInstance(const ResolvedSdkConfig& cfg,
                                std::shared_ptr<cam::application::DualCameraService> service)
     : cfg_(cfg),
       service_(std::move(service)),
+      nvbuf_preview_ring_(std::make_shared<cam::adapters::outbound::NvBufPreviewRing>(4U)),
       pool_(cfg.width, cfg.height, cfg.max_in_flight) {}
 
 CamSdkInstance::~CamSdkInstance() {
@@ -284,6 +285,26 @@ cam_sdk_status_t CamSdkInstance::Start() {
     }
 
     pool_.Arm();
+    if (nvbuf_preview_ring_) {
+        std::weak_ptr<cam::adapters::outbound::NvBufPreviewRing> weak_ring = nvbuf_preview_ring_;
+        service_->SetNativePreviewSlotAcquirer(
+            [weak_ring](uint32_t w, uint32_t h, cam::application::NativeNv12FrameSlot& out) -> bool {
+                auto ring = weak_ring.lock();
+                if (!ring) return false;
+                cam::adapters::outbound::NvBufPreviewRing::AcquiredSlot s{};
+                if (!ring->Acquire(w, h, s)) return false;
+                out.dmabuf_fd = s.dmabuf_fd;
+                out.width = s.width;
+                out.height = s.height;
+                out.y_stride = s.y_stride;
+                out.uv_stride = s.uv_stride;
+                out.y_plane = s.y_plane;
+                out.uv_plane = s.uv_plane;
+                out.owner = std::move(s.owner);
+                out.sync_for_device = std::move(s.sync_for_device);
+                return true;
+            });
+    }
     service_->SetPreviewFrameCallback(
         [this](const std::shared_ptr<const cam::application::LocalPreviewFrame>& pf) {
             OnFinishedPreviewFrame(pf);
@@ -294,6 +315,10 @@ cam_sdk_status_t CamSdkInstance::Start() {
     if (CAM_FAILED(r)) {
         service_->SetLocalPreviewDemand(false);
         service_->SetPreviewFrameCallback(nullptr);
+        service_->SetNativePreviewSlotAcquirer(nullptr);
+        if (nvbuf_preview_ring_) {
+            nvbuf_preview_ring_->Shutdown();
+        }
         pool_.StopAndWake();
         return MapCamResult(r);
     }
@@ -312,11 +337,15 @@ cam_sdk_status_t CamSdkInstance::Stop() {
 
     service_->SetLocalPreviewDemand(false);
     service_->SetPreviewFrameCallback(nullptr);
+    service_->SetNativePreviewSlotAcquirer(nullptr);
     pool_.StopAndWake();
 
     const bool was_started = started_.exchange(false, std::memory_order_acq_rel);
     // Always invoke Stop() so any in-flight async recording finalization is joined cleanly.
     const CamResult r = service_->Stop();
+    if (nvbuf_preview_ring_) {
+        nvbuf_preview_ring_->ReleaseIdle();
+    }
     {
         std::lock_guard<std::mutex> plk(producer_mtx_);
         scratch_i420_.release();
