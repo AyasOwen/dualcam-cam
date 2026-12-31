@@ -72,7 +72,7 @@ public:
             stopped_ = true;
             if (ready_slot_) {
                 ready_slot_->is_ready = false;
-                ready_slot_->native_owner.reset();
+                ClearNativeOwner(*ready_slot_);
                 ready_slot_ = nullptr;
             }
         }
@@ -89,7 +89,7 @@ public:
         for (auto& sp : slots_) {
             if (!sp->in_producer && !sp->is_ready && !sp->is_borrowed) {
                 sp->in_producer = true;
-                sp->native_owner.reset();
+                ClearNativeOwner(*sp);
                 return sp.get();
             }
         }
@@ -100,7 +100,7 @@ public:
         if (!slot) return;
         std::lock_guard<std::mutex> lk(mtx_);
         slot->in_producer = false;
-        slot->native_owner.reset();
+        ClearNativeOwner(*slot);
     }
 
     // Non-blocking Drop-Oldest publish. Caller populates slot's buffer & metadata fields before call.
@@ -117,7 +117,7 @@ public:
             std::lock_guard<std::mutex> lk(mtx_);
             slot->in_producer = false;
             if (stopped_) {
-                slot->native_owner.reset();
+                ClearNativeOwner(*slot);
                 return 0ULL;
             }
             seq = ++next_seq_;
@@ -128,7 +128,7 @@ public:
 
             if (ready_slot_ != nullptr) {
                 ready_slot_->is_ready = false;
-                ready_slot_->native_owner.reset();
+                ClearNativeOwner(*ready_slot_);
                 total_drops = ++dropped_frames_;
                 evicted = true;
                 if (out_evicted_oldest) *out_evicted_oldest = true;
@@ -245,7 +245,7 @@ public:
         }
 
         matched->is_borrowed = false;
-        matched->native_owner.reset();
+        ClearNativeOwner(*matched);
         if (matched->diag_slot >= 0) {
             diag_.Release(matched->diag_slot);
             matched->diag_slot = -1;
@@ -289,6 +289,34 @@ public:
         slot.desc.dmabuf_fd = -1;
         slot.desc.y_plane = slot.nv12_buf.data();
         slot.desc.uv_plane = slot.nv12_buf.data() + y_bytes;
+        slot.native_owner.reset();
+        return true;
+    }
+
+    // Attach an external read-only zero-copy NV12 DMA-BUF owner to a producer slot without
+    // allocating or copying into slot.nv12_buf. The owner's deleter manages fd lifetime when
+    // all references drop (Release(), Drop-Oldest eviction, AbortProducerSlot(), or StopAndWake()).
+    static bool AttachNativeNv12Buffer(Slot& slot,
+                                       uint32_t w,
+                                       uint32_t h,
+                                       uint32_t y_stride,
+                                       uint32_t uv_stride,
+                                       int32_t dmabuf_fd,
+                                       const uint8_t* y_plane,
+                                       const uint8_t* uv_plane,
+                                       std::shared_ptr<void> native_owner) {
+        if (w == 0u || h == 0u || (w & 1u) != 0u || (h & 1u) != 0u ||
+            dmabuf_fd < 0 || y_stride < w || uv_stride < w || !native_owner) {
+            return false;
+        }
+        slot.desc.width = w;
+        slot.desc.height = h;
+        slot.desc.y_stride = y_stride;
+        slot.desc.uv_stride = uv_stride;
+        slot.desc.dmabuf_fd = dmabuf_fd;
+        slot.desc.y_plane = y_plane;
+        slot.desc.uv_plane = uv_plane;
+        slot.native_owner = std::move(native_owner);
         return true;
     }
 
@@ -298,6 +326,14 @@ public:
     const cam::core::BufferPoolDiagTracker& DiagTracker() const noexcept { return diag_; }
 
 private:
+    static void ClearNativeOwner(Slot& slot) noexcept {
+        if (slot.native_owner) {
+            slot.desc.dmabuf_fd = -1;
+            slot.desc.y_plane = nullptr;
+            slot.desc.uv_plane = nullptr;
+            slot.native_owner.reset();
+        }
+    }
     uint32_t width_{1280u};
     uint32_t height_{720u};
     uint32_t max_in_flight_{2u};

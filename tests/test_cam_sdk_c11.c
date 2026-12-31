@@ -133,6 +133,8 @@ int main(void) {
 
     cam_sdk_frame_t frame;
     memset(&frame, 0, sizeof(frame));
+    frame.dmabuf_fd = -1;
+    CHECK(frame.dmabuf_fd == -1);
     CHECK(cam_sdk_borrow_frame(NULL, 0u, &frame) == CAM_SDK_E_INVALID_PARAM);
     CHECK(cam_sdk_release_frame(NULL, &frame) == CAM_SDK_E_INVALID_PARAM);
 

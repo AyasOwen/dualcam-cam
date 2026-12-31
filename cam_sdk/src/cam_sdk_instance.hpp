@@ -94,6 +94,10 @@ public:
 
     // Direct access for white-box unit tests (never exported from libcam_sdk.so)
     SdkNv12FramePool& Pool() noexcept { return pool_; }
+    void SubmitPreviewFrameForTest(
+        const std::shared_ptr<const cam::application::LocalPreviewFrame>& pf) {
+        OnFinishedPreviewFrame(pf);
+    }
 
 private:
     void OnFinishedPreviewFrame(

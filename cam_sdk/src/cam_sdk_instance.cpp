@@ -506,7 +506,12 @@ cam_sdk_status_t CamSdkInstance::GetStats(cam_sdk_stats_t* out_stats) const {
 
 void CamSdkInstance::OnFinishedPreviewFrame(
     const std::shared_ptr<const cam::application::LocalPreviewFrame>& pf) {
-    if (!pf || pf->bgr_data.empty() || pf->width < 2 || pf->height < 2) {
+    if (!pf || pf->width < 2 || pf->height < 2) {
+        return;
+    }
+
+    const bool has_native_dmabuf = (pf->native_dmabuf_fd >= 0 && pf->native_nv12_owner != nullptr);
+    if (!has_native_dmabuf && pf->bgr_data.empty()) {
         return;
     }
 
@@ -525,37 +530,48 @@ void CamSdkInstance::OnFinishedPreviewFrame(
     uint64_t tsc_sof_ns = 0ULL;
     {
         std::lock_guard<std::mutex> plk(producer_mtx_);
-        if (!SdkNv12FramePool::EnsureCpuNv12Buffer(*slot, ew, eh)) {
-            pool_.AbortProducerSlot(slot);
-            return;
+        bool attached_native = false;
+        if (has_native_dmabuf) {
+            // Zero-copy DMA-BUF pass-through: no BGR->I420 conversion, no NEON interleave,
+            // no nv12_buf allocation/memcpy. Owner's deleter manages fd lifetime.
+            attached_native = SdkNv12FramePool::AttachNativeNv12Buffer(
+                *slot, ew, eh, pf->native_y_stride, pf->native_uv_stride,
+                pf->native_dmabuf_fd, pf->native_y_plane, pf->native_uv_plane,
+                pf->native_nv12_owner);
         }
+        if (!attached_native) {
+            if (pf->bgr_data.empty() || !SdkNv12FramePool::EnsureCpuNv12Buffer(*slot, ew, eh)) {
+                pool_.AbortProducerSlot(slot);
+                return;
+            }
 
-        cv::Mat bgr(pf->height, pf->width, CV_8UC3, const_cast<uint8_t*>(pf->bgr_data.data()));
-        cv::Mat bgr_even = (static_cast<int>(ew) == pf->width && static_cast<int>(eh) == pf->height)
-                               ? bgr
-                               : bgr(cv::Rect(0, 0, static_cast<int>(ew), static_cast<int>(eh)));
-        cv::cvtColor(bgr_even, scratch_i420_, cv::COLOR_BGR2YUV_I420);
+            cv::Mat bgr(pf->height, pf->width, CV_8UC3, const_cast<uint8_t*>(pf->bgr_data.data()));
+            cv::Mat bgr_even = (static_cast<int>(ew) == pf->width && static_cast<int>(eh) == pf->height)
+                                   ? bgr
+                                   : bgr(cv::Rect(0, 0, static_cast<int>(ew), static_cast<int>(eh)));
+            cv::cvtColor(bgr_even, scratch_i420_, cv::COLOR_BGR2YUV_I420);
 
-        const size_t y_bytes = static_cast<size_t>(ew) * static_cast<size_t>(eh);
-        const size_t uv_plane_bytes = y_bytes / 4U;
+            const size_t y_bytes = static_cast<size_t>(ew) * static_cast<size_t>(eh);
+            const size_t uv_plane_bytes = y_bytes / 4U;
 
-        std::memcpy(slot->nv12_buf.data(), scratch_i420_.data, y_bytes);
-        const uint8_t* __restrict__ u_ptr = scratch_i420_.data + y_bytes;
-        const uint8_t* __restrict__ v_ptr = u_ptr + uv_plane_bytes;
-        uint8_t* __restrict__ uv_dst = slot->nv12_buf.data() + y_bytes;
+            std::memcpy(slot->nv12_buf.data(), scratch_i420_.data, y_bytes);
+            const uint8_t* __restrict__ u_ptr = scratch_i420_.data + y_bytes;
+            const uint8_t* __restrict__ v_ptr = u_ptr + uv_plane_bytes;
+            uint8_t* __restrict__ uv_dst = slot->nv12_buf.data() + y_bytes;
 
-        size_t i = 0;
+            size_t i = 0;
 #if defined(__aarch64__)
-        for (; i + 16U <= uv_plane_bytes; i += 16U) {
-            uint8x16x2_t uv16;
-            uv16.val[0] = vld1q_u8(u_ptr + i);
-            uv16.val[1] = vld1q_u8(v_ptr + i);
-            vst2q_u8(uv_dst + i * 2U, uv16);
-        }
+            for (; i + 16U <= uv_plane_bytes; i += 16U) {
+                uint8x16x2_t uv16;
+                uv16.val[0] = vld1q_u8(u_ptr + i);
+                uv16.val[1] = vld1q_u8(v_ptr + i);
+                vst2q_u8(uv_dst + i * 2U, uv16);
+            }
 #endif
-        for (; i < uv_plane_bytes; ++i) {
-            uv_dst[i * 2U + 0U] = u_ptr[i];
-            uv_dst[i * 2U + 1U] = v_ptr[i];
+            for (; i < uv_plane_bytes; ++i) {
+                uv_dst[i * 2U + 0U] = u_ptr[i];
+                uv_dst[i * 2U + 1U] = v_ptr[i];
+            }
         }
 
         tsc_sof_ns = (pf->sof_ts_us > 0ULL ? pf->sof_ts_us : pf->render_ts_us) * 1000ULL;

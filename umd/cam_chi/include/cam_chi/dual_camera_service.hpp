@@ -73,6 +73,17 @@ struct LocalPreviewFrame {
     float active_ev_offset{0.0f};
     bool ae_locked{false};
     std::vector<uint8_t> bgr_data;
+
+    // Optional zero-copy native NV12 DMA-BUF pass-through for libcam_sdk consumers.
+    // When native_dmabuf_fd >= 0 and native_nv12_owner is non-null, CamSdkInstance forwards
+    // the read-only DMA-BUF descriptor directly without CPU BGR->NV12 conversion or memcpy.
+    // Owner's deleter manages fd lifetime (consumers MUST NOT close(native_dmabuf_fd)).
+    int32_t native_dmabuf_fd{-1};
+    uint32_t native_y_stride{0};
+    uint32_t native_uv_stride{0};
+    const uint8_t* native_y_plane{nullptr};
+    const uint8_t* native_uv_plane{nullptr};
+    std::shared_ptr<void> native_nv12_owner;
 };
 
 /**
