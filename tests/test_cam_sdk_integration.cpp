@@ -533,6 +533,160 @@ int main() {
         std::filesystem::remove_all(diag_dir, ec);
     }
 
+    // 6. Zero-copy dmabuf_fd pass-through lifecycle: owner refcounting, Drop-Oldest, double-release,
+    //    StopAndWake cleanup, invalid descriptor fail-closed, and CPU fallback co-existence.
+    {
+        struct FakeDmaOwner {
+            int fd{-1};
+            std::atomic<int>* release_count{nullptr};
+            std::vector<uint8_t> backing_y;
+            std::vector<uint8_t> backing_uv;
+            ~FakeDmaOwner() {
+                if (release_count) {
+                    release_count->fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        };
+
+        // 6a. SdkNv12FramePool AttachNativeNv12Buffer lifecycle
+        std::atomic<int> rel_1{0}, rel_2{0}, rel_3{0};
+        cam::sdk::SdkNv12FramePool zpool(1280u, 720u, 2u);
+        zpool.Arm();
+
+        auto make_owner = [](int fd, uint8_t yv, std::atomic<int>* rc) {
+            auto o = std::make_shared<FakeDmaOwner>();
+            o->fd = fd;
+            o->release_count = rc;
+            o->backing_y.assign(1280U * 720U, yv);
+            o->backing_uv.assign(1280U * 360U, 128U);
+            return o;
+        };
+
+        // Reject invalid descriptors (negative fd, short stride, null owner)
+        {
+            std::atomic<int> rel_bad{0};
+            auto* bad_slot = zpool.AcquireProducerSlot();
+            REQUIRE(bad_slot != nullptr);
+            auto o = make_owner(42, 10, &rel_bad);
+            REQUIRE(!cam::sdk::SdkNv12FramePool::AttachNativeNv12Buffer(
+                *bad_slot, 1280u, 720u, 1280u, 1280u, -1, o->backing_y.data(), o->backing_uv.data(), o));
+            REQUIRE(!cam::sdk::SdkNv12FramePool::AttachNativeNv12Buffer(
+                *bad_slot, 1280u, 720u, 640u, 1280u, 42, o->backing_y.data(), o->backing_uv.data(), o));
+            REQUIRE(!cam::sdk::SdkNv12FramePool::AttachNativeNv12Buffer(
+                *bad_slot, 1280u, 720u, 1280u, 1280u, 42, o->backing_y.data(), o->backing_uv.data(), nullptr));
+            REQUIRE(bad_slot->nv12_buf.empty());
+            zpool.AbortProducerSlot(bad_slot);
+        }
+
+        // Publish frame #1 (fd=101), then evict via Drop-Oldest with frame #2 (fd=102)
+        {
+            auto* s1 = zpool.AcquireProducerSlot();
+            auto o1 = make_owner(101, 55, &rel_1);
+            REQUIRE(cam::sdk::SdkNv12FramePool::AttachNativeNv12Buffer(
+                *s1, 1280u, 720u, 1280u, 1280u, o1->fd, o1->backing_y.data(), o1->backing_uv.data(), o1));
+            REQUIRE(s1->nv12_buf.empty());  // Zero CPU allocation!
+            REQUIRE(zpool.PublishProducerSlot(s1) == 1ULL);
+        }
+        REQUIRE(rel_1.load() == 0);  // Held alive in READY slot
+        {
+            auto* s2 = zpool.AcquireProducerSlot();
+            auto o2 = make_owner(102, 77, &rel_2);
+            REQUIRE(cam::sdk::SdkNv12FramePool::AttachNativeNv12Buffer(
+                *s2, 1280u, 720u, 1280u, 1280u, o2->fd, o2->backing_y.data(), o2->backing_uv.data(), o2));
+            bool evicted = false;
+            REQUIRE(zpool.PublishProducerSlot(s2, &evicted) == 2ULL);
+            REQUIRE(evicted);
+        }
+        REQUIRE(rel_1.load() == 1);  // Evicted owner released exactly once
+        REQUIRE(rel_2.load() == 0);
+
+        // Borrow #2 (slow consumer), verify zero-copy fd/pointers, double-release safety
+        cam_sdk_frame_t zf{};
+        REQUIRE(zpool.Borrow(0u, &zf) == CAM_SDK_OK);
+        REQUIRE(zf.dmabuf_fd == 102);
+        REQUIRE(zf.y_plane != nullptr && zf.y_plane[0] == 77u);
+        REQUIRE(zf.uv_plane != nullptr && zf.uv_plane[0] == 128u);
+        REQUIRE(rel_2.load() == 0);  // Still alive while borrowed
+
+        REQUIRE(zpool.Release(&zf) == CAM_SDK_OK);
+        REQUIRE(zf.dmabuf_fd == -1 && zf.y_plane == nullptr && zf.uv_plane == nullptr);
+        REQUIRE(rel_2.load() == 1);  // Released exactly once
+        REQUIRE(zpool.Release(&zf) == CAM_SDK_E_INVALID_PARAM);
+        REQUIRE(rel_2.load() == 1);  // No double-release / double-close
+
+        // StopAndWake releases unconsumed ready DMA-BUF owner cleanly
+        {
+            auto* s3 = zpool.AcquireProducerSlot();
+            auto o3 = make_owner(103, 99, &rel_3);
+            REQUIRE(cam::sdk::SdkNv12FramePool::AttachNativeNv12Buffer(
+                *s3, 1280u, 720u, 1280u, 1280u, o3->fd, o3->backing_y.data(), o3->backing_uv.data(), o3));
+            REQUIRE(zpool.PublishProducerSlot(s3) == 3ULL);
+        }
+        REQUIRE(rel_3.load() == 0);
+        zpool.StopAndWake();
+        REQUIRE(rel_3.load() == 1);
+
+        // 6b. CamSdkInstance::SubmitPreviewFrameForTest zero-copy path (empty bgr_data!) + fallback
+        cam_sdk_config_t cfg{};
+        cfg.struct_size = static_cast<uint32_t>(sizeof(cam_sdk_config_t));
+        cfg.abi_version = CAM_SDK_ABI_VERSION;
+        cfg.capture_dir = tmp_dir.c_str();
+        cam::sdk::ResolvedSdkConfig resolved{};
+        REQUIRE(cam::sdk::CamSdkInstance::ValidateConfig(&cfg, resolved) == CAM_SDK_OK);
+        auto cfg_p = std::make_shared<cam::adapters::outbound::TxtConfigProvider>(FindOverrideConfigPath());
+        auto svc_zc = std::make_shared<cam::application::DualCameraService>(
+            std::make_shared<MockSdkCameraSource>(cam::domain::CameraId::WIDE),
+            std::make_shared<MockSdkCameraSource>(cam::domain::CameraId::TELE),
+            cfg_p, std::make_shared<MockKmd>(),
+            std::make_shared<cam::adapters::outbound::OpenCvFrameComposer>(72), tmp_dir, 4);
+        cam_sdk_status_t st_zc = CAM_SDK_E_FAILED;
+        auto sdk_zc = cam::sdk::CamSdkInstance::CreateWithService(resolved, svc_zc, false, st_zc);
+        REQUIRE(sdk_zc != nullptr && st_zc == CAM_SDK_OK);
+        sdk_zc->Pool().Arm();
+
+        std::atomic<int> pf_rel{0};
+        {
+            auto pf = std::make_shared<cam::application::LocalPreviewFrame>();
+            auto owner = make_owner(205, 123, &pf_rel);
+            pf->width = 1280;
+            pf->height = 720;
+            pf->sof_ts_us = 123456ULL;
+            pf->zoom_ratio = 2.0f;
+            pf->native_dmabuf_fd = owner->fd;
+            pf->native_y_stride = 1280u;
+            pf->native_uv_stride = 1280u;
+            pf->native_y_plane = owner->backing_y.data();
+            pf->native_uv_plane = owner->backing_uv.data();
+            pf->native_nv12_owner = owner;
+            // bgr_data intentionally empty -> proves zero-copy bypasses BGR->NV12 entirely!
+            sdk_zc->SubmitPreviewFrameForTest(pf);
+        }
+        REQUIRE(pf_rel.load() == 0);
+        cam_sdk_frame_t zout{};
+        REQUIRE(sdk_zc->BorrowFrame(0u, &zout) == CAM_SDK_OK);
+        REQUIRE(zout.dmabuf_fd == 205);
+        REQUIRE(zout.tsc_sof_ns == 123456000ULL);
+        REQUIRE(std::fabs(zout.zoom - 2.0f) < 0.01f);
+        REQUIRE(zout.y_plane != nullptr && zout.y_plane[0] == 123u);
+        REQUIRE(sdk_zc->ReleaseFrame(&zout) == CAM_SDK_OK);
+        REQUIRE(pf_rel.load() == 1);
+
+        // CPU fallback (dmabuf_fd == -1) continues working seamlessly
+        {
+            auto pf_cpu = std::make_shared<cam::application::LocalPreviewFrame>();
+            pf_cpu->width = 1280;
+            pf_cpu->height = 720;
+            pf_cpu->bgr_data.assign(1280U * 720U * 3U, 80U);
+            sdk_zc->SubmitPreviewFrameForTest(pf_cpu);
+        }
+        cam_sdk_frame_t cout{};
+        REQUIRE(sdk_zc->BorrowFrame(0u, &cout) == CAM_SDK_OK);
+        REQUIRE(cout.dmabuf_fd == -1);
+        REQUIRE(cout.y_plane != nullptr && cout.uv_plane != nullptr);
+        REQUIRE(sdk_zc->ReleaseFrame(&cout) == CAM_SDK_OK);
+        sdk_zc->Pool().StopAndWake();
+    }
+
     std::filesystem::remove_all(tmp_dir, ec);
     std::cout << "[test_cam_sdk_integration] ALL SDK INTEGRATION CHECKS PASSED!\n";
     return 0;
