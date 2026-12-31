@@ -771,6 +771,75 @@ int main() {
         }
     }
 
+    // 8. Dual-layer EIS switch: override eisEnable=0 hard-blocks C API; eisEnable=1 allows toggle.
+    {
+        const std::string cfg_off = tmp_dir + "/override_eis_off.txt";
+        const std::string cfg_on = tmp_dir + "/override_eis_on.txt";
+        std::filesystem::create_directories(tmp_dir, ec);
+        {
+            std::ofstream ofs(cfg_off);
+            ofs << "eisEnable=0;\n";
+        }
+        {
+            std::ofstream ofs(cfg_on);
+            ofs << "eisEnable=1;\n";
+        }
+
+        cam_sdk_config_t cfg{};
+        cfg.struct_size = static_cast<uint32_t>(sizeof(cam_sdk_config_t));
+        cfg.abi_version = CAM_SDK_ABI_VERSION;
+        cfg.capture_dir = tmp_dir.c_str();
+        cam::sdk::ResolvedSdkConfig resolved{};
+        REQUIRE(cam::sdk::CamSdkInstance::ValidateConfig(&cfg, resolved) == CAM_SDK_OK);
+
+        // 8a. Override eisEnable=0 (master gate OFF): SetEisEnabled(1) rejected, stays 0
+        auto cfg_p_off = std::make_shared<cam::adapters::outbound::TxtConfigProvider>(cfg_off);
+        auto svc_off = std::make_shared<cam::application::DualCameraService>(
+            std::make_shared<MockSdkCameraSource>(cam::domain::CameraId::WIDE),
+            std::make_shared<MockSdkCameraSource>(cam::domain::CameraId::TELE),
+            cfg_p_off, std::make_shared<MockKmd>(),
+            std::make_shared<cam::adapters::outbound::OpenCvFrameComposer>(72), tmp_dir, 4);
+        cam_sdk_status_t st_off = CAM_SDK_E_FAILED;
+        auto sdk_off = cam::sdk::CamSdkInstance::CreateWithService(resolved, svc_off, true, st_off);
+        REQUIRE(sdk_off != nullptr && st_off == CAM_SDK_OK);
+
+        uint8_t eis_state = 1u;
+        REQUIRE(sdk_off->GetEisEnabled(&eis_state) == CAM_SDK_OK && eis_state == 0u);
+        REQUIRE(sdk_off->GetEisEnabled(nullptr) == CAM_SDK_E_INVALID_PARAM);
+        REQUIRE(sdk_off->SetEisEnabled(1u) == CAM_SDK_E_NOT_SUPPORTED);
+        REQUIRE(sdk_off->GetEisEnabled(&eis_state) == CAM_SDK_OK && eis_state == 0u);
+        REQUIRE(sdk_off->SetEisEnabled(0u) == CAM_SDK_OK);
+        REQUIRE(sdk_off->Stop() == CAM_SDK_OK);
+
+        // 8b. Override eisEnable=1 (master gate ON): runtime toggle ON/OFF succeeds freely
+        auto cfg_p_on = std::make_shared<cam::adapters::outbound::TxtConfigProvider>(cfg_on);
+        auto svc_on = std::make_shared<cam::application::DualCameraService>(
+            std::make_shared<MockSdkCameraSource>(cam::domain::CameraId::WIDE),
+            std::make_shared<MockSdkCameraSource>(cam::domain::CameraId::TELE),
+            cfg_p_on, std::make_shared<MockKmd>(),
+            std::make_shared<cam::adapters::outbound::OpenCvFrameComposer>(72), tmp_dir, 4);
+        cam_sdk_status_t st_on = CAM_SDK_E_FAILED;
+        auto sdk_on = cam::sdk::CamSdkInstance::CreateWithService(resolved, svc_on, true, st_on);
+        REQUIRE(sdk_on != nullptr && st_on == CAM_SDK_OK);
+
+        REQUIRE(sdk_on->GetEisEnabled(&eis_state) == CAM_SDK_OK && eis_state == 0u);
+        REQUIRE(sdk_on->SetEisEnabled(1u) == CAM_SDK_OK);
+        REQUIRE(sdk_on->GetEisEnabled(&eis_state) == CAM_SDK_OK && eis_state == 1u);
+        REQUIRE(sdk_on->SetEisEnabled(0u) == CAM_SDK_OK);
+        REQUIRE(sdk_on->GetEisEnabled(&eis_state) == CAM_SDK_OK && eis_state == 0u);
+
+        // ReloadConfig back to eisEnable=0 immediately forces effective EIS off
+        REQUIRE(sdk_on->SetEisEnabled(1u) == CAM_SDK_OK);
+        {
+            std::ofstream ofs(cfg_on);
+            ofs << "eisEnable=0;\n";
+        }
+        REQUIRE(CAM_SUCCEEDED(svc_on->ReloadConfig()));
+        REQUIRE(sdk_on->GetEisEnabled(&eis_state) == CAM_SDK_OK && eis_state == 0u);
+        REQUIRE(sdk_on->SetEisEnabled(1u) == CAM_SDK_E_NOT_SUPPORTED);
+        REQUIRE(sdk_on->Stop() == CAM_SDK_OK);
+    }
+
     std::filesystem::remove_all(tmp_dir, ec);
     std::cout << "[test_cam_sdk_integration] ALL SDK INTEGRATION CHECKS PASSED!\n";
     return 0;

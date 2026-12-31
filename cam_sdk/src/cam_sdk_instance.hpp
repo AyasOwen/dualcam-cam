@@ -81,6 +81,8 @@ public:
     cam_sdk_status_t SetZoom(float ratio, uint32_t flags);
     cam_sdk_status_t SetAeRoi(float norm_x, float norm_y, float box_size, float weight);
     cam_sdk_status_t SetAeLock(uint8_t locked);
+    cam_sdk_status_t SetEisEnabled(uint8_t enabled);
+    cam_sdk_status_t GetEisEnabled(uint8_t* out_enabled) const;
     cam_sdk_status_t SetEv(float ev_offset);
     cam_sdk_status_t CapturePhoto(cam_sdk_photo_mode_t mode,
                                   char* out_path,

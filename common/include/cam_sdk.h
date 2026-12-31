@@ -276,6 +276,19 @@ CAM_SDK_API cam_sdk_status_t cam_sdk_set_ae_roi(cam_sdk_handle_t *handle,
 CAM_SDK_API cam_sdk_status_t cam_sdk_set_ae_lock(cam_sdk_handle_t *handle,
                                                  uint8_t locked);
 
+/**
+ * Enable (enabled=1) or disable (enabled=0) runtime EIS stabilization.
+ * Dual-layer contract: config/cam_override_settings.txt eisEnable is the hard master gate.
+ * When eisEnable=0, cam_sdk_set_eis_enabled(handle, 1) returns CAM_SDK_E_NOT_SUPPORTED
+ * and keeps EIS off (zero VPI context initialized). When eisEnable=1, runtime toggling is allowed.
+ */
+CAM_SDK_API cam_sdk_status_t cam_sdk_set_eis_enabled(cam_sdk_handle_t *handle,
+                                                     uint8_t enabled);
+
+/** Query effective EIS state (out_enabled receives 1 if active, 0 otherwise). */
+CAM_SDK_API cam_sdk_status_t cam_sdk_get_eis_enabled(cam_sdk_handle_t *handle,
+                                                     uint8_t *out_enabled);
+
 /** Set exposure compensation offset in EV (e.g. -2.0f .. +2.0f). */
 CAM_SDK_API cam_sdk_status_t cam_sdk_set_ev(cam_sdk_handle_t *handle,
                                             float ev_offset);
