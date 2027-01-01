@@ -34,6 +34,16 @@ class VpiVicWarpBackend final : public IWarpBackend {
   // threads inherit non-render/non-KMD affinity and the frame hot path runs zero vpiStreamCreate.
   Result PrewarmStreams();
 
+  // Prewarm full VIC pipeline off the hot path: streams, NvBuf VPIImage wrappers, cached
+  // VPIWarpMap allocation, and one identity vpiCreateRemap + Submit + Sync pass so the first
+  // real warped frame on CHI_PrevRender incurs zero lazy allocation or cold shader/VIC setup.
+  Result PrewarmPipeline(int32_t src_fd,
+                         int32_t dst_fd,
+                         uint32_t width,
+                         uint32_t height,
+                         uint32_t horiz_interval = 32U,
+                         uint32_t vert_interval = 32U);
+
   Result SubmitInverseWarp(const FrameMeta& src_frame,
                            const FrameMeta& dst_frame,
                            const WarpGrid& inverse_grid,

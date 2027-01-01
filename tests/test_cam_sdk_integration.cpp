@@ -870,7 +870,7 @@ int main() {
         cam::sdk::ResolvedSdkConfig resolved{};
         REQUIRE(cam::sdk::CamSdkInstance::ValidateConfig(&cfg, resolved) == CAM_SDK_OK);
 
-        // 9a. eisEnable=0 -> zero VPI backend construction / zero vpiStreamCreate
+        // 9a. eisEnable=0 -> zero VPI init, while shared DualCameraService gyro ring still works!
         auto svc_off = std::make_shared<cam::application::DualCameraService>(
             std::make_shared<MockSdkCameraSource>(cam::domain::CameraId::WIDE),
             std::make_shared<MockSdkCameraSource>(cam::domain::CameraId::TELE),
@@ -880,6 +880,20 @@ int main() {
         cam_sdk_status_t st_off = CAM_SDK_E_FAILED;
         auto sdk_off = cam::sdk::CamSdkInstance::CreateWithService(resolved, svc_off, true, st_off);
         REQUIRE(sdk_off != nullptr && st_off == CAM_SDK_OK);
+        // Production default: no hardcoded /tmp replay CSV loaded automatically
+        auto shared_gyro_off = svc_off->GetSharedGyroService();
+        REQUIRE(shared_gyro_off != nullptr);
+        REQUIRE(!shared_gyro_off->HasDataSource());
+        // Shared gyro ring accepts IMU samples & serves time-window queries even when eisEnable=0
+        REQUIRE(shared_gyro_off->PushSample({1000000LL, 0.1, 0.2, 0.3}));
+        REQUIRE(shared_gyro_off->PushSample({2000000LL, 0.4, 0.5, 0.6}));
+        std::vector<cam::domain::GyroSample> q_out;
+        REQUIRE(shared_gyro_off->GetSamplesInRange(500000LL, 2500000LL, q_out));
+        REQUIRE(q_out.size() == 2U);
+        int64_t g_first = 0, g_last = 0;
+        REQUIRE(shared_gyro_off->GetTimeBounds(g_first, g_last));
+        REQUIRE(g_first == 1000000LL && g_last == 2000000LL);
+        // Rejecting EIS enable still leaves zero VPI construction
         REQUIRE(sdk_off->SetEisEnabled(1u) == CAM_SDK_E_NOT_SUPPORTED);
         const auto s_off = sdk_off->EisAdapter().GetStats();
         REQUIRE(!s_off.backend_constructed);
@@ -887,7 +901,7 @@ int main() {
         REQUIRE(s_off.destroy_count == 0ULL);
         REQUIRE(sdk_off->Stop() == CAM_SDK_OK);
 
-        // 9b. eisEnable=1 -> EisNode + ReplayGyroMotionSource + VPI VIC closed loop + 1->0->1 toggle
+        // 9b. eisEnable=1 -> explicit replay adapter + prewarmed 2-slot NvBuf + VPI VIC closed loop
         auto svc_on = std::make_shared<cam::application::DualCameraService>(
             std::make_shared<MockSdkCameraSource>(cam::domain::CameraId::WIDE),
             std::make_shared<MockSdkCameraSource>(cam::domain::CameraId::TELE),
@@ -897,6 +911,12 @@ int main() {
         cam_sdk_status_t st_on = CAM_SDK_E_FAILED;
         auto sdk_on = cam::sdk::CamSdkInstance::CreateWithService(resolved, svc_on, true, st_on);
         REQUIRE(sdk_on != nullptr && st_on == CAM_SDK_OK);
+        REQUIRE(!svc_on->GetSharedGyroService()->HasDataSource());
+        if (cam::sdk::EisRuntimeAdapter::IsCompiledWithEis()) {
+            REQUIRE(sdk_on->EisAdapter().EnableReplayGyroFromCsv(
+                "/tmp/cam_handoff/replay_gyro_sample.csv"));
+            REQUIRE(svc_on->GetSharedGyroService()->HasDataSource());
+        }
 
         // Before SetEisEnabled(1): still lazy (no VPI context constructed)
         REQUIRE(!sdk_on->EisAdapter().GetStats().backend_constructed);
@@ -933,10 +953,12 @@ int main() {
                 return pred(sdk_on->EisAdapter().GetStats());
             };
 
-            // Async cold init completes off caller/hot path WITH VPIStreams prewarmed
+            // Async cold init completes off caller/hot path WITH streams + 2-slot NvBuf + VIC pipeline prewarmed
             REQUIRE(wait_for_stats(
                 [](const cam::sdk::EisRuntimeStats& s) {
                     return s.backend_ready && s.streams_prewarmed &&
+                           s.pipeline_prewarmed && s.prewarmed_dst_slots == 2U &&
+                           s.dst_ring_allocated == 2U &&
                            s.backend_constructed && s.gyro_loaded;
                 },
                 3000));
@@ -1023,7 +1045,8 @@ int main() {
                 REQUIRE(s_after_on.create_count == 1ULL);
                 REQUIRE(s_after_on.destroy_count == 0ULL);
                 REQUIRE(s_after_on.processed_frames == 1ULL);
-                REQUIRE(s_after_on.backend_total_payloads == 1ULL);
+                REQUIRE(s_after_on.backend_total_payloads == 2ULL);  // 1 prewarm + 1 frame
+                REQUIRE(s_after_on.dst_ring_allocated == 2U);        // zero lazy allocation on frame 1
                 REQUIRE(sdk_on->ReleaseFrame(&borrowed) == CAM_SDK_OK);
 
                 // Toggle 1 -> 0: returns non-blocking and tears down asynchronously (no leak)
@@ -1061,7 +1084,7 @@ int main() {
                 REQUIRE(s_re_on.create_count == 2ULL);
                 REQUIRE(s_re_on.destroy_count == 1ULL);
                 REQUIRE(s_re_on.processed_frames == 2ULL);
-                REQUIRE(s_re_on.backend_total_payloads == 2ULL);
+                REQUIRE(s_re_on.backend_total_payloads == 4ULL);  // 2*(1 prewarm + 1 frame)
 
                 // Final OFF cleans up second backend instance asynchronously
                 REQUIRE(sdk_on->SetEisEnabled(0u) == CAM_SDK_OK);

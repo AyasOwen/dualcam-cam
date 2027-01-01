@@ -388,6 +388,72 @@ Result VpiVicWarpBackend::PrewarmStreams() {
 #endif
 }
 
+Result VpiVicWarpBackend::PrewarmPipeline(int32_t src_fd,
+                                          int32_t dst_fd,
+                                          uint32_t width,
+                                          uint32_t height,
+                                          uint32_t horiz_interval,
+                                          uint32_t vert_interval) {
+#if defined(DVC_ENABLE_VPI)
+  if (!impl_) {
+    return Result::kErrNotInitialized;
+  }
+  if (src_fd < 0 || dst_fd < 0 || width < 2U || height < 2U ||
+      ((width & 1U) != 0U) || ((height & 1U) != 0U)) {
+    return Result::kErrInvalidArg;
+  }
+  uint32_t aligned_h = 32U;
+  uint32_t aligned_v = 32U;
+  if (FAILED(AlignPowerOfTwoInterval(horiz_interval, aligned_h)) ||
+      FAILED(AlignPowerOfTwoInterval(vert_interval, aligned_v))) {
+    return Result::kErrInvalidArg;
+  }
+  const Result init_rc = impl_->EnsureInitialized(src_fd, dst_fd);
+  if (FAILED(init_rc)) {
+    return init_rc;
+  }
+  const Result map_rc = impl_->EnsureWarpMap(width, height, aligned_h, aligned_v);
+  if (FAILED(map_rc)) {
+    return map_rc;
+  }
+  // Fill identity WarpMap and execute one warm-up remap + sync off CHI_PrevRender.
+  VPIWarpMap& warp_map = impl_->cached_map.map;
+  const int32_t dst_cols = warp_map.numHorizPoints;
+  const int32_t dst_rows = warp_map.numVertPoints;
+  for (int32_t r = 0; r < dst_rows; ++r) {
+    const float y_px = static_cast<float>(static_cast<uint32_t>(r) * aligned_v);
+    auto* kp_row = reinterpret_cast<VPIKeypointF32*>(
+        reinterpret_cast<uint8_t*>(warp_map.keypoints) + r * warp_map.pitchBytes);
+    for (int32_t c = 0; c < dst_cols; ++c) {
+      kp_row[c].x = static_cast<float>(static_cast<uint32_t>(c) * aligned_h);
+      kp_row[c].y = y_px;
+    }
+  }
+  ScopedVpiPayload payload;
+  if (vpiCreateRemap(VPI_BACKEND_VIC, &warp_map, &payload.handle) != VPI_SUCCESS) {
+    return Result::kErrIoFailed;
+  }
+  impl_->tracker.OnPayloadCreated();
+  if (vpiSubmitRemap(impl_->active_stream.handle, VPI_BACKEND_VIC, payload.handle,
+                     impl_->src_wrapper.handle, impl_->dst_wrapper.handle,
+                     VPI_INTERP_LINEAR, VPI_BORDER_ZERO, 0) != VPI_SUCCESS) {
+    return Result::kErrIoFailed;
+  }
+  if (vpiStreamSync(impl_->active_stream.handle) != VPI_SUCCESS) {
+    return Result::kErrIoFailed;
+  }
+  return Result::kOk;
+#else
+  (void)src_fd;
+  (void)dst_fd;
+  (void)width;
+  (void)height;
+  (void)horiz_interval;
+  (void)vert_interval;
+  return Result::kErrUnsupported;
+#endif
+}
+
 Result VpiVicWarpBackend::SubmitInverseWarp(const FrameMeta& src_frame,
                                             const FrameMeta& dst_frame,
                                             const WarpGrid& inverse_grid,

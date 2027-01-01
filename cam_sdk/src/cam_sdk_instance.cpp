@@ -269,7 +269,17 @@ CamSdkInstance::CamSdkInstance(const ResolvedSdkConfig& cfg,
     : cfg_(cfg),
       service_(std::move(service)),
       nvbuf_preview_ring_(std::make_shared<cam::adapters::outbound::NvBufPreviewRing>(4U)),
-      pool_(cfg.width, cfg.height, cfg.max_in_flight) {}
+      pool_(cfg.width, cfg.height, cfg.max_in_flight) {
+    eis_adapter_.SetFrameGeometry(cfg_.width, cfg_.height);
+    if (service_) {
+        eis_adapter_.SetSharedGyroService(service_->GetSharedGyroService());
+    }
+    // Production default never hardcodes /tmp replay CSVs. Explicit opt-in QA replay only:
+    if (const char* replay_csv = std::getenv("CAM_EIS_REPLAY_GYRO_CSV");
+        replay_csv != nullptr && replay_csv[0] != '\0') {
+        (void)eis_adapter_.EnableReplayGyroFromCsv(replay_csv);
+    }
+}
 
 CamSdkInstance::~CamSdkInstance() {
     (void)Stop();

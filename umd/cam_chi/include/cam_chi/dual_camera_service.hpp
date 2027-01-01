@@ -25,6 +25,7 @@
 #include "cam_core/adapters/yuv_file_storage.hpp"
 #include "cam_core/bufq_diag.hpp"
 #include "cam_core/domain/camera_types.hpp"
+#include "cam_core/domain/gyro_ring_service.hpp"
 #include "cam_core/drq.hpp"
 #include "cam_core/pipeline.hpp"
 #include "cam_core/ports/camera_ports.hpp"
@@ -553,6 +554,12 @@ public:
     CamResult ResetAeRegion();
     CamResult SetAeLock(bool locked);
     bool IsAeLocked() const noexcept { return ae_locked_.load(std::memory_order_acquire); }
+    // Shared lightweight read-only gyroscope ring service (owned independently of VPI/EIS so
+    // AE/SceneAnalysis/dual-cam alignment/future SDK can consume IMU windows when eisEnable=0).
+    std::shared_ptr<domain::SharedGyroRingService> GetSharedGyroService() const noexcept {
+        return gyro_service_;
+    }
+
     // Dual-layer EIS switch: override eisEnable=0 is the hard master gate (bypasses EIS & VPI init).
     using EisNodeCreatorFn =
         std::function<std::shared_ptr<core::ICamNode>(const core::NodeBuildContext&)>;
@@ -721,6 +728,8 @@ private:
     PreviewFrameCallback preview_frame_cb_;
     NativePreviewSlotAcquirer native_preview_acquirer_;
     std::atomic<bool> ae_locked_{false};
+    std::shared_ptr<domain::SharedGyroRingService> gyro_service_{
+        std::make_shared<domain::SharedGyroRingService>()};
     mutable std::mutex eis_hook_mtx_;
     EisNodeCreatorFn eis_node_creator_;
     EisStateChangeFn eis_state_cb_;
