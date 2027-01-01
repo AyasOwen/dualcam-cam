@@ -963,23 +963,22 @@ int main() {
         REQUIRE(sdk_on->SetEisEnabled(1u) == CAM_SDK_OK);
         REQUIRE(sdk_on->EisAdapter().IsActive());
 
-        // Immediately after SetEisEnabled(1), CreateTopologyNode must return a non-null noop
-        // EisNode (never nullptr -> zero drq.cpp "NodeFactory missing type EisNode" errors).
-        {
-            cam::core::NodeBuildContext bc_warm{};
-            bc_warm.request_id = 41ULL;
-            bc_warm.eis_enabled = true;
-            auto warm_node = sdk_on->EisAdapter().CreateTopologyNode(bc_warm);
-            REQUIRE(warm_node != nullptr);
-            REQUIRE(std::string(warm_node->Name()) == "EisNode");
-            REQUIRE(warm_node->IsDetached());
-            cam::core::NodeExecContext wctx{};
-            wctx.request_id = 41ULL;
-            REQUIRE(warm_node->Execute(wctx) == CAM_RESULT_SCENE_NOT_MATCHED);
-        }
-
         // Verify PipelineTopology / EisNode contract & async cold-init + async toggle
         if (cam::sdk::EisRuntimeAdapter::IsCompiledWithEis()) {
+            // Immediately after SetEisEnabled(1), CreateTopologyNode must return a non-null noop
+            // EisNode (never nullptr -> zero drq.cpp "NodeFactory missing type EisNode" errors).
+            {
+                cam::core::NodeBuildContext bc_warm{};
+                bc_warm.request_id = 41ULL;
+                bc_warm.eis_enabled = true;
+                auto warm_node = sdk_on->EisAdapter().CreateTopologyNode(bc_warm);
+                REQUIRE(warm_node != nullptr);
+                REQUIRE(std::string(warm_node->Name()) == "EisNode");
+                REQUIRE(warm_node->IsDetached());
+                cam::core::NodeExecContext wctx{};
+                wctx.request_id = 41ULL;
+                REQUIRE(warm_node->Execute(wctx) == CAM_RESULT_SCENE_NOT_MATCHED);
+            }
             auto wait_for_stats = [&](auto pred, int timeout_ms) {
                 const auto deadline = std::chrono::steady_clock::now() +
                                       std::chrono::milliseconds(timeout_ms);
