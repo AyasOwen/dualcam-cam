@@ -317,8 +317,8 @@ public:
         uint64_t returns{0};
     };
 
-    explicit ByteBufferPool(size_t max_buffers = 24, size_t prealloc_bytes = 0)
-        : max_buffers_(max_buffers > 0 ? max_buffers : 16),
+    explicit ByteBufferPool(size_t max_buffers = 12, size_t prealloc_bytes = 0)
+        : max_buffers_(max_buffers == 0U ? 12U : (max_buffers > 16U ? 16U : max_buffers)),
           diag_("ByteBufferPool", max_buffers_, true) {
         if (prealloc_bytes > 0) {
             Prewarm(max_buffers_ / 2 > 0 ? max_buffers_ / 2 : 1, prealloc_bytes);

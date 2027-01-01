@@ -181,6 +181,7 @@ struct NodeBuildContext {
     bool run_zoom_align{false};
     CamResult sync_status{CAM_RESULT_SUCCESS};
     void* user_data{nullptr};
+    bool eis_enabled{false};
 };
 
 /**

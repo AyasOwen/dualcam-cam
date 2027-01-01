@@ -61,6 +61,13 @@ bool IsDrqWorkerThreadName(const char* comm) noexcept {
     return (std::strncmp(comm, "DRQ_Worker", 10) == 0);
 }
 
+bool IsEisIsolatedThreadName(const char* comm) noexcept {
+    if (!comm) return false;
+    return (std::strcmp(comm, "EIS_Worker") == 0) ||
+           (std::strcmp(comm, "EIS_VpiRot") == 0) ||
+           (std::strcmp(comm, "Work queue") == 0);
+}
+
 void ElevateTidModerateRt(pid_t tid, int fifo_prio, int fallback_nice) noexcept {
     const int clamped_prio = ClampModerateRtPriority(fifo_prio);
     const int cur_pol = ::sched_getscheduler(tid);
@@ -290,7 +297,7 @@ size_t EnforceProcessNonKmdAffinity() noexcept {
             target_set = &photo_cpuset;
         } else if (has_prev_render_cpuset && IsPreviewRenderThreadName(comm)) {
             target_set = &prev_render_cpuset;
-        } else if (has_drq_cpuset && IsDrqWorkerThreadName(comm)) {
+        } else if (has_drq_cpuset && (IsDrqWorkerThreadName(comm) || IsEisIsolatedThreadName(comm))) {
             target_set = &drq_cpuset;
         }
         if (::sched_setaffinity(tid, sizeof(*target_set), target_set) == 0) {

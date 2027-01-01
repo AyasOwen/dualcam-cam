@@ -3,6 +3,7 @@
 # any C++/STL/OpenCV symbols out of libcam_sdk.so.
 add_library(cam_sdk_internal STATIC
     src/cam_sdk_instance.cpp
+    src/eis_runtime_adapter.cpp
 )
 target_include_directories(cam_sdk_internal
     PUBLIC
@@ -23,12 +24,17 @@ target_link_libraries(cam_sdk_internal
         opencv_core
         Threads::Threads
 )
+if(CAM_ENABLE_EIS)
+    target_compile_definitions(cam_sdk_internal PRIVATE CAM_ENABLE_EIS=1)
+    target_link_libraries(cam_sdk_internal PRIVATE dvc_adapter_vpi_vic dvc_eis_core)
+endif()
 
 # Public shared library: strictly exports ONLY cam_sdk_* C symbols via -fvisibility=hidden
 # and linker version script.
 add_library(cam_sdk SHARED
     src/cam_sdk_c_api.cpp
     src/cam_sdk_instance.cpp
+    src/eis_runtime_adapter.cpp
 )
 
 set_target_properties(cam_sdk PROPERTIES
@@ -75,3 +81,7 @@ target_link_libraries(cam_sdk
         opencv_core
         Threads::Threads
 )
+if(CAM_ENABLE_EIS)
+    target_compile_definitions(cam_sdk PRIVATE CAM_ENABLE_EIS=1)
+    target_link_libraries(cam_sdk PRIVATE dvc_adapter_vpi_vic dvc_eis_core)
+endif()

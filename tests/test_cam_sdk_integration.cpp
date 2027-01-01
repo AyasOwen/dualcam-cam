@@ -2,9 +2,14 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <dirent.h>
 #include <filesystem>
 #include <fstream>
+#include <sched.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #include <iostream>
 #include <limits>
 #include <memory>
@@ -809,6 +814,43 @@ int main() {
         REQUIRE(sdk_off->SetEisEnabled(1u) == CAM_SDK_E_NOT_SUPPORTED);
         REQUIRE(sdk_off->GetEisEnabled(&eis_state) == CAM_SDK_OK && eis_state == 0u);
         REQUIRE(sdk_off->SetEisEnabled(0u) == CAM_SDK_OK);
+        // Before any eisEnable=1 in this process, libnvvpi.so.3 MUST NOT be mapped!
+        {
+            std::ifstream maps_f("/proc/self/maps");
+            std::string line;
+            bool vpi_mapped = false;
+            while (std::getline(maps_f, line)) {
+                if (line.find("libnvvpi.so") != std::string::npos) {
+                    vpi_mapped = true;
+                    break;
+                }
+            }
+            REQUIRE(!vpi_mapped);
+        }
+        // Missing libnvvpi.so.3 (dlopen failure) degrades gracefully without crashing
+        if (cam::sdk::EisRuntimeAdapter::IsCompiledWithEis()) {
+            const pid_t pid = ::fork();
+            REQUIRE(pid >= 0);
+            if (pid == 0) {
+                ::setenv("CAM_VPI_LIB_PATH", "/tmp/nonexistent_libnvvpi_xyz.so", 1);
+                cam::sdk::EisRuntimeAdapter adapter;
+                adapter.SetActive(true);
+                const auto dl = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+                while (std::chrono::steady_clock::now() < dl) {
+                    const auto st = adapter.GetStats();
+                    if (!st.streams_prewarmed && st.create_count >= 1ULL && !st.backend_ready) {
+                        break;
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                }
+                const auto st = adapter.GetStats();
+                adapter.SetActive(false);
+                ::_exit((!st.streams_prewarmed && !st.backend_ready) ? 0 : 1);
+            }
+            int wstatus = 0;
+            REQUIRE(::waitpid(pid, &wstatus, 0) == pid);
+            REQUIRE(WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0);
+        }
         REQUIRE(sdk_off->Stop() == CAM_SDK_OK);
 
         // 8b. Override eisEnable=1 (master gate ON): runtime toggle ON/OFF succeeds freely
@@ -838,6 +880,307 @@ int main() {
         REQUIRE(sdk_on->GetEisEnabled(&eis_state) == CAM_SDK_OK && eis_state == 0u);
         REQUIRE(sdk_on->SetEisEnabled(1u) == CAM_SDK_E_NOT_SUPPORTED);
         REQUIRE(sdk_on->Stop() == CAM_SDK_OK);
+    }
+
+    // -------------------------------------------------------------------------
+    // 9. Stage 2: EisNode + ReplayGyroMotionSource + VPI 3.2.4 VIC closed loop
+    // -------------------------------------------------------------------------
+    {
+        const std::string cfg_off = tmp_dir + "/eis_s2_off.txt";
+        const std::string cfg_on = tmp_dir + "/eis_s2_on.txt";
+        {
+            std::ofstream ofs(cfg_off);
+            ofs << "eisEnable=0;\n";
+        }
+        {
+            std::ofstream ofs(cfg_on);
+            ofs << "eisEnable=1;\n";
+        }
+
+        cam_sdk_config_t cfg{};
+        cfg.struct_size = static_cast<uint32_t>(sizeof(cam_sdk_config_t));
+        cfg.abi_version = CAM_SDK_ABI_VERSION;
+        cfg.width = 1280u;
+        cfg.height = 720u;
+        cfg.fps = 60u;
+        cfg.max_in_flight = 2u;
+        cfg.capture_dir = tmp_dir.c_str();
+        cam::sdk::ResolvedSdkConfig resolved{};
+        REQUIRE(cam::sdk::CamSdkInstance::ValidateConfig(&cfg, resolved) == CAM_SDK_OK);
+
+        // 9a. eisEnable=0 -> zero VPI init, while shared DualCameraService gyro ring still works!
+        auto svc_off = std::make_shared<cam::application::DualCameraService>(
+            std::make_shared<MockSdkCameraSource>(cam::domain::CameraId::WIDE),
+            std::make_shared<MockSdkCameraSource>(cam::domain::CameraId::TELE),
+            std::make_shared<cam::adapters::outbound::TxtConfigProvider>(cfg_off),
+            std::make_shared<MockKmd>(),
+            std::make_shared<cam::adapters::outbound::OpenCvFrameComposer>(72), tmp_dir, 4);
+        cam_sdk_status_t st_off = CAM_SDK_E_FAILED;
+        auto sdk_off = cam::sdk::CamSdkInstance::CreateWithService(resolved, svc_off, true, st_off);
+        REQUIRE(sdk_off != nullptr && st_off == CAM_SDK_OK);
+        // Production default: no hardcoded /tmp replay CSV loaded automatically
+        auto shared_gyro_off = svc_off->GetSharedGyroService();
+        REQUIRE(shared_gyro_off != nullptr);
+        REQUIRE(!shared_gyro_off->HasDataSource());
+        // Shared gyro ring accepts IMU samples & serves time-window queries even when eisEnable=0
+        REQUIRE(shared_gyro_off->PushSample({1000000LL, 0.1, 0.2, 0.3}));
+        REQUIRE(shared_gyro_off->PushSample({2000000LL, 0.4, 0.5, 0.6}));
+        std::vector<cam::domain::GyroSample> q_out;
+        REQUIRE(shared_gyro_off->GetSamplesInRange(500000LL, 2500000LL, q_out));
+        REQUIRE(q_out.size() == 2U);
+        int64_t g_first = 0, g_last = 0;
+        REQUIRE(shared_gyro_off->GetTimeBounds(g_first, g_last));
+        REQUIRE(g_first == 1000000LL && g_last == 2000000LL);
+        // Rejecting EIS enable still leaves zero VPI construction
+        REQUIRE(sdk_off->SetEisEnabled(1u) == CAM_SDK_E_NOT_SUPPORTED);
+        const auto s_off = sdk_off->EisAdapter().GetStats();
+        REQUIRE(!s_off.backend_constructed);
+        REQUIRE(s_off.create_count == 0ULL);
+        REQUIRE(s_off.destroy_count == 0ULL);
+        REQUIRE(sdk_off->Stop() == CAM_SDK_OK);
+
+        // 9b. eisEnable=1 -> explicit replay adapter + prewarmed 2-slot NvBuf + VPI VIC closed loop
+        auto svc_on = std::make_shared<cam::application::DualCameraService>(
+            std::make_shared<MockSdkCameraSource>(cam::domain::CameraId::WIDE),
+            std::make_shared<MockSdkCameraSource>(cam::domain::CameraId::TELE),
+            std::make_shared<cam::adapters::outbound::TxtConfigProvider>(cfg_on),
+            std::make_shared<MockKmd>(),
+            std::make_shared<cam::adapters::outbound::OpenCvFrameComposer>(72), tmp_dir, 4);
+        cam_sdk_status_t st_on = CAM_SDK_E_FAILED;
+        auto sdk_on = cam::sdk::CamSdkInstance::CreateWithService(resolved, svc_on, true, st_on);
+        REQUIRE(sdk_on != nullptr && st_on == CAM_SDK_OK);
+        REQUIRE(!svc_on->GetSharedGyroService()->HasDataSource());
+        if (cam::sdk::EisRuntimeAdapter::IsCompiledWithEis()) {
+            REQUIRE(sdk_on->EisAdapter().EnableReplayGyroFromCsv(
+                "/tmp/cam_handoff/replay_gyro_sample.csv"));
+            REQUIRE(svc_on->GetSharedGyroService()->HasDataSource());
+        }
+
+        // Before SetEisEnabled(1): still lazy (no VPI context constructed)
+        REQUIRE(!sdk_on->EisAdapter().GetStats().backend_constructed);
+        REQUIRE(sdk_on->EisAdapter().GetStats().create_count == 0ULL);
+
+        REQUIRE(sdk_on->SetEisEnabled(1u) == CAM_SDK_OK);
+        REQUIRE(sdk_on->EisAdapter().IsActive());
+
+        // Immediately after SetEisEnabled(1), CreateTopologyNode must return a non-null noop
+        // EisNode (never nullptr -> zero drq.cpp "NodeFactory missing type EisNode" errors).
+        {
+            cam::core::NodeBuildContext bc_warm{};
+            bc_warm.request_id = 41ULL;
+            bc_warm.eis_enabled = true;
+            auto warm_node = sdk_on->EisAdapter().CreateTopologyNode(bc_warm);
+            REQUIRE(warm_node != nullptr);
+            REQUIRE(std::string(warm_node->Name()) == "EisNode");
+            REQUIRE(warm_node->IsDetached());
+            cam::core::NodeExecContext wctx{};
+            wctx.request_id = 41ULL;
+            REQUIRE(warm_node->Execute(wctx) == CAM_RESULT_SCENE_NOT_MATCHED);
+        }
+
+        // Verify PipelineTopology / EisNode contract & async cold-init + async toggle
+        if (cam::sdk::EisRuntimeAdapter::IsCompiledWithEis()) {
+            auto wait_for_stats = [&](auto pred, int timeout_ms) {
+                const auto deadline = std::chrono::steady_clock::now() +
+                                      std::chrono::milliseconds(timeout_ms);
+                while (std::chrono::steady_clock::now() < deadline) {
+                    const auto st = sdk_on->EisAdapter().GetStats();
+                    if (pred(st)) return true;
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                }
+                return pred(sdk_on->EisAdapter().GetStats());
+            };
+
+            // Async cold init completes off caller/hot path WITH streams + 2-slot NvBuf + VIC pipeline prewarmed
+            REQUIRE(wait_for_stats(
+                [](const cam::sdk::EisRuntimeStats& s) {
+                    return s.backend_ready && s.streams_prewarmed &&
+                           s.pipeline_prewarmed && s.prewarmed_dst_slots == 2U &&
+                           s.dst_ring_allocated == 2U &&
+                           s.backend_constructed && s.gyro_loaded;
+                },
+                3000));
+
+            // Verify EIS_Worker, EIS_VpiRot, and any VPI "Work queue" threads are isolated
+            // off Core 1 (PrevRender) & Cores 2/3 (KMD)
+            if (::sysconf(_SC_NPROCESSORS_ONLN) >= 6) {
+                DIR* tdir = ::opendir("/proc/self/task");
+                REQUIRE(tdir != nullptr);
+                int checked_eis_threads = 0;
+                while (struct dirent* ent = ::readdir(tdir)) {
+                    if (ent->d_name[0] < '0' || ent->d_name[0] > '9') continue;
+                    std::ifstream comm_f(std::string("/proc/self/task/") + ent->d_name + "/comm");
+                    std::string comm;
+                    if (!std::getline(comm_f, comm)) continue;
+                    if (comm == "EIS_Worker" || comm == "EIS_VpiRot" || comm == "Work queue") {
+                        cpu_set_t mask;
+                        CPU_ZERO(&mask);
+                        const pid_t tid = static_cast<pid_t>(std::atoi(ent->d_name));
+                        REQUIRE(::sched_getaffinity(tid, sizeof(mask), &mask) == 0);
+                        REQUIRE(!CPU_ISSET(1, &mask));
+                        REQUIRE(!CPU_ISSET(2, &mask));
+                        REQUIRE(!CPU_ISSET(3, &mask));
+                        if (comm == "EIS_Worker" || comm == "EIS_VpiRot") {
+                            ++checked_eis_threads;
+                        }
+                    }
+                }
+                ::closedir(tdir);
+                REQUIRE(checked_eis_threads == 2);
+            }
+
+            cam::core::NodeBuildContext bc{};
+            bc.request_id = 42ULL;
+            bc.eis_enabled = true;
+            auto eis_node = sdk_on->EisAdapter().CreateTopologyNode(bc);
+            REQUIRE(eis_node != nullptr);
+            REQUIRE(std::string(eis_node->Name()) == "EisNode");
+            REQUIRE(eis_node->IsDetached());
+
+            cam::core::PropertyBus req_props;
+            cam::core::PropertyBus sticky_props;
+            cam::core::NodeExecContext nctx{};
+            nctx.request_id = 42ULL;
+            nctx.req_props = &req_props;
+            nctx.sticky_props = &sticky_props;
+            const CamResult nrc = eis_node->Execute(nctx);
+            REQUIRE(nrc == CAM_RESULT_SUCCESS);
+            REQUIRE(req_props.Has(cam::core::PropertyId::kPropEisWarpMatrix));
+            REQUIRE(sticky_props.Has(cam::core::PropertyId::kPropEisWarpMatrix));
+
+            const auto s_node = sdk_on->EisAdapter().GetStats();
+            REQUIRE(s_node.gyro_loaded);
+            REQUIRE(s_node.gyro_sample_count == 10000ULL);
+            REQUIRE(s_node.last_cutoff_hz == 1.5 || s_node.last_cutoff_hz == 2.0);
+            REQUIRE(s_node.node_exec_count == 1ULL);
+
+            // Feed real NvBufPreviewRing 1280x720 NV12 dmabuf_fd through EisRuntimeAdapter -> VPI VIC
+            cam::adapters::outbound::NvBufPreviewRing src_ring(2U);
+            cam::adapters::outbound::NvBufPreviewRing::AcquiredSlot src_slot{};
+            if (src_ring.Acquire(1280u, 720u, src_slot)) {
+                auto pf = std::make_shared<cam::application::LocalPreviewFrame>();
+                pf->width = 1280;
+                pf->height = 720;
+                pf->wide_seq = 10ULL;
+                pf->sof_ts_us = 100000ULL;
+                pf->zoom_ratio = 1.0f;
+                pf->native_dmabuf_fd = src_slot.dmabuf_fd;
+                pf->native_y_stride = src_slot.y_stride;
+                pf->native_uv_stride = src_slot.uv_stride;
+                pf->native_y_plane = src_slot.y_plane;
+                pf->native_uv_plane = src_slot.uv_plane;
+                pf->native_nv12_owner = src_slot.owner;
+
+                sdk_on->Pool().Arm();
+                sdk_on->SubmitPreviewFrameForTest(pf);
+                cam_sdk_frame_t borrowed{};
+                borrowed.struct_size = static_cast<uint32_t>(sizeof(cam_sdk_frame_t));
+                REQUIRE(sdk_on->BorrowFrame(500u, &borrowed) == CAM_SDK_OK);
+                REQUIRE(borrowed.dmabuf_fd >= 0);
+
+                const auto s_after_on = sdk_on->EisAdapter().GetStats();
+                REQUIRE(s_after_on.backend_constructed);
+                REQUIRE(s_after_on.create_count == 1ULL);
+                REQUIRE(s_after_on.destroy_count == 0ULL);
+                REQUIRE(s_after_on.processed_frames == 1ULL);
+                REQUIRE(s_after_on.backend_total_payloads == 2ULL);  // 1 prewarm + 1 frame
+                REQUIRE(s_after_on.dst_ring_allocated == 2U);        // zero lazy allocation on frame 1
+                REQUIRE(sdk_on->ReleaseFrame(&borrowed) == CAM_SDK_OK);
+
+                // Toggle 1 -> 0: returns non-blocking and tears down asynchronously (no leak)
+                const auto t_off0 = std::chrono::steady_clock::now();
+                REQUIRE(sdk_on->SetEisEnabled(0u) == CAM_SDK_OK);
+                const auto off_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - t_off0).count();
+                REQUIRE(off_ms < 20);
+                REQUIRE(wait_for_stats(
+                    [](const cam::sdk::EisRuntimeStats& s) {
+                        return !s.backend_constructed && !s.backend_ready &&
+                               s.create_count == 1ULL && s.destroy_count == 1ULL &&
+                               s.dst_ring_allocated == 0U;
+                    },
+                    3000));
+
+                // Toggle 0 -> 1: async re-init, then warp frame #2 cleanly
+                REQUIRE(sdk_on->SetEisEnabled(1u) == CAM_SDK_OK);
+                REQUIRE(wait_for_stats(
+                    [](const cam::sdk::EisRuntimeStats& s) {
+                        return s.backend_ready && s.backend_constructed && s.create_count == 2ULL;
+                    },
+                    3000));
+                pf->wide_seq = 11ULL;
+                pf->sof_ts_us = 116667ULL;
+                sdk_on->SubmitPreviewFrameForTest(pf);
+                borrowed = cam_sdk_frame_t{};
+                borrowed.struct_size = static_cast<uint32_t>(sizeof(cam_sdk_frame_t));
+                REQUIRE(sdk_on->BorrowFrame(500u, &borrowed) == CAM_SDK_OK);
+                REQUIRE(borrowed.dmabuf_fd >= 0);
+                REQUIRE(sdk_on->ReleaseFrame(&borrowed) == CAM_SDK_OK);
+
+                const auto s_re_on = sdk_on->EisAdapter().GetStats();
+                REQUIRE(s_re_on.backend_constructed);
+                REQUIRE(s_re_on.create_count == 2ULL);
+                REQUIRE(s_re_on.destroy_count == 1ULL);
+                REQUIRE(s_re_on.processed_frames == 2ULL);
+                REQUIRE(s_re_on.backend_total_payloads == 4ULL);  // 2*(1 prewarm + 1 frame)
+
+                // Final OFF cleans up second backend instance asynchronously
+                REQUIRE(sdk_on->SetEisEnabled(0u) == CAM_SDK_OK);
+                REQUIRE(wait_for_stats(
+                    [](const cam::sdk::EisRuntimeStats& s) {
+                        return !s.backend_constructed && s.create_count == s.destroy_count &&
+                               s.dst_ring_allocated == 0U;
+                    },
+                    3000));
+            }
+            src_ring.Shutdown();
+        }
+        REQUIRE(sdk_on->Stop() == CAM_SDK_OK);
+    }
+
+    // -------------------------------------------------------------------------
+    // 10. Stage 3 (Item 29): Hard-cap enforcement across pools & rings
+    // -------------------------------------------------------------------------
+    {
+        // 10a. PreviewFrameBufferPool hard cap prevents unbounded overflow allocations
+        auto pf_pool = std::make_shared<cam::application::PreviewFrameBufferPool>(5U);
+        REQUIRE(pf_pool->MaxBuffers() == 5U);
+        REQUIRE(pf_pool->HardCap() == 7U);
+        std::vector<std::shared_ptr<cam::application::LocalPreviewFrame>> held;
+        for (size_t i = 0; i < 7U; ++i) {
+            auto f = pf_pool->Acquire("TestCap");
+            REQUIRE(f != nullptr);
+            held.push_back(std::move(f));
+        }
+        REQUIRE(pf_pool->LiveCount() == 7U);
+        REQUIRE(pf_pool->Acquire("TestCap") == nullptr);
+        REQUIRE(pf_pool->HardCapRejects() == 1ULL);
+        held.pop_back();
+        auto reacquired = pf_pool->Acquire("TestCap");
+        REQUIRE(reacquired != nullptr);
+        reacquired.reset();
+        held.clear();
+        REQUIRE(pf_pool->LiveCount() == 5U);
+        pf_pool->Shutdown();
+        REQUIRE(pf_pool->LiveCount() == 0U);
+
+        // 10b. ByteBufferPool hard-clamps caller capacity to [1, 16]
+        cam::core::ByteBufferPool bb_pool(1000U);
+        REQUIRE(bb_pool.GetStats().max_buffers == 16U);
+
+        // 10c. SharedGyroRingService strictly bounds ring depth
+        cam::domain::SharedGyroRingService gyro_cap(4U);
+        for (int64_t i = 1; i <= 10; ++i) {
+            REQUIRE(gyro_cap.PushSample({i * 1000000LL, 0.0, 0.0, static_cast<double>(i)}));
+        }
+        REQUIRE(gyro_cap.Size() == 4U);
+        int64_t gf = 0, gl = 0;
+        REQUIRE(gyro_cap.GetTimeBounds(gf, gl));
+        REQUIRE(gf == 7000000LL && gl == 10000000LL);
+
+        // 10d. NvBufPreviewRing hard-clamps max_slots to [1, 8]
+        cam::adapters::outbound::NvBufPreviewRing nv_cap(99U);
+        REQUIRE(nv_cap.MaxSlots() == 8U);
     }
 
     std::filesystem::remove_all(tmp_dir, ec);

@@ -25,6 +25,7 @@
 #include "cam_core/adapters/yuv_file_storage.hpp"
 #include "cam_core/bufq_diag.hpp"
 #include "cam_core/domain/camera_types.hpp"
+#include "cam_core/domain/gyro_ring_service.hpp"
 #include "cam_core/drq.hpp"
 #include "cam_core/pipeline.hpp"
 #include "cam_core/ports/camera_ports.hpp"
@@ -224,8 +225,9 @@ private:
 // steady-state 60fps LocalPreview + NV12 recording performs zero 2.76MB alloc/free per frame.
 class PreviewFrameBufferPool : public std::enable_shared_from_this<PreviewFrameBufferPool> {
 public:
-    explicit PreviewFrameBufferPool(size_t max_buffers = 4U) noexcept
-        : max_buffers_(max_buffers > 0U ? max_buffers : 2U),
+    explicit PreviewFrameBufferPool(size_t max_buffers = 4U, size_t hard_cap = 0U) noexcept
+        : max_buffers_(max_buffers > 0U ? (max_buffers > 8U ? 8U : max_buffers) : 2U),
+          hard_cap_(hard_cap > 0U ? (hard_cap < max_buffers_ ? max_buffers_ : hard_cap) : (max_buffers_ + 2U)),
           diag_("PreviewFramePool", max_buffers_, true) {}
 
     ~PreviewFrameBufferPool() {
@@ -243,10 +245,14 @@ public:
                 raw = free_list_.back().release();
                 free_list_.pop_back();
                 ++hits_;
-            } else {
+            } else if (live_count_ < hard_cap_) {
                 ++misses_;
+                ++live_count_;
                 missed = true;
                 total_misses = misses_;
+            } else {
+                ++hard_cap_rejects_;
+                return nullptr;
             }
             pooled_after = free_list_.size();
         }
@@ -312,6 +318,9 @@ public:
                     }
                 }
                 to_free.push_back(std::move(up));
+                if (live_count_ > 0U) {
+                    --live_count_;
+                }
             }
         }
         to_free.clear();
@@ -322,11 +331,25 @@ public:
         return free_list_.size();
     }
 
+    size_t LiveCount() const noexcept {
+        std::lock_guard<std::mutex> lk(mtx_);
+        return live_count_;
+    }
+
+    size_t HardCap() const noexcept { return hard_cap_; }
+
+    uint64_t HardCapRejects() const noexcept {
+        std::lock_guard<std::mutex> lk(mtx_);
+        return hard_cap_rejects_;
+    }
+
     void Shutdown() noexcept {
         std::vector<std::unique_ptr<LocalPreviewFrame>> to_free;
         {
             std::lock_guard<std::mutex> lk(mtx_);
             accepting_ = false;
+            const size_t freed = free_list_.size();
+            live_count_ = (live_count_ >= freed) ? (live_count_ - freed) : 0U;
             to_free.swap(free_list_);
             for (const auto& reg : locked_regions_) {
                 core::UnpinWorkingSetPages(reg.first, reg.second);
@@ -368,6 +391,9 @@ private:
         if (p->bgr_data.capacity() > 0U) {
             UnpinAddressLocked(p->bgr_data.data());
         }
+        if (live_count_ > 0U) {
+            --live_count_;
+        }
         delete p;
     }
 
@@ -407,12 +433,15 @@ private:
     }
 
     size_t max_buffers_;
+    size_t hard_cap_;
     mutable std::mutex mtx_;
     bool accepting_{true};
+    size_t live_count_{0};
     std::vector<std::unique_ptr<LocalPreviewFrame>> free_list_;
     std::vector<std::pair<void*, size_t>> locked_regions_;
     uint64_t hits_{0};
     uint64_t misses_{0};
+    uint64_t hard_cap_rejects_{0};
     core::BufferPoolDiagTracker diag_;
 };
 
@@ -553,7 +582,18 @@ public:
     CamResult ResetAeRegion();
     CamResult SetAeLock(bool locked);
     bool IsAeLocked() const noexcept { return ae_locked_.load(std::memory_order_acquire); }
+    // Shared lightweight read-only gyroscope ring service (owned independently of VPI/EIS so
+    // AE/SceneAnalysis/dual-cam alignment/future SDK can consume IMU windows when eisEnable=0).
+    std::shared_ptr<domain::SharedGyroRingService> GetSharedGyroService() const noexcept {
+        return gyro_service_;
+    }
+
     // Dual-layer EIS switch: override eisEnable=0 is the hard master gate (bypasses EIS & VPI init).
+    using EisNodeCreatorFn =
+        std::function<std::shared_ptr<core::ICamNode>(const core::NodeBuildContext&)>;
+    using EisStateChangeFn = std::function<void(bool effective_enabled)>;
+    void SetEisNodeCreator(EisNodeCreatorFn creator);
+    void SetEisStateChangeCallback(EisStateChangeFn cb);
     CamResult SetEisEnabled(bool enable);
     bool IsEisEnabled() const noexcept {
         return eis_override_enabled_.load(std::memory_order_acquire) &&
@@ -716,6 +756,11 @@ private:
     PreviewFrameCallback preview_frame_cb_;
     NativePreviewSlotAcquirer native_preview_acquirer_;
     std::atomic<bool> ae_locked_{false};
+    std::shared_ptr<domain::SharedGyroRingService> gyro_service_{
+        std::make_shared<domain::SharedGyroRingService>()};
+    mutable std::mutex eis_hook_mtx_;
+    EisNodeCreatorFn eis_node_creator_;
+    EisStateChangeFn eis_state_cb_;
     std::atomic<bool> eis_override_enabled_{false};
     std::atomic<bool> eis_runtime_enabled_{false};
     std::atomic<bool> has_manual_ev_{false};

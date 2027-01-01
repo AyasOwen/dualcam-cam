@@ -269,7 +269,17 @@ CamSdkInstance::CamSdkInstance(const ResolvedSdkConfig& cfg,
     : cfg_(cfg),
       service_(std::move(service)),
       nvbuf_preview_ring_(std::make_shared<cam::adapters::outbound::NvBufPreviewRing>(4U)),
-      pool_(cfg.width, cfg.height, cfg.max_in_flight) {}
+      pool_(cfg.width, cfg.height, cfg.max_in_flight) {
+    eis_adapter_.SetFrameGeometry(cfg_.width, cfg_.height);
+    if (service_) {
+        eis_adapter_.SetSharedGyroService(service_->GetSharedGyroService());
+    }
+    // Production default never hardcodes /tmp replay CSVs. Explicit opt-in QA replay only:
+    if (const char* replay_csv = std::getenv("CAM_EIS_REPLAY_GYRO_CSV");
+        replay_csv != nullptr && replay_csv[0] != '\0') {
+        (void)eis_adapter_.EnableReplayGyroFromCsv(replay_csv);
+    }
+}
 
 CamSdkInstance::~CamSdkInstance() {
     (void)Stop();
@@ -309,12 +319,22 @@ cam_sdk_status_t CamSdkInstance::Start() {
         [this](const std::shared_ptr<const cam::application::LocalPreviewFrame>& pf) {
             OnFinishedPreviewFrame(pf);
         });
+    service_->SetEisNodeCreator([this](const cam::core::NodeBuildContext& bc) {
+        return eis_adapter_.CreateTopologyNode(bc);
+    });
+    service_->SetEisStateChangeCallback([this](bool effective_enabled) {
+        eis_adapter_.SetActive(effective_enabled);
+    });
+    eis_adapter_.SetActive(service_->IsEisEnabled());
     service_->SetLocalPreviewDemand(true);
 
     const CamResult r = service_->Start();
     if (CAM_FAILED(r)) {
         service_->SetLocalPreviewDemand(false);
         service_->SetPreviewFrameCallback(nullptr);
+        service_->SetEisNodeCreator(nullptr);
+        service_->SetEisStateChangeCallback(nullptr);
+        eis_adapter_.SetActive(false);
         service_->SetNativePreviewSlotAcquirer(nullptr);
         if (nvbuf_preview_ring_) {
             nvbuf_preview_ring_->Shutdown();
@@ -337,6 +357,9 @@ cam_sdk_status_t CamSdkInstance::Stop() {
 
     service_->SetLocalPreviewDemand(false);
     service_->SetPreviewFrameCallback(nullptr);
+    service_->SetEisNodeCreator(nullptr);
+    service_->SetEisStateChangeCallback(nullptr);
+    eis_adapter_.SetActive(false);
     service_->SetNativePreviewSlotAcquirer(nullptr);
     pool_.StopAndWake();
 
@@ -434,7 +457,9 @@ cam_sdk_status_t CamSdkInstance::SetEisEnabled(uint8_t enabled) {
     if (!service_) {
         return CAM_SDK_E_NOT_READY;
     }
-    return MapCamResult(service_->SetEisEnabled(enabled != 0u));
+    const CamResult r = service_->SetEisEnabled(enabled != 0u);
+    eis_adapter_.SetActive(service_->IsEisEnabled());
+    return MapCamResult(r);
 }
 
 cam_sdk_status_t CamSdkInstance::GetEisEnabled(uint8_t* out_enabled) const {
@@ -580,12 +605,34 @@ void CamSdkInstance::OnFinishedPreviewFrame(
         std::lock_guard<std::mutex> plk(producer_mtx_);
         bool attached_native = false;
         if (has_native_dmabuf) {
-            // Zero-copy DMA-BUF pass-through: no BGR->I420 conversion, no NEON interleave,
-            // no nv12_buf allocation/memcpy. Owner's deleter manages fd lifetime.
-            attached_native = SdkNv12FramePool::AttachNativeNv12Buffer(
-                *slot, ew, eh, pf->native_y_stride, pf->native_uv_stride,
-                pf->native_dmabuf_fd, pf->native_y_plane, pf->native_uv_plane,
-                pf->native_nv12_owner);
+            // Optional zero-copy VPI 3.2.4 VIC EIS warp stage (strictly bypassed when eisEnable=0
+            // or runtime EIS is off, so zero VPI context and zero extra PSS are incurred).
+            EisWarpedSlot warped{};
+            const int64_t tsc_sof_ns =
+                (pf->sof_ts_us > 0ULL)
+                    ? static_cast<int64_t>(pf->sof_ts_us) * 1000LL
+                    : static_cast<int64_t>(pf->render_ts_us) * 1000LL;
+            const bool did_warp =
+                service_ && service_->IsEisEnabled() &&
+                eis_adapter_.ApplyWarpIfEnabled(
+                    pf->native_dmabuf_fd, ew, eh,
+                    pf->wide_seq,
+                    tsc_sof_ns,
+                    pf->zoom_ratio > 0.0f ? pf->zoom_ratio : 1.0f,
+                    warped);
+            if (did_warp) {
+                attached_native = SdkNv12FramePool::AttachNativeNv12Buffer(
+                    *slot, ew, eh, warped.y_stride, warped.uv_stride,
+                    warped.dmabuf_fd, warped.y_plane, warped.uv_plane,
+                    warped.owner);
+            } else {
+                // Zero-copy DMA-BUF pass-through: no BGR->I420 conversion, no NEON interleave,
+                // no nv12_buf allocation/memcpy. Owner's deleter manages fd lifetime.
+                attached_native = SdkNv12FramePool::AttachNativeNv12Buffer(
+                    *slot, ew, eh, pf->native_y_stride, pf->native_uv_stride,
+                    pf->native_dmabuf_fd, pf->native_y_plane, pf->native_uv_plane,
+                    pf->native_nv12_owner);
+            }
         }
         if (!attached_native) {
             if (pf->bgr_data.empty() || !SdkNv12FramePool::EnsureCpuNv12Buffer(*slot, ew, eh)) {
