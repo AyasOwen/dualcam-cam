@@ -639,7 +639,20 @@ domain::SceneDecision SceneAnalyzer::ClassifyWithHysteresis(const domain::SceneM
         (m.p05_y <= (is_night ? 28.0f : 24.0f)) &&
         (m.shadow_underexp_ratio >= (is_night ? 0.58f : 0.68f)) &&
         (hw_night_pushed || hw_ev_night);
-    if (img_very_dark || img_night_with_hw) {
+    // Gain-compensated extreme-dark NIGHT detection:
+    // In real pitch-dark scenes, Argus pushes isp_digital_gain (e.g. 116x-173x) which lifts
+    // post-gain mean_y to ~90-105 and shrinks Y<35 to ~31-40%, masking darkness from raw
+    // post-gain Y checks. Anchor on gain-normalized EV100 plus black-floor clipping (p05_y)
+    // and persistent shadow tail (shadow_underexp_ratio) to prevent NIGHT->NORMAL oscillation
+    // while exiting cleanly once lights turn back on (EV100 ~ +4..+5, ig=1.0, p05~50, sh<1%).
+    const bool hw_extreme_night =
+        (meta.exposure_ns > 0ULL) &&
+        (m.ev100 <= (is_night ? 1.5f : 0.5f)) &&
+        (meta.isp_digital_gain >= (is_night ? 2.0f : 3.0f) ||
+         total_gain >= (is_night ? 16.0f : 24.0f)) &&
+        (m.p05_y <= (is_night ? 32.0f : 24.0f)) &&
+        (m.shadow_underexp_ratio >= (is_night ? 0.22f : 0.28f));
+    if (img_very_dark || img_night_with_hw || hw_extreme_night) {
         return domain::SceneDecision::NIGHT;
     }
 

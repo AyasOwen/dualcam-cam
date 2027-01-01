@@ -4068,6 +4068,53 @@ int main() {
             REQUIRE(std::string(cam::domain::SceneDecisionToStr(sa_bn.GetState().decision)) == "NIGHT");
             REQUIRE(act.night_denoise_hint);
             REQUIRE(!act.ae_region_hint.active);
+
+            // Item 26 regression: 01:00 real dark-room trajectory where Argus pushes
+            // isp_digital_gain to 116x (Wide) / 173.5x (Tele), dragging post-gain meanY to ~94-103
+            // while black floor p05 remains pinned at 11-16 and EV100 stays at -3.5..-4.0.
+            auto make_high_dg_night_fb = [&](uint8_t shadow_y, uint8_t lifted_y,
+                                             int shadow_rows_pct, uint64_t exp_ns,
+                                             float ag, float ig) {
+                auto fb = make_nv12(640, 360, lifted_y);
+                const int shadow_rows = (fb.height * shadow_rows_pct) / 100;
+                for (int y = 0; y < shadow_rows; ++y) {
+                    std::memset(fb.data.data() + static_cast<size_t>(y) * fb.stride,
+                                shadow_y, fb.width);
+                }
+                fb.meta.exposure_ns = exp_ns;
+                fb.meta.analog_gain = ag;
+                fb.meta.isp_digital_gain = ig;
+                return fb;
+            };
+
+            // t=3.03s Wide: 116x digital gain lifts meanY~94, p05=16, Y<35=33%, EV100~-3.54 -> MUST stay NIGHT
+            auto wide_116x = make_high_dg_night_fb(16, 133, 33, 30000000ULL, 10.625f, 116.0f);
+            for (int k = 0; k < 6; ++k) {
+                REQUIRE(CAM_SUCCEEDED(sa_bn.Evaluate(wide_116x, &act, true)));
+            }
+            REQUIRE(sa_bn.GetState().decision == cam::domain::SceneDecision::NIGHT);
+            REQUIRE(act.night_denoise_hint);
+
+            // Fresh SceneAnalyzer entering directly on Tele 173.5x dark frame -> MUST enter NIGHT
+            cam::application::SceneAnalyzer sa_tele_night;
+            sa_tele_night.SetEnabled(true);
+            sa_tele_night.SetConfirmStreak(2);
+            sa_tele_night.SetCooldownMs(0);
+            auto tele_173x = make_high_dg_night_fb(11, 144, 31, 32833000ULL, 10.625f, 173.465f);
+            REQUIRE(CAM_SUCCEEDED(sa_tele_night.Evaluate(tele_173x, &act, true)));
+            REQUIRE(CAM_SUCCEEDED(sa_tele_night.Evaluate(tele_173x, &act, true)));
+            REQUIRE(sa_tele_night.GetState().decision == cam::domain::SceneDecision::NIGHT);
+            REQUIRE(act.night_denoise_hint);
+
+            // Lights ON (EV100 ~ +4.8, ig=1.0, meanY=130, p05=130) -> MUST exit NIGHT cleanly to NORMAL
+            auto bright_fb = make_nv12(640, 360, 130);
+            bright_fb.meta.exposure_ns = 30000000ULL;
+            bright_fb.meta.analog_gain = 5.0f;
+            bright_fb.meta.isp_digital_gain = 1.0f;
+            REQUIRE(CAM_SUCCEEDED(sa_bn.Evaluate(bright_fb, &act, true)));
+            REQUIRE(CAM_SUCCEEDED(sa_bn.Evaluate(bright_fb, &act, true)));
+            REQUIRE(sa_bn.GetState().decision == cam::domain::SceneDecision::NORMAL);
+            REQUIRE(!act.night_denoise_hint);
         }
     }
 
