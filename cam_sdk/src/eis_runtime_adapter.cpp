@@ -673,23 +673,36 @@ void EisRuntimeAdapter::SetActive(bool active) {
             retiring_ring = std::move(impl_->dst_ring);
         }
         if (retiring_backend || retiring_ring || impl_->worker_thread.joinable()) {
-            std::lock_guard<std::mutex> wlk(impl_->worker_mtx);
-            ++impl_->target_gen;
-            impl_->init_requested = false;
-            if (retiring_backend) {
-                impl_->retire_backends.push_back(std::move(retiring_backend));
+            constexpr size_t kMaxRetireQueueDepth = 4U;
+            std::deque<std::unique_ptr<dvc::vpi_vic::VpiVicWarpBackend>> overflow_backends;
+            std::deque<std::shared_ptr<cam::adapters::outbound::NvBufPreviewRing>> overflow_rings;
+            {
+                std::lock_guard<std::mutex> wlk(impl_->worker_mtx);
+                ++impl_->target_gen;
+                impl_->init_requested = false;
+                if (retiring_backend) {
+                    impl_->retire_backends.push_back(std::move(retiring_backend));
+                    while (impl_->retire_backends.size() > kMaxRetireQueueDepth) {
+                        overflow_backends.push_back(std::move(impl_->retire_backends.front()));
+                        impl_->retire_backends.pop_front();
+                    }
+                }
+                if (retiring_ring) {
+                    impl_->retire_rings.push_back(std::move(retiring_ring));
+                    while (impl_->retire_rings.size() > kMaxRetireQueueDepth) {
+                        overflow_rings.push_back(std::move(impl_->retire_rings.front()));
+                        impl_->retire_rings.pop_front();
+                    }
+                }
+                if (impl_->worker_thread.joinable()) {
+                    impl_->worker_cv.notify_one();
+                } else {
+                    overflow_backends.swap(impl_->retire_backends);
+                    overflow_rings.swap(impl_->retire_rings);
+                }
             }
-            if (retiring_ring) {
-                impl_->retire_rings.push_back(std::move(retiring_ring));
-            }
-            if (impl_->worker_thread.joinable()) {
-                impl_->worker_cv.notify_one();
-            } else {
-                std::deque<std::unique_ptr<dvc::vpi_vic::VpiVicWarpBackend>> db;
-                std::deque<std::shared_ptr<cam::adapters::outbound::NvBufPreviewRing>> dr;
-                db.swap(impl_->retire_backends);
-                dr.swap(impl_->retire_rings);
-                impl_->DestroyRetired(db, dr);
+            if (!overflow_backends.empty() || !overflow_rings.empty()) {
+                impl_->DestroyRetired(overflow_backends, overflow_rings);
             }
         }
     }

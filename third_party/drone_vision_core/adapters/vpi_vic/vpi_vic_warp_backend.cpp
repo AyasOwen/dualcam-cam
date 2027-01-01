@@ -333,6 +333,8 @@ struct VpiVicWarpBackend::Impl {
     // for async sync+destroy and fresh standby creation on RotationWorkerLoop.
     VPIStream retiring = active_stream.handle;
     VPIStream next_active = nullptr;
+    constexpr size_t kMaxRetiringStreams = 4U;
+    VPIStream overflow_retiring = nullptr;
     {
       std::unique_lock<std::mutex> lk(rot_mtx);
       if (standby_handle == nullptr && !rot_failed && !rot_stop) {
@@ -349,11 +351,19 @@ struct VpiVicWarpBackend::Impl {
       standby_handle = nullptr;
       if (retiring != nullptr) {
         retiring_streams.push_back(retiring);
+        if (retiring_streams.size() > kMaxRetiringStreams) {
+          overflow_retiring = retiring_streams.front();
+          retiring_streams.pop_front();
+        }
       }
       need_standby = true;
     }
     active_stream.handle = next_active;
     rot_cv.notify_one();
+    if (overflow_retiring != nullptr) {
+      vpiStreamSync(overflow_retiring);
+      vpiStreamDestroy(overflow_retiring);
+    }
     tracker.OnStreamRotated();
     return Result::kOk;
   }

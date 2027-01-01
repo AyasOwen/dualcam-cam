@@ -1100,6 +1100,51 @@ int main() {
         REQUIRE(sdk_on->Stop() == CAM_SDK_OK);
     }
 
+    // -------------------------------------------------------------------------
+    // 10. Stage 3 (Item 29): Hard-cap enforcement across pools & rings
+    // -------------------------------------------------------------------------
+    {
+        // 10a. PreviewFrameBufferPool hard cap prevents unbounded overflow allocations
+        auto pf_pool = std::make_shared<cam::application::PreviewFrameBufferPool>(5U);
+        REQUIRE(pf_pool->MaxBuffers() == 5U);
+        REQUIRE(pf_pool->HardCap() == 7U);
+        std::vector<std::shared_ptr<cam::application::LocalPreviewFrame>> held;
+        for (size_t i = 0; i < 7U; ++i) {
+            auto f = pf_pool->Acquire("TestCap");
+            REQUIRE(f != nullptr);
+            held.push_back(std::move(f));
+        }
+        REQUIRE(pf_pool->LiveCount() == 7U);
+        REQUIRE(pf_pool->Acquire("TestCap") == nullptr);
+        REQUIRE(pf_pool->HardCapRejects() == 1ULL);
+        held.pop_back();
+        auto reacquired = pf_pool->Acquire("TestCap");
+        REQUIRE(reacquired != nullptr);
+        reacquired.reset();
+        held.clear();
+        REQUIRE(pf_pool->LiveCount() == 5U);
+        pf_pool->Shutdown();
+        REQUIRE(pf_pool->LiveCount() == 0U);
+
+        // 10b. ByteBufferPool hard-clamps caller capacity to [1, 16]
+        cam::core::ByteBufferPool bb_pool(1000U);
+        REQUIRE(bb_pool.GetStats().max_buffers == 16U);
+
+        // 10c. SharedGyroRingService strictly bounds ring depth
+        cam::domain::SharedGyroRingService gyro_cap(4U);
+        for (int64_t i = 1; i <= 10; ++i) {
+            REQUIRE(gyro_cap.PushSample({i * 1000000LL, 0.0, 0.0, static_cast<double>(i)}));
+        }
+        REQUIRE(gyro_cap.Size() == 4U);
+        int64_t gf = 0, gl = 0;
+        REQUIRE(gyro_cap.GetTimeBounds(gf, gl));
+        REQUIRE(gf == 7000000LL && gl == 10000000LL);
+
+        // 10d. NvBufPreviewRing hard-clamps max_slots to [1, 8]
+        cam::adapters::outbound::NvBufPreviewRing nv_cap(99U);
+        REQUIRE(nv_cap.MaxSlots() == 8U);
+    }
+
     std::filesystem::remove_all(tmp_dir, ec);
     std::cout << "[test_cam_sdk_integration] ALL SDK INTEGRATION CHECKS PASSED!\n";
     return 0;

@@ -32,11 +32,14 @@ FrameSyncEngine::FrameSyncEngine(
     : wide_source_(std::move(wide_source)),
       tele_source_(std::move(tele_source)),
       cfg_(cfg),
-      buf_pool_(std::make_shared<core::ByteBufferPool>(24)),
-      wide_q_diag_("FrameSync_WideQ", cfg.queue_depth > 0 ? cfg.queue_depth : 4, false),
-      tele_q_diag_("FrameSync_TeleQ", cfg.queue_depth > 0 ? cfg.queue_depth : 4, false),
-      ready_q_diag_("FrameSync_ReadyQ", cfg.queue_depth > 0 ? cfg.queue_depth : 4, false),
-      obj_pool_(std::make_shared<ObjectPool>()) {}
+      buf_pool_(std::make_shared<core::ByteBufferPool>(12)),
+      wide_q_diag_("FrameSync_WideQ", (cfg.queue_depth > 0 ? (cfg.queue_depth > 8 ? 8 : cfg.queue_depth) : 4), false),
+      tele_q_diag_("FrameSync_TeleQ", (cfg.queue_depth > 0 ? (cfg.queue_depth > 8 ? 8 : cfg.queue_depth) : 4), false),
+      ready_q_diag_("FrameSync_ReadyQ", (cfg.queue_depth > 0 ? (cfg.queue_depth > 8 ? 8 : cfg.queue_depth) : 4), false),
+      obj_pool_(std::make_shared<ObjectPool>()) {
+    if (cfg_.queue_depth == 0U) cfg_.queue_depth = 4U;
+    if (cfg_.queue_depth > 8U) cfg_.queue_depth = 8U;
+}
 
 FrameSyncEngine::~FrameSyncEngine() {
     (void)Stop();
@@ -65,7 +68,7 @@ CamResult FrameSyncEngine::Configure(const domain::CameraProfile& wide_profile,
     if (need_cpu_pool && buf_pool_ && wide_profile_.width > 0 && wide_profile_.height > 0) {
         const size_t nv12_bytes = static_cast<size_t>(wide_profile_.width) *
                                   static_cast<size_t>(wide_profile_.height) * 3U / 2U;
-        buf_pool_->Prewarm(12, nv12_bytes);
+        buf_pool_->Prewarm(6, nv12_bytes);
     }
     return CAM_RESULT_SUCCESS;
 }

@@ -43,7 +43,7 @@ DualCameraService::DualCameraService(
       kmd_control_(std::move(kmd_control)),
       frame_composer_(std::move(frame_composer)),
       capture_root_dir_(std::move(capture_root_dir)),
-      pipeline_depth_(pipeline_depth > 0 ? pipeline_depth : kDefaultPipelineDepth),
+      pipeline_depth_(pipeline_depth == 0U ? kDefaultPipelineDepth : (pipeline_depth > 8U ? 8U : pipeline_depth)),
       inflight_q_diag_("InFlightReqQ", pipeline_depth_, false),
       preview_frame_pool_(std::make_shared<PreviewFrameBufferPool>(5U)) {
     if (three_a_sync_) {
@@ -2917,6 +2917,9 @@ CamResult DualCameraService::RenderFullResPreviewForFrame(
     // directly into its buffer (eliminates 2.76MB scratch canvas RAM + 2.76MB per-frame memcpy!).
     std::shared_ptr<LocalPreviewFrame> pf =
         preview_frame_pool_ ? preview_frame_pool_->Acquire() : std::make_shared<LocalPreviewFrame>();
+    if (!pf) {
+        return CAM_RESULT_E_BUSY;
+    }
     const size_t row_bytes = static_cast<size_t>(out_w) * 3U;
     const size_t total_bytes = row_bytes * static_cast<size_t>(out_h);
     if (preview_frame_pool_) {
