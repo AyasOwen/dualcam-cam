@@ -1,7 +1,12 @@
 #include "adapters/vpi_vic/vpi_vic_warp_backend.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <condition_variable>
+#include <deque>
+#include <mutex>
+#include <thread>
 #include <utility>
 
 #if defined(DVC_ENABLE_VPI)
@@ -93,9 +98,9 @@ uint32_t ComputeAlignedInterval(uint32_t image_dim, uint32_t grid_count, uint32_
 }  // namespace
 
 struct VpiVicWarpBackend::Impl {
-  // Double-buffered streams for safe 512-payload rotation without stalling or leaking
+  // Double-buffered streams with background async destroy/create worker for 512-payload rotation.
+  // Hot path swaps active_stream <-> standby_handle in <10us without vpiStreamSync/Destroy/Create.
   ScopedVpiStream active_stream;
-  ScopedVpiStream standby_stream;
   ScopedVpiImage src_wrapper;
   ScopedVpiImage dst_wrapper;
   ScopedWarpMap cached_map;
@@ -108,10 +113,106 @@ struct VpiVicWarpBackend::Impl {
   StreamRotationTracker tracker;
   bool initialized = false;
 
+  // Async rotation state
+  std::mutex rot_mtx;
+  std::condition_variable rot_cv;
+  std::thread rot_thread;
+  std::deque<VPIStream> retiring_streams;
+  VPIStream standby_handle = nullptr;
+  bool need_standby = false;
+  bool rot_stop = false;
+  bool rot_failed = false;
+
   explicit Impl(uint32_t rotate_interval) : tracker(rotate_interval) {}
   ~Impl() { Reset(); }
 
+  void RotationWorkerLoop() {
+    for (;;) {
+      std::deque<VPIStream> to_destroy;
+      bool create_standby = false;
+      {
+        std::unique_lock<std::mutex> lk(rot_mtx);
+        rot_cv.wait(lk, [this]() {
+          return rot_stop || !retiring_streams.empty() || need_standby;
+        });
+        if (!retiring_streams.empty()) {
+          to_destroy.swap(retiring_streams);
+        }
+        if (!rot_stop && need_standby && standby_handle == nullptr) {
+          create_standby = true;
+          need_standby = false;
+        }
+        if (rot_stop && to_destroy.empty()) {
+          return;
+        }
+      }
+
+      // Destroy retired streams completely off the frame hot path
+      for (VPIStream s : to_destroy) {
+        if (s != nullptr) {
+          vpiStreamSync(s);
+          vpiStreamDestroy(s);
+        }
+      }
+
+      // Pre-create next standby stream off the frame hot path
+      if (create_standby) {
+        VPIStream fresh = nullptr;
+        const bool ok = (vpiStreamCreate(VPI_BACKEND_VIC, &fresh) == VPI_SUCCESS && fresh != nullptr);
+        {
+          std::lock_guard<std::mutex> lk(rot_mtx);
+          if (rot_stop) {
+            if (fresh != nullptr) {
+              vpiStreamSync(fresh);
+              vpiStreamDestroy(fresh);
+            }
+          } else if (ok) {
+            standby_handle = fresh;
+            rot_failed = false;
+          } else {
+            rot_failed = true;
+          }
+        }
+        rot_cv.notify_all();
+      }
+    }
+  }
+
+  void StopRotationWorker() noexcept {
+    if (rot_thread.joinable()) {
+      {
+        std::lock_guard<std::mutex> lk(rot_mtx);
+        rot_stop = true;
+      }
+      rot_cv.notify_all();
+      rot_thread.join();
+    }
+    std::deque<VPIStream> leftover;
+    VPIStream sb = nullptr;
+    {
+      std::lock_guard<std::mutex> lk(rot_mtx);
+      leftover.swap(retiring_streams);
+      sb = standby_handle;
+      standby_handle = nullptr;
+      need_standby = false;
+      rot_stop = false;
+      rot_failed = false;
+    }
+    for (VPIStream s : leftover) {
+      if (s != nullptr) {
+        vpiStreamSync(s);
+        vpiStreamDestroy(s);
+      }
+    }
+    if (sb != nullptr) {
+      vpiStreamSync(sb);
+      vpiStreamDestroy(sb);
+    }
+  }
+
   void Reset() noexcept {
+    StopRotationWorker();
+
     cached_map.Reset();
     cached_width = 0;
     cached_height = 0;
@@ -123,7 +224,6 @@ struct VpiVicWarpBackend::Impl {
     cached_src_fd = -1;
     cached_dst_fd = -1;
 
-    standby_stream.Reset();
     active_stream.Reset();
     initialized = false;
   }
@@ -136,10 +236,19 @@ struct VpiVicWarpBackend::Impl {
       Reset();
       return Result::kErrIoFailed;
     }
-    if (vpiStreamCreate(VPI_BACKEND_VIC, &standby_stream.handle) != VPI_SUCCESS) {
+    VPIStream initial_standby = nullptr;
+    if (vpiStreamCreate(VPI_BACKEND_VIC, &initial_standby) != VPI_SUCCESS) {
       Reset();
       return Result::kErrIoFailed;
     }
+    {
+      std::lock_guard<std::mutex> lk(rot_mtx);
+      standby_handle = initial_standby;
+      need_standby = false;
+      rot_stop = false;
+      rot_failed = false;
+    }
+    rot_thread = std::thread([this]() { RotationWorkerLoop(); });
 
     VPIImageData src_data{};
     src_data.bufferType = VPI_IMAGE_BUFFER_NVBUFFER;
@@ -202,12 +311,31 @@ struct VpiVicWarpBackend::Impl {
     if (!tracker.ShouldRotate()) {
       return Result::kOk;
     }
-    // Sync and safely destroy retiring stream, swap in standby, allocate fresh standby
-    active_stream.Reset();
-    std::swap(active_stream.handle, standby_stream.handle);
-    if (vpiStreamCreate(VPI_BACKEND_VIC, &standby_stream.handle) != VPI_SUCCESS) {
-      return Result::kErrIoFailed;
+    // Hot path: swap active <-> pre-created standby in <10us and enqueue retiring stream
+    // for async sync+destroy and fresh standby creation on RotationWorkerLoop.
+    VPIStream retiring = active_stream.handle;
+    VPIStream next_active = nullptr;
+    {
+      std::unique_lock<std::mutex> lk(rot_mtx);
+      if (standby_handle == nullptr && !rot_failed && !rot_stop) {
+        need_standby = true;
+        rot_cv.notify_one();
+        rot_cv.wait(lk, [this]() {
+          return standby_handle != nullptr || rot_failed || rot_stop;
+        });
+      }
+      if (standby_handle == nullptr) {
+        return Result::kErrIoFailed;
+      }
+      next_active = standby_handle;
+      standby_handle = nullptr;
+      if (retiring != nullptr) {
+        retiring_streams.push_back(retiring);
+      }
+      need_standby = true;
     }
+    active_stream.handle = next_active;
+    rot_cv.notify_one();
     tracker.OnStreamRotated();
     return Result::kOk;
   }

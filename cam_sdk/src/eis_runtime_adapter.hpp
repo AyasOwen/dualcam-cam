@@ -23,6 +23,7 @@ struct EisWarpedSlot {
 struct EisRuntimeStats {
     bool compile_enabled{false};
     bool active{false};
+    bool backend_ready{false};
     bool backend_constructed{false};
     bool gyro_loaded{false};
     uint64_t gyro_sample_count{0};

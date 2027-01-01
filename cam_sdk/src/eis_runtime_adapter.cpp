@@ -8,14 +8,18 @@
 
 #include <algorithm>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
+#include <deque>
 #include <fstream>
 #include <sstream>
+#include <thread>
 #include <vector>
 
 #include "adapters/vpi_vic/vpi_vic_warp_backend.hpp"
 #include "cam_core/adapters/nvbuf_preview_ring.hpp"
+#include "cam_core/thread_affinity.hpp"
 #include "domain/eis/eis_filter.hpp"
 #include "domain/eis/math_so3.hpp"
 #include "domain/eis/rolling_shutter.hpp"
@@ -101,8 +105,6 @@ public:
             return dvc::Result::kErrInvalidArg;
         }
 
-        // Map arbitrary monotonic timestamps into [first_ns_, first_ns_ + period_ns_)
-        // and emit a strictly monotonic looped window covering [start_ns, end_ns].
         auto floor_mod = [](int64_t a, int64_t m) -> int64_t {
             int64_t r = a % m;
             return (r < 0) ? (r + m) : r;
@@ -112,7 +114,6 @@ public:
         const int64_t rel_start = floor_mod(start_ns - first_ns_, period_ns_);
         int64_t cycle_base = start_ns - rel_start;
 
-        // Start from one sample before rel_start so linear interpolation is always interior.
         const int64_t target_rel = first_ns_ + rel_start;
         auto it = std::lower_bound(
             samples_.begin(), samples_.end(), target_rel,
@@ -170,12 +171,19 @@ dvc::CameraIntrinsics MakeDefaultIntrinsics(uint32_t width, uint32_t height) noe
     return k;
 }
 
+struct ReplayWarpScratch {
+    std::vector<dvc::ImuSample> imu_window;
+    std::vector<dvc::AttitudeSample> raw_att;
+    std::vector<dvc::AttitudeSample> stab_att;
+};
+
 bool ComputeReplayWarpGrid(const ReplayGyroMotionSource& gyro,
                            uint32_t width,
                            uint32_t height,
                            uint64_t frame_seq,
                            int64_t tsc_sof_ns,
                            float zoom_factor,
+                           ReplayWarpScratch& scratch,
                            dvc::WarpGrid& out_grid,
                            dvc::EisControlParams& out_params,
                            double& out_cutoff_hz,
@@ -189,20 +197,18 @@ bool ComputeReplayWarpGrid(const ReplayGyroMotionSource& gyro,
         tsc_sof_ns, kDefaultReadoutTimeNs, dvc::eis::kBaselineRsAnchor);
     out_rs_ref_ns = t_ref_ns;
 
-    // Fetch a short window around the frame for causal/zero-phase attitude smoothing.
     constexpr int64_t kHalfWindowNs = 40000000LL;  // +-40ms
     const int64_t win_start = t_ref_ns - kHalfWindowNs;
     const int64_t win_end = t_ref_ns + static_cast<int64_t>(kDefaultReadoutTimeNs) + kHalfWindowNs;
 
-    std::vector<dvc::ImuSample> imu_window;
-    if (dvc::FAILED(gyro.GetSamplesInRange(win_start, win_end, imu_window)) ||
-        imu_window.size() < 2U) {
+    scratch.imu_window.clear();
+    if (dvc::FAILED(gyro.GetSamplesInRange(win_start, win_end, scratch.imu_window)) ||
+        scratch.imu_window.size() < 2U) {
         return false;
     }
 
-    // Measure peak/mean angular rate for 0.51 rad/s two-tier SceneState cutoff (1.5Hz / 2.0Hz)
     double peak_rate = 0.0;
-    for (const auto& s : imu_window) {
+    for (const auto& s : scratch.imu_window) {
         peak_rate = std::max(peak_rate, dvc::eis::VecNorm(s.gyro_rad_s));
     }
     const double cutoff_hz = dvc::eis::SelectSceneCutoffHz(
@@ -212,10 +218,10 @@ bool ComputeReplayWarpGrid(const ReplayGyroMotionSource& gyro,
         dvc::eis::kBaselineHighDynamicCutoffHz);
     out_cutoff_hz = cutoff_hz;
 
-    std::vector<dvc::AttitudeSample> raw_att;
+    scratch.raw_att.clear();
     const dvc::ImuCameraExtrinsics ext{};
     if (dvc::FAILED(dvc::eis::IntegrateGyroTrapezoid(
-            imu_window, ext, dvc::Quat{1.0, 0.0, 0.0, 0.0}, raw_att))) {
+            scratch.imu_window, ext, dvc::Quat{1.0, 0.0, 0.0, 0.0}, scratch.raw_att))) {
         return false;
     }
 
@@ -226,8 +232,8 @@ bool ComputeReplayWarpGrid(const ReplayGyroMotionSource& gyro,
     out_params.tele_cutoff_hz = cutoff_hz;
     out_params.min_crop_ratio = dvc::kDefaultMinCropRatio;
 
-    std::vector<dvc::AttitudeSample> stab_att;
-    if (dvc::FAILED(dvc::eis::FilterAttitudeZoomAware(raw_att, out_params, stab_att))) {
+    scratch.stab_att.clear();
+    if (dvc::FAILED(dvc::eis::FilterAttitudeZoomAware(scratch.raw_att, out_params, scratch.stab_att))) {
         return false;
     }
 
@@ -241,7 +247,7 @@ bool ComputeReplayWarpGrid(const ReplayGyroMotionSource& gyro,
 
     const dvc::CameraIntrinsics intrinsics = MakeDefaultIntrinsics(width, height);
     const dvc::Result grc = dvc::eis::GenerateInverseWarpGrid(
-        frame, intrinsics, raw_att, stab_att, out_params,
+        frame, intrinsics, scratch.raw_att, scratch.stab_att, out_params,
         kDefaultGridCols, kDefaultGridRows, out_grid);
     return dvc::SUCCEEDED(grc);
 }
@@ -283,60 +289,200 @@ private:
 
 struct EisRuntimeAdapter::Impl {
     std::string gyro_csv_path;
-    mutable std::mutex mtx;
+
+    // Separate locks so DRQ EisNode never contends with CHI_PrevRender VPI warp submission.
+    mutable std::mutex gyro_mtx;
+    mutable std::mutex backend_mtx;
     std::atomic<bool> active{false};
+    std::atomic<bool> backend_ready{false};
+    std::atomic<bool> affinity_refreshed_post_submit{false};
 
     ReplayGyroMotionSource gyro_source;
     bool gyro_load_attempted{false};
+    ReplayWarpScratch node_scratch;
+    ReplayWarpScratch warp_scratch;
 
-    // Strictly lazily created ONLY when active==true and a valid frame arrives.
     std::unique_ptr<dvc::vpi_vic::VpiVicWarpBackend> backend;
     std::shared_ptr<cam::adapters::outbound::NvBufPreviewRing> dst_ring;
 
-    uint64_t create_count{0};
-    uint64_t destroy_count{0};
-    uint64_t processed_frames{0};
-    uint64_t node_exec_count{0};
-    uint64_t last_payloads_before_destroy{0};
-    uint64_t last_rotations_before_destroy{0};
-    double last_cutoff_hz{0.0};
-    int64_t last_rs_ref_ns{0};
+    // Background async init/teardown worker (lazily spawned ONLY on first SetActive(true)).
+    std::mutex worker_mtx;
+    std::condition_variable worker_cv;
+    std::thread worker_thread;
+    bool worker_stop{false};
+    bool init_requested{false};
+    uint64_t target_gen{0};
+    std::deque<std::unique_ptr<dvc::vpi_vic::VpiVicWarpBackend>> retire_backends;
+    std::deque<std::shared_ptr<cam::adapters::outbound::NvBufPreviewRing>> retire_rings;
+
+    std::atomic<uint64_t> create_count{0};
+    std::atomic<uint64_t> destroy_count{0};
+    std::atomic<uint64_t> processed_frames{0};
+    std::atomic<uint64_t> node_exec_count{0};
+    std::atomic<uint64_t> retired_payloads{0};
+    std::atomic<uint64_t> retired_rotations{0};
+    std::atomic<double> last_cutoff_hz{0.0};
+    std::atomic<int64_t> last_rs_ref_ns{0};
 
     explicit Impl(std::string path) : gyro_csv_path(std::move(path)) {}
 
-    ~Impl() { TearDownLocked(); }
+    ~Impl() { ShutdownWorkerAndDrain(); }
 
-    void EnsureGyroLoadedLocked() {
+    void StartWorkerLocked() {
+        if (!worker_thread.joinable()) {
+            worker_stop = false;
+            worker_thread = std::thread([this]() { WorkerLoop(); });
+        }
+    }
+
+    void EnsureGyroLoaded() {
+        std::lock_guard<std::mutex> lk(gyro_mtx);
         if (gyro_load_attempted) return;
         gyro_load_attempted = true;
         (void)gyro_source.LoadFromCsv(gyro_csv_path);
     }
 
-    void EnsureBackendLocked() {
-        if (!backend) {
-            dvc::vpi_vic::VpiVicConfig cfg{};
-            cfg.default_interval = 32U;
-            cfg.stream_rotate_interval = 512U;
-            cfg.allow_nv12_block_linear = true;
-            backend = std::make_unique<dvc::vpi_vic::VpiVicWarpBackend>(cfg);
-            ++create_count;
+    void DestroyRetired(std::deque<std::unique_ptr<dvc::vpi_vic::VpiVicWarpBackend>>& backends,
+                        std::deque<std::shared_ptr<cam::adapters::outbound::NvBufPreviewRing>>& rings) {
+        for (auto& b : backends) {
+            if (b) {
+                retired_payloads.fetch_add(b->total_payloads(), std::memory_order_relaxed);
+                retired_rotations.fetch_add(b->total_rotations(), std::memory_order_relaxed);
+                b.reset();
+                destroy_count.fetch_add(1ULL, std::memory_order_release);
+            }
         }
-        if (!dst_ring) {
-            dst_ring = std::make_shared<cam::adapters::outbound::NvBufPreviewRing>(kEisDstRingSlots);
+        backends.clear();
+        for (auto& r : rings) {
+            if (r) {
+                r->Shutdown();
+                r.reset();
+            }
+        }
+        rings.clear();
+    }
+
+    void WorkerLoop() {
+        (void)cam::core::PinCurrentThreadToNonSensorCores("EIS_Worker");
+        for (;;) {
+            bool do_init = false;
+            uint64_t init_gen = 0;
+            std::deque<std::unique_ptr<dvc::vpi_vic::VpiVicWarpBackend>> dead_backends;
+            std::deque<std::shared_ptr<cam::adapters::outbound::NvBufPreviewRing>> dead_rings;
+            {
+                std::unique_lock<std::mutex> lk(worker_mtx);
+                worker_cv.wait(lk, [this]() {
+                    return worker_stop || init_requested || !retire_backends.empty() || !retire_rings.empty();
+                });
+                if (!retire_backends.empty()) {
+                    dead_backends.swap(retire_backends);
+                }
+                if (!retire_rings.empty()) {
+                    dead_rings.swap(retire_rings);
+                }
+                if (!worker_stop && init_requested) {
+                    do_init = true;
+                    init_gen = target_gen;
+                    init_requested = false;
+                }
+                if (worker_stop && dead_backends.empty() && dead_rings.empty()) {
+                    return;
+                }
+            }
+
+            // 1. Always drain async teardown off the hot path first.
+            DestroyRetired(dead_backends, dead_rings);
+
+            // 2. Async cold-init of gyro CSV + VPI VIC backend + bounded NvBufPreviewRing.
+            if (do_init) {
+                EnsureGyroLoaded();
+
+                bool already_ready = false;
+                {
+                    std::lock_guard<std::mutex> blk(backend_mtx);
+                    already_ready = (backend != nullptr && dst_ring != nullptr);
+                }
+
+                std::unique_ptr<dvc::vpi_vic::VpiVicWarpBackend> new_backend;
+                std::shared_ptr<cam::adapters::outbound::NvBufPreviewRing> new_ring;
+                if (!already_ready) {
+                    dvc::vpi_vic::VpiVicConfig cfg{};
+                    cfg.default_interval = 32U;
+                    cfg.stream_rotate_interval = 512U;
+                    cfg.allow_nv12_block_linear = true;
+                    new_backend = std::make_unique<dvc::vpi_vic::VpiVicWarpBackend>(cfg);
+                    create_count.fetch_add(1ULL, std::memory_order_release);
+                    new_ring = std::make_shared<cam::adapters::outbound::NvBufPreviewRing>(kEisDstRingSlots);
+                }
+
+                bool still_valid = false;
+                {
+                    std::lock_guard<std::mutex> wlk(worker_mtx);
+                    still_valid = (!worker_stop && target_gen == init_gen &&
+                                   active.load(std::memory_order_acquire));
+                }
+
+                if (still_valid) {
+                    std::lock_guard<std::mutex> blk(backend_mtx);
+                    if (!backend && new_backend) {
+                        backend = std::move(new_backend);
+                    }
+                    if (!dst_ring && new_ring) {
+                        dst_ring = std::move(new_ring);
+                    }
+                    affinity_refreshed_post_submit.store(false, std::memory_order_release);
+                    backend_ready.store(backend != nullptr && dst_ring != nullptr,
+                                        std::memory_order_release);
+                    // Keep any newly spawned runtime threads off sensor Cores 2/3 (zero prio bump).
+                    (void)cam::core::EnforceProcessNonKmdAffinity();
+                }
+
+                // If superseded by SetActive(false), clean up right here on the worker thread.
+                if (new_backend) {
+                    retired_payloads.fetch_add(new_backend->total_payloads(), std::memory_order_relaxed);
+                    retired_rotations.fetch_add(new_backend->total_rotations(), std::memory_order_relaxed);
+                    new_backend.reset();
+                    destroy_count.fetch_add(1ULL, std::memory_order_release);
+                }
+                if (new_ring) {
+                    new_ring->Shutdown();
+                    new_ring.reset();
+                }
+            }
         }
     }
 
-    void TearDownLocked() {
-        if (backend) {
-            last_payloads_before_destroy += backend->total_payloads();
-            last_rotations_before_destroy += backend->total_rotations();
-            backend.reset();
-            ++destroy_count;
+    void ShutdownWorkerAndDrain() noexcept {
+        active.store(false, std::memory_order_release);
+        backend_ready.store(false, std::memory_order_release);
+
+        std::unique_ptr<dvc::vpi_vic::VpiVicWarpBackend> cur_backend;
+        std::shared_ptr<cam::adapters::outbound::NvBufPreviewRing> cur_ring;
+        {
+            std::lock_guard<std::mutex> blk(backend_mtx);
+            cur_backend = std::move(backend);
+            cur_ring = std::move(dst_ring);
         }
-        if (dst_ring) {
-            dst_ring->Shutdown();
-            dst_ring.reset();
+        {
+            std::lock_guard<std::mutex> wlk(worker_mtx);
+            ++target_gen;
+            init_requested = false;
+            worker_stop = true;
+            if (cur_backend) retire_backends.push_back(std::move(cur_backend));
+            if (cur_ring) retire_rings.push_back(std::move(cur_ring));
         }
+        worker_cv.notify_all();
+        if (worker_thread.joinable()) {
+            worker_thread.join();
+        }
+        std::deque<std::unique_ptr<dvc::vpi_vic::VpiVicWarpBackend>> dead_backends;
+        std::deque<std::shared_ptr<cam::adapters::outbound::NvBufPreviewRing>> dead_rings;
+        {
+            std::lock_guard<std::mutex> wlk(worker_mtx);
+            dead_backends.swap(retire_backends);
+            dead_rings.swap(retire_rings);
+        }
+        DestroyRetired(dead_backends, dead_rings);
     }
 };
 
@@ -350,10 +496,49 @@ bool EisRuntimeAdapter::IsCompiledWithEis() noexcept {
 }
 
 void EisRuntimeAdapter::SetActive(bool active) {
-    impl_->active.store(active, std::memory_order_release);
-    if (!active) {
-        std::lock_guard<std::mutex> lk(impl_->mtx);
-        impl_->TearDownLocked();
+    if (active) {
+        impl_->active.store(true, std::memory_order_release);
+        if (impl_->backend_ready.load(std::memory_order_acquire)) {
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> wlk(impl_->worker_mtx);
+            ++impl_->target_gen;
+            impl_->init_requested = true;
+            impl_->StartWorkerLocked();
+        }
+        impl_->worker_cv.notify_one();
+    } else {
+        impl_->active.store(false, std::memory_order_release);
+        impl_->backend_ready.store(false, std::memory_order_release);
+
+        std::unique_ptr<dvc::vpi_vic::VpiVicWarpBackend> retiring_backend;
+        std::shared_ptr<cam::adapters::outbound::NvBufPreviewRing> retiring_ring;
+        {
+            std::lock_guard<std::mutex> blk(impl_->backend_mtx);
+            retiring_backend = std::move(impl_->backend);
+            retiring_ring = std::move(impl_->dst_ring);
+        }
+        if (retiring_backend || retiring_ring || impl_->worker_thread.joinable()) {
+            std::lock_guard<std::mutex> wlk(impl_->worker_mtx);
+            ++impl_->target_gen;
+            impl_->init_requested = false;
+            if (retiring_backend) {
+                impl_->retire_backends.push_back(std::move(retiring_backend));
+            }
+            if (retiring_ring) {
+                impl_->retire_rings.push_back(std::move(retiring_ring));
+            }
+            if (impl_->worker_thread.joinable()) {
+                impl_->worker_cv.notify_one();
+            } else {
+                std::deque<std::unique_ptr<dvc::vpi_vic::VpiVicWarpBackend>> db;
+                std::deque<std::shared_ptr<cam::adapters::outbound::NvBufPreviewRing>> dr;
+                db.swap(impl_->retire_backends);
+                dr.swap(impl_->retire_rings);
+                impl_->DestroyRetired(db, dr);
+            }
+        }
     }
 }
 
@@ -363,26 +548,30 @@ bool EisRuntimeAdapter::IsActive() const noexcept {
 
 std::shared_ptr<cam::core::ICamNode> EisRuntimeAdapter::CreateTopologyNode(
     const cam::core::NodeBuildContext& bc) {
-    if (!IsActive()) {
+    if (!IsActive() || !impl_->backend_ready.load(std::memory_order_acquire)) {
         return nullptr;
     }
     return std::make_shared<CamSdkEisNode>(
         bc.request_id,
         [this](uint64_t req_id, dvc::WarpGrid& out_grid, double& out_cutoff, int64_t& out_ref_ns) {
-            std::lock_guard<std::mutex> lk(impl_->mtx);
             if (!impl_->active.load(std::memory_order_acquire)) {
                 return false;
             }
-            impl_->EnsureGyroLoadedLocked();
+            // Only acquires gyro_mtx (never contends with CHI_PrevRender backend_mtx!)
+            std::lock_guard<std::mutex> glk(impl_->gyro_mtx);
+            if (!impl_->gyro_source.IsLoaded()) {
+                return false;
+            }
             dvc::EisControlParams params{};
-            const int64_t synthetic_ts = static_cast<int64_t>(req_id) * static_cast<int64_t>(kDefaultReadoutTimeNs);
+            const int64_t synthetic_ts =
+                static_cast<int64_t>(req_id) * static_cast<int64_t>(kDefaultReadoutTimeNs);
             const bool ok = ComputeReplayWarpGrid(
                 impl_->gyro_source, 1280U, 720U, req_id, synthetic_ts, 1.0f,
-                out_grid, params, out_cutoff, out_ref_ns);
+                impl_->node_scratch, out_grid, params, out_cutoff, out_ref_ns);
             if (ok) {
-                ++impl_->node_exec_count;
-                impl_->last_cutoff_hz = out_cutoff;
-                impl_->last_rs_ref_ns = out_ref_ns;
+                impl_->node_exec_count.fetch_add(1ULL, std::memory_order_relaxed);
+                impl_->last_cutoff_hz.store(out_cutoff, std::memory_order_relaxed);
+                impl_->last_rs_ref_ns.store(out_ref_ns, std::memory_order_relaxed);
             }
             return ok;
         });
@@ -396,18 +585,11 @@ bool EisRuntimeAdapter::ApplyWarpIfEnabled(int32_t src_dmabuf_fd,
                                            float zoom_factor,
                                            EisWarpedSlot& out_slot) {
     out_slot = EisWarpedSlot{};
-    if (!IsActive() || src_dmabuf_fd < 0 || width < 2U || height < 2U ||
+    // Lock-free fast bypass while inactive or during async cold init (zero drops, zero stall).
+    if (!impl_->active.load(std::memory_order_acquire) ||
+        !impl_->backend_ready.load(std::memory_order_acquire) ||
+        src_dmabuf_fd < 0 || width < 2U || height < 2U ||
         ((width & 1U) != 0U) || ((height & 1U) != 0U)) {
-        return false;
-    }
-
-    std::lock_guard<std::mutex> lk(impl_->mtx);
-    if (!impl_->active.load(std::memory_order_acquire)) {
-        return false;
-    }
-
-    impl_->EnsureGyroLoadedLocked();
-    if (!impl_->gyro_source.IsLoaded()) {
         return false;
     }
 
@@ -415,14 +597,20 @@ bool EisRuntimeAdapter::ApplyWarpIfEnabled(int32_t src_dmabuf_fd,
     dvc::EisControlParams params{};
     double cutoff_hz = 0.0;
     int64_t rs_ref_ns = 0;
-    if (!ComputeReplayWarpGrid(
-            impl_->gyro_source, width, height, frame_seq, tsc_sof_ns, zoom_factor,
-            grid, params, cutoff_hz, rs_ref_ns)) {
-        return false;
+    {
+        std::lock_guard<std::mutex> glk(impl_->gyro_mtx);
+        if (!impl_->gyro_source.IsLoaded()) {
+            return false;
+        }
+        if (!ComputeReplayWarpGrid(
+                impl_->gyro_source, width, height, frame_seq, tsc_sof_ns, zoom_factor,
+                impl_->warp_scratch, grid, params, cutoff_hz, rs_ref_ns)) {
+            return false;
+        }
     }
 
-    impl_->EnsureBackendLocked();
-    if (!impl_->backend || !impl_->dst_ring) {
+    std::lock_guard<std::mutex> blk(impl_->backend_mtx);
+    if (!impl_->active.load(std::memory_order_acquire) || !impl_->backend || !impl_->dst_ring) {
         return false;
     }
 
@@ -447,6 +635,12 @@ bool EisRuntimeAdapter::ApplyWarpIfEnabled(int32_t src_dmabuf_fd,
         return false;
     }
 
+    // VPI 3.2.4 lazily spawns its internal VIC worker pool on the first submit/stream create;
+    // pin those newly spawned threads off sensor Cores 2/3 once (without raising priorities).
+    if (!impl_->affinity_refreshed_post_submit.exchange(true, std::memory_order_acq_rel)) {
+        (void)cam::core::EnforceProcessNonKmdAffinity();
+    }
+
     out_slot.dmabuf_fd = dst.dmabuf_fd;
     out_slot.width = dst.width;
     out_slot.height = dst.height;
@@ -456,32 +650,40 @@ bool EisRuntimeAdapter::ApplyWarpIfEnabled(int32_t src_dmabuf_fd,
     out_slot.uv_plane = dst.uv_plane;
     out_slot.owner = std::move(dst.owner);
 
-    ++impl_->processed_frames;
-    impl_->last_cutoff_hz = cutoff_hz;
-    impl_->last_rs_ref_ns = rs_ref_ns;
+    impl_->processed_frames.fetch_add(1ULL, std::memory_order_relaxed);
+    impl_->last_cutoff_hz.store(cutoff_hz, std::memory_order_relaxed);
+    impl_->last_rs_ref_ns.store(rs_ref_ns, std::memory_order_relaxed);
     return true;
 }
 
 EisRuntimeStats EisRuntimeAdapter::GetStats() const {
-    std::lock_guard<std::mutex> lk(impl_->mtx);
     EisRuntimeStats s{};
     s.compile_enabled = true;
     s.active = impl_->active.load(std::memory_order_acquire);
-    s.backend_constructed = (impl_->backend != nullptr);
-    s.gyro_loaded = impl_->gyro_source.IsLoaded();
-    s.gyro_sample_count = impl_->gyro_source.SampleCount();
-    s.create_count = impl_->create_count;
-    s.destroy_count = impl_->destroy_count;
-    s.processed_frames = impl_->processed_frames;
-    s.node_exec_count = impl_->node_exec_count;
-    s.backend_total_payloads =
-        impl_->last_payloads_before_destroy + (impl_->backend ? impl_->backend->total_payloads() : 0ULL);
-    s.backend_total_rotations =
-        impl_->last_rotations_before_destroy + (impl_->backend ? impl_->backend->total_rotations() : 0ULL);
-    s.last_cutoff_hz = impl_->last_cutoff_hz;
-    s.last_rs_ref_ns = impl_->last_rs_ref_ns;
-    s.dst_ring_allocated = impl_->dst_ring ? impl_->dst_ring->AllocatedCount() : 0U;
-    s.dst_ring_idle = impl_->dst_ring ? impl_->dst_ring->IdleCount() : 0U;
+    s.backend_ready = impl_->backend_ready.load(std::memory_order_acquire);
+    {
+        std::lock_guard<std::mutex> glk(impl_->gyro_mtx);
+        s.gyro_loaded = impl_->gyro_source.IsLoaded();
+        s.gyro_sample_count = impl_->gyro_source.SampleCount();
+    }
+    {
+        std::lock_guard<std::mutex> blk(impl_->backend_mtx);
+        s.backend_constructed = (impl_->backend != nullptr);
+        s.backend_total_payloads =
+            impl_->retired_payloads.load(std::memory_order_relaxed) +
+            (impl_->backend ? impl_->backend->total_payloads() : 0ULL);
+        s.backend_total_rotations =
+            impl_->retired_rotations.load(std::memory_order_relaxed) +
+            (impl_->backend ? impl_->backend->total_rotations() : 0ULL);
+        s.dst_ring_allocated = impl_->dst_ring ? impl_->dst_ring->AllocatedCount() : 0U;
+        s.dst_ring_idle = impl_->dst_ring ? impl_->dst_ring->IdleCount() : 0U;
+    }
+    s.create_count = impl_->create_count.load(std::memory_order_acquire);
+    s.destroy_count = impl_->destroy_count.load(std::memory_order_acquire);
+    s.processed_frames = impl_->processed_frames.load(std::memory_order_relaxed);
+    s.node_exec_count = impl_->node_exec_count.load(std::memory_order_relaxed);
+    s.last_cutoff_hz = impl_->last_cutoff_hz.load(std::memory_order_relaxed);
+    s.last_rs_ref_ns = impl_->last_rs_ref_ns.load(std::memory_order_relaxed);
     return s;
 }
 

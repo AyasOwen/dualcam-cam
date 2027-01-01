@@ -901,8 +901,26 @@ int main() {
         REQUIRE(sdk_on->SetEisEnabled(1u) == CAM_SDK_OK);
         REQUIRE(sdk_on->EisAdapter().IsActive());
 
-        // Verify PipelineTopology / EisNode contract publishes kPropEisWarpMatrix
+        // Verify PipelineTopology / EisNode contract & async cold-init + async toggle
         if (cam::sdk::EisRuntimeAdapter::IsCompiledWithEis()) {
+            auto wait_for_stats = [&](auto pred, int timeout_ms) {
+                const auto deadline = std::chrono::steady_clock::now() +
+                                      std::chrono::milliseconds(timeout_ms);
+                while (std::chrono::steady_clock::now() < deadline) {
+                    const auto st = sdk_on->EisAdapter().GetStats();
+                    if (pred(st)) return true;
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                }
+                return pred(sdk_on->EisAdapter().GetStats());
+            };
+
+            // Async cold init completes off caller/hot path
+            REQUIRE(wait_for_stats(
+                [](const cam::sdk::EisRuntimeStats& s) {
+                    return s.backend_ready && s.backend_constructed && s.gyro_loaded;
+                },
+                3000));
+
             cam::core::NodeBuildContext bc{};
             bc.request_id = 42ULL;
             bc.eis_enabled = true;
@@ -960,16 +978,27 @@ int main() {
                 REQUIRE(s_after_on.backend_total_payloads == 1ULL);
                 REQUIRE(sdk_on->ReleaseFrame(&borrowed) == CAM_SDK_OK);
 
-                // Toggle 1 -> 0: destroys VPI backend & releases dst ring cleanly (no leak)
+                // Toggle 1 -> 0: returns non-blocking and tears down asynchronously (no leak)
+                const auto t_off0 = std::chrono::steady_clock::now();
                 REQUIRE(sdk_on->SetEisEnabled(0u) == CAM_SDK_OK);
-                const auto s_after_off = sdk_on->EisAdapter().GetStats();
-                REQUIRE(!s_after_off.backend_constructed);
-                REQUIRE(s_after_off.create_count == 1ULL);
-                REQUIRE(s_after_off.destroy_count == 1ULL);
-                REQUIRE(s_after_off.dst_ring_allocated == 0U);
+                const auto off_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - t_off0).count();
+                REQUIRE(off_ms < 20);
+                REQUIRE(wait_for_stats(
+                    [](const cam::sdk::EisRuntimeStats& s) {
+                        return !s.backend_constructed && !s.backend_ready &&
+                               s.create_count == 1ULL && s.destroy_count == 1ULL &&
+                               s.dst_ring_allocated == 0U;
+                    },
+                    3000));
 
-                // Toggle 0 -> 1: re-creates cleanly and warps a second frame
+                // Toggle 0 -> 1: async re-init, then warp frame #2 cleanly
                 REQUIRE(sdk_on->SetEisEnabled(1u) == CAM_SDK_OK);
+                REQUIRE(wait_for_stats(
+                    [](const cam::sdk::EisRuntimeStats& s) {
+                        return s.backend_ready && s.backend_constructed && s.create_count == 2ULL;
+                    },
+                    3000));
                 pf->wide_seq = 11ULL;
                 pf->sof_ts_us = 116667ULL;
                 sdk_on->SubmitPreviewFrameForTest(pf);
@@ -986,12 +1015,14 @@ int main() {
                 REQUIRE(s_re_on.processed_frames == 2ULL);
                 REQUIRE(s_re_on.backend_total_payloads == 2ULL);
 
-                // Final OFF cleans up second backend instance completely
+                // Final OFF cleans up second backend instance asynchronously
                 REQUIRE(sdk_on->SetEisEnabled(0u) == CAM_SDK_OK);
-                const auto s_final = sdk_on->EisAdapter().GetStats();
-                REQUIRE(!s_final.backend_constructed);
-                REQUIRE(s_final.create_count == s_final.destroy_count);
-                REQUIRE(s_final.dst_ring_allocated == 0U);
+                REQUIRE(wait_for_stats(
+                    [](const cam::sdk::EisRuntimeStats& s) {
+                        return !s.backend_constructed && s.create_count == s.destroy_count &&
+                               s.dst_ring_allocated == 0U;
+                    },
+                    3000));
             }
             src_ring.Shutdown();
         }
