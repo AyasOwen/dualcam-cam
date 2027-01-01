@@ -26,6 +26,30 @@ find_package(OpenCV REQUIRED COMPONENTS core imgproc imgcodecs features2d calib3
 find_package(Threads REQUIRED)
 
 option(CAM_ENABLE_GST_BACKEND "Build legacy GStreamer appsink backend (adds ~3-4MB GLib/Gst RSS)" OFF)
+option(CAM_ENABLE_EIS "Enable DroneVisionCore EisNode + VPI 3.2.4 VIC hardware warp" OFF)
+
+# Optional DroneVisionCore EIS + VPI 3.2.4 VIC static targets (isolated from umd/cam_chi/)
+if(CAM_ENABLE_EIS)
+    set(DVC_ROOT "${CMAKE_SOURCE_DIR}/third_party/drone_vision_core")
+    find_package(vpi REQUIRED)
+
+    add_library(dvc_eis_core STATIC
+        "${DVC_ROOT}/domain/eis/eis_core.cpp"
+        "${DVC_ROOT}/domain/calib/lens_model.cpp"
+    )
+    set_target_properties(dvc_eis_core PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+    target_include_directories(dvc_eis_core PUBLIC "${DVC_ROOT}")
+    target_compile_options(dvc_eis_core PRIVATE -Wall -Wextra -Wpedantic)
+
+    add_library(dvc_adapter_vpi_vic STATIC
+        "${DVC_ROOT}/adapters/vpi_vic/vpi_vic_warp_backend.cpp"
+    )
+    set_target_properties(dvc_adapter_vpi_vic PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+    target_include_directories(dvc_adapter_vpi_vic PUBLIC "${DVC_ROOT}")
+    target_compile_definitions(dvc_adapter_vpi_vic PRIVATE DVC_ENABLE_VPI=1)
+    target_compile_options(dvc_adapter_vpi_vic PRIVATE -Wall -Wextra -Wpedantic)
+    target_link_libraries(dvc_adapter_vpi_vic PUBLIC dvc_eis_core vpi)
+endif()
 
 # 1. UMD Core + KMD-domain Sync (.so) + CHI Orchestration (.so) + Pure-C11 SDK (.so)
 add_subdirectory(umd/cam_core)

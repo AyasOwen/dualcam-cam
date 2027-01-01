@@ -196,10 +196,22 @@ CamResult DualCameraService::ReloadConfig(domain::OverrideSettings* out_applied)
             (void)tele_source_->SetExposureCompensation(loaded.tele_standalone_ev_comp);
         }
     }
+    const bool prev_eis_effective = IsEisEnabled();
     eis_override_enabled_.store(loaded.eis_enable, std::memory_order_release);
     if (!loaded.eis_enable) {
         // Hard master gate OFF: force runtime EIS state off (zero VPI context initialized).
         eis_runtime_enabled_.store(false, std::memory_order_release);
+    }
+    const bool new_eis_effective = IsEisEnabled();
+    if (new_eis_effective != prev_eis_effective) {
+        EisStateChangeFn cb;
+        {
+            std::lock_guard<std::mutex> lk(eis_hook_mtx_);
+            cb = eis_state_cb_;
+        }
+        if (cb) {
+            cb(new_eis_effective);
+        }
     }
 
     UMD_LOG(UMD_LOG_CONFIG,
@@ -600,6 +612,14 @@ void DualCameraService::InitNodeFactoryAndTopology() {
             d ? d->post_ipc_cb : Slave3AIpcNode::PostIpcFn{},
             d ? d->scene_action_cb : Slave3AIpcNode::SceneActionFn{});
     });
+    node_factory_.Register("EisNode", [this](const core::NodeBuildContext& bc) {
+        EisNodeCreatorFn creator;
+        {
+            std::lock_guard<std::mutex> lk(eis_hook_mtx_);
+            creator = eis_node_creator_;
+        }
+        return creator ? creator(bc) : std::shared_ptr<core::ICamNode>{};
+    });
     node_factory_.Register("Hal3ResultJoin", [](const core::NodeBuildContext& bc) {
         return std::make_shared<Hal3ResultJoinNode>(bc.sync_status);
     });
@@ -665,6 +685,16 @@ void DualCameraService::InitNodeFactoryAndTopology() {
         true,
         false,
         nullptr,
+    });
+    pipeline_topology_.AddNode(core::TopologyNodeSpec{
+        "EisNode",
+        {"SyncFrame_Fence"},
+        {},
+        "",
+        "EisNode::Seq1",
+        true,
+        false,
+        [](const core::NodeBuildContext& bc) { return bc.eis_enabled; },
     });
     pipeline_topology_.AddNode(core::TopologyNodeSpec{
         "Hal3ResultJoin",
@@ -777,10 +807,17 @@ void DualCameraService::ProcessResult(const InFlightRequest& inflight,
         };
     }
 
+    bool has_eis_creator = false;
+    {
+        std::lock_guard<std::mutex> lk(eis_hook_mtx_);
+        has_eis_creator = static_cast<bool>(eis_node_creator_);
+    }
+
     core::NodeBuildContext build_ctx{};
     build_ctx.request_id = req_id;
     build_ctx.dual_topology = dual_topology;
     build_ctx.run_zoom_align = run_zoom_align;
+    build_ctx.eis_enabled = IsEisEnabled() && has_eis_creator;
     build_ctx.sync_status = sync_status;
     build_ctx.user_data = &build_data;
 
@@ -2147,18 +2184,40 @@ CamResult DualCameraService::ResetAeRegion() {
     return res;
 }
 
+void DualCameraService::SetEisNodeCreator(EisNodeCreatorFn creator) {
+    std::lock_guard<std::mutex> lk(eis_hook_mtx_);
+    eis_node_creator_ = std::move(creator);
+}
+
+void DualCameraService::SetEisStateChangeCallback(EisStateChangeFn cb) {
+    std::lock_guard<std::mutex> lk(eis_hook_mtx_);
+    eis_state_cb_ = std::move(cb);
+}
+
 CamResult DualCameraService::SetEisEnabled(bool enable) {
+    const bool prev_effective = IsEisEnabled();
+    CamResult rc = CAM_RESULT_SUCCESS;
     if (!enable) {
         eis_runtime_enabled_.store(false, std::memory_order_release);
-        return CAM_RESULT_SUCCESS;
-    }
-    if (!eis_override_enabled_.load(std::memory_order_acquire)) {
+    } else if (!eis_override_enabled_.load(std::memory_order_acquire)) {
         // Hard master gate from cam_override_settings.txt (eisEnable=0): fail-closed, keep off.
         eis_runtime_enabled_.store(false, std::memory_order_release);
-        return CAM_RESULT_E_NOT_SUPPORTED;
+        rc = CAM_RESULT_E_NOT_SUPPORTED;
+    } else {
+        eis_runtime_enabled_.store(true, std::memory_order_release);
     }
-    eis_runtime_enabled_.store(true, std::memory_order_release);
-    return CAM_RESULT_SUCCESS;
+    const bool new_effective = IsEisEnabled();
+    if (new_effective != prev_effective) {
+        EisStateChangeFn cb;
+        {
+            std::lock_guard<std::mutex> lk(eis_hook_mtx_);
+            cb = eis_state_cb_;
+        }
+        if (cb) {
+            cb(new_effective);
+        }
+    }
+    return rc;
 }
 
 CamResult DualCameraService::SetAeLock(bool locked) {

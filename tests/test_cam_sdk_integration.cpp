@@ -840,6 +840,164 @@ int main() {
         REQUIRE(sdk_on->Stop() == CAM_SDK_OK);
     }
 
+    // -------------------------------------------------------------------------
+    // 9. Stage 2: EisNode + ReplayGyroMotionSource + VPI 3.2.4 VIC closed loop
+    // -------------------------------------------------------------------------
+    {
+        const std::string cfg_off = tmp_dir + "/eis_s2_off.txt";
+        const std::string cfg_on = tmp_dir + "/eis_s2_on.txt";
+        {
+            std::ofstream ofs(cfg_off);
+            ofs << "eisEnable=0;\n";
+        }
+        {
+            std::ofstream ofs(cfg_on);
+            ofs << "eisEnable=1;\n";
+        }
+
+        cam_sdk_config_t cfg{};
+        cfg.struct_size = static_cast<uint32_t>(sizeof(cam_sdk_config_t));
+        cfg.abi_version = CAM_SDK_ABI_VERSION;
+        cfg.width = 1280u;
+        cfg.height = 720u;
+        cfg.fps = 60u;
+        cfg.max_in_flight = 2u;
+        cfg.capture_dir = tmp_dir.c_str();
+        cam::sdk::ResolvedSdkConfig resolved{};
+        REQUIRE(cam::sdk::CamSdkInstance::ValidateConfig(&cfg, resolved) == CAM_SDK_OK);
+
+        // 9a. eisEnable=0 -> zero VPI backend construction / zero vpiStreamCreate
+        auto svc_off = std::make_shared<cam::application::DualCameraService>(
+            std::make_shared<MockSdkCameraSource>(cam::domain::CameraId::WIDE),
+            std::make_shared<MockSdkCameraSource>(cam::domain::CameraId::TELE),
+            std::make_shared<cam::adapters::outbound::TxtConfigProvider>(cfg_off),
+            std::make_shared<MockKmd>(),
+            std::make_shared<cam::adapters::outbound::OpenCvFrameComposer>(72), tmp_dir, 4);
+        cam_sdk_status_t st_off = CAM_SDK_E_FAILED;
+        auto sdk_off = cam::sdk::CamSdkInstance::CreateWithService(resolved, svc_off, true, st_off);
+        REQUIRE(sdk_off != nullptr && st_off == CAM_SDK_OK);
+        REQUIRE(sdk_off->SetEisEnabled(1u) == CAM_SDK_E_NOT_SUPPORTED);
+        const auto s_off = sdk_off->EisAdapter().GetStats();
+        REQUIRE(!s_off.backend_constructed);
+        REQUIRE(s_off.create_count == 0ULL);
+        REQUIRE(s_off.destroy_count == 0ULL);
+        REQUIRE(sdk_off->Stop() == CAM_SDK_OK);
+
+        // 9b. eisEnable=1 -> EisNode + ReplayGyroMotionSource + VPI VIC closed loop + 1->0->1 toggle
+        auto svc_on = std::make_shared<cam::application::DualCameraService>(
+            std::make_shared<MockSdkCameraSource>(cam::domain::CameraId::WIDE),
+            std::make_shared<MockSdkCameraSource>(cam::domain::CameraId::TELE),
+            std::make_shared<cam::adapters::outbound::TxtConfigProvider>(cfg_on),
+            std::make_shared<MockKmd>(),
+            std::make_shared<cam::adapters::outbound::OpenCvFrameComposer>(72), tmp_dir, 4);
+        cam_sdk_status_t st_on = CAM_SDK_E_FAILED;
+        auto sdk_on = cam::sdk::CamSdkInstance::CreateWithService(resolved, svc_on, true, st_on);
+        REQUIRE(sdk_on != nullptr && st_on == CAM_SDK_OK);
+
+        // Before SetEisEnabled(1): still lazy (no VPI context constructed)
+        REQUIRE(!sdk_on->EisAdapter().GetStats().backend_constructed);
+        REQUIRE(sdk_on->EisAdapter().GetStats().create_count == 0ULL);
+
+        REQUIRE(sdk_on->SetEisEnabled(1u) == CAM_SDK_OK);
+        REQUIRE(sdk_on->EisAdapter().IsActive());
+
+        // Verify PipelineTopology / EisNode contract publishes kPropEisWarpMatrix
+        if (cam::sdk::EisRuntimeAdapter::IsCompiledWithEis()) {
+            cam::core::NodeBuildContext bc{};
+            bc.request_id = 42ULL;
+            bc.eis_enabled = true;
+            auto eis_node = sdk_on->EisAdapter().CreateTopologyNode(bc);
+            REQUIRE(eis_node != nullptr);
+            REQUIRE(std::string(eis_node->Name()) == "EisNode");
+            REQUIRE(eis_node->IsDetached());
+
+            cam::core::PropertyBus req_props;
+            cam::core::PropertyBus sticky_props;
+            cam::core::NodeExecContext nctx{};
+            nctx.request_id = 42ULL;
+            nctx.req_props = &req_props;
+            nctx.sticky_props = &sticky_props;
+            const CamResult nrc = eis_node->Execute(nctx);
+            REQUIRE(nrc == CAM_RESULT_SUCCESS);
+            REQUIRE(req_props.Has(cam::core::PropertyId::kPropEisWarpMatrix));
+            REQUIRE(sticky_props.Has(cam::core::PropertyId::kPropEisWarpMatrix));
+
+            const auto s_node = sdk_on->EisAdapter().GetStats();
+            REQUIRE(s_node.gyro_loaded);
+            REQUIRE(s_node.gyro_sample_count == 10000ULL);
+            REQUIRE(s_node.last_cutoff_hz == 1.5 || s_node.last_cutoff_hz == 2.0);
+            REQUIRE(s_node.node_exec_count == 1ULL);
+
+            // Feed real NvBufPreviewRing 1280x720 NV12 dmabuf_fd through EisRuntimeAdapter -> VPI VIC
+            cam::adapters::outbound::NvBufPreviewRing src_ring(2U);
+            cam::adapters::outbound::NvBufPreviewRing::AcquiredSlot src_slot{};
+            if (src_ring.Acquire(1280u, 720u, src_slot)) {
+                auto pf = std::make_shared<cam::application::LocalPreviewFrame>();
+                pf->width = 1280;
+                pf->height = 720;
+                pf->wide_seq = 10ULL;
+                pf->sof_ts_us = 100000ULL;
+                pf->zoom_ratio = 1.0f;
+                pf->native_dmabuf_fd = src_slot.dmabuf_fd;
+                pf->native_y_stride = src_slot.y_stride;
+                pf->native_uv_stride = src_slot.uv_stride;
+                pf->native_y_plane = src_slot.y_plane;
+                pf->native_uv_plane = src_slot.uv_plane;
+                pf->native_nv12_owner = src_slot.owner;
+
+                sdk_on->Pool().Arm();
+                sdk_on->SubmitPreviewFrameForTest(pf);
+                cam_sdk_frame_t borrowed{};
+                borrowed.struct_size = static_cast<uint32_t>(sizeof(cam_sdk_frame_t));
+                REQUIRE(sdk_on->BorrowFrame(500u, &borrowed) == CAM_SDK_OK);
+                REQUIRE(borrowed.dmabuf_fd >= 0);
+
+                const auto s_after_on = sdk_on->EisAdapter().GetStats();
+                REQUIRE(s_after_on.backend_constructed);
+                REQUIRE(s_after_on.create_count == 1ULL);
+                REQUIRE(s_after_on.destroy_count == 0ULL);
+                REQUIRE(s_after_on.processed_frames == 1ULL);
+                REQUIRE(s_after_on.backend_total_payloads == 1ULL);
+                REQUIRE(sdk_on->ReleaseFrame(&borrowed) == CAM_SDK_OK);
+
+                // Toggle 1 -> 0: destroys VPI backend & releases dst ring cleanly (no leak)
+                REQUIRE(sdk_on->SetEisEnabled(0u) == CAM_SDK_OK);
+                const auto s_after_off = sdk_on->EisAdapter().GetStats();
+                REQUIRE(!s_after_off.backend_constructed);
+                REQUIRE(s_after_off.create_count == 1ULL);
+                REQUIRE(s_after_off.destroy_count == 1ULL);
+                REQUIRE(s_after_off.dst_ring_allocated == 0U);
+
+                // Toggle 0 -> 1: re-creates cleanly and warps a second frame
+                REQUIRE(sdk_on->SetEisEnabled(1u) == CAM_SDK_OK);
+                pf->wide_seq = 11ULL;
+                pf->sof_ts_us = 116667ULL;
+                sdk_on->SubmitPreviewFrameForTest(pf);
+                borrowed = cam_sdk_frame_t{};
+                borrowed.struct_size = static_cast<uint32_t>(sizeof(cam_sdk_frame_t));
+                REQUIRE(sdk_on->BorrowFrame(500u, &borrowed) == CAM_SDK_OK);
+                REQUIRE(borrowed.dmabuf_fd >= 0);
+                REQUIRE(sdk_on->ReleaseFrame(&borrowed) == CAM_SDK_OK);
+
+                const auto s_re_on = sdk_on->EisAdapter().GetStats();
+                REQUIRE(s_re_on.backend_constructed);
+                REQUIRE(s_re_on.create_count == 2ULL);
+                REQUIRE(s_re_on.destroy_count == 1ULL);
+                REQUIRE(s_re_on.processed_frames == 2ULL);
+                REQUIRE(s_re_on.backend_total_payloads == 2ULL);
+
+                // Final OFF cleans up second backend instance completely
+                REQUIRE(sdk_on->SetEisEnabled(0u) == CAM_SDK_OK);
+                const auto s_final = sdk_on->EisAdapter().GetStats();
+                REQUIRE(!s_final.backend_constructed);
+                REQUIRE(s_final.create_count == s_final.destroy_count);
+                REQUIRE(s_final.dst_ring_allocated == 0U);
+            }
+            src_ring.Shutdown();
+        }
+        REQUIRE(sdk_on->Stop() == CAM_SDK_OK);
+    }
+
     std::filesystem::remove_all(tmp_dir, ec);
     std::cout << "[test_cam_sdk_integration] ALL SDK INTEGRATION CHECKS PASSED!\n";
     return 0;

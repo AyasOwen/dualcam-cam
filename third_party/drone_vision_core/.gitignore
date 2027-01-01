@@ -1,0 +1,63 @@
+# Datasets & raw logs (never commit bodies)
+data/
+datasets/
+*.mp4
+*.mov
+*.mkv
+*.avi
+*.gcsv
+*.bin
+*.bag
+*.db3
+
+# Build outputs
+build/
+build-*/
+out/
+dist/
+target/
+CMakeFiles/
+CMakeCache.txt
+compile_commands.json
+*.o
+*.obj
+*.a
+*.lib
+*.so
+*.so.*
+*.dll
+*.dylib
+*.exe
+*.pdb
+
+# Model weights & calibration dumps
+*.onnx
+*.engine
+*.trt
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.weights
+
+# Temporary artifacts, traces & logs
+*.log
+*.tmp
+*.bak
+*.swp
+*.perf
+*.trace
+*.folded
+*.svg.tmp
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini

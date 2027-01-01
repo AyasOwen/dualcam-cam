@@ -554,6 +554,11 @@ public:
     CamResult SetAeLock(bool locked);
     bool IsAeLocked() const noexcept { return ae_locked_.load(std::memory_order_acquire); }
     // Dual-layer EIS switch: override eisEnable=0 is the hard master gate (bypasses EIS & VPI init).
+    using EisNodeCreatorFn =
+        std::function<std::shared_ptr<core::ICamNode>(const core::NodeBuildContext&)>;
+    using EisStateChangeFn = std::function<void(bool effective_enabled)>;
+    void SetEisNodeCreator(EisNodeCreatorFn creator);
+    void SetEisStateChangeCallback(EisStateChangeFn cb);
     CamResult SetEisEnabled(bool enable);
     bool IsEisEnabled() const noexcept {
         return eis_override_enabled_.load(std::memory_order_acquire) &&
@@ -716,6 +721,9 @@ private:
     PreviewFrameCallback preview_frame_cb_;
     NativePreviewSlotAcquirer native_preview_acquirer_;
     std::atomic<bool> ae_locked_{false};
+    mutable std::mutex eis_hook_mtx_;
+    EisNodeCreatorFn eis_node_creator_;
+    EisStateChangeFn eis_state_cb_;
     std::atomic<bool> eis_override_enabled_{false};
     std::atomic<bool> eis_runtime_enabled_{false};
     std::atomic<bool> has_manual_ev_{false};

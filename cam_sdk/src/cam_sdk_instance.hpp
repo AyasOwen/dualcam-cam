@@ -12,6 +12,7 @@
 #include "cam_chi/dual_camera_service.hpp"
 #include "cam_core/adapters/nvbuf_preview_ring.hpp"
 #include "cam_sdk.h"
+#include "eis_runtime_adapter.hpp"
 #include "sdk_frame_pool.hpp"
 
 namespace cam::sdk {
@@ -97,6 +98,8 @@ public:
 
     // Direct access for white-box unit tests (never exported from libcam_sdk.so)
     SdkNv12FramePool& Pool() noexcept { return pool_; }
+    EisRuntimeAdapter& EisAdapter() noexcept { return eis_adapter_; }
+    const EisRuntimeAdapter& EisAdapter() const noexcept { return eis_adapter_; }
     void SubmitPreviewFrameForTest(
         const std::shared_ptr<const cam::application::LocalPreviewFrame>& pf) {
         OnFinishedPreviewFrame(pf);
@@ -115,6 +118,7 @@ private:
     ResolvedSdkConfig cfg_;
     std::shared_ptr<cam::application::DualCameraService> service_;
     std::shared_ptr<cam::adapters::outbound::NvBufPreviewRing> nvbuf_preview_ring_;
+    EisRuntimeAdapter eis_adapter_;
     SdkNv12FramePool pool_;
 
     std::mutex lifecycle_mtx_;
