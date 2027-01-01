@@ -10,6 +10,7 @@
 #include <utility>
 
 #if defined(DVC_ENABLE_VPI)
+#include <pthread.h>
 #include <vpi/Image.h>
 #include <vpi/Status.h>
 #include <vpi/Stream.h>
@@ -111,6 +112,7 @@ struct VpiVicWarpBackend::Impl {
   uint32_t cached_horiz_interval = 0;
   uint32_t cached_vert_interval = 0;
   StreamRotationTracker tracker;
+  bool streams_ready = false;
   bool initialized = false;
 
   // Async rotation state
@@ -127,6 +129,9 @@ struct VpiVicWarpBackend::Impl {
   ~Impl() { Reset(); }
 
   void RotationWorkerLoop() {
+#if defined(__linux__)
+    (void)::pthread_setname_np(::pthread_self(), "EIS_VpiRot");
+#endif
     for (;;) {
       std::deque<VPIStream> to_destroy;
       bool create_standby = false;
@@ -225,11 +230,12 @@ struct VpiVicWarpBackend::Impl {
     cached_dst_fd = -1;
 
     active_stream.Reset();
+    streams_ready = false;
     initialized = false;
   }
 
-  Result EnsureInitialized(int32_t src_fd, int32_t dst_fd) {
-    if (initialized) {
+  Result EnsureStreamsPrewarmed() {
+    if (streams_ready) {
       return Result::kOk;
     }
     if (vpiStreamCreate(VPI_BACKEND_VIC, &active_stream.handle) != VPI_SUCCESS) {
@@ -249,6 +255,18 @@ struct VpiVicWarpBackend::Impl {
       rot_failed = false;
     }
     rot_thread = std::thread([this]() { RotationWorkerLoop(); });
+    streams_ready = true;
+    return Result::kOk;
+  }
+
+  Result EnsureInitialized(int32_t src_fd, int32_t dst_fd) {
+    if (initialized) {
+      return Result::kOk;
+    }
+    const Result s_rc = EnsureStreamsPrewarmed();
+    if (FAILED(s_rc)) {
+      return s_rc;
+    }
 
     VPIImageData src_data{};
     src_data.bufferType = VPI_IMAGE_BUFFER_NVBUFFER;
@@ -360,6 +378,14 @@ uint64_t VpiVicWarpBackend::total_payloads() const noexcept {
 
 uint64_t VpiVicWarpBackend::total_rotations() const noexcept {
   return impl_ ? impl_->tracker.total_rotations() : 0;
+}
+
+Result VpiVicWarpBackend::PrewarmStreams() {
+#if defined(DVC_ENABLE_VPI)
+  return impl_ ? impl_->EnsureStreamsPrewarmed() : Result::kErrNotInitialized;
+#else
+  return Result::kErrUnsupported;
+#endif
 }
 
 Result VpiVicWarpBackend::SubmitInverseWarp(const FrameMeta& src_frame,

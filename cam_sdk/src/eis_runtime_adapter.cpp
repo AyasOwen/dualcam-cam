@@ -285,6 +285,18 @@ private:
     std::function<bool(uint64_t, dvc::WarpGrid&, double&, int64_t&)> compute_fn_;
 };
 
+class CamSdkEisNoopNode final : public cam::core::ICamNode {
+public:
+    const char* Name() const noexcept override { return "EisNode"; }
+    cam::core::NodePriority Priority() const noexcept override {
+        return cam::core::NodePriority::CRITICAL;
+    }
+    bool IsDetached() const noexcept override { return true; }
+    CamResult Execute(cam::core::NodeExecContext& /*ctx*/) override {
+        return CAM_RESULT_SCENE_NOT_MATCHED;
+    }
+};
+
 }  // namespace
 
 struct EisRuntimeAdapter::Impl {
@@ -295,6 +307,7 @@ struct EisRuntimeAdapter::Impl {
     mutable std::mutex backend_mtx;
     std::atomic<bool> active{false};
     std::atomic<bool> backend_ready{false};
+    std::atomic<bool> streams_prewarmed{false};
     std::atomic<bool> affinity_refreshed_post_submit{false};
 
     ReplayGyroMotionSource gyro_source;
@@ -363,7 +376,11 @@ struct EisRuntimeAdapter::Impl {
     }
 
     void WorkerLoop() {
-        (void)cam::core::PinCurrentThreadToNonSensorCores("EIS_Worker");
+        // Strictly isolate EIS_Worker + EIS_VpiRot + all VPI internal threads created by
+        // PrewarmStreams() onto {0, 4, 5}, keeping Core 1 exclusive to CHI_PrevRender and
+        // Cores 2/3 exclusive to CAM0/CAM1 KMD capture threads (zero priority escalation).
+        constexpr int kEisCores[3] = {0, 4, 5};
+        (void)cam::core::PinCurrentThreadToCores(kEisCores, 3U, "EIS_Worker");
         for (;;) {
             bool do_init = false;
             uint64_t init_gen = 0;
@@ -405,6 +422,7 @@ struct EisRuntimeAdapter::Impl {
 
                 std::unique_ptr<dvc::vpi_vic::VpiVicWarpBackend> new_backend;
                 std::shared_ptr<cam::adapters::outbound::NvBufPreviewRing> new_ring;
+                bool prewarm_ok = false;
                 if (!already_ready) {
                     dvc::vpi_vic::VpiVicConfig cfg{};
                     cfg.default_interval = 32U;
@@ -412,7 +430,12 @@ struct EisRuntimeAdapter::Impl {
                     cfg.allow_nv12_block_linear = true;
                     new_backend = std::make_unique<dvc::vpi_vic::VpiVicWarpBackend>(cfg);
                     create_count.fetch_add(1ULL, std::memory_order_release);
+                    // Pre-create active + standby VPIStreams and EIS_VpiRot here on {0,4,5}
+                    // so CHI_PrevRender hot path executes ZERO vpiStreamCreate calls.
+                    prewarm_ok = dvc::SUCCEEDED(new_backend->PrewarmStreams());
                     new_ring = std::make_shared<cam::adapters::outbound::NvBufPreviewRing>(kEisDstRingSlots);
+                } else {
+                    prewarm_ok = streams_prewarmed.load(std::memory_order_acquire);
                 }
 
                 bool still_valid = false;
@@ -431,9 +454,11 @@ struct EisRuntimeAdapter::Impl {
                         dst_ring = std::move(new_ring);
                     }
                     affinity_refreshed_post_submit.store(false, std::memory_order_release);
-                    backend_ready.store(backend != nullptr && dst_ring != nullptr,
+                    streams_prewarmed.store(prewarm_ok, std::memory_order_release);
+                    backend_ready.store(backend != nullptr && dst_ring != nullptr && prewarm_ok,
                                         std::memory_order_release);
-                    // Keep any newly spawned runtime threads off sensor Cores 2/3 (zero prio bump).
+                    // Sweep newly created VPI internal threads off sensor Cores 2/3
+                    // (EnforceProcessNonKmdAffinity preserves EIS_Worker/EIS_VpiRot on {0,4,5}).
                     (void)cam::core::EnforceProcessNonKmdAffinity();
                 }
 
@@ -455,6 +480,7 @@ struct EisRuntimeAdapter::Impl {
     void ShutdownWorkerAndDrain() noexcept {
         active.store(false, std::memory_order_release);
         backend_ready.store(false, std::memory_order_release);
+        streams_prewarmed.store(false, std::memory_order_release);
 
         std::unique_ptr<dvc::vpi_vic::VpiVicWarpBackend> cur_backend;
         std::shared_ptr<cam::adapters::outbound::NvBufPreviewRing> cur_ring;
@@ -511,6 +537,7 @@ void EisRuntimeAdapter::SetActive(bool active) {
     } else {
         impl_->active.store(false, std::memory_order_release);
         impl_->backend_ready.store(false, std::memory_order_release);
+        impl_->streams_prewarmed.store(false, std::memory_order_release);
 
         std::unique_ptr<dvc::vpi_vic::VpiVicWarpBackend> retiring_backend;
         std::shared_ptr<cam::adapters::outbound::NvBufPreviewRing> retiring_ring;
@@ -548,8 +575,10 @@ bool EisRuntimeAdapter::IsActive() const noexcept {
 
 std::shared_ptr<cam::core::ICamNode> EisRuntimeAdapter::CreateTopologyNode(
     const cam::core::NodeBuildContext& bc) {
+    // Always return a valid ICamNode (noop pass-through when warming up or disabled)
+    // so DRQ NodeFactory never logs "missing type EisNode" during 0->1 async transitions.
     if (!IsActive() || !impl_->backend_ready.load(std::memory_order_acquire)) {
-        return nullptr;
+        return std::make_shared<CamSdkEisNoopNode>();
     }
     return std::make_shared<CamSdkEisNode>(
         bc.request_id,
@@ -661,6 +690,7 @@ EisRuntimeStats EisRuntimeAdapter::GetStats() const {
     s.compile_enabled = true;
     s.active = impl_->active.load(std::memory_order_acquire);
     s.backend_ready = impl_->backend_ready.load(std::memory_order_acquire);
+    s.streams_prewarmed = impl_->streams_prewarmed.load(std::memory_order_acquire);
     {
         std::lock_guard<std::mutex> glk(impl_->gyro_mtx);
         s.gyro_loaded = impl_->gyro_source.IsLoaded();

@@ -29,6 +29,11 @@ class VpiVicWarpBackend final : public IWarpBackend {
   VpiVicWarpBackend(VpiVicWarpBackend&&) noexcept;
   VpiVicWarpBackend& operator=(VpiVicWarpBackend&&) noexcept;
 
+  // Pre-create active + standby VPIStreams and start the async rotation worker.
+  // Call on a background non-render thread pinned to e.g. {0, 4, 5} so VPI worker
+  // threads inherit non-render/non-KMD affinity and the frame hot path runs zero vpiStreamCreate.
+  Result PrewarmStreams();
+
   Result SubmitInverseWarp(const FrameMeta& src_frame,
                            const FrameMeta& dst_frame,
                            const WarpGrid& inverse_grid,

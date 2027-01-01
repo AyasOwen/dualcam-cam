@@ -2,9 +2,13 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <dirent.h>
 #include <filesystem>
 #include <fstream>
+#include <sched.h>
+#include <unistd.h>
 #include <iostream>
 #include <limits>
 #include <memory>
@@ -901,6 +905,21 @@ int main() {
         REQUIRE(sdk_on->SetEisEnabled(1u) == CAM_SDK_OK);
         REQUIRE(sdk_on->EisAdapter().IsActive());
 
+        // Immediately after SetEisEnabled(1), CreateTopologyNode must return a non-null noop
+        // EisNode (never nullptr -> zero drq.cpp "NodeFactory missing type EisNode" errors).
+        {
+            cam::core::NodeBuildContext bc_warm{};
+            bc_warm.request_id = 41ULL;
+            bc_warm.eis_enabled = true;
+            auto warm_node = sdk_on->EisAdapter().CreateTopologyNode(bc_warm);
+            REQUIRE(warm_node != nullptr);
+            REQUIRE(std::string(warm_node->Name()) == "EisNode");
+            REQUIRE(warm_node->IsDetached());
+            cam::core::NodeExecContext wctx{};
+            wctx.request_id = 41ULL;
+            REQUIRE(warm_node->Execute(wctx) == CAM_RESULT_SCENE_NOT_MATCHED);
+        }
+
         // Verify PipelineTopology / EisNode contract & async cold-init + async toggle
         if (cam::sdk::EisRuntimeAdapter::IsCompiledWithEis()) {
             auto wait_for_stats = [&](auto pred, int timeout_ms) {
@@ -914,12 +933,38 @@ int main() {
                 return pred(sdk_on->EisAdapter().GetStats());
             };
 
-            // Async cold init completes off caller/hot path
+            // Async cold init completes off caller/hot path WITH VPIStreams prewarmed
             REQUIRE(wait_for_stats(
                 [](const cam::sdk::EisRuntimeStats& s) {
-                    return s.backend_ready && s.backend_constructed && s.gyro_loaded;
+                    return s.backend_ready && s.streams_prewarmed &&
+                           s.backend_constructed && s.gyro_loaded;
                 },
                 3000));
+
+            // Verify EIS_Worker and EIS_VpiRot are isolated off Core 1 (PrevRender) & Cores 2/3 (KMD)
+            if (::sysconf(_SC_NPROCESSORS_ONLN) >= 6) {
+                DIR* tdir = ::opendir("/proc/self/task");
+                REQUIRE(tdir != nullptr);
+                int checked_eis_threads = 0;
+                while (struct dirent* ent = ::readdir(tdir)) {
+                    if (ent->d_name[0] < '0' || ent->d_name[0] > '9') continue;
+                    std::ifstream comm_f(std::string("/proc/self/task/") + ent->d_name + "/comm");
+                    std::string comm;
+                    if (!std::getline(comm_f, comm)) continue;
+                    if (comm == "EIS_Worker" || comm == "EIS_VpiRot") {
+                        cpu_set_t mask;
+                        CPU_ZERO(&mask);
+                        const pid_t tid = static_cast<pid_t>(std::atoi(ent->d_name));
+                        REQUIRE(::sched_getaffinity(tid, sizeof(mask), &mask) == 0);
+                        REQUIRE(!CPU_ISSET(1, &mask));
+                        REQUIRE(!CPU_ISSET(2, &mask));
+                        REQUIRE(!CPU_ISSET(3, &mask));
+                        ++checked_eis_threads;
+                    }
+                }
+                ::closedir(tdir);
+                REQUIRE(checked_eis_threads == 2);
+            }
 
             cam::core::NodeBuildContext bc{};
             bc.request_id = 42ULL;
