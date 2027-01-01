@@ -29,6 +29,8 @@ option(CAM_ENABLE_GST_BACKEND "Build legacy GStreamer appsink backend (adds ~3-4
 option(CAM_ENABLE_EIS "Enable DroneVisionCore EisNode + VPI 3.2.4 VIC hardware warp" OFF)
 
 # Optional DroneVisionCore EIS + VPI 3.2.4 VIC static targets (isolated from umd/cam_chi/)
+# VPI runtime (libnvvpi.so.3) is loaded lazily via dlopen/dlsym on EIS_Worker when eisEnable=1
+# so libcam_sdk.so and camera_preview_app carry ZERO DT_NEEDED dependency on libnvvpi.so.3.
 if(CAM_ENABLE_EIS)
     set(DVC_ROOT "${CMAKE_SOURCE_DIR}/third_party/drone_vision_core")
     find_package(vpi REQUIRED)
@@ -46,9 +48,10 @@ if(CAM_ENABLE_EIS)
     )
     set_target_properties(dvc_adapter_vpi_vic PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
     target_include_directories(dvc_adapter_vpi_vic PUBLIC "${DVC_ROOT}")
+    target_include_directories(dvc_adapter_vpi_vic PRIVATE "/opt/nvidia/vpi3/include")
     target_compile_definitions(dvc_adapter_vpi_vic PRIVATE DVC_ENABLE_VPI=1)
     target_compile_options(dvc_adapter_vpi_vic PRIVATE -Wall -Wextra -Wpedantic)
-    target_link_libraries(dvc_adapter_vpi_vic PUBLIC dvc_eis_core vpi)
+    target_link_libraries(dvc_adapter_vpi_vic PUBLIC dvc_eis_core ${CMAKE_DL_LIBS})
 endif()
 
 # 1. UMD Core + KMD-domain Sync (.so) + CHI Orchestration (.so) + Pure-C11 SDK (.so)

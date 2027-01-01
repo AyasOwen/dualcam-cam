@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <fstream>
 #include <sched.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #include <iostream>
 #include <limits>
@@ -813,6 +814,43 @@ int main() {
         REQUIRE(sdk_off->SetEisEnabled(1u) == CAM_SDK_E_NOT_SUPPORTED);
         REQUIRE(sdk_off->GetEisEnabled(&eis_state) == CAM_SDK_OK && eis_state == 0u);
         REQUIRE(sdk_off->SetEisEnabled(0u) == CAM_SDK_OK);
+        // Before any eisEnable=1 in this process, libnvvpi.so.3 MUST NOT be mapped!
+        {
+            std::ifstream maps_f("/proc/self/maps");
+            std::string line;
+            bool vpi_mapped = false;
+            while (std::getline(maps_f, line)) {
+                if (line.find("libnvvpi.so") != std::string::npos) {
+                    vpi_mapped = true;
+                    break;
+                }
+            }
+            REQUIRE(!vpi_mapped);
+        }
+        // Missing libnvvpi.so.3 (dlopen failure) degrades gracefully without crashing
+        if (cam::sdk::EisRuntimeAdapter::IsCompiledWithEis()) {
+            const pid_t pid = ::fork();
+            REQUIRE(pid >= 0);
+            if (pid == 0) {
+                ::setenv("CAM_VPI_LIB_PATH", "/tmp/nonexistent_libnvvpi_xyz.so", 1);
+                cam::sdk::EisRuntimeAdapter adapter;
+                adapter.SetActive(true);
+                const auto dl = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+                while (std::chrono::steady_clock::now() < dl) {
+                    const auto st = adapter.GetStats();
+                    if (!st.streams_prewarmed && st.create_count >= 1ULL && !st.backend_ready) {
+                        break;
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                }
+                const auto st = adapter.GetStats();
+                adapter.SetActive(false);
+                ::_exit((!st.streams_prewarmed && !st.backend_ready) ? 0 : 1);
+            }
+            int wstatus = 0;
+            REQUIRE(::waitpid(pid, &wstatus, 0) == pid);
+            REQUIRE(WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0);
+        }
         REQUIRE(sdk_off->Stop() == CAM_SDK_OK);
 
         // 8b. Override eisEnable=1 (master gate ON): runtime toggle ON/OFF succeeds freely

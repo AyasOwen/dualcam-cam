@@ -10,6 +10,8 @@
 #include <utility>
 
 #if defined(DVC_ENABLE_VPI)
+#include <cstdlib>
+#include <dlfcn.h>
 #include <pthread.h>
 #include <vpi/Image.h>
 #include <vpi/Status.h>
@@ -24,12 +26,108 @@ namespace dvc::vpi_vic {
 #if defined(DVC_ENABLE_VPI)
 namespace {
 
+// Runtime lazy-loader for libnvvpi.so.3 (eliminates static DT_NEEDED dependency so
+// processes with eisEnable=0 avoid ~14.3 MB static ELF PSS overhead).
+struct VpiDynamicApi {
+  void* handle = nullptr;
+  bool loaded = false;
+  bool attempted = false;
+  std::mutex load_mtx;
+
+  decltype(&::vpiStreamCreate) StreamCreate = nullptr;
+  decltype(&::vpiStreamSync) StreamSync = nullptr;
+  decltype(&::vpiStreamDestroy) StreamDestroy = nullptr;
+  decltype(&::vpiImageCreateWrapper) ImageCreateWrapper = nullptr;
+  decltype(&::vpiImageSetWrapper) ImageSetWrapper = nullptr;
+  decltype(&::vpiImageDestroy) ImageDestroy = nullptr;
+  decltype(&::vpiWarpMapAllocData) WarpMapAllocData = nullptr;
+  decltype(&::vpiWarpMapFreeData) WarpMapFreeData = nullptr;
+  decltype(&::vpiCreateRemap) CreateRemap = nullptr;
+  decltype(&::vpiSubmitRemap) SubmitRemap = nullptr;
+  decltype(&::vpiPayloadDestroy) PayloadDestroy = nullptr;
+
+  static VpiDynamicApi& Instance() noexcept {
+    static VpiDynamicApi api;
+    return api;
+  }
+
+  bool EnsureLoaded() noexcept {
+    std::lock_guard<std::mutex> lk(load_mtx);
+    if (loaded) {
+      return true;
+    }
+    if (attempted) {
+      return false;
+    }
+    attempted = true;
+
+    const char* env_path = std::getenv("CAM_VPI_LIB_PATH");
+    if (env_path != nullptr && env_path[0] != '\0') {
+      handle = ::dlopen(env_path, RTLD_LAZY | RTLD_LOCAL);
+    } else {
+      handle = ::dlopen("libnvvpi.so.3", RTLD_LAZY | RTLD_LOCAL);
+      if (!handle) {
+        handle = ::dlopen("/opt/nvidia/vpi3/lib/aarch64-linux-gnu/libnvvpi.so.3",
+                          RTLD_LAZY | RTLD_LOCAL);
+      }
+    }
+    if (!handle) {
+      return false;
+    }
+
+    auto load_sym = [this](const char* name, auto& fn_ptr) -> bool {
+      void* sym = ::dlsym(handle, name);
+      if (!sym) {
+        return false;
+      }
+      fn_ptr = reinterpret_cast<std::remove_reference_t<decltype(fn_ptr)>>(sym);
+      return true;
+    };
+
+    const bool ok =
+        load_sym("vpiStreamCreate", StreamCreate) &&
+        load_sym("vpiStreamSync", StreamSync) &&
+        load_sym("vpiStreamDestroy", StreamDestroy) &&
+        load_sym("vpiImageCreateWrapper", ImageCreateWrapper) &&
+        load_sym("vpiImageSetWrapper", ImageSetWrapper) &&
+        load_sym("vpiImageDestroy", ImageDestroy) &&
+        load_sym("vpiWarpMapAllocData", WarpMapAllocData) &&
+        load_sym("vpiWarpMapFreeData", WarpMapFreeData) &&
+        load_sym("vpiCreateRemap", CreateRemap) &&
+        load_sym("vpiSubmitRemap", SubmitRemap) &&
+        load_sym("vpiPayloadDestroy", PayloadDestroy);
+
+    if (!ok) {
+      ::dlclose(handle);
+      handle = nullptr;
+      StreamCreate = nullptr;
+      StreamSync = nullptr;
+      StreamDestroy = nullptr;
+      ImageCreateWrapper = nullptr;
+      ImageSetWrapper = nullptr;
+      ImageDestroy = nullptr;
+      WarpMapAllocData = nullptr;
+      WarpMapFreeData = nullptr;
+      CreateRemap = nullptr;
+      SubmitRemap = nullptr;
+      PayloadDestroy = nullptr;
+      return false;
+    }
+
+    loaded = true;
+    return true;
+  }
+};
+
 struct ScopedVpiStream {
   VPIStream handle = nullptr;
   void Reset() noexcept {
     if (handle != nullptr) {
-      vpiStreamSync(handle);
-      vpiStreamDestroy(handle);
+      auto& api = VpiDynamicApi::Instance();
+      if (api.loaded) {
+        api.StreamSync(handle);
+        api.StreamDestroy(handle);
+      }
       handle = nullptr;
     }
   }
@@ -43,7 +141,10 @@ struct ScopedVpiImage {
   VPIImage handle = nullptr;
   void Reset() noexcept {
     if (handle != nullptr) {
-      vpiImageDestroy(handle);
+      auto& api = VpiDynamicApi::Instance();
+      if (api.loaded) {
+        api.ImageDestroy(handle);
+      }
       handle = nullptr;
     }
   }
@@ -57,7 +158,10 @@ struct ScopedVpiPayload {
   VPIPayload handle = nullptr;
   void Reset() noexcept {
     if (handle != nullptr) {
-      vpiPayloadDestroy(handle);
+      auto& api = VpiDynamicApi::Instance();
+      if (api.loaded) {
+        api.PayloadDestroy(handle);
+      }
       handle = nullptr;
     }
   }
@@ -72,7 +176,10 @@ struct ScopedWarpMap {
   bool allocated = false;
   void Reset() noexcept {
     if (allocated) {
-      vpiWarpMapFreeData(&map);
+      auto& api = VpiDynamicApi::Instance();
+      if (api.loaded) {
+        api.WarpMapFreeData(&map);
+      }
       map = VPIWarpMap{};
       allocated = false;
     }
@@ -153,23 +260,24 @@ struct VpiVicWarpBackend::Impl {
       }
 
       // Destroy retired streams completely off the frame hot path
+      auto& api = VpiDynamicApi::Instance();
       for (VPIStream s : to_destroy) {
-        if (s != nullptr) {
-          vpiStreamSync(s);
-          vpiStreamDestroy(s);
+        if (s != nullptr && api.loaded) {
+          api.StreamSync(s);
+          api.StreamDestroy(s);
         }
       }
 
       // Pre-create next standby stream off the frame hot path
-      if (create_standby) {
+      if (create_standby && api.loaded) {
         VPIStream fresh = nullptr;
-        const bool ok = (vpiStreamCreate(VPI_BACKEND_VIC, &fresh) == VPI_SUCCESS && fresh != nullptr);
+        const bool ok = (api.StreamCreate(VPI_BACKEND_VIC, &fresh) == VPI_SUCCESS && fresh != nullptr);
         {
           std::lock_guard<std::mutex> lk(rot_mtx);
           if (rot_stop) {
             if (fresh != nullptr) {
-              vpiStreamSync(fresh);
-              vpiStreamDestroy(fresh);
+              api.StreamSync(fresh);
+              api.StreamDestroy(fresh);
             }
           } else if (ok) {
             standby_handle = fresh;
@@ -203,15 +311,18 @@ struct VpiVicWarpBackend::Impl {
       rot_stop = false;
       rot_failed = false;
     }
-    for (VPIStream s : leftover) {
-      if (s != nullptr) {
-        vpiStreamSync(s);
-        vpiStreamDestroy(s);
+    auto& api = VpiDynamicApi::Instance();
+    if (api.loaded) {
+      for (VPIStream s : leftover) {
+        if (s != nullptr) {
+          api.StreamSync(s);
+          api.StreamDestroy(s);
+        }
       }
-    }
-    if (sb != nullptr) {
-      vpiStreamSync(sb);
-      vpiStreamDestroy(sb);
+      if (sb != nullptr) {
+        api.StreamSync(sb);
+        api.StreamDestroy(sb);
+      }
     }
   }
 
@@ -238,12 +349,16 @@ struct VpiVicWarpBackend::Impl {
     if (streams_ready) {
       return Result::kOk;
     }
-    if (vpiStreamCreate(VPI_BACKEND_VIC, &active_stream.handle) != VPI_SUCCESS) {
+    auto& api = VpiDynamicApi::Instance();
+    if (!api.EnsureLoaded()) {
+      return Result::kErrUnsupported;
+    }
+    if (api.StreamCreate(VPI_BACKEND_VIC, &active_stream.handle) != VPI_SUCCESS) {
       Reset();
       return Result::kErrIoFailed;
     }
     VPIStream initial_standby = nullptr;
-    if (vpiStreamCreate(VPI_BACKEND_VIC, &initial_standby) != VPI_SUCCESS) {
+    if (api.StreamCreate(VPI_BACKEND_VIC, &initial_standby) != VPI_SUCCESS) {
       Reset();
       return Result::kErrIoFailed;
     }
@@ -267,11 +382,12 @@ struct VpiVicWarpBackend::Impl {
     if (FAILED(s_rc)) {
       return s_rc;
     }
+    auto& api = VpiDynamicApi::Instance();
 
     VPIImageData src_data{};
     src_data.bufferType = VPI_IMAGE_BUFFER_NVBUFFER;
     src_data.buffer.fd = src_fd;
-    if (vpiImageCreateWrapper(&src_data, nullptr, VPI_BACKEND_VIC, &src_wrapper.handle) !=
+    if (api.ImageCreateWrapper(&src_data, nullptr, VPI_BACKEND_VIC, &src_wrapper.handle) !=
         VPI_SUCCESS) {
       Reset();
       return Result::kErrIoFailed;
@@ -280,7 +396,7 @@ struct VpiVicWarpBackend::Impl {
     VPIImageData dst_data{};
     dst_data.bufferType = VPI_IMAGE_BUFFER_NVBUFFER;
     dst_data.buffer.fd = dst_fd;
-    if (vpiImageCreateWrapper(&dst_data, nullptr, VPI_BACKEND_VIC, &dst_wrapper.handle) !=
+    if (api.ImageCreateWrapper(&dst_data, nullptr, VPI_BACKEND_VIC, &dst_wrapper.handle) !=
         VPI_SUCCESS) {
       Reset();
       return Result::kErrIoFailed;
@@ -314,7 +430,7 @@ struct VpiVicWarpBackend::Impl {
     cached_map.map.grid.horizInterval[0] = static_cast<int16_t>(horiz_interval);
     cached_map.map.grid.vertInterval[0] = static_cast<int16_t>(vert_interval);
 
-    if (vpiWarpMapAllocData(&cached_map.map) != VPI_SUCCESS) {
+    if (VpiDynamicApi::Instance().WarpMapAllocData(&cached_map.map) != VPI_SUCCESS) {
       return Result::kErrIoFailed;
     }
     cached_map.allocated = true;
@@ -361,8 +477,11 @@ struct VpiVicWarpBackend::Impl {
     active_stream.handle = next_active;
     rot_cv.notify_one();
     if (overflow_retiring != nullptr) {
-      vpiStreamSync(overflow_retiring);
-      vpiStreamDestroy(overflow_retiring);
+      auto& api = VpiDynamicApi::Instance();
+      if (api.loaded) {
+        api.StreamSync(overflow_retiring);
+        api.StreamDestroy(overflow_retiring);
+      }
     }
     tracker.OnStreamRotated();
     return Result::kOk;
@@ -439,17 +558,18 @@ Result VpiVicWarpBackend::PrewarmPipeline(int32_t src_fd,
       kp_row[c].y = y_px;
     }
   }
+  auto& api = VpiDynamicApi::Instance();
   ScopedVpiPayload payload;
-  if (vpiCreateRemap(VPI_BACKEND_VIC, &warp_map, &payload.handle) != VPI_SUCCESS) {
+  if (api.CreateRemap(VPI_BACKEND_VIC, &warp_map, &payload.handle) != VPI_SUCCESS) {
     return Result::kErrIoFailed;
   }
   impl_->tracker.OnPayloadCreated();
-  if (vpiSubmitRemap(impl_->active_stream.handle, VPI_BACKEND_VIC, payload.handle,
-                     impl_->src_wrapper.handle, impl_->dst_wrapper.handle,
-                     VPI_INTERP_LINEAR, VPI_BORDER_ZERO, 0) != VPI_SUCCESS) {
+  if (api.SubmitRemap(impl_->active_stream.handle, VPI_BACKEND_VIC, payload.handle,
+                      impl_->src_wrapper.handle, impl_->dst_wrapper.handle,
+                      VPI_INTERP_LINEAR, VPI_BORDER_ZERO, 0) != VPI_SUCCESS) {
     return Result::kErrIoFailed;
   }
-  if (vpiStreamSync(impl_->active_stream.handle) != VPI_SUCCESS) {
+  if (api.StreamSync(impl_->active_stream.handle) != VPI_SUCCESS) {
     return Result::kErrIoFailed;
   }
   return Result::kOk;
@@ -490,12 +610,13 @@ Result VpiVicWarpBackend::SubmitInverseWarp(const FrameMeta& src_frame,
     return rot_rc;
   }
 
+  auto& api = VpiDynamicApi::Instance();
   // Update external zero-copy dmabuf wrappers via VPI 3.2.4 Image.h API only when fd changed
   if (src_frame.dmabuf_fd != impl_->cached_src_fd) {
     VPIImageData src_data{};
     src_data.bufferType = VPI_IMAGE_BUFFER_NVBUFFER;
     src_data.buffer.fd = src_frame.dmabuf_fd;
-    if (vpiImageSetWrapper(impl_->src_wrapper.handle, &src_data) != VPI_SUCCESS) {
+    if (api.ImageSetWrapper(impl_->src_wrapper.handle, &src_data) != VPI_SUCCESS) {
       impl_->cached_src_fd = -1;
       return Result::kErrIoFailed;
     }
@@ -506,7 +627,7 @@ Result VpiVicWarpBackend::SubmitInverseWarp(const FrameMeta& src_frame,
     VPIImageData dst_data{};
     dst_data.bufferType = VPI_IMAGE_BUFFER_NVBUFFER;
     dst_data.buffer.fd = dst_frame.dmabuf_fd;
-    if (vpiImageSetWrapper(impl_->dst_wrapper.handle, &dst_data) != VPI_SUCCESS) {
+    if (api.ImageSetWrapper(impl_->dst_wrapper.handle, &dst_data) != VPI_SUCCESS) {
       impl_->cached_dst_fd = -1;
       return Result::kErrIoFailed;
     }
@@ -542,19 +663,19 @@ Result VpiVicWarpBackend::SubmitInverseWarp(const FrameMeta& src_frame,
   }
 
   ScopedVpiPayload payload;
-  if (vpiCreateRemap(VPI_BACKEND_VIC, &warp_map, &payload.handle) != VPI_SUCCESS) {
+  if (api.CreateRemap(VPI_BACKEND_VIC, &warp_map, &payload.handle) != VPI_SUCCESS) {
     return Result::kErrIoFailed;
   }
   impl_->tracker.OnPayloadCreated();
 
-  if (vpiSubmitRemap(impl_->active_stream.handle, VPI_BACKEND_VIC, payload.handle,
-                     impl_->src_wrapper.handle, impl_->dst_wrapper.handle,
-                     VPI_INTERP_LINEAR, VPI_BORDER_ZERO, 0) != VPI_SUCCESS) {
+  if (api.SubmitRemap(impl_->active_stream.handle, VPI_BACKEND_VIC, payload.handle,
+                      impl_->src_wrapper.handle, impl_->dst_wrapper.handle,
+                      VPI_INTERP_LINEAR, VPI_BORDER_ZERO, 0) != VPI_SUCCESS) {
     return Result::kErrIoFailed;
   }
 
   // Submit-Before-Signal: ensure remap finishes on VIC before releasing dynamic payload
-  if (vpiStreamSync(impl_->active_stream.handle) != VPI_SUCCESS) {
+  if (api.StreamSync(impl_->active_stream.handle) != VPI_SUCCESS) {
     return Result::kErrIoFailed;
   }
   return Result::kOk;

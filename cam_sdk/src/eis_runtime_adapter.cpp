@@ -7,6 +7,7 @@
 #if defined(CAM_ENABLE_EIS)
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
@@ -486,29 +487,53 @@ struct EisRuntimeAdapter::Impl {
                 if (!already_ready) {
                     const uint32_t w = frame_width.load(std::memory_order_acquire) & ~1U;
                     const uint32_t h = frame_height.load(std::memory_order_acquire) & ~1U;
+                    auto init_still_valid = [this, init_gen]() {
+                        std::lock_guard<std::mutex> wlk(worker_mtx);
+                        return !worker_stop && target_gen == init_gen &&
+                               active.load(std::memory_order_acquire);
+                    };
+                    // Stagger cold-init across separate 60fps frame windows (~18ms yield) so
+                    // dlopen(libnvvpi), NvBufSurfaceCreate x2, vpiStreamCreate x2, and first
+                    // VIC remap never burst-block live ReadFrame (zero UMD_DEADLINE_EXCEEDED).
+                    constexpr auto kStaggerGap = std::chrono::milliseconds(18);
 
+                    // Stage 1: Construct backend + lazy dlopen(libnvvpi.so.3) + prewarm streams
                     dvc::vpi_vic::VpiVicConfig cfg{};
                     cfg.default_interval = kDefaultInterval;
                     cfg.stream_rotate_interval = 512U;
                     cfg.allow_nv12_block_linear = true;
                     new_backend = std::make_unique<dvc::vpi_vic::VpiVicWarpBackend>(cfg);
                     create_count.fetch_add(1ULL, std::memory_order_release);
-
-                    // Pre-create active + standby VPIStreams and EIS_VpiRot on {0,4,5}.
                     streams_ok = dvc::SUCCEEDED(new_backend->PrewarmStreams());
 
-                    // Pre-allocate BOTH 2-slot NvBufPreviewRing DMA-BUFs on EIS_Worker so
-                    // CHI_PrevRender first warped frame incurs zero lazy NvBufSurfaceCreate/Map.
-                    new_ring = std::make_shared<cam::adapters::outbound::NvBufPreviewRing>(kEisDstRingSlots);
+                    // Stage 2: Yield then allocate NvBufPreviewRing slot 0
                     cam::adapters::outbound::NvBufPreviewRing::AcquiredSlot s0{};
                     cam::adapters::outbound::NvBufPreviewRing::AcquiredSlot s1{};
-                    const bool got_s0 = (w >= 2U && h >= 2U) && new_ring->Acquire(w, h, s0);
-                    const bool got_s1 = (w >= 2U && h >= 2U) && new_ring->Acquire(w, h, s1);
-                    warmed_slots = (got_s0 ? 1U : 0U) + (got_s1 ? 1U : 0U);
+                    bool got_s0 = false;
+                    bool got_s1 = false;
+                    if (streams_ok && init_still_valid()) {
+                        std::this_thread::sleep_for(kStaggerGap);
+                    }
+                    if (streams_ok && init_still_valid()) {
+                        new_ring = std::make_shared<cam::adapters::outbound::NvBufPreviewRing>(kEisDstRingSlots);
+                        got_s0 = (w >= 2U && h >= 2U) && new_ring->Acquire(w, h, s0);
+                        warmed_slots = got_s0 ? 1U : 0U;
+                    }
 
-                    // Prewarm vpiImageCreateWrapper x2, cached VPIWarpMap (exact runtime interval),
-                    // and one identity VIC remap + sync entirely off CHI_PrevRender.
-                    if (streams_ok && got_s0 && got_s1) {
+                    // Stage 3: Yield then allocate NvBufPreviewRing slot 1
+                    if (streams_ok && got_s0 && init_still_valid()) {
+                        std::this_thread::sleep_for(kStaggerGap);
+                    }
+                    if (streams_ok && got_s0 && init_still_valid()) {
+                        got_s1 = (w >= 2U && h >= 2U) && new_ring->Acquire(w, h, s1);
+                        warmed_slots += got_s1 ? 1U : 0U;
+                    }
+
+                    // Stage 4: Yield then prewarm vpiImageCreateWrapper x2, WarpMap & first VIC pass
+                    if (streams_ok && got_s0 && got_s1 && init_still_valid()) {
+                        std::this_thread::sleep_for(kStaggerGap);
+                    }
+                    if (streams_ok && got_s0 && got_s1 && init_still_valid()) {
                         const uint32_t hi = ComputeAlignedWarpInterval(w, kDefaultGridCols, kDefaultInterval);
                         const uint32_t vi = ComputeAlignedWarpInterval(h, kDefaultGridRows, kDefaultInterval);
                         pipe_ok = dvc::SUCCEEDED(new_backend->PrewarmPipeline(
