@@ -64,7 +64,8 @@ bool IsDrqWorkerThreadName(const char* comm) noexcept {
 bool IsEisIsolatedThreadName(const char* comm) noexcept {
     if (!comm) return false;
     return (std::strcmp(comm, "EIS_Worker") == 0) ||
-           (std::strcmp(comm, "EIS_VpiRot") == 0);
+           (std::strcmp(comm, "EIS_VpiRot") == 0) ||
+           (std::strcmp(comm, "Work queue") == 0);
 }
 
 void ElevateTidModerateRt(pid_t tid, int fifo_prio, int fallback_nice) noexcept {

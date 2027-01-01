@@ -941,7 +941,8 @@ int main() {
                 },
                 3000));
 
-            // Verify EIS_Worker and EIS_VpiRot are isolated off Core 1 (PrevRender) & Cores 2/3 (KMD)
+            // Verify EIS_Worker, EIS_VpiRot, and any VPI "Work queue" threads are isolated
+            // off Core 1 (PrevRender) & Cores 2/3 (KMD)
             if (::sysconf(_SC_NPROCESSORS_ONLN) >= 6) {
                 DIR* tdir = ::opendir("/proc/self/task");
                 REQUIRE(tdir != nullptr);
@@ -951,7 +952,7 @@ int main() {
                     std::ifstream comm_f(std::string("/proc/self/task/") + ent->d_name + "/comm");
                     std::string comm;
                     if (!std::getline(comm_f, comm)) continue;
-                    if (comm == "EIS_Worker" || comm == "EIS_VpiRot") {
+                    if (comm == "EIS_Worker" || comm == "EIS_VpiRot" || comm == "Work queue") {
                         cpu_set_t mask;
                         CPU_ZERO(&mask);
                         const pid_t tid = static_cast<pid_t>(std::atoi(ent->d_name));
@@ -959,7 +960,9 @@ int main() {
                         REQUIRE(!CPU_ISSET(1, &mask));
                         REQUIRE(!CPU_ISSET(2, &mask));
                         REQUIRE(!CPU_ISSET(3, &mask));
-                        ++checked_eis_threads;
+                        if (comm == "EIS_Worker" || comm == "EIS_VpiRot") {
+                            ++checked_eis_threads;
+                        }
                     }
                 }
                 ::closedir(tdir);

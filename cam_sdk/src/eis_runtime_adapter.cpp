@@ -324,6 +324,7 @@ struct EisRuntimeAdapter::Impl {
     std::thread worker_thread;
     bool worker_stop{false};
     bool init_requested{false};
+    bool affinity_sweep_requested{false};
     uint64_t target_gen{0};
     std::deque<std::unique_ptr<dvc::vpi_vic::VpiVicWarpBackend>> retire_backends;
     std::deque<std::shared_ptr<cam::adapters::outbound::NvBufPreviewRing>> retire_rings;
@@ -383,13 +384,15 @@ struct EisRuntimeAdapter::Impl {
         (void)cam::core::PinCurrentThreadToCores(kEisCores, 3U, "EIS_Worker");
         for (;;) {
             bool do_init = false;
+            bool do_affinity_sweep = false;
             uint64_t init_gen = 0;
             std::deque<std::unique_ptr<dvc::vpi_vic::VpiVicWarpBackend>> dead_backends;
             std::deque<std::shared_ptr<cam::adapters::outbound::NvBufPreviewRing>> dead_rings;
             {
                 std::unique_lock<std::mutex> lk(worker_mtx);
                 worker_cv.wait(lk, [this]() {
-                    return worker_stop || init_requested || !retire_backends.empty() || !retire_rings.empty();
+                    return worker_stop || init_requested || affinity_sweep_requested ||
+                           !retire_backends.empty() || !retire_rings.empty();
                 });
                 if (!retire_backends.empty()) {
                     dead_backends.swap(retire_backends);
@@ -402,6 +405,10 @@ struct EisRuntimeAdapter::Impl {
                     init_gen = target_gen;
                     init_requested = false;
                 }
+                if (!worker_stop && affinity_sweep_requested) {
+                    do_affinity_sweep = true;
+                    affinity_sweep_requested = false;
+                }
                 if (worker_stop && dead_backends.empty() && dead_rings.empty()) {
                     return;
                 }
@@ -409,6 +416,11 @@ struct EisRuntimeAdapter::Impl {
 
             // 1. Always drain async teardown off the hot path first.
             DestroyRetired(dead_backends, dead_rings);
+
+            // 1b. Async post-first-submit affinity sweep (keeps CHI_PrevRender free of /proc scan).
+            if (do_affinity_sweep && !do_init) {
+                (void)cam::core::EnforceProcessNonKmdAffinity();
+            }
 
             // 2. Async cold-init of gyro CSV + VPI VIC backend + bounded NvBufPreviewRing.
             if (do_init) {
@@ -664,10 +676,14 @@ bool EisRuntimeAdapter::ApplyWarpIfEnabled(int32_t src_dmabuf_fd,
         return false;
     }
 
-    // VPI 3.2.4 lazily spawns its internal VIC worker pool on the first submit/stream create;
-    // pin those newly spawned threads off sensor Cores 2/3 once (without raising priorities).
+    // VPI 3.2.4 may spawn internal VIC "Work queue" threads on first submit; offload the
+    // /proc affinity sweep to EIS_Worker so CHI_PrevRender never stalls on first frame.
     if (!impl_->affinity_refreshed_post_submit.exchange(true, std::memory_order_acq_rel)) {
-        (void)cam::core::EnforceProcessNonKmdAffinity();
+        {
+            std::lock_guard<std::mutex> wlk(impl_->worker_mtx);
+            impl_->affinity_sweep_requested = true;
+        }
+        impl_->worker_cv.notify_one();
     }
 
     out_slot.dmabuf_fd = dst.dmabuf_fd;
